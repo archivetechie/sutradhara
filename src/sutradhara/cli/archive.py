@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -11,11 +12,16 @@ import click
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import bundle_artifactclasses, record_review_decision
+from sutradhara.archive_bundle import (
+    MemberNamingError,
+    bundle_artifactclasses,
+    record_review_decision,
+)
 from sutradhara.archive_enqueue import (
     ArchiveEnqueueError,
     BatchScanHeld,
     EnqueueItem,
+    enqueue_held_deliveries,
     enqueue_intake_batch,
     scan_enqueue_batch,
 )
@@ -250,7 +256,7 @@ def bundle_enqueue(
         except StagingHeld as exc:
             held_summary = exc.summary
             result = None
-        except ArchiveEnqueueError as exc:
+        except (ArchiveEnqueueError, MemberNamingError) as exc:
             raise click.ClickException(_enqueue_error_text(exc)) from exc
         if result is not None:
             if result.enqueued:
@@ -307,7 +313,7 @@ def bundle_enqueue_intake(
             # review. The summary is carried out and raised after the commit.
             held_summary = exc.summary
             results = []
-        except ArchiveEnqueueError as exc:
+        except (ArchiveEnqueueError, MemberNamingError) as exc:
             raise click.ClickException(_enqueue_error_text(exc)) from exc
         for result in results:
             bundle_ids = sorted({member.bundle_id for member in result.enqueued})
@@ -327,6 +333,30 @@ def _enqueue_error_text(exc: Exception) -> str:
     if isinstance(exc, BatchScanHeld):
         return json.dumps(exc.summary, indent=2, sort_keys=True)
     return str(exc)
+
+
+@archive_group.command("enqueue-held")
+def enqueue_held() -> None:
+    """Enqueue held deliveries under the shared, whole-pass nonblocking lock."""
+    lockfile = Path("/run/sutradhara/enqueue-held.lock")
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    with lockfile.open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise click.ClickException(
+                "another enqueue-held pass or window holds the lock"
+            ) from exc
+        try:
+            with session_scope(make_engine()) as session:
+                try:
+                    visited = enqueue_held_deliveries(session)
+                except (ArchiveEnqueueError, MemberNamingError, StagingHeld) as exc:
+                    raise click.ClickException(_enqueue_error_text(exc)) from exc
+            for intake_id in visited:
+                click.echo(intake_id)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 @bundle_group.command("flush")
@@ -428,6 +458,9 @@ def _force_flush_fill_warning(session: Session, bundle: Bundle) -> list[str]:
 
 
 @bundle_group.command("sweep")
+@click.option(
+    "--max-flushes", type=click.IntRange(min=1), default=None, help="Maximum bundles to flush."
+)
 @click.option("--rem-bin", default="rem", show_default=True, help="rem CLI binary.")
 @click.option("--key-epoch", default=None, help="Key epoch for rem-encrypt-v1 pools.")
 @click.option(
@@ -435,7 +468,9 @@ def _force_flush_fill_warning(session: Session, bundle: Bundle) -> list[str]:
     is_flag=True,
     help="Skip the stuck-claim reaper (diagnosis only; the sweep still flushes).",
 )
-def bundle_sweep(rem_bin: str, key_epoch: str | None, no_reap: bool) -> None:
+def bundle_sweep(
+    rem_bin: str, key_epoch: str | None, no_reap: bool, max_flushes: int | None = None
+) -> None:
     """Run one sweeper pass: reap, void-seal orphans, drain, flush what is due.
 
     The same pass the `bundle-sweep` job runs. This is the only caller of
@@ -453,6 +488,7 @@ def bundle_sweep(rem_bin: str, key_epoch: str | None, no_reap: bool) -> None:
             builder=RemArchiveBuilder(rem_bin),
             key_epoch=key_epoch,
             reap=not no_reap,
+            max_flushes=max_flushes,
         )
     click.echo(
         f"sweep: reaped={list(result.reaped)} voided={list(result.voided)} "

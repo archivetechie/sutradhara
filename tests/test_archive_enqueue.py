@@ -538,3 +538,906 @@ def test_intake_batch_requires_registered_intake_with_manifest(
             enqueue_intake_batch(s, intake_id="intake-x")
         with pytest.raises(ArchiveEnqueueError, match="no intake"):
             enqueue_intake_batch(s, intake_id="missing")
+
+
+def _c2_register_bag(engine, root, files, *, obligated=True, artifactclass="photos"):
+    """Register actual physical names through receive's canonical BagIt writer."""
+    import datetime as dt
+    import json
+
+    from sutradhara.intake import register_intake
+    from sutradhara_receive import bag_info_metadata, hash_payload_tree, write_bagit_files
+
+    _write_tree(root / "data", files)
+    (root / "intake.json").write_text(
+        json.dumps({"intake_id": root.name, "operator": "C2", "source_kind": "card"})
+    )
+    receipts = hash_payload_tree(root / "data")
+    write_bagit_files(
+        root,
+        entries={entry.relpath: entry.sha256_hex for entry in receipts},
+        metadata=bag_info_metadata(
+            intake_id=root.name,
+            source_kind="card",
+            operator="C2",
+            source_ref=None,
+            artifactclass=artifactclass,
+            label=root.name,
+            started_at=dt.datetime(2026, 11, 24, tzinfo=dt.UTC),
+            file_count=len(receipts),
+            total_bytes=sum(entry.size_bytes for entry in receipts),
+            skipped_count=0,
+        ),
+    )
+    with session_scope(engine) as session:
+        outcome = register_intake(session, root, cloud_backend_name="none")
+        assert outcome.status == "registered", outcome
+        intake = session.get(Intake, root.name)
+        intake.handover_team_root = "/team" if obligated else None
+    return receipts
+
+
+def _c2_cli_catalog(tmp_path, monkeypatch, *, target=200):
+    """Provide a durable isolated catalogue and a dedicated hand-over pool."""
+    eng = make_engine(f"sqlite:///{tmp_path / 'c2.db'}")
+    create_all(eng)
+    with session_scope(eng) as session:
+        _install_pool(session)
+        policy = _install_class(session, "photos", ruleset="", target_bytes=target)
+        policy.handover_team_root = "/team"
+        policy.handover_name_rule = "label-or-id"
+    monkeypatch.setattr("sutradhara.cli.archive.make_engine", lambda: eng)
+    monkeypatch.setattr("sutradhara.archive_enqueue.run_rem_archive_scan", _ScanBoundary())
+    return eng
+
+
+def test_c2_rollover_sparse_cli(tmp_path, monkeypatch):
+    """One TiB of registered sparse facts rolls five times without opening payloads."""
+    import builtins
+    import datetime as dt
+    import io
+    import os
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    from sutradhara.archive_fanout import RemArchiveBuilder
+    from sutradhara.cli.main import cli
+    from tests.test_archive_flush_map import _WriteBackend
+
+    gib = 1 << 30
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=200 * gib)
+    root = tmp_path / "sparse"
+    data = root / "data"
+    data.mkdir(parents=True)
+    (root / "manifest-sha256.txt").write_text("registered sparse fixture\n")
+    payloads = {f"{index:03d}.bin": 10 * gib for index in range(102)}
+    payloads["zzz-tail.bin"] = 4 * gib
+    with session_scope(eng) as session:
+        session.add(
+            Intake(
+                intake_id="sparse",
+                artifactclass="photos",
+                operator="C2",
+                source_kind=IntakeSourceKind.CARD,
+                status=IntakeStatus.REGISTERED,
+                handover_team_root="/team",
+                manifest_path=str(root / "manifest-sha256.txt"),
+            )
+        )
+        session.flush()
+        for name, size in payloads.items():
+            path = data / name
+            with path.open("wb") as stream:
+                stream.truncate(size)
+            digest = _digest(name.encode())
+            session.add(LogicalAsset(content_sha256=digest, size_bytes=size))
+            session.flush()
+            session.add(
+                IngestItem(
+                    intake_id="sparse",
+                    artifactclass="photos",
+                    logical_asset_hash=digest,
+                    as_received_path=name,
+                    virtual_path=name,
+                    size_bytes=size,
+                    item_metadata={
+                        "stored_member_path": name,
+                        "source_path": str(path),
+                        "payload_root": str(data),
+                    },
+                )
+            )
+    sparse_paths = {str(data / name) for name in payloads}
+
+    def guard_open(original):
+        def guarded(path, *args, **kwargs):
+            if not isinstance(path, int) and os.fspath(path) in sparse_paths:
+                raise AssertionError(f"sparse payload opened: {path}")
+            return original(path, *args, **kwargs)
+
+        return guarded
+
+    monkeypatch.setattr(builtins, "open", guard_open(builtins.open))
+    monkeypatch.setattr(io, "open", guard_open(io.open))
+    monkeypatch.setattr(os, "open", guard_open(os.open))
+    enqueued = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "sparse"])
+    assert enqueued.exit_code == 0, enqueued.output or repr(enqueued.exception)
+    with session_scope(eng) as session:
+        bundles = list(session.scalars(select(Bundle)))
+        marks = {
+            bundle.id: bundle.archive_id for bundle in bundles if bundle.archive_id is not None
+        }
+        assert len(marks) == 5
+        assert len(bundles) == 6
+        tail = next(bundle for bundle in bundles if bundle.archive_id is None)
+        tail_id = tail.id
+        assert (tail.total_bytes, tail.member_count) == (24 * gib, 3)
+        assert sum(bundle.total_bytes for bundle in bundles) == 1 << 40
+        for bundle in bundles:
+            bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
+
+    observed = {}
+
+    class BeforeWrite(RemArchiveBuilder):
+        def build(self, **kwargs):
+            identifier = kwargs["bundle"].id
+            with session_scope(eng) as other:
+                observed[identifier] = {
+                    row.id: row.archive_id
+                    for row in other.scalars(select(Bundle))
+                    if row.archive_id is not None
+                }
+            raise RuntimeError("sparse build boundary before writing")
+
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.RemArchiveBuilder", lambda *args: BeforeWrite())
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.os.statvfs",
+        lambda path: SimpleNamespace(f_bavail=1 << 50, f_frsize=1),
+    )
+    swept = CliRunner().invoke(cli, ["archive", "bundle", "sweep"])
+    assert swept.exit_code != 0
+    assert len(observed) == 6
+    assert observed[tail_id] == {**marks, tail_id: f"archive-{tail_id}"}
+    assert backend._counter == 0
+    with session_scope(eng) as session:
+        assert {
+            row.id: row.archive_id
+            for row in session.scalars(select(Bundle))
+            if row.archive_id is not None
+        } == marks
+        assert session.get(Bundle, tail_id).archive_id is None
+    eng.dispose()
+
+
+def test_c2_rollover_size_cli(tmp_path, monkeypatch):
+    """102 ten-byte originals and a four-byte tail roll five actual accumulators."""
+    from click.testing import CliRunner
+
+    from sutradhara.cli.main import cli
+    from sutradhara.rem_archive_cli import resolve_rem_bin
+
+    rem_bin = resolve_rem_bin()
+
+    eng = _c2_cli_catalog(tmp_path, monkeypatch)
+    files = {f"{index:03d}.bin": bytes([index]) * 10 for index in range(102)}
+    files["zzz-tail.bin"] = b"tail"
+    _c2_register_bag(eng, tmp_path / "tiny", files)
+    result = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "tiny"])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    with session_scope(eng) as session:
+        bundles = list(session.scalars(select(Bundle)))
+        assert sum(row.archive_id is not None for row in bundles) == 5
+        assert len(bundles) == 6
+        tail = next(row for row in bundles if row.archive_id is None)
+        assert (tail.total_bytes, tail.member_count) == (24, 3)
+        assert sorted(row.total_bytes for row in bundles if row.archive_id) == [200] * 5
+        original_tail_id = tail.id
+    _c2_register_bag(eng, tmp_path / "oversized", {"big.bin": b"B" * 250})
+    large = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "oversized"])
+    assert large.exit_code == 0, large.output or repr(large.exception)
+    with session_scope(eng) as session:
+        assert session.get(Bundle, original_tail_id).total_bytes == 24
+        large_member = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "oversized/big.bin")
+        )
+        alone = session.get(Bundle, large_member.bundle_id)
+        assert alone.archive_id == f"archive-{alone.id}"
+        assert alone.member_count == 1
+
+    # A higher live target changes routing and the next accumulator, not the
+    # opening witness of the current 200-byte accumulator.
+    with session_scope(eng) as session:
+        session.get(ArtifactClassPolicyRecord, "photos").target_bytes = 500
+    _c2_register_bag(eng, tmp_path / "raised", {"cross.bin": b"C" * 190, "next.bin": b"N" * 5})
+    raised = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "raised"])
+    assert raised.exit_code == 0, raised.output or repr(raised.exception)
+    with session_scope(eng) as session:
+        tail = session.get(Bundle, original_tail_id)
+        assert (tail.total_bytes, tail.target_bytes) == (214, 200)
+        assert tail.archive_id == f"archive-{tail.id}"
+        next_member = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "raised/next.bin")
+        )
+        next_bundle = session.get(Bundle, next_member.bundle_id)
+        assert next_bundle.target_bytes == 500
+        assert next_bundle.archive_id is None
+
+    from sutradhara.archive_bundle import BundleStateError, enqueue_artifact
+
+    # A populated rolled explicit ID cannot adopt a different oversized file.
+    with session_scope(eng) as session:
+        source = tmp_path / "another-big"
+        source.write_bytes(b"X" * 600)
+        digest = _digest(source.read_bytes())
+        session.add(LogicalAsset(content_sha256=digest, size_bytes=600))
+        session.flush()
+        with pytest.raises(BundleStateError, match="already marked"):
+            enqueue_artifact(
+                session,
+                artifactclass="photos",
+                policy=session.get(ArtifactClassPolicyRecord, "photos"),
+                source_path=source,
+                logical_asset_hash=digest,
+                bundle_id=original_tail_id,
+            )
+    # Independent sessions retain a pre-roll ORM object, then the append
+    # boundary must refresh and refuse it after a different writer rolls.
+    from sqlalchemy.orm import Session
+
+    from sutradhara.archive_bundle import _append
+
+    with Session(eng) as stale:
+        old = stale.get(Bundle, next_member.bundle_id)
+        with session_scope(eng) as writer:
+            current = writer.get(Bundle, old.id)
+            current.archive_id = f"archive-{current.id}"
+        with pytest.raises(BundleStateError, match="already marked"):
+            _append(
+                stale,
+                bundle=old,
+                artifactclass="photos",
+                logical_asset_hash=digest,
+                member_path="stale",
+                source_path=str(source),
+                size_bytes=600,
+                file_sha256=digest,
+                source=source,
+                metadata={},
+            )
+        stale.rollback()
+    with session_scope(eng) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "photos")
+        sample = session.get(Bundle, original_tail_id)
+        from tests.bundle_group_helpers import bundle_kwargs
+
+        session.add(
+            Bundle(
+                id="empty-funnel",
+                archive_id="archive-empty-funnel",
+                status="open",
+                **bundle_kwargs(
+                    basis=sample.group_basis["basis"], target_bytes=500, max_age_seconds=3600
+                ),
+            )
+        )
+        session.flush()
+        adopted, member, created = enqueue_artifact(
+            session,
+            artifactclass="photos",
+            policy=policy,
+            source_path=source,
+            logical_asset_hash=digest,
+            bundle_id="empty-funnel",
+        )
+        assert created
+        assert adopted.id == "empty-funnel"
+        again, same_member, created = enqueue_artifact(
+            session,
+            artifactclass="photos",
+            policy=policy,
+            source_path=source,
+            logical_asset_hash=digest,
+            bundle_id="empty-funnel",
+        )
+        assert not created
+        assert same_member.id == member.id
+        assert again.member_count == 1
+        # An exact logical identity is insufficient if the staged file facts
+        # differ: a rolled funnel must not grow through the tagging ladder.
+        with pytest.raises(BundleStateError, match="already marked"):
+            enqueue_artifact(
+                session,
+                artifactclass="photos",
+                policy=policy,
+                source_path=source,
+                logical_asset_hash=digest,
+                bundle_id="empty-funnel",
+                file_sha256=b"Z" * 32,
+                size_bytes=600,
+            )
+        _install_class(session, "mixed", ruleset="", target_bytes=500)
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="ordinary-pool", backend_id=backend_id, representation="rem-object-v1"))
+        ordinary = _install_class(session, "ordinary-control", ruleset="", target_bytes=100)
+        placement = session.scalar(
+            select(ArtifactClassPool).where(ArtifactClassPool.artifactclass == "ordinary-control")
+        )
+        placement.pool_id = "ordinary-pool"
+        ordinary.restore_preference = ["ordinary-pool"]
+    _c2_register_bag(
+        eng, tmp_path / "mixed", {"mix": b"mixed"}, obligated=False, artifactclass="mixed"
+    )
+    refused = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "mixed"])
+    assert isinstance(refused.exception, BundleStateError)
+    _c2_register_bag(
+        eng,
+        tmp_path / "ordinary-control",
+        {f"{i}.bin": bytes([i]) * 60 for i in range(3)},
+        obligated=False,
+        artifactclass="ordinary-control",
+    )
+    ordinary_result = CliRunner().invoke(
+        cli, ["archive", "bundle", "enqueue-intake", "ordinary-control"]
+    )
+    assert ordinary_result.exit_code == 0, ordinary_result.output or repr(ordinary_result.exception)
+    with session_scope(eng) as session:
+        ordinary_member = session.scalar(
+            select(BundleMember).where(BundleMember.artifactclass == "ordinary-control")
+        )
+        ordinary_bundle = session.get(Bundle, ordinary_member.bundle_id)
+        assert ordinary_bundle.archive_id is None
+        assert ordinary_bundle.total_bytes == 180
+        assert ordinary_bundle.member_count == 3
+        bundle_ids = list(session.scalars(select(Bundle.id).where(Bundle.status == "open")))
+    from tests.test_archive_flush_map import _WriteBackend
+
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.backend_from_row", lambda row: backend)
+    for identifier in bundle_ids:
+        built = CliRunner().invoke(
+            cli, ["archive", "bundle", "flush", identifier, "--rem-bin", rem_bin]
+        )
+        assert built.exit_code == 0, built.output or repr(built.exception)
+    eng.dispose()
+
+
+def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
+    """Names come from registration; sources retain physical backslash/NFD spelling."""
+    from click.testing import CliRunner
+
+    from sutradhara.archive_fanout import _customer_manifest_members
+    from sutradhara.archive_restore import (
+        RemArchiveExtractor,
+        resolve_member_asset_hash,
+        restore_asset,
+    )
+    from sutradhara.cli.main import cli
+    from sutradhara.rem_archive_cli import resolve_rem_bin
+    from tests.test_archive_flush_map import _WriteBackend
+
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    rem_bin = resolve_rem_bin()
+    files = {"nested/plain.bin": b"plain", "other.bin": b"other"}
+    root = tmp_path / "names"
+    receipts = _c2_register_bag(eng, root, files)
+    result = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "names"])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    with session_scope(eng) as session:
+        rows = list(session.scalars(select(BundleMember)))
+        assert {row.member_path for row in rows} == {f"names/{r.relpath}" for r in receipts}
+        originals = {item.id: item for item in session.scalars(select(IngestItem))}
+        for row in rows:
+            metadata = row.source_metadata
+            original = originals[metadata["ingest_item_id"]]
+            assert metadata["as_received_path"] == original.as_received_path
+            assert metadata["stored_member_path"] == row.member_path
+            assert metadata["received_member_path"] == original.item_metadata["stored_member_path"]
+            assert metadata["logical_path"] == original.as_received_path
+            assert Path(row.source_path) == Path(original.item_metadata["source_path"])
+    awkward = {
+        "back\\slash.bin": b"back",
+        "cafe\u0301.bin": b"nfd",
+        "nested/plain.bin": b"different",
+    }
+    awkward_receipts = _c2_register_bag(eng, tmp_path / "awkward", awkward)
+    result = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "awkward"])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.backend_from_row", lambda row: backend)
+    with session_scope(eng) as session:
+        bundle_ids = list(session.scalars(select(Bundle.id)))
+        backend_id = session.scalar(select(Backend.id))
+        assert {row.member_path for row in session.scalars(select(BundleMember))} == {
+            *(f"names/{entry.relpath}" for entry in receipts),
+            *(f"awkward/{entry.relpath}" for entry in awkward_receipts),
+        }
+    for identifier in bundle_ids:
+        built = CliRunner().invoke(
+            cli, ["archive", "bundle", "flush", identifier, "--rem-bin", rem_bin]
+        )
+        assert built.exit_code == 0, built.output or repr(built.exception)
+    with session_scope(eng) as session:
+        expected = {
+            **{f"names/{r.relpath}": r.source_path.read_bytes() for r in receipts},
+            **{f"awkward/{r.relpath}": r.source_path.read_bytes() for r in awkward_receipts},
+        }
+        for bundle in session.scalars(select(Bundle)):
+            for index, entry in enumerate(_customer_manifest_members(bundle)):
+                name = entry["stored_member_name"]
+                digest = resolve_member_asset_hash(
+                    session, artifactclass="photos", member_name=name
+                )
+                destination = tmp_path / f"restored-{index}"
+                restore_asset(
+                    session,
+                    asset_hash=digest,
+                    artifactclass="photos",
+                    destination=destination,
+                    backends={backend_id: backend},
+                    extractor=RemArchiveExtractor(rem_bin),
+                )
+                assert destination.read_bytes() == expected[name]
+    retry = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "names"])
+    assert retry.exit_code == 0, retry.output or repr(retry.exception)
+    with session_scope(eng) as session:
+        assert len(list(session.scalars(select(Bundle)))) == len(bundle_ids)
+        assert len(list(session.scalars(select(BundleMember)))) == len(receipts) + len(
+            awkward_receipts
+        )
+        missing = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "names/nested/plain.bin")
+        )
+        session.delete(missing)
+    with session_scope(eng) as session:
+        resumed = enqueue_intake_batch(session, intake_id="names")
+        assert [member.member_path for batch in resumed for member in batch.enqueued] == [
+            "names/nested/plain.bin"
+        ]
+        present = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "names/other.bin")
+        )
+        assert present.bundle_id in bundle_ids
+        replaced = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "names/nested/plain.bin")
+        )
+        resumed_bundle_id = replaced.bundle_id
+        session.get(Bundle, resumed_bundle_id).status = "held"
+    with session_scope(eng) as session:
+        assert enqueue_intake_batch(session, intake_id="names") == []
+        session.get(Bundle, resumed_bundle_id).status = "void"
+    with session_scope(eng) as session:
+        resumed = enqueue_intake_batch(session, intake_id="names")
+        assert [member.member_path for batch in resumed for member in batch.enqueued] == [
+            "names/nested/plain.bin"
+        ]
+        assert resumed[0].enqueued[0].bundle_id != resumed_bundle_id
+        session.get(Bundle, resumed[0].enqueued[0].bundle_id).status = "sealed"
+
+    from sutradhara.archive_bundle import MemberNamingError
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    _c2_register_bag(eng, tmp_path / "conflict-only", {"same": b"same"})
+    with session_scope(eng) as session:
+        enqueue_intake_batch(session, intake_id="conflict-only")
+        original = session.scalar(
+            select(BundleMember).where(BundleMember.member_path == "conflict-only/same")
+        )
+        original_bundle = session.get(Bundle, original.bundle_id)
+        original_bundle.status = "sealed"
+        original_bundle_id = original_bundle.id
+        conflict = Bundle(
+            id="conflicting-bundle",
+            status="held",
+            archive_id="archive-conflicting-bundle",
+            bundle_group=original_bundle.bundle_group,
+            group_basis=original_bundle.group_basis,
+            target_bytes=original_bundle.target_bytes,
+            max_age_seconds=original_bundle.max_age_seconds,
+        )
+        session.add(conflict)
+        session.flush()
+        conflicting = BundleMember(
+            bundle_id=conflict.id,
+            artifactclass=original.artifactclass,
+            member_path=original.member_path,
+            logical_asset_hash=original.logical_asset_hash,
+            file_sha256=original.file_sha256,
+            size_bytes=original.size_bytes,
+            source_path=original.source_path,
+            source_metadata={**original.source_metadata, "ingest_item_id": 999999},
+        )
+        session.add(conflicting)
+    for sole in (False, True):
+        with session_scope(eng) as session:
+            session.get(Bundle, original_bundle_id).status = "void" if sole else "sealed"
+        for call in (
+            lambda session: enqueue_intake_batch(session, intake_id="conflict-only"),
+            enqueue_held_deliveries,
+        ):
+            with (
+                session_scope(eng) as session,
+                pytest.raises(MemberNamingError, match="conflicting original"),
+            ):
+                call(session)
+    with session_scope(eng) as session:
+        session.get(Bundle, original_bundle_id).status = "sealed"
+        conflicting = session.scalar(
+            select(BundleMember).where(BundleMember.bundle_id == "conflicting-bundle")
+        )
+        original = session.scalar(
+            select(BundleMember).where(BundleMember.bundle_id == original_bundle_id)
+        )
+        conflicting.source_metadata = dict(original.source_metadata)
+        conflicting.file_sha256 = b"Z" * 32
+    for call in (
+        lambda session: enqueue_intake_batch(session, intake_id="conflict-only"),
+        enqueue_held_deliveries,
+    ):
+        with (
+            session_scope(eng) as session,
+            pytest.raises(MemberNamingError, match="conflicting original"),
+        ):
+            call(session)
+    with session_scope(eng) as session:
+        session.delete(session.get(Bundle, "conflicting-bundle"))
+
+    # The obligation survives clearing policy; opting in a policy never
+    # retroactively prefixes an ordinary registered delivery.
+    _c2_register_bag(eng, tmp_path / "ordinary-name", {"ordinary": b"ordinary"}, obligated=False)
+    with session_scope(eng) as session:
+        enqueue_intake_batch(session, intake_id="ordinary-name")
+        assert session.scalar(select(BundleMember.id).where(BundleMember.member_path == "ordinary"))
+        policy = session.get(ArtifactClassPolicyRecord, "photos")
+        policy.handover_team_root = None
+        policy.handover_name_rule = None
+    _c2_register_bag(eng, tmp_path / "obligation-survives", {"original": b"survives"})
+    with session_scope(eng) as session:
+        enqueue_intake_batch(session, intake_id="obligation-survives")
+        assert session.scalar(
+            select(BundleMember.id).where(
+                BundleMember.member_path == "obligation-survives/original"
+            )
+        )
+
+    from sutradhara.artifactclass_policy import CompressionStagingPolicy, StagingPolicy
+
+    _c2_register_bag(eng, tmp_path / "transform-refused", {"clip.bin": b"transform" * 10})
+    with session_scope(eng) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "photos")
+        policy.staging_config = StagingPolicy(
+            compression=CompressionStagingPolicy(
+                codec="zstd", level=3, globs=("*.bin",), min_bytes=1
+            )
+        ).to_json()
+        with pytest.raises(ArchiveEnqueueError, match="cannot use staging transforms"):
+            enqueue_intake_batch(session, intake_id="transform-refused")
+        policy.staging_config = StagingPolicy().to_json()
+
+    # Package registration preserves the original/library and tar names;
+    # only the archive name is prefixed.
+    from sutradhara.intake import register_intake
+    from sutradhara_receive import receive_source
+
+    package_source = tmp_path / "package-source"
+    _write_tree(package_source, {"A001.fcpbundle/Event/clip.mov": b"clip"})
+    received = receive_source(
+        package_source,
+        landing=tmp_path / "packages",
+        source_kind="card",
+        operator="C2",
+        artifactclass="photos",
+    )
+    with session_scope(eng) as session:
+        outcome = register_intake(session, received.intake_dir, cloud_backend_name="none")
+        assert outcome.status == "registered"
+        intake = session.get(Intake, outcome.intake_id)
+        intake.handover_team_root = "/team"
+        enqueue_intake_batch(session, intake_id=intake.intake_id)
+        member = session.scalar(
+            select(BundleMember).where(
+                BundleMember.member_path == f"{intake.intake_id}/A001.fcpbundle.tar"
+            )
+        )
+        assert member.source_metadata["as_received_path"] == "A001.fcpbundle"
+        assert member.source_metadata["received_member_path"] == "A001.fcpbundle.tar"
+
+    from sutradhara.catalog.models import AssetDerivation
+
+    _c2_register_bag(eng, tmp_path / "derived", {"original": b"source", "output": b"derived"})
+    with session_scope(eng) as session:
+        items = {
+            row.as_received_path: row
+            for row in session.scalars(select(IngestItem).where(IngestItem.intake_id == "derived"))
+        }
+        session.add(
+            AssetDerivation(
+                source_item_id=items["original"].id, derived_item_id=items["output"].id, kind="test"
+            )
+        )
+        enqueue_intake_batch(session, intake_id="derived")
+        assert session.scalar(
+            select(BundleMember.id).where(BundleMember.member_path == "derived/original")
+        )
+        assert (
+            session.scalar(
+                select(BundleMember.id).where(BundleMember.member_path == "derived/output")
+            )
+            is None
+        )
+
+    _c2_register_bag(eng, tmp_path / "escaping", {"a-valid": b"valid", "z-escape": b"escape"})
+    with session_scope(eng) as session:
+        item = session.scalar(
+            select(IngestItem).where(
+                IngestItem.intake_id == "escaping", IngestItem.as_received_path == "z-escape"
+            )
+        )
+        item.item_metadata = {**item.item_metadata, "source_path": str(tmp_path / "outside")}
+        with pytest.raises(ArchiveEnqueueError, match="escapes"):
+            enqueue_intake_batch(session, intake_id="escaping")
+        assert not list(
+            session.scalars(select(BundleMember).where(BundleMember.member_path.like("escaping/%")))
+        )
+
+    import sutradhara.archive_bundle as bundle_module
+
+    _c2_register_bag(eng, tmp_path / "collision", {"same": b"co-resident"})
+    original_resolve = bundle_module._resolve_member_name
+    raced = []
+
+    def racing_resolve(session, **kwargs):
+        if kwargs["requested"] == "collision/same" and not raced:
+            raced.append(True)
+            session.add(
+                BundleMember(
+                    bundle_id=kwargs["bundle_id"],
+                    artifactclass="other-class",
+                    member_path=kwargs["requested"],
+                    logical_asset_hash=kwargs["logical_asset_hash"],
+                    file_sha256=kwargs["file_sha256"],
+                    size_bytes=11,
+                )
+            )
+            session.flush()
+            return kwargs["requested"], None, None
+        return original_resolve(session, **kwargs)
+
+    with monkeypatch.context() as race:
+        race.setattr(bundle_module, "_resolve_member_name", racing_resolve)
+        with (
+            session_scope(eng) as session,
+            pytest.raises(MemberNamingError, match="co-resident"),
+        ):
+            enqueue_intake_batch(session, intake_id="collision")
+    assert raced == [True]
+
+    # Every physical field is validated before scanning/appending the first
+    # otherwise-valid original in the same delivery.
+    import sutradhara.archive_enqueue as enqueue_module
+
+    real_stage = enqueue_module.stage_and_enqueue_artifact
+    appended = []
+
+    def track_stage(*args, **kwargs):
+        appended.append(kwargs["source_path"])
+        return real_stage(*args, **kwargs)
+
+    monkeypatch.setattr(enqueue_module, "stage_and_enqueue_artifact", track_stage)
+    for index, control in enumerate(("\t", "\n", "\x7f", "\u0085")):
+        identifier = f"controls-{index}"
+        _c2_register_bag(
+            eng, tmp_path / identifier, {"a-valid": b"valid", f"z{control}bad": b"bad"}
+        )
+        with session_scope(eng) as session:
+            with pytest.raises(ArchiveEnqueueError, match="REM-unrepresentable"):
+                enqueue_intake_batch(session, intake_id=identifier)
+            assert session.get(Intake, identifier).retention_state == "held"
+        assert appended == []
+    eng.dispose()
+
+
+def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
+    """The CLI locks the whole pass; the set selector visits only missing originals."""
+    import fcntl
+    import multiprocessing
+
+    from click.testing import CliRunner
+    from sqlalchemy import event
+
+    import sutradhara.archive_enqueue as enqueue_module
+    import sutradhara.cli.archive as archive_cli
+    from sutradhara.catalog.types import RetentionState
+    from sutradhara.cli.main import cli
+
+    eng = _c2_cli_catalog(tmp_path, monkeypatch)
+    lockfile = tmp_path / "run" / "enqueue-held.lock"
+    original_path = Path
+    monkeypatch.setattr(
+        archive_cli,
+        "Path",
+        lambda value: (
+            lockfile if str(value) == "/run/sutradhara/enqueue-held.lock" else original_path(value)
+        ),
+    )
+    for identifier in (
+        "z-held",
+        "a-held",
+        "m-released-during-pass",
+        "complete",
+        "released",
+        "unregistered",
+        "ordinary",
+        "derived-only",
+    ):
+        _c2_register_bag(
+            eng,
+            tmp_path / identifier,
+            {"same.bin": b"same bytes"},
+            obligated=identifier != "ordinary",
+        )
+    with session_scope(eng) as session:
+        enqueue_intake_batch(session, intake_id="complete")
+        session.get(Intake, "released").retention_state = RetentionState.RELEASED
+        session.get(Intake, "unregistered").status = IntakeStatus.RECEIVING
+        from sutradhara.catalog.models import AssetDerivation
+
+        source = session.scalar(select(IngestItem).where(IngestItem.intake_id == "complete"))
+        derived = session.scalar(select(IngestItem).where(IngestItem.intake_id == "derived-only"))
+        session.add(
+            AssetDerivation(source_item_id=source.id, derived_item_id=derived.id, kind="test")
+        )
+
+    visited = []
+    real_enqueue = enqueue_module.enqueue_intake_batch
+    refreshed = []
+    real_refresh = enqueue_module._refresh_delivery
+
+    def refresh(session, identifier):
+        refreshed.append(identifier)
+        return real_refresh(session, identifier)
+
+    monkeypatch.setattr(enqueue_module, "_refresh_delivery", refresh)
+
+    def visit(session, **kwargs):
+        visited.append(kwargs["intake_id"])
+        if kwargs["intake_id"] == "a-held":
+            session.get(Intake, "m-released-during-pass").retention_state = RetentionState.RELEASED
+        return real_enqueue(session, **kwargs)
+
+    monkeypatch.setattr(enqueue_module, "enqueue_intake_batch", visit)
+    statements = []
+
+    def trace(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(eng, "before_cursor_execute", trace)
+    result = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    assert visited == ["a-held", "z-held"]
+    assert refreshed == ["a-held", "a-held", "m-released-during-pass", "z-held", "z-held"]
+    assert result.output.splitlines() == visited
+    selection = [sql for sql in statements if "json_each" in sql]
+    assert len(selection) == 1
+    assert "EXISTS" in selection[0]
+    assert "DISTINCT" in selection[0]
+    visited.clear()
+    with session_scope(eng) as session:
+        assert enqueue_module.enqueue_held_deliveries(session) == []
+    assert visited == []
+    event.remove(eng, "before_cursor_execute", trace)
+
+    # Independent process/open-file-description: a collision must not enter
+    # the helper, and release must retain the inode for the next pass.
+    context = multiprocessing.get_context("fork")
+    ready, release = context.Event(), context.Event()
+
+    def holder():
+        with lockfile.open("a+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            ready.set()
+            if not release.wait(10):
+                raise RuntimeError("C2 lock watchdog")
+
+    child = context.Process(target=holder)
+    child.start()
+    try:
+        assert ready.wait(5)
+        inode = lockfile.stat().st_ino
+        calls = []
+        real_held = archive_cli.enqueue_held_deliveries
+
+        def held(session):
+            calls.append(True)
+            return real_held(session)
+
+        monkeypatch.setattr(archive_cli, "enqueue_held_deliveries", held)
+        collision = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+        assert collision.exit_code != 0
+        assert calls == []
+    finally:
+        release.set()
+        child.join(5)
+        if child.is_alive():
+            child.kill()
+            child.join(5)
+    assert child.exitcode == 0
+    unlocked = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+    assert unlocked.exit_code == 0
+    assert calls == [True]
+    assert lockfile.stat().st_ino == inode
+
+    # One committed delivery survives failure after the next delivery's first
+    # append; fresh sessions see neither that second member nor its bundle.
+    for identifier in ("b-new", "c-new"):
+        _c2_register_bag(eng, tmp_path / identifier, {"one": b"one", "two": b"two"})
+    real_stage = enqueue_module.stage_and_enqueue_artifact
+
+    def fail_second(*args, **kwargs):
+        result = real_stage(*args, **kwargs)
+        if "c-new" in str(kwargs["source_path"]):
+            raise RuntimeError("second delivery after append")
+        return result
+
+    monkeypatch.setattr(enqueue_module, "stage_and_enqueue_artifact", fail_second)
+    with (
+        session_scope(eng) as session,
+        pytest.raises(RuntimeError, match="second delivery after append"),
+    ):
+        enqueue_module.enqueue_held_deliveries(session)
+    with session_scope(eng) as session:
+        names = {row.member_path for row in session.scalars(select(BundleMember))}
+        assert {"b-new/one", "b-new/two"} <= names
+        assert not any(name.startswith("c-new/") for name in names)
+        session.get(Intake, "c-new").status = IntakeStatus.RECEIVING
+    monkeypatch.setattr(enqueue_module, "stage_and_enqueue_artifact", real_stage)
+
+    import threading
+
+    _c2_register_bag(
+        eng, tmp_path / "race", {f"{index:03d}": bytes([index]) * 10 for index in range(103)}
+    )
+    selected, direct_finished = threading.Event(), threading.Event()
+    errors = []
+
+    def race_refresh(session, identifier):
+        if (
+            identifier == "race"
+            and threading.current_thread().name == "C2-held"
+            and not selected.is_set()
+        ):
+            selected.set()
+            if not direct_finished.wait(60):
+                raise RuntimeError("C2 enqueue race watchdog")
+        return real_refresh(session, identifier)
+
+    def held_race():
+        try:
+            with session_scope(eng) as session:
+                enqueue_module.enqueue_held_deliveries(session)
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(enqueue_module, "_refresh_delivery", race_refresh)
+    thread = threading.Thread(target=held_race, name="C2-held")
+    thread.start()
+    try:
+        assert selected.wait(60)
+        direct = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "race"])
+        assert direct.exit_code == 0, direct.output or repr(direct.exception)
+    finally:
+        direct_finished.set()
+        thread.join(60)
+    assert not thread.is_alive()
+    assert errors == []
+    with session_scope(eng) as session:
+        members = list(
+            session.scalars(select(BundleMember).where(BundleMember.member_path.like("race/%")))
+        )
+        assert len(members) == 103
+        assert len({member.member_path for member in members}) == 103
+        assert len({member.bundle_id for member in members}) >= 6
+        assert enqueue_module.enqueue_held_deliveries(session) == []
+    eng.dispose()

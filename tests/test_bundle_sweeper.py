@@ -225,6 +225,547 @@ def engine(tmp_path: Path) -> Iterator[Engine]:
     eng.dispose()
 
 
+@pytest.mark.parametrize("route", ["helper", "cli", "worker", "control"])
+def test_c2_selection_cli_worker(engine, tmp_path, monkeypatch, route):
+    """All routes select by UTC opening time; limits and live claims are independent guards."""
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    import sutradhara.archive_sweeper as sweeper
+    from sutradhara.catalog.models import ArtifactClassPool, BundleMember
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import AttemptSuperseded, submit
+    from sutradhara.jobs.models import Job, JobAttempt, JobStatus
+    from sutradhara.jobs.worker import JobWorker
+    from tests.bundle_group_helpers import bundle_kwargs_for_class
+
+    if route == "helper":
+        from sutradhara.archive_sweeper import due_selection
+
+    now = dt.datetime.now(dt.UTC)
+    cases = [("z-old", -10800, "open", 120), ("a-new", -3600, "open", 120)]
+    if route == "helper":
+        cases += [
+            ("age", -7200, "open", 10),
+            ("include-alone", -200, "open", 150),
+            ("b-tie", -100, "open", 120),
+            ("c-tie", -100, "open", 120),
+            ("reaped", -50, "open", 10),
+            ("dead", -40, "flushing", 10),
+            ("own-retry", -30, "flushing", 10),
+            ("drained", -10, "open", 10),
+            ("0-live", -20000, "flushing", 120),
+            ("0-foreign-live", -20001, "flushing", 120),
+            ("empty", -20000, "open", 0),
+            ("held", -20000, "held", 120),
+            ("sealed", -20000, "sealed", 120),
+            ("void", -20000, "void", 120),
+        ]
+    own_job_id = None
+    with session_scope(engine) as session:
+        for identifier, offset, status, size in cases:
+            _install_class(session, identifier, pools=(f"p-{identifier}",), target_bytes=100)
+            bundle = Bundle(
+                id=identifier,
+                status="open",
+                opened_at=now + dt.timedelta(seconds=offset),
+                target_bytes=100,
+                max_age_seconds=3600,
+                **bundle_kwargs_for_class(
+                    session, identifier, target_bytes=100, max_age_seconds=3600
+                ),
+            )
+            session.add(bundle)
+            session.flush()
+            if size:
+                path = _source(tmp_path, f"{identifier}.bin", size=size)
+                digest = _digest(path.read_bytes())
+                if session.get(LogicalAsset, digest) is None:
+                    session.add(LogicalAsset(content_sha256=digest, size_bytes=size))
+                    session.flush()
+                add_bundle_member(
+                    session,
+                    bundle=bundle,
+                    artifactclass=identifier,
+                    logical_asset_hash=digest,
+                    member_path=path.name,
+                    source_path=str(path),
+                    size_bytes=size,
+                    file_sha256=digest,
+                )
+            bundle.status = status
+            if status == "flushing" or identifier in {"include-alone", "reaped"}:
+                bundle.archive_id = f"archive-{identifier}"
+            if status == "flushing" or identifier == "reaped":
+                bundle.flushed_at = now - dt.timedelta(seconds=20)
+            if status == "flushing":
+                bundle.claimed_by = "dead-host:123"
+            if identifier in {"0-live", "own-retry"}:
+                bundle.claimed_by = default_worker_id()
+            if identifier == "0-foreign-live":
+                bundle.claimed_by = "foreign-live:123"
+            if identifier == "own-retry":
+                job = Job(kind="bundle-sweep", status=JobStatus.RUNNING, attempts=1)
+                session.add(job)
+                session.flush()
+                own_job_id = job.id
+                bundle.claim_job_id = job.id
+                bundle.claim_job_attempt = 1
+            if identifier == "drained":
+                old = session.scalar(
+                    select(ArtifactClassPool).where(ArtifactClassPool.artifactclass == identifier)
+                )
+                old.active = False
+                backend_id = session.scalar(select(Pool.backend_id).where(Pool.id == old.pool_id))
+                session.add(
+                    Pool(id="new-drained-pool", backend_id=backend_id, representation="raw-bytes")
+                )
+                session.add(
+                    ArtifactClassPool(
+                        artifactclass=identifier, pool_id="new-drained-pool", active=True
+                    )
+                )
+    if route == "helper":
+        monkeypatch.setattr(sweeper, "held_process_lock_identity", lambda path: "foreign-live:123")
+        expected = [
+            "z-old",
+            "age",
+            "a-new",
+            "include-alone",
+            "b-tie",
+            "c-tie",
+            "reaped",
+            "dead",
+            "own-retry",
+            "drained",
+        ]
+        with session_scope(engine) as session:
+            session.info["sutradhara_commit_point"] = SimpleNamespace(
+                _job_id=own_job_id, _attempt=1
+            )
+            before = list(session.execute(select(Bundle.__table__)))
+            assert due_selection(session, None, now=now) == expected
+            assert due_selection(session, 1, now=now) == ["z-old"]
+            assert list(session.execute(select(Bundle.__table__))) == before
+            for invalid in (True, 0, -1, 1.5, "1"):
+                with pytest.raises(ValueError, match="max_flushes"):
+                    due_selection(session, invalid, now=now)
+            assert list(session.execute(select(Bundle.__table__))) == before
+            # Selection has already been asserted before reaping; the reaper
+            # guard is exercised separately so neither can mask the other.
+            reap_stuck_flushing(session)
+            assert session.get(Bundle, "0-live").status == "flushing"
+            assert session.get(Bundle, "0-foreign-live").status == "flushing"
+            session.info.pop("sutradhara_commit_point")
+        return
+    if route == "control":
+        calls = []
+
+        def superseded(session, **kwargs):
+            calls.append(kwargs["bundle_id"])
+            raise AttemptSuperseded("C2 control boundary")
+
+        monkeypatch.setattr(sweeper, "flush_bundle", superseded)
+        with (
+            pytest.raises(AttemptSuperseded, match="C2 control boundary"),
+            session_scope(engine) as session,
+        ):
+            sweep_bundles(session, backends={}, builder=LocalArchiveBuilder())
+        assert calls == ["z-old"]
+        return
+
+    selections, before_unselected, flushed = [], {}, []
+    actual_selector = getattr(sweeper, "due_selection", None)
+    real_flush = sweeper.flush_bundle
+
+    def select_once(session, max_flushes, **kwargs):
+        result = actual_selector(session, max_flushes, **kwargs)
+        selections.append(result)
+        for row in session.execute(select(Bundle.__table__)):
+            if row.id not in result:
+                before_unselected[row.id] = tuple(row)
+        return result
+
+    def flush_selected(session, **kwargs):
+        if actual_selector is not None:
+            assert selections == [["z-old"]]
+        flushed.append(kwargs["bundle_id"])
+        return real_flush(session, **kwargs)
+
+    if actual_selector is not None:
+        monkeypatch.setattr(sweeper, "due_selection", select_once)
+    monkeypatch.setattr(sweeper, "flush_bundle", flush_selected)
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr("sutradhara.cli.archive.make_engine", lambda: engine)
+    monkeypatch.setattr(
+        "sutradhara.cli.archive.RemArchiveBuilder", lambda *args: LocalArchiveBuilder()
+    )
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kwargs: LocalArchiveBuilder(),
+    )
+    if route == "cli":
+        for value in ("0", "-1"):
+            refused = CliRunner().invoke(
+                cli, ["archive", "bundle", "sweep", "--max-flushes", value]
+            )
+            assert refused.exit_code != 0
+        result = CliRunner().invoke(cli, ["archive", "bundle", "sweep", "--max-flushes", "1"])
+        if actual_selector is None:
+            assert result.exit_code == 0, result.output
+        assert selections == [["z-old"]]
+        assert result.exit_code == 0, result.output or repr(result.exception)
+    else:
+        with session_scope(engine) as session:
+            before = list(session.execute(select(Bundle.__table__)))
+        for invalid in (True, 0, -1, 1.5, "1"):
+            with session_scope(engine) as session:
+                submit(session, "bundle-sweep", {"max_flushes": invalid})
+            outcomes = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+            assert not outcomes[0].result.ok
+            with session_scope(engine) as session:
+                assert list(session.execute(select(Bundle.__table__))) == before
+        with session_scope(engine) as session:
+            job_id = submit(session, "bundle-sweep", {"max_flushes": 1}).id
+        outcomes = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+        assert selections == [["z-old"]]
+        assert outcomes[0].result.ok, outcomes[0].result.detail
+        with session_scope(engine) as session:
+            attempt = session.scalar(select(JobAttempt).where(JobAttempt.job_id == job_id))
+            observation = attempt.detail["observations"][-1]
+            assert set(observation) == {
+                "reaped",
+                "voided",
+                "drained",
+                "flushed",
+                "failed",
+                "selected",
+                "failures",
+            }
+            assert observation["selected"] == ["z-old"]
+            assert observation["flushed"] == ["z-old"]
+            assert observation["failed"] == []
+            assert observation["failures"] == []
+    assert flushed == ["z-old"]
+    with session_scope(engine) as session:
+        after_unselected = {
+            row.id: tuple(row)
+            for row in session.execute(select(Bundle.__table__))
+            if row.id in before_unselected
+        }
+        assert after_unselected == before_unselected
+        assert (
+            session.scalar(select(BundleMember.id).where(BundleMember.bundle_id == "a-new"))
+            is not None
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["restore", "killed", "own-retry", "policy-move", "empty-funnel", "live-foreign"]
+)
+def test_c2_rollover_claim_lifecycle(engine, tmp_path, monkeypatch, case):
+    """Rolled marks survive failure and durable claims survive process death."""
+    import multiprocessing
+
+    from sqlalchemy.exc import OperationalError
+
+    import sutradhara.archive_fanout as fanout
+    from sutradhara.catalog.models import ArtifactClassPolicyRecord, ArtifactClassPool
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+    from tests.bundle_group_helpers import bundle_kwargs_for_class
+
+    with session_scope(engine) as session:
+        _install_class(session, "handover-life", pools=("life-pool",), target_bytes=100)
+        policy = session.get(ArtifactClassPolicyRecord, "handover-life")
+        policy.handover_team_root = "/team"
+        policy.handover_name_rule = "label-or-id"
+        for name in ("first", "second"):
+            bundle = _enqueue(
+                session,
+                artifactclass="handover-life",
+                source=_source(tmp_path, name, size=60),
+                member_path=name,
+            )
+        bundle_id, mark = bundle.id, bundle.archive_id
+        if case == "empty-funnel":
+            session.add(
+                Bundle(
+                    id="empty-funnel",
+                    status="open",
+                    archive_id="archive-empty-funnel",
+                    **bundle_kwargs_for_class(session, "handover-life"),
+                )
+            )
+        if case == "policy-move":
+            placement = session.scalar(
+                select(ArtifactClassPool).where(ArtifactClassPool.artifactclass == "handover-life")
+            )
+            placement.active = False
+            session.add(
+                Pool(
+                    id="new-life-pool",
+                    backend_id=session.scalar(select(Backend.id)),
+                    representation=Representation.RAW_BYTES.value,
+                )
+            )
+            session.add(
+                ArtifactClassPool(
+                    artifactclass="handover-life", pool_id="new-life-pool", active=True
+                )
+            )
+    backend = _RbaBackend()
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kw: LocalArchiveBuilder(),
+    )
+
+    def run_pass():
+        with session_scope(engine) as session:
+            identifier = submit(session, "bundle-sweep").id
+        result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+        assert result.ok, result.detail
+        with session_scope(engine) as session:
+            attempt = session.scalar(select(JobAttempt).where(JobAttempt.job_id == identifier))
+            return attempt.detail["observations"][-1]
+
+    if case == "restore":
+
+        class Fails(LocalArchiveBuilder):
+            def build(self, **kwargs):
+                raise RuntimeError("unattributed build refusal")
+
+        monkeypatch.setattr(
+            "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder", lambda **kw: Fails()
+        )
+        run_pass()
+        with session_scope(engine) as session:
+            # This assertion precedes creating a sibling: a cleared mark cannot
+            # hide behind an accumulator uniqueness failure.
+            assert session.get(Bundle, bundle_id).archive_id == mark
+            assert session.get(Bundle, bundle_id).status == "open"
+            sibling = _enqueue(
+                session,
+                artifactclass="handover-life",
+                source=_source(tmp_path, "tail", size=10),
+                member_path="tail",
+            )
+            sibling_id = sibling.id
+        run_pass()
+        with session_scope(engine) as session:
+            assert session.get(Bundle, bundle_id).archive_id == mark
+            assert session.get(Bundle, sibling_id).archive_id is None
+            assert session.get(Bundle, sibling_id).member_count == 1
+        monkeypatch.setattr(
+            "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+            lambda **kw: LocalArchiveBuilder(),
+        )
+    elif case == "own-retry":
+        actual_record = fanout._record_copy_result
+        claims = []
+
+        def record(session, **kwargs):
+            row = session.get(Bundle, bundle_id)
+            claims.append((row.claimed_by, row.claim_job_id, row.claim_job_attempt))
+            if len(claims) == 1:
+                raise OperationalError(
+                    "record lock", {}, sqlite3.OperationalError("database is locked")
+                )
+            return actual_record(session, **kwargs)
+
+        monkeypatch.setattr(fanout, "_record_copy_result", record)
+        monkeypatch.setattr("sutradhara.jobs.worker.time.sleep", lambda delay: None)
+    elif case == "live-foreign":
+        with session_scope(engine) as session:
+            row = session.get(Bundle, bundle_id)
+            row.status, row.claimed_by = "flushing", "foreign-live:123"
+        monkeypatch.setattr(
+            "sutradhara.archive_sweeper.held_process_lock_identity", lambda path: "foreign-live:123"
+        )
+        observation = run_pass()
+        assert observation["selected"] == []
+        assert backend.writes == []
+        with session_scope(engine) as session:
+            assert session.get(Bundle, bundle_id).status == "flushing"
+        return
+    elif case == "killed":
+        context = multiprocessing.get_context("fork")
+        receiver, sender = context.Pipe(duplex=False)
+
+        class Paused(LocalArchiveBuilder):
+            def build(self, **kwargs):
+                import threading
+
+                sender.send(True)
+                threading.Event().wait(30)
+                raise RuntimeError("child watchdog expired")
+
+        def child():
+            engine.dispose()
+            monkeypatch.setattr(
+                "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder", lambda **kw: Paused()
+            )
+            JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+
+        with session_scope(engine) as session:
+            submit(session, "bundle-sweep")
+        process = context.Process(target=child)
+        process.start()
+        try:
+            assert receiver.poll(15), "child did not reach the durable build window"
+            assert receiver.recv() is True
+            with session_scope(engine) as session:
+                row = session.get(Bundle, bundle_id)
+                assert row.status == "flushing"
+                assert row.archive_id == mark
+                stale_token = row.claimed_by
+                assert stale_token.endswith(f":{process.pid}")
+                sibling = _enqueue(
+                    session,
+                    artifactclass="handover-life",
+                    source=_source(tmp_path, "tail", size=10),
+                    member_path="tail",
+                )
+                sibling_id = sibling.id
+            process.kill()
+            process.join(10)
+            assert not process.is_alive()
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(10)
+            receiver.close()
+            sender.close()
+        recovered = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+        assert recovered
+        assert all(outcome.result.ok for outcome in recovered)
+        with session_scope(engine) as session:
+            row = session.get(Bundle, bundle_id)
+            assert row.status == "sealed"
+            assert row.archive_id == mark
+            assert session.get(Bundle, sibling_id).archive_id is None
+            with pytest.raises(BundleClaimLost):
+                close_bundle(session, row, claim_token=stale_token)
+            assert len(list(session.scalars(select(Copy)))) == 1
+        assert backend.writes == ["life-pool"]
+        return
+
+    observation = run_pass()
+    assert observation["flushed"] == [bundle_id]
+    assert observation["failed"] == []
+    assert backend.writes == ["life-pool"]
+    with session_scope(engine) as session:
+        assert session.get(Bundle, bundle_id).archive_id == mark
+        assert len(list(session.scalars(select(Copy)))) == 1
+        if case == "empty-funnel":
+            assert session.get(Bundle, "empty-funnel").status == "open"
+    if case == "policy-move":
+        # Marked rolls are selected through due, never accumulator drain.
+        assert observation["drained"] == []
+        assert observation["selected"] == [bundle_id]
+    if case == "own-retry":
+        assert len(claims) == 2
+        assert claims[0] == claims[1]
+
+
+def test_c2_append_diagnostic_observations(engine, tmp_path, monkeypatch):
+    """The worker persists complete append refusals, including zero-copy seals."""
+    from click.testing import CliRunner
+
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+
+    messages = [
+        "SelectedTapeInsufficientCapacity: requested 120, remaining 30; tape VOL001",
+        "TerminalCloseRequired: tape VOL002; run rem tape close --barcode VOL002",
+        "object size 120 exceeds tape capacity 100: oversized object",
+        "pool has no writable tapes",
+        "pool has no writable tapes; drive 2 transport failure (os error 5)",
+        "write open lost to restore owner restore-job-42",
+        "",
+    ]
+    refusals = {f"p-{index}": message for index, message in enumerate(messages)}
+    identifiers = []
+    now = dt.datetime.now(dt.UTC)
+
+    def seed(session, name, pools, offset):
+        _install_class(session, name, pools=pools, target_bytes=100)
+        for suffix in ("a", "b"):
+            bundle = _enqueue(
+                session,
+                artifactclass=name,
+                source=_source(tmp_path, f"{name}-{suffix}", size=60),
+                member_path=f"{name}-{suffix}",
+            )
+        bundle.opened_at = now + dt.timedelta(seconds=offset)
+        return bundle.id
+
+    with session_scope(engine) as session:
+        for index in range(len(messages)):
+            identifiers.append(seed(session, f"refusal-{index}", (f"p-{index}",), -100 + index))
+        survivor = seed(session, "survivor", ("survive-good", "survive-bad"), -80)
+    refusals["survive-bad"] = "SelectedTapeInsufficientCapacity: partial placement"
+    attempted = []
+
+    class RefusingBackend(_WriteBackend):
+        def write_object_to_pool(self, path, pool, **kwargs):
+            attempted.append(pool)
+            if pool in refusals:
+                raise RuntimeError(refusals[pool])
+            return super().write_object_to_pool(path, pool, **kwargs)
+
+    backend = RefusingBackend()
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kw: LocalArchiveBuilder(),
+    )
+    with session_scope(engine) as session:
+        job_id = submit(session, "bundle-sweep").id
+    result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+    with session_scope(engine) as session:
+        attempt = session.scalar(select(JobAttempt).where(JobAttempt.job_id == job_id))
+        observation = attempt.detail["observations"][-1]
+        for index, message in enumerate(messages):
+            assert observation["failures"][index]["reason"] == (
+                "sealed with no copy: transient-backend-failure: "
+                f"pool p-{index}: transient-backend-failure: {message or 'object absent'}"
+            )
+        assert observation["failed"] == [entry["id"] for entry in observation["failures"]]
+        assert observation["failed"] == identifiers
+        assert observation["selected"] == [*identifiers, survivor]
+        assert observation["flushed"] == [survivor]
+        assert all(session.get(Bundle, identifier).status == "sealed" for identifier in identifiers)
+        assert len(list(session.scalars(select(Copy)))) == 1
+    assert result.ok, result.detail
+    assert set(attempted) == set(refusals) | {"survive-good"}
+
+    # The first pass sealed its failures. A new due object is needed to prove
+    # the CLI's own nonzero exit occurs after its independent seal commit.
+    with session_scope(engine) as session:
+        cli_id = seed(session, "cli-refusal", ("cli-pool",), -70)
+    refusals["cli-pool"] = messages[1]
+    monkeypatch.setattr("sutradhara.cli.archive.make_engine", lambda: engine)
+    monkeypatch.setattr(
+        "sutradhara.cli.archive.RemArchiveBuilder", lambda *a: LocalArchiveBuilder()
+    )
+    outcome = CliRunner().invoke(cli, ["archive", "bundle", "sweep"])
+    assert outcome.exit_code != 0
+    assert messages[1] in outcome.output
+    with session_scope(engine) as session:
+        assert session.get(Bundle, cli_id).status == "sealed"
+        assert list(session.scalars(select(Copy).where(Copy.bundle_id == cli_id))) == []
+
+
 def _digest(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 

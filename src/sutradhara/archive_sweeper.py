@@ -76,6 +76,7 @@ class SweepResult:
     drained: tuple[str, ...] = ()
     flushed: tuple[str, ...] = ()
     failed: list[tuple[str, str]] = field(default_factory=list)
+    selected: tuple[str, ...] = ()
 
     @property
     def acted(self) -> int:
@@ -348,6 +349,41 @@ def reap_stuck_flushing(session: Session) -> list[str]:
     return reaped
 
 
+def _validate_max_flushes(max_flushes: int | None) -> None:
+    """Reject limits before any catalogue housekeeping or claim."""
+    if max_flushes is not None and (
+        isinstance(max_flushes, bool) or not isinstance(max_flushes, int) or max_flushes <= 0
+    ):
+        raise ValueError("max_flushes must be a positive integer or None")
+
+
+def due_selection(
+    session: Session, max_flushes: int | None, *, now: dt.datetime | None = None
+) -> list[str]:
+    """Select the distinct due/drained/reclaimable union without changing state."""
+    _validate_max_flushes(max_flushes)
+    with session.no_autoflush:
+        candidates = {bundle.id: bundle for bundle in drain_candidates(session)}
+        candidates.update({bundle.id: bundle for bundle in due_bundles(session, now=now)})
+        for bundle in session.scalars(select(Bundle).where(Bundle.status == "flushing")):
+            if bundle.member_count > 0 and (
+                _owns_bundle_claim(session, bundle) or not _bundle_claim_is_live(session, bundle)
+            ):
+                candidates[bundle.id] = bundle
+
+        def opened_key(bundle: Bundle) -> tuple[dt.datetime, str]:
+            # Persisted rows have a timestamp; an unsaved ID-only caller
+            # fixture sorts last without changing its legacy control test.
+            stamp = bundle.opened_at or dt.datetime.max.replace(tzinfo=dt.UTC)
+            stamp = (
+                stamp.replace(tzinfo=dt.UTC) if stamp.tzinfo is None else stamp.astimezone(dt.UTC)
+            )
+            return stamp, bundle.id
+
+        ordered = sorted(candidates.values(), key=opened_key)
+        return [bundle.id for bundle in ordered[:max_flushes]]
+
+
 def sweep_bundles(
     session: Session,
     *,
@@ -357,6 +393,7 @@ def sweep_bundles(
     deliverables_dir: Path | str | None = None,
     now: dt.datetime | None = None,
     reap: bool = True,
+    max_flushes: int | None = None,
 ) -> SweepResult:
     """Run one full sweeper pass: reap, void-seal, drain, then flush what is due.
 
@@ -370,6 +407,7 @@ def sweep_bundles(
     handles its own step rollback and durable claim cleanup. Worker control
     exceptions propagate, preserving the claim for a retry of that attempt.
     """
+    _validate_max_flushes(max_flushes)
     point = commit_point_for(session)
     with point.window():
         pass
@@ -380,13 +418,10 @@ def sweep_bundles(
     result.voided = tuple(void_seal_orphans(session, live=live, now=now))
 
     drained = {bundle.id: bundle for bundle in drain_candidates(session, live=live)}
-    due = {bundle.id: bundle for bundle in due_bundles(session, now=now)}
-    for bundle in session.scalars(select(Bundle).where(Bundle.status == "flushing")):
-        if _owns_bundle_claim(session, bundle) or not _bundle_claim_is_live(session, bundle):
-            due[bundle.id] = bundle
     result.drained = tuple(sorted(drained))
+    result.selected = tuple(due_selection(session, max_flushes, now=now))
     flushed: list[str] = []
-    for bundle_id in sorted({**drained, **due}):
+    for bundle_id in result.selected:
         try:
             flush_result = flush_bundle(
                 session,

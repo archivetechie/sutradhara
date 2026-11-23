@@ -45,6 +45,7 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
         backends=backends,
         builder=make_archive_builder(rem_bin=rem_bin),
         key_epoch=key_epoch,
+        max_flushes=params.get("max_flushes"),
     )
     ctx.observe(
         {
@@ -53,6 +54,10 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
             "drained": list(result.drained),
             "flushed": list(result.flushed),
             "failed": [bundle_id for bundle_id, _ in result.failed],
+            "selected": list(result.selected),
+            "failures": [
+                {"id": bundle_id, "reason": reason} for bundle_id, reason in result.failed
+            ],
         }
     )
     for bundle_id in result.flushed:

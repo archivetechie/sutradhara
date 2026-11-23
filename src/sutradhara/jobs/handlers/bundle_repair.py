@@ -766,6 +766,7 @@ def _extract_member_sources(
                 f"source copy id={source_copy_id} has no locator for {member.member_path!r}"
             )
         dest = _scratch_member_path(scratch, member.member_path)
+        recorded_id = (member.source_metadata or {}).get("ingest_item_id")
         inputs.append(
             (
                 MemberInput(
@@ -774,6 +775,7 @@ def _extract_member_sources(
                     source_path=dest,
                     size_bytes=member.size_bytes,
                     file_sha256=member.file_sha256,
+                    ingest_item_id=recorded_id if type(recorded_id) is int else None,
                 ),
                 _ReadAssetLocatorView(
                     representation=locator.representation,

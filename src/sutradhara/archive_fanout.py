@@ -71,6 +71,8 @@ from sutradhara.catalog.models import (
     BundleCopyWriteResolution,
     BundleMember,
     Copy,
+    IngestItem,
+    Intake,
     StagingTransform,
     SubmissionMember,
 )
@@ -109,6 +111,12 @@ from sutradhara.replication import (
 from sutradhara.resource_control import ResourceControlUnavailable, run_managed
 from sutradhara.sealing.port import Representation
 from sutradhara.sealing.rem_object import REM_OBJECT_CHUNK_SIZE
+from sutradhara.share_probe import (
+    ShareTransientError,
+    _probe_configuration,
+    is_transient_share_error,
+    probe_share,
+)
 from sutradhara.structured_logs import emit_structured_event
 
 LOGGER = logging.getLogger(__name__)
@@ -950,6 +958,7 @@ def flush_bundle(
                 bundle is not None
                 and bundle.status == "flushing"
                 and bundle.claimed_by == claim_state["token"]
+                and (bundle.claim_job_id, bundle.claim_job_attempt) == claim_state["claim_job"]
             ):
                 _unclaim_failed_flush(session, bundle, claim_state)
                 with point.window():
@@ -1038,6 +1047,20 @@ def _flush_bundle(
     if bundle.member_count == 0:
         raise ArchiveFanoutError(f"bundle {bundle.id!r} has no members")
 
+    paths, timeout = _probe_configuration()
+    point = commit_point_for(session)
+    with point.window():
+        healthy = probe_share(paths, timeout_s=timeout)
+    if not healthy:
+        raise ShareTransientError("share probe failed before flush claim")
+    # The writer slot was lent to the probe. Refresh only scalar eligibility;
+    # the member snapshot must still follow the claim.
+    session.refresh(bundle, attribute_names=["status", "member_count"])
+    if bundle.status not in {"open", "flushing"}:
+        raise ArchiveFanoutError(f"bundle {bundle.id!r} is not open")
+    if bundle.member_count == 0:
+        raise ArchiveFanoutError(f"bundle {bundle.id!r} has no members")
+
     # Scanning does not happen here at all: the member-grain scan contract
     # lives at enqueue-batch time (``sutradhara.archive_enqueue``), per
     # (class, source tree root) — ``--map`` conflicts with ``--rules``, and a
@@ -1094,7 +1117,11 @@ def _flush_bundle(
             scan_summary=bundle.scan_summary,
         )
         claim_token = claim_bundle_for_flush(session, bundle)
-        claim_state.update(prior_claim, token=claim_token)
+        claim_state.update(
+            prior_claim,
+            token=claim_token,
+            claim_job=(bundle.claim_job_id, bundle.claim_job_attempt),
+        )
         if bundle.archive_id is None:
             bundle.archive_id = f"archive-{bundle.id}"
         # The claim is taken; ``bundle.members`` may now be loaded normally.
@@ -1177,7 +1204,32 @@ def _flush_bundle(
                     deliverables_dir=deliverables_dir,
                     manifest_signer=manifest_signer,
                 )
-            except _MemberBuildFailure as failure:
+            except Exception as failure:
+                if isinstance(
+                    failure, (AttemptSuperseded, AttemptBoundaryError)
+                ) or is_sqlite_lock_error(failure):
+                    raise
+                transient = is_transient_share_error(failure)
+                with point.window():
+                    healthy = probe_share(paths, timeout_s=timeout)
+                session.refresh(
+                    bundle,
+                    attribute_names=["status", "claimed_by", "claim_job_id", "claim_job_attempt"],
+                )
+                if (
+                    bundle.status != "flushing"
+                    or bundle.claimed_by != claim_token
+                    or (bundle.claim_job_id, bundle.claim_job_attempt) != claim_state["claim_job"]
+                ):
+                    from sutradhara.archive_bundle import BundleClaimLost
+
+                    raise BundleClaimLost(
+                        f"bundle {bundle_id!r} lost its claim during share probe"
+                    ) from failure
+                if transient or not healthy:
+                    raise ShareTransientError(str(failure)) from failure
+                if not isinstance(failure, _MemberBuildFailure):
+                    raise
                 if (
                     session.scalar(
                         select(BundleCopyWriteAttempt.id)
@@ -1298,13 +1350,11 @@ def _render_flush_map(
     sutradhara owns on-media member order now, so it is declared, not
     incidental). ``sha256`` is the catalog ``file_sha256`` — the digest of the
     staged bytes, which rem's writer verifies against the streamed payload.
-    ``ingest_item_id`` comes from the member's own recorded submission linkage
-    when the caller resolved one (the flush path), else from the
-    ``(archive_path, staged digest)`` join for callers that did not (the
-    bundle-repair rebuild path), else the empty string. The recorded linkage
-    is preferred because it survives the naming ladder: a disambiguated member
-    no longer matches its submission row on ``archive_path``, and the join
-    alone would silently drop that member's lineage from the map.
+    ``ingest_item_id`` prefers the original ID or submission linkage resolved
+    by the caller. Only unresolved inputs use the legacy submission lookup
+    by ``(archive_path, staged digest)``, or an empty column if none exists.
+    Recorded IDs survive delivery prefixes and the naming ladder, including
+    when a repair reads its bytes from another copy.
 
     ``member_rows`` is the flush's row snapshot, index-aligned with
     ``members``. When it is supplied a member the map cannot carry is reported
@@ -2612,13 +2662,41 @@ def _member_inputs_for_flush(
     session: Session,
     member_rows: Sequence[BundleMember],
 ) -> list[MemberInput]:
-    """Build the flush's member inputs with submission lineage resolved once.
+    """Build inputs with recorded original IDs and submission lineage resolved once.
 
-    Lineage comes from the linkage the submission append recorded on the member
-    row, so it survives the naming ladder — the ``archive_path`` join that
-    predates the linkage misses a disambiguated member and would drop its
-    ``ingest_item_id`` from the map.
+    Recorded original IDs take precedence and must agree with any explicit
+    submission linkage. Missing original IDs retain the submission path;
+    neither path infers original identity from matching content or names.
     """
+    original_ids = {
+        value
+        for row in member_rows
+        if type(value := (row.source_metadata or {}).get("ingest_item_id")) is int
+    }
+    if original_ids:
+        originals = {
+            item.id: (item, intake)
+            for item, intake in session.execute(
+                select(IngestItem, Intake)
+                .join(Intake, Intake.intake_id == IngestItem.intake_id)
+                .where(IngestItem.id.in_(original_ids))
+            )
+        }
+        for row in member_rows:
+            recorded_id = (row.source_metadata or {}).get("ingest_item_id")
+            original = originals.get(recorded_id) if type(recorded_id) is int else None
+            if original is None or original[1].handover_team_root is None:
+                continue
+            root = (original[0].item_metadata or {}).get("payload_root")
+            source = _member_source_path(row)
+            if (
+                not isinstance(root, str)
+                or source is None
+                or not source.resolve().is_relative_to(Path(root).resolve())
+            ):
+                raise ArchiveFanoutError(
+                    f"original member {row.member_path!r} escapes its recorded payload root"
+                )
     linked = {
         member_id: row
         for row in member_rows
@@ -2637,6 +2715,17 @@ def _member_inputs_for_flush(
     for member_id, row in linked.items():
         if member_id in lineage:
             resolved[row.id] = lineage[member_id]
+    for row in member_rows:
+        recorded = (row.source_metadata or {}).get("ingest_item_id")
+        if type(recorded) is not int:
+            continue
+        if any(
+            lineage[member_id] != recorded
+            for _, member_id in submission_links(row.source_metadata)
+            if member_id in lineage
+        ):
+            raise ArchiveFanoutError(f"member {row.member_path!r} has conflicting explicit lineage")
+        resolved[row.id] = recorded
     return [_member_input(row, ingest_item_id=resolved.get(row.id)) for row in member_rows]
 
 

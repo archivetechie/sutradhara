@@ -38,6 +38,8 @@ from sutradhara.catalog.models import (
     BundleMember,
     Copy,
     ExclusionRecord,
+    IngestItem,
+    Intake,
     LogicalAsset,
     Pool,
     ReviewDecision,
@@ -458,6 +460,56 @@ def _append(
     metadata: dict[str, Any],
 ) -> tuple[Bundle, BundleMember, bool]:
     """The single append funnel both enqueue routings end in."""
+    # Take the write boundary before refreshing: an ORM object selected before
+    # another class rolled or claimed this group is not append authority.
+    session.execute(
+        update(Bundle).where(Bundle.id == bundle.id).values(total_bytes=Bundle.total_bytes)
+    )
+    session.refresh(
+        bundle,
+        attribute_names=["status", "bundle_group", "archive_id", "member_count", "target_bytes"],
+    )
+    if bundle.status != "open":
+        raise BundleStateError(f"bundle {bundle.id!r} is not open")
+    current_group, _ = compute_bundle_group(session, artifactclass)
+    if current_group != bundle.bundle_group:
+        raise BundleStateError(f"bundle {bundle.id!r} no longer matches the class placement")
+    staged_digest = _sha256_file(source) if file_sha256 is None else file_sha256
+    if bundle.archive_id is not None and bundle.member_count:
+        occupant = session.scalar(
+            select(BundleMember).where(
+                BundleMember.bundle_id == bundle.id,
+                BundleMember.member_path == member_path,
+                BundleMember.artifactclass == artifactclass,
+                BundleMember.logical_asset_hash == logical_asset_hash,
+                BundleMember.file_sha256 == staged_digest,
+            )
+        )
+        if occupant is None:
+            raise BundleStateError(f"bundle {bundle.id!r} is already marked; cannot append")
+    policy = session.get(ArtifactClassPolicyRecord, artifactclass, populate_existing=True)
+    paired = (
+        policy is not None
+        and policy.handover_team_root is not None
+        and policy.handover_name_rule is not None
+    )
+    member_policies = session.execute(
+        select(
+            ArtifactClassPolicyRecord.handover_team_root,
+            ArtifactClassPolicyRecord.handover_name_rule,
+        )
+        .select_from(BundleMember)
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .outerjoin(
+            ArtifactClassPolicyRecord,
+            ArtifactClassPolicyRecord.artifactclass == BundleMember.artifactclass,
+        )
+        .where(Bundle.bundle_group == bundle.bundle_group, Bundle.status == "open")
+        .distinct()
+    ).all()
+    configured = {root is not None and rule is not None for root, rule in member_policies}
+    if configured and (paired != all(configured) or len(configured) != 1):
+        raise BundleStateError("hand-over bundle group contains a class without the policy pair")
     member, created = add_bundle_member(
         session,
         bundle=bundle,
@@ -466,9 +518,24 @@ def _append(
         member_path=member_path,
         source_path=source_path,
         size_bytes=size_bytes,
-        file_sha256=_sha256_file(source) if file_sha256 is None else file_sha256,
+        file_sha256=staged_digest,
         source_metadata=metadata or None,
     )
+    if member.bundle_id != bundle.id:
+        existing_bundle = session.get(Bundle, member.bundle_id)
+        if existing_bundle is None:  # pragma: no cover - foreign-key invariant
+            raise BundleStateError("existing member has no bundle")
+        bundle = existing_bundle
+    if (
+        created
+        and paired
+        and bundle.status == "open"
+        and bundle.archive_id is None
+        and bundle.target_bytes > 0
+        and bundle.total_bytes >= bundle.target_bytes
+    ):
+        bundle.archive_id = f"archive-{bundle.id}"
+        session.flush()
     return bundle, member, created
 
 
@@ -779,6 +846,10 @@ def add_bundle_member(
     ladder against the now-visible winner (bounded, one retry) — a raw
     ``IntegrityError`` never escapes.
     """
+    session.execute(
+        update(Bundle).where(Bundle.id == bundle.id).values(total_bytes=Bundle.total_bytes)
+    )
+    session.refresh(bundle, attribute_names=["status"])
     if bundle.status != "open":
         raise BundleStateError(f"bundle {bundle.id!r} is not open")
     _require_asset(session, logical_asset_hash)
@@ -787,6 +858,50 @@ def add_bundle_member(
     final_path = member_path
     first_occupant: BundleMember | None = None
     for attempt in range(2):
+        item_id = (source_metadata or {}).get("ingest_item_id")
+        obligated = (
+            type(item_id) is int
+            and session.scalar(
+                select(Intake.handover_team_root)
+                .join(IngestItem, IngestItem.intake_id == Intake.intake_id)
+                .where(IngestItem.id == item_id)
+            )
+            is not None
+        )
+        if obligated:
+            occupants = list(
+                session.scalars(
+                    select(BundleMember)
+                    .join(Bundle, Bundle.id == BundleMember.bundle_id)
+                    .where(
+                        Bundle.status != "void",
+                        BundleMember.artifactclass == artifactclass,
+                        BundleMember.member_path == member_path,
+                    )
+                    .execution_options(populate_existing=True)
+                )
+            )
+            for occupant in occupants:
+                recorded_id = (occupant.source_metadata or {}).get("ingest_item_id")
+                if (
+                    occupant.logical_asset_hash != logical_asset_hash
+                    or occupant.file_sha256 != file_sha256
+                    or type(recorded_id) is not int
+                    or recorded_id != item_id
+                ):
+                    raise MemberNamingError(f"conflicting original occupant for {member_path!r}")
+            if occupants:
+                return occupants[0], False
+            if (
+                session.scalar(
+                    select(BundleMember.id).where(
+                        BundleMember.bundle_id == bundle.id,
+                        BundleMember.member_path == member_path,
+                    )
+                )
+                is not None
+            ):
+                raise MemberNamingError(f"co-resident original name collision for {member_path!r}")
         final_path, existing, first_occupant = _resolve_member_name(
             session,
             bundle_id=bundle.id,
@@ -795,6 +910,8 @@ def add_bundle_member(
             file_sha256=file_sha256,
             logical_asset_hash=logical_asset_hash,
         )
+        if obligated and final_path != member_path:
+            raise MemberNamingError(f"original name must not be tagged: {member_path!r}")
         if existing is not None:
             merge_member_source_metadata(session, existing, source_metadata)
             return existing, False
@@ -833,7 +950,7 @@ def add_bundle_member(
             member_count=Bundle.member_count + 1,
         )
     )
-    session.expire(bundle, ["total_bytes", "member_count"])
+    session.expire(bundle, ["total_bytes", "member_count", "members"])
 
     if final_path != member_path:
         emit_structured_event(

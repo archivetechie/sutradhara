@@ -244,6 +244,15 @@ class _Backend:
         self.objects[object_id] = bytes(data)
 
 
+@pytest.mark.parametrize("source", ["staging", "copy"])
+@pytest.mark.parametrize("deliveries", [1, 2])
+def test_c2_repair_lineage_maps(tmp_path, monkeypatch, request, source, deliveries):
+    """Both independently selected repair sources retain original occurrence IDs."""
+    from tests.test_archive_flush_map import _c2_lineage_run
+
+    _c2_lineage_run(tmp_path, monkeypatch, request, source=source, deliveries=deliveries)
+
+
 class _OutputsBuilder(LocalArchiveBuilder):
     def build(self, **kwargs: object) -> BuildArtifact:
         artifact = super().build(**kwargs)
