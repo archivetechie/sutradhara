@@ -340,9 +340,8 @@ def stage_artifact(
     original_size = actual_size if registered_size_bytes is None else registered_size_bytes
     transforms: list[TransformSpec] = []
 
-    needs_copy = policy.appledouble.action == "merge-to-xattrs" or _should_compress(
-        policy.compression, logical_member_path, actual_size
-    )
+    compress = _should_compress(policy.compression, logical_member_path, actual_size)
+    needs_copy = policy.appledouble.action == "merge-to-xattrs" or compress
     if not needs_copy and registered_sha256 is not None:
         original_hash = registered_sha256
     else:
@@ -374,7 +373,7 @@ def stage_artifact(
         )
         transforms.append(transform)
 
-    if _should_compress(policy.compression, logical_member_path, original_size):
+    if compress:
         compressed_member_path = f"{logical_member_path}{_ZSTD_SUFFIX}"
         compressed_path = _safe_staging_path(root, compressed_member_path)
         compressed_path.parent.mkdir(parents=True, exist_ok=True)

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
+from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -964,6 +966,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
             **{f"names/{r.relpath}": r.source_path.read_bytes() for r in receipts},
             **{f"awkward/{r.relpath}": r.source_path.read_bytes() for r in awkward_receipts},
         }
+        restored_names = set()
         for bundle in session.scalars(select(Bundle)):
             for index, entry in enumerate(_customer_manifest_members(bundle)):
                 name = entry["stored_member_name"]
@@ -980,6 +983,8 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
                     extractor=RemArchiveExtractor(rem_bin),
                 )
                 assert destination.read_bytes() == expected[name]
+                restored_names.add(name)
+        assert restored_names == set(expected)
     retry = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "names"])
     assert retry.exit_code == 0, retry.output or repr(retry.exception)
     with session_scope(eng) as session:
@@ -1252,6 +1257,8 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
     from sutradhara.catalog.types import RetentionState
     from sutradhara.cli.main import cli
 
+    lookup = CliRunner().invoke(cli, ["archive", "enqueue-held", "--help"])
+    assert lookup.exit_code == 0, lookup.output or repr(lookup.exception)
     eng = _c2_cli_catalog(tmp_path, monkeypatch)
     lockfile = tmp_path / "run" / "enqueue-held.lock"
     original_path = Path
@@ -1292,14 +1299,16 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
 
     visited = []
     real_enqueue = enqueue_module.enqueue_intake_batch
-    refreshed = []
+    selected_ids = []
     real_refresh = enqueue_module._refresh_delivery
+    real_selection = enqueue_module._held_delivery_selection
 
-    def refresh(session, identifier):
-        refreshed.append(identifier)
-        return real_refresh(session, identifier)
+    def selection(session):
+        identifiers = real_selection(session)
+        selected_ids.append(identifiers)
+        return identifiers
 
-    monkeypatch.setattr(enqueue_module, "_refresh_delivery", refresh)
+    monkeypatch.setattr(enqueue_module, "_held_delivery_selection", selection)
 
     def visit(session, **kwargs):
         visited.append(kwargs["intake_id"])
@@ -1316,13 +1325,13 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
     event.listen(eng, "before_cursor_execute", trace)
     result = CliRunner().invoke(cli, ["archive", "enqueue-held"])
     assert result.exit_code == 0, result.output or repr(result.exception)
+    assert selected_ids == [["a-held", "m-released-during-pass", "z-held"]]
     assert visited == ["a-held", "z-held"]
-    assert refreshed == ["a-held", "a-held", "m-released-during-pass", "z-held", "z-held"]
     assert result.output.splitlines() == visited
-    selection = [sql for sql in statements if "json_each" in sql]
-    assert len(selection) == 1
-    assert "EXISTS" in selection[0]
-    assert "DISTINCT" in selection[0]
+    occupant_queries = [sql for sql in statements if "AS occupants" in sql]
+    assert len(occupant_queries) == 3  # selection, then one fresh check per visited delivery
+    assert all("json_each" in sql and "LEFT OUTER JOIN" in sql for sql in occupant_queries)
+    assert all("SELECT DISTINCT" in sql and "EXISTS" not in sql for sql in occupant_queries)
     visited.clear()
     with session_scope(eng) as session:
         assert enqueue_module.enqueue_held_deliveries(session) == []
@@ -1441,3 +1450,355 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
         assert len({member.bundle_id for member in members}) >= 6
         assert enqueue_module.enqueue_held_deliveries(session) == []
     eng.dispose()
+
+
+def test_fr1_physical_rule_paths(tmp_path, monkeypatch):
+    """Real REM's physical rule prefixes suppress the matching obligated originals."""
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.rem_archive_cli import run_rem_archive_scan
+
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    files = {
+        "cafe\u0301/excluded/a.bin": b"excluded nfd",
+        "packed/cafe\u0301/blob/b.bin": b"blob nfd",
+        "slash\\name/excluded/a.bin": b"excluded slash",
+        "packed/slash\\name/blob/b.bin": b"blob slash",
+        "cafe\u0301/keep.bin": b"keep nfd",
+        "slash\\name/keep.bin": b"keep slash",
+    }
+    receipts = _c2_register_bag(eng, tmp_path / "rules", files)
+    rules = tmp_path / "rules.rem"
+    rules.write_text("exclude **/excluded/**\nblob **/blob/\n")
+    monkeypatch.setattr("sutradhara.archive_enqueue.run_rem_archive_scan", run_rem_archive_scan)
+    with session_scope(eng) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "photos")
+        policy.ruleset = str(rules)
+        result = enqueue_intake_batch(session, intake_id="rules")
+        rows = list(session.scalars(select(ExclusionRecord)))
+        assert {(row.path, row.reason) for row in rows} == {
+            ("cafe\u0301/excluded", "exclude-rule"),
+            ("slash\\name/excluded", "exclude-rule"),
+            ("packed/cafe\u0301", "blob-rule"),
+            ("packed/slash\\name", "blob-rule"),
+        }
+        assert all(
+            row.detail["routed_to"] == "cloud-blob" for row in rows if row.reason == "blob-rule"
+        )
+        expected = {
+            "rules/" + entry.relpath for entry in receipts if entry.relpath.endswith("/keep.bin")
+        }
+        assert {row.member_path for row in session.scalars(select(BundleMember))} == expected
+        assert {member.member_path for batch in result for member in batch.enqueued} == expected
+    eng.dispose()
+
+
+def _fr1_seed_completed(session, root, count, *, missing=False):
+    """Bulk catalogue fixture; the completed case needs no payload files."""
+    from sqlalchemy import insert
+
+    from tests.bundle_group_helpers import bundle_kwargs
+
+    digest = _digest(b"x")
+    session.add(LogicalAsset(content_sha256=digest, size_bytes=1))
+    session.add(
+        Intake(
+            intake_id="completed",
+            operator="FR1",
+            source_kind=IntakeSourceKind.CARD,
+            artifactclass="photos",
+            status=IntakeStatus.REGISTERED,
+            manifest_path=str(root / "manifest-sha256.txt"),
+            handover_team_root="/team",
+        )
+    )
+    session.add(
+        Bundle(
+            id="occupied",
+            status="sealed",
+            member_count=count - int(missing),
+            total_bytes=count - int(missing),
+            **bundle_kwargs(seed="occupied"),
+        )
+    )
+    session.flush()
+    session.execute(
+        insert(IngestItem),
+        [
+            dict(
+                id=i,
+                intake_id="completed",
+                artifactclass="photos",
+                logical_asset_hash=digest,
+                as_received_path=f"member-{i}",
+                virtual_path=f"member-{i}",
+                size_bytes=1,
+                item_metadata={
+                    "stored_member_path": f"member-{i}",
+                    "source_path": str(root / "data" / "source"),
+                    "payload_root": str(root / "data"),
+                },
+            )
+            for i in range(1, count + 1)
+        ],
+    )
+    session.execute(
+        insert(BundleMember),
+        [
+            dict(
+                bundle_id="occupied",
+                artifactclass="photos",
+                logical_asset_hash=digest,
+                file_sha256=digest,
+                size_bytes=1,
+                member_path=f"completed/member-{i}",
+                source_path=str(root / "data" / "source"),
+                source_metadata={"ingest_item_id": i},
+            )
+            for i in range(1, count + 1 - int(missing))
+        ],
+    )
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_fr1_held_work_counts(tmp_path, monkeypatch, missing):
+    """Doubling catalogue sizes bounds SQLite work, including a selected fresh recheck."""
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    work = []
+    for count in (256, 512, 1024):
+        directory = tmp_path / str(count)
+        directory.mkdir()
+        engine = _c2_cli_catalog(directory, monkeypatch, target=100000)
+        root = directory / "completed"
+        if missing:
+            (root / "data").mkdir(parents=True)
+            (root / "data" / "source").write_bytes(b"x")
+        with session_scope(engine) as session:
+            _fr1_seed_completed(session, root, count, missing=missing)
+        instructions = [0]
+
+        def progress(instructions=instructions):
+            instructions[0] += 100
+            return 0
+
+        with session_scope(engine) as session:
+            dbapi = session.connection().connection.driver_connection
+            dbapi.set_progress_handler(progress, 100)
+            try:
+                assert enqueue_held_deliveries(session) == (["completed"] if missing else [])
+            finally:
+                dbapi.set_progress_handler(None, 0)
+        work.append(instructions[0])
+        engine.dispose()
+    print(f"SQLite work missing={missing}: {work}")
+    assert all(larger < smaller * 2.7 for smaller, larger in pairwise(work))
+
+
+def _fr1_malformed_delivery(engine, tmp_path, *, identifier, duplicate=False):
+    """Make an occupied historical delivery whose persisted identity is malformed."""
+    _c2_register_bag(engine, tmp_path / "historical", {"same.bin": b"same"})
+    with session_scope(engine) as session:
+        enqueue_intake_batch(session, intake_id="historical")
+        old = session.get(Intake, "historical")
+        session.add(
+            Intake(
+                intake_id=identifier,
+                operator=old.operator,
+                source_kind=old.source_kind,
+                artifactclass=old.artifactclass,
+                status=old.status,
+                manifest_path=old.manifest_path,
+                handover_team_root=old.handover_team_root,
+            )
+        )
+        session.flush()
+        item = session.scalars(select(IngestItem).where(IngestItem.intake_id == "historical")).one()
+        item.intake_id = identifier
+        member = session.scalars(select(BundleMember)).one()
+        member.member_path = f"{identifier}/same.bin"
+        member.source_metadata = {
+            **member.source_metadata,
+            "stored_member_path": member.member_path,
+        }
+        if duplicate:
+            session.add(
+                IngestItem(
+                    intake_id=identifier,
+                    artifactclass=item.artifactclass,
+                    logical_asset_hash=item.logical_asset_hash,
+                    as_received_path="other.bin",
+                    virtual_path="other.bin",
+                    size_bytes=item.size_bytes,
+                    item_metadata=dict(item.item_metadata),
+                )
+            )
+        session.flush()
+        return member.id
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "",
+        ".",
+        "..",
+        "m/bad",
+        "m\\bad",
+        "m-cafe\u0301",
+        r"m\x00",
+        r"m\xff",
+        r"m\x2f",
+        r"\x2e",
+        r"m\x61",
+    ],
+)
+@pytest.mark.parametrize("route", ["direct", "held"])
+def test_fr1_invalid_delivery_id(tmp_path, monkeypatch, identifier, route):
+    """Malformed occupied deliveries must reach the fresh refusal, never disappear as complete."""
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    member_id = _fr1_malformed_delivery(engine, tmp_path, identifier=identifier)
+    enqueue = (
+        partial(enqueue_intake_batch, intake_id=identifier)
+        if route == "direct"
+        else enqueue_held_deliveries
+    )
+    with (
+        session_scope(engine) as session,
+        pytest.raises(ArchiveEnqueueError, match="invalid obligated intake id"),
+    ):
+        enqueue(session)
+    with session_scope(engine) as session:
+        assert [row.id for row in session.scalars(select(BundleMember))] == [member_id]
+        assert session.get(Intake, identifier).retention_state == "held"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("route", ["direct", "held"])
+def test_fr1_malformed_delivery_atomicity(tmp_path, monkeypatch, duplicate, route):
+    """Malformed selection is lexical; a failing visit leaves the earlier delivery durable."""
+    from sutradhara.archive_bundle import MemberNamingError
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    identifier = "m-duplicate" if duplicate else "m/bad"
+    member_id = _fr1_malformed_delivery(
+        engine, tmp_path, identifier=identifier, duplicate=duplicate
+    )
+    _c2_register_bag(engine, tmp_path / "a-first", {"one": b"first"})
+    _c2_register_bag(engine, tmp_path / "z-last", {"one": b"last"})
+    enqueue = (
+        partial(enqueue_intake_batch, intake_id=identifier)
+        if route == "direct"
+        else enqueue_held_deliveries
+    )
+    with (
+        session_scope(engine) as session,
+        pytest.raises(MemberNamingError if duplicate else ArchiveEnqueueError),
+    ):
+        enqueue(session)
+    with session_scope(engine) as session:
+        members = list(session.scalars(select(BundleMember)))
+        assert {m.member_path for m in members} == {
+            f"{identifier}/same.bin",
+            *(["a-first/one"] if route == "held" else []),
+        }
+        assert session.get(BundleMember, member_id) is not None
+        assert session.get(Intake, identifier).retention_state == "held"
+    engine.dispose()
+
+
+def test_fr1_ordinary_direct_keeps_derived(tmp_path, monkeypatch):
+    """Direct enqueue's legacy selection includes derived rows without a persisted obligation."""
+    from sutradhara.catalog.models import AssetDerivation
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(
+        engine,
+        tmp_path / "ordinary-derived",
+        {"original": b"source", "derived": b"result"},
+        obligated=False,
+    )
+    with session_scope(engine) as session:
+        items = {item.as_received_path: item for item in session.scalars(select(IngestItem))}
+        session.add(
+            AssetDerivation(
+                source_item_id=items["original"].id,
+                derived_item_id=items["derived"].id,
+                kind="test",
+            )
+        )
+        enqueue_intake_batch(session, intake_id="ordinary-derived")
+        assert {member.member_path for member in session.scalars(select(BundleMember))} == {
+            "original",
+            "derived",
+        }
+    engine.dispose()
+
+
+def test_fr1_generic_cli_naming_error(tmp_path, monkeypatch):
+    """The generic CLI translates MemberNamingError into an operator error."""
+    from click.testing import CliRunner
+
+    from sutradhara.archive_bundle import MemberNamingError
+    from sutradhara.cli.main import cli
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"bytes")
+
+    def refuse(*args, **kwargs):
+        raise MemberNamingError("FR1 naming refusal")
+
+    monkeypatch.setattr("sutradhara.cli.archive.scan_enqueue_batch", refuse)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "archive",
+            "bundle",
+            "enqueue",
+            "photos",
+            _digest(b"bytes").hex(),
+            str(source),
+            "--scan-root",
+            str(tmp_path),
+        ],
+    )
+    assert result.output == "Error: FR1 naming refusal\n"
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("identifier", ["m\nbad", "m\x85bad"])
+def test_fr1_control_id_selected_for_refusal(tmp_path, monkeypatch, identifier):
+    """A complete occupant cannot hide an obligated ID with a Unicode control."""
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _fr1_malformed_delivery(engine, tmp_path, identifier=identifier)
+    with (
+        session_scope(engine) as session,
+        pytest.raises(ArchiveEnqueueError, match="invalid obligated intake id"),
+    ):
+        enqueue_held_deliveries(session)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("obligated", [False, True])
+def test_fr1_delivery_id_compatibility(tmp_path, monkeypatch, obligated):
+    """Canonical literal backslashes remain unchanged; ordinary IDs retain generic semantics."""
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    identifier = r"m\\name" if obligated else "ordinary/id"
+    member_id = _fr1_malformed_delivery(engine, tmp_path, identifier=identifier)
+    with session_scope(engine) as session:
+        if not obligated:
+            session.get(Intake, identifier).handover_team_root = None
+        result = enqueue_intake_batch(session, intake_id=identifier)
+        assert {member.member_path for batch in result for member in batch.enqueued} == (
+            set() if obligated else {"same.bin"}
+        )
+        assert session.get(BundleMember, member_id).member_path == f"{identifier}/same.bin"
+    engine.dispose()

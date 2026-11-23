@@ -99,6 +99,7 @@ from sutradhara.jobs.registry import ConditionProjection
 from sutradhara.jobs.runtime_observations import report_tape_locator
 from sutradhara.keys import KEY_DOMAIN_ARCHIVE, KeyRegistry, assert_key_epoch_domain
 from sutradhara.rem_archive_cli import (
+    _build_failure_diagnostic,
     recipient_registry_ids,
     resolve_rem_bin,
     run_rem_archive_build,
@@ -1643,6 +1644,7 @@ def _fan_out_targets(
     prepared: list[tuple[WritableStorageBackend, PoolTarget, Path, BuildArtifact]] = []
     point = commit_point_for(session)
     bundle_id = bundle.id
+    source_roots = _original_source_checks(session, member_rows, members)
     fresh_targets = []
     resolved_copy_ids = []
     write_failures: list[PoolWriteFailure] = []
@@ -1705,8 +1707,14 @@ def _fan_out_targets(
             )
     # The transient value preserves the builder interface without lazy loads.
     build_bundle = Bundle(id=bundle.id)
+    source_checks = source_roots if fresh_targets else []
     try:
         with point.window():
+            for member, row, root in source_checks:
+                try:
+                    _check_original_source(member, root)
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise _MemberBuildFailure(row, str(exc)) from exc
             for index, (backend, target) in enumerate(fresh_targets):
                 target_dir = work_dir / f"target-{index:02d}-{_pool_slug(target.pool_id)}"
                 target_dir.mkdir(exist_ok=True)
@@ -1726,7 +1734,7 @@ def _fan_out_targets(
     except (AttemptSuperseded, AttemptBoundaryError):
         raise
     except RuntimeError as exc:
-        member_row = _identify_member_failure(str(exc), member_rows)
+        member_row = _identify_member_failure(_build_failure_diagnostic(exc), member_rows)
         if member_row is not None:
             raise _MemberBuildFailure(member_row, str(exc)) from exc
         raise
@@ -1807,23 +1815,31 @@ def _identify_member_failure(
     message: str,
     member_rows: Sequence[BundleMember],
 ) -> BundleMember | None:
-    """Map a rem build failure back to the member row it names, if any."""
-    match = _MAP_LINE_FAILURE.search(message)
-    if match:
+    """Attribute only diagnostics that uniquely identify one member in map order."""
+    identified = set()
+    for match in _MAP_LINE_FAILURE.finditer(message):
         # Header is line 1; the renderer preserves row order, so data line N
         # is sorted row index N - 2.
         index = int(match.group(1)) - 2
         if 0 <= index < len(member_rows):
-            return member_rows[index]
-        return None
-    match = _WRITER_DIGEST_FAILURE.search(message)
-    if match:
-        wanted = match.group(1)
-        for row in member_rows:
-            if row.member_path == wanted:
-                return row
-        return None
-    return None
+            identified.add(index)
+        else:
+            return None
+    for match in _WRITER_DIGEST_FAILURE.finditer(message):
+        # A name may itself contain the diagnostic's delimiter. Compare all
+        # complete candidate spellings at this offset; ambiguous prefixes
+        # must not nominate a sibling for quarantine.
+        candidates = {
+            index
+            for index, row in enumerate(member_rows)
+            if message.startswith(
+                f"streamed data hash for {row.member_path} does not match spec", match.start()
+            )
+        }
+        if len(candidates) != 1:
+            return None
+        identified.update(candidates)
+    return member_rows[identified.pop()] if len(identified) == 1 else None
 
 
 def _quarantine_member(
@@ -2658,6 +2674,46 @@ def _member_input(
     )
 
 
+def _original_source_checks(
+    session: Session,
+    member_rows: Sequence[BundleMember],
+    members: Sequence[MemberInput],
+) -> list[tuple[MemberInput, BundleMember, str | None]]:
+    """Snapshot recorded original roots under the writer without filesystem access."""
+    checks = []
+    original_ids = {
+        value
+        for row in member_rows
+        if type(value := (row.source_metadata or {}).get("ingest_item_id")) is int
+    }
+    if original_ids:
+        originals = {
+            identifier: metadata
+            for identifier, metadata in session.execute(
+                select(IngestItem.id, IngestItem.item_metadata)
+                .join(Intake, Intake.intake_id == IngestItem.intake_id)
+                .where(IngestItem.id.in_(original_ids), Intake.handover_team_root.is_not(None))
+            )
+        }
+        for row, member in zip(member_rows, members, strict=True):
+            recorded_id = (row.source_metadata or {}).get("ingest_item_id")
+            if type(recorded_id) is not int or recorded_id not in originals:
+                continue
+            root = (originals[recorded_id] or {}).get("payload_root")
+            checks.append((member, row, root if isinstance(root, str) else None))
+    return checks
+
+
+def _check_original_source(member: MemberInput, root: str | None) -> None:
+    """Check confinement outside the writer; strict resolution must preserve filesystem EIO."""
+    if root is None or not member.source_path.resolve(strict=True).is_relative_to(
+        Path(root).resolve(strict=True)
+    ):
+        raise ArchiveFanoutError(
+            f"original member {member.member_path!r} escapes its recorded payload root"
+        )
+
+
 def _member_inputs_for_flush(
     session: Session,
     member_rows: Sequence[BundleMember],
@@ -2668,35 +2724,14 @@ def _member_inputs_for_flush(
     submission linkage. Missing original IDs retain the submission path;
     neither path infers original identity from matching content or names.
     """
-    original_ids = {
-        value
-        for row in member_rows
-        if type(value := (row.source_metadata or {}).get("ingest_item_id")) is int
-    }
-    if original_ids:
-        originals = {
-            item.id: (item, intake)
-            for item, intake in session.execute(
-                select(IngestItem, Intake)
-                .join(Intake, Intake.intake_id == IngestItem.intake_id)
-                .where(IngestItem.id.in_(original_ids))
-            )
-        }
-        for row in member_rows:
-            recorded_id = (row.source_metadata or {}).get("ingest_item_id")
-            original = originals.get(recorded_id) if type(recorded_id) is int else None
-            if original is None or original[1].handover_team_root is None:
-                continue
-            root = (original[0].item_metadata or {}).get("payload_root")
-            source = _member_source_path(row)
-            if (
-                not isinstance(root, str)
-                or source is None
-                or not source.resolve().is_relative_to(Path(root).resolve())
-            ):
-                raise ArchiveFanoutError(
-                    f"original member {row.member_path!r} escapes its recorded payload root"
-                )
+    resolved = _resolved_member_lineage(session, member_rows)
+    return [_member_input(row, ingest_item_id=resolved.get(row.id)) for row in member_rows]
+
+
+def _resolved_member_lineage(
+    session: Session, member_rows: Sequence[BundleMember]
+) -> dict[int, int]:
+    """Resolve the same explicit/submission identity for flush and both repair sources."""
     linked = {
         member_id: row
         for row in member_rows
@@ -2726,7 +2761,7 @@ def _member_inputs_for_flush(
         ):
             raise ArchiveFanoutError(f"member {row.member_path!r} has conflicting explicit lineage")
         resolved[row.id] = recorded
-    return [_member_input(row, ingest_item_id=resolved.get(row.id)) for row in member_rows]
+    return resolved
 
 
 def _member_source_path(member: BundleMember) -> Path | None:

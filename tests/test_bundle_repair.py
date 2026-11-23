@@ -1147,3 +1147,13 @@ def _flushed_bundle(
             builder=_OutputsBuilder(),
         )
         return bundle.id, row.id, assets
+
+
+@pytest.mark.parametrize("lineage", ["conflict", "fallback"])
+def test_fr1_submitted_copy_repair_lineage(tmp_path, monkeypatch, request, lineage):
+    """Submitted copy repair resolves explicit/submission lineage before any target write."""
+    from tests.test_archive_flush_map import _c2_lineage_run
+
+    _c2_lineage_run(
+        tmp_path, monkeypatch, request, source="copy", deliveries=1, repair_lineage=lineage
+    )

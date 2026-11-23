@@ -353,11 +353,25 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
 
     import sutradhara.archive_fanout as fanout
     import sutradhara.rem_archive_cli as wrapper
+    from sutradhara.catalog.models import ExclusionRecord, ReviewDecision
     from sutradhara.jobs.config import WorkerConfig
     from sutradhara.jobs.engine import submit
     from sutradhara.jobs.models import JobAttempt
     from sutradhara.jobs.worker import JobWorker
     from sutradhara.share_probe import ShareTransientError
+
+    def verdicts(session):
+        return (
+            session.execute(
+                select(LogicalAsset.content_sha256, LogicalAsset.validity).order_by(
+                    LogicalAsset.content_sha256
+                )
+            ).all(),
+            session.execute(
+                select(*ExclusionRecord.__table__.c).order_by(ExclusionRecord.id)
+            ).all(),
+            session.execute(select(*ReviewDecision.__table__.c).order_by(ReviewDecision.id)).all(),
+        )
 
     engine = make_engine(f"sqlite:///{tmp_path / 'share.db'}")
     create_all(engine)
@@ -366,7 +380,9 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
     with session_scope(engine) as session:
         bundle = session.get(Bundle, bundle_id)
         bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+        bundle.archive_id = f"archive-{bundle_id}"
         before = [(row.id, row.bundle_id) for row in session.scalars(select(BundleMember))]
+        before_verdicts = verdicts(session)
     claims, probes, errors, commands = [], [], [], []
     actual_claim = fanout.claim_bundle_for_flush
     actual_build = wrapper.run_rem_archive_build
@@ -442,6 +458,18 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
         assert claims == []
     with session_scope(engine) as session:
         assert [(row.id, row.bundle_id) for row in session.scalars(select(BundleMember))] == before
+        assert verdicts(session) == before_verdicts
+        current = session.get(Bundle, bundle_id)
+        assert current.archive_id == f"archive-{bundle_id}"
+        if fault not in {"revalidate", "claim-revalidate"}:
+            assert current.status == "open"
+            assert (current.claimed_by, current.claim_job_id, current.claim_job_attempt) == (
+                None,
+                None,
+                None,
+            )
+        elif fault == "revalidate":
+            assert current.status == "held"
         if fault == "claim-revalidate":
             row = session.get(Bundle, bundle_id)
             assert row.claim_job_attempt == 2
@@ -465,12 +493,13 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
         assert str(errors[0].__cause__) == stderr
     if fault not in {"preclaim", "revalidate"}:
         assert len(probes) == 2
+    if fault in {"revalidate", "claim-revalidate"}:
+        return
     # Retry the same rows through a new submitted pass, now with healthy media.
     monkeypatch.setattr(fanout, "probe_share", lambda *a, **kw: True, raising=False)
     if not commands:
         commands.append([])
     with session_scope(engine) as session:
-        session.get(Bundle, bundle_id).status = "open"
         retry_id = submit(session, "bundle-sweep").id
     retried = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
     assert retried.ok, retried.detail
@@ -480,7 +509,7 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
     assert backend._counter == 1
 
 
-def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries):
+def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repair_lineage=None):
     """Drive occurrence lineage through CLI enqueue, worker flush, and worker repair."""
     import datetime as dt
 
@@ -598,9 +627,39 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries):
                 Path(path).unlink()
         refused.clear()
         maps.clear()
+        if repair_lineage is not None:
+            from sutradhara.archive_bundle import submission_link_metadata
+
+            with session_scope(engine) as session:
+                row = session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                ).one()
+                linked_id = _add_submission_lineage(
+                    session,
+                    artifactclass="lineage",
+                    archive_path=row.member_path,
+                    source_path=row.source_path,
+                    data=payload,
+                )
+                linked = session.scalars(select(SubmissionMember)).one()
+                links = submission_link_metadata(linked.submission_id, linked.id)
+                row.source_metadata = (
+                    {**row.source_metadata, **links} if repair_lineage == "conflict" else links
+                )
+                if repair_lineage == "fallback":
+                    expected[row.member_path] = str(linked_id)
+        writes_before_repair = backend._counter
         with session_scope(engine) as session:
             job_id = submit(session, "bundle-repair", {"bundle_id": bundle_id}).id
         result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+        if repair_lineage == "conflict":
+            assert backend._counter == writes_before_repair
+            assert not result.ok
+            assert "conflicting explicit lineage" in result.detail
+            assert maps == []
+            with session_scope(engine) as session:
+                assert len(list(session.scalars(select(Copy)))) == 1
+            return engine, bundle_id
         assert result.ok, result.detail
         with session_scope(engine) as session:
             state = session.get(Job, job_id).step_state["bundle_repair"]
@@ -1909,3 +1968,307 @@ def test_encrypted_preflight_includes_one_readback_and_largest_member(
         assert bundle.archive_id is None
         assert bundle.flushed_at is None
         assert list(session.scalars(select(Copy))) == []
+
+
+def test_fr1_shrunk_compression_source_refused_by_rem(engine, tmp_path, monkeypatch):
+    """No-read staging retains registered facts for REM's before-write verification."""
+    from sutradhara.artifactclass_policy import CompressionStagingPolicy, StagingPolicy
+    from sutradhara.staging import stage_and_enqueue_artifact
+
+    registered = b"R" * 40
+    digest = hashlib.sha256(registered).digest()
+    source = tmp_path / "shrunk.bin"
+    source.write_bytes(b"changed")
+    source_reads = []
+    original_open = Path.open
+
+    def counted(path, *args, **kwargs):
+        if path == source:
+            source_reads.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    with session_scope(engine) as session:
+        _install_class(session, "shrunk", pools=(("rem-pool", "rem-object-v1"),))
+        policy = get_artifactclass_policy(session, "shrunk")
+        policy.staging_config = StagingPolicy(
+            compression=CompressionStagingPolicy(codec="zstd", level=3, min_bytes=20)
+        ).to_json()
+        staged = stage_and_enqueue_artifact(
+            session,
+            artifactclass="shrunk",
+            policy=policy,
+            source_path=source,
+            staging_root=tmp_path / "stage",
+            registered_sha256=digest,
+            registered_size_bytes=len(registered),
+        )
+        bundle_id = staged.bundle_id
+    staging_reads = list(source_reads)
+    backend = _WriteBackend()
+    writes = []
+    real_write = backend.write_object_to_pool
+
+    def write(*args, **kwargs):
+        writes.append((args, kwargs))
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "write_object_to_pool", write)
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
+    with session_scope(engine) as session:
+        failure = None
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=os.environ["REM_BIN"]),
+            )
+        except ArchiveFanoutError as exc:
+            failure = exc
+        assert writes == []
+        assert failure is not None
+        assert list(session.scalars(select(Copy))) == []
+    assert staging_reads == []
+    assert staged.transforms == ()
+    assert staged.logical_sha256 == staged.staged_sha256 == digest
+    assert staged.logical_size_bytes == staged.staged_size_bytes == len(registered)
+
+
+@pytest.mark.parametrize("claim_change", [None, "held", "foreign"])
+def test_fr1_confinement_lstat_eio(tmp_path, monkeypatch, claim_change):
+    """Filesystem EIO escapes strict resolution into the share guard outside the writer."""
+    import errno
+    import sqlite3
+
+    from sutradhara.archive_bundle import BundleClaimLost
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.share_probe import ShareTransientError
+    from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(engine, tmp_path / "lstat", {"member.bin": b"member"})
+    source = tmp_path / "lstat" / "data" / "member.bin"
+    with session_scope(engine) as session:
+        enqueue_intake_batch(session, intake_id="lstat")
+        row = session.scalars(select(BundleMember)).one()
+        bundle_id, member_id = row.bundle_id, row.id
+        session.get(Bundle, bundle_id).archive_id = f"archive-{bundle_id}"
+    probes, io_calls, writer_free = [], [], []
+    real_lstat = os.lstat
+
+    def injected(path, *args, **kwargs):
+        if os.fspath(path) == str(source):
+            io_calls.append(path)
+            try:
+                with sqlite3.connect(engine.url.database, timeout=0) as other:
+                    other.execute("BEGIN IMMEDIATE")
+                writer_free.append(True)
+            except sqlite3.OperationalError:
+                writer_free.append(False)
+            raise OSError(errno.EIO, "injected filesystem lstat EIO", str(source))
+        return real_lstat(path, *args, **kwargs)
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        with sqlite3.connect(engine.url.database, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+            if len(probes) == 2 and claim_change == "held":
+                other.execute("UPDATE bundle SET status='held' WHERE id=?", (bundle_id,))
+            if len(probes) == 2 and claim_change == "foreign":
+                other.execute("UPDATE bundle SET claimed_by='foreign' WHERE id=?", (bundle_id,))
+        return True
+
+    monkeypatch.setattr(os, "lstat", injected)
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", probe)
+    backend = _WriteBackend()
+    caught = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=os.environ["REM_BIN"]),
+            )
+        except (ShareTransientError, BundleClaimLost) as exc:
+            caught = exc
+        assert len(probes) == 2
+        assert io_calls
+        assert all(writer_free)
+        assert isinstance(caught, ShareTransientError if claim_change is None else BundleClaimLost)
+        assert backend._counter == 0
+        assert session.get(BundleMember, member_id).bundle_id == bundle_id
+        assert session.scalar(select(Bundle.review_summary).where(Bundle.id == bundle_id)) is None
+        assert list(session.scalars(select(Copy))) == []
+        bundle = session.get(Bundle, bundle_id)
+        assert bundle.archive_id == f"archive-{bundle_id}"
+        if claim_change is None:
+            assert bundle.status == "open"
+            assert bundle.claimed_by is None
+        elif claim_change == "held":
+            assert bundle.status == "held"
+        else:
+            assert bundle.claimed_by == "foreign"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["missing", "staging-escape", "ledger"])
+def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
+    """Keep healthy missing-source quarantine, staging confinement and ledger-only recovery."""
+    from types import SimpleNamespace
+
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.jobs.handlers.bundle_repair import _staging_member_sources
+    from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(engine, tmp_path / "compatible", {"member.bin": b"member"})
+    source = tmp_path / "compatible" / "data" / "member.bin"
+    backend = _WriteBackend()
+    builder = RemArchiveBuilder(rem_bin=os.environ["REM_BIN"])
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
+    with session_scope(engine) as session:
+        enqueue_intake_batch(session, intake_id="compatible")
+        row = session.scalars(select(BundleMember)).one()
+        bundle_id, member_id = row.bundle_id, row.id
+    if case == "ledger":
+        with session_scope(engine) as session:
+            first = flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=builder,
+                backends=_backends_for(session, backend),
+            )
+            session.get(Bundle, bundle_id).status = "open"
+        source.unlink()
+        with session_scope(engine) as session:
+            second = flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=builder,
+                backends=_backends_for(session, backend),
+            )
+            assert second.copy_ids == first.copy_ids
+            assert backend._counter == 1
+    elif case == "staging-escape":
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"member")
+        with session_scope(engine) as session:
+            session.get(BundleMember, member_id).source_path = str(outside)
+            session.flush()
+            members, errors, permanent = _staging_member_sources(
+                SimpleNamespace(session=session), bundle_id
+            )
+            assert members is None
+            assert permanent
+            assert any("escapes its recorded payload root" in error for error in errors)
+            assert backend._counter == 0
+    else:
+        source.unlink()
+        with session_scope(engine) as session:
+            with pytest.raises(ArchiveFanoutError, match="all were quarantined"):
+                flush_bundle(
+                    session,
+                    bundle_id=bundle_id,
+                    builder=builder,
+                    backends=_backends_for(session, backend),
+                )
+            member = session.get(BundleMember, member_id)
+            assert member.bundle_id != bundle_id
+            assert session.get(Bundle, member.bundle_id).status == "held"
+            assert backend._counter == 0
+    engine.dispose()
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_fr1_wrapper_raw_member_attribution(engine, tmp_path, monkeypatch, ambiguous):
+    """Raw backslashes identify the actual member; conflicting diagnostics identify none."""
+    import shlex
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    actual, sibling = r"literal\\name.bin", r"literal\\\\name.bin"
+    with session_scope(engine) as session:
+        members = list(session.scalars(select(BundleMember).order_by(BundleMember.id)))
+        members[0].member_path, members[1].member_path = actual, sibling
+    stderr = f"error: invalid REM-OBJECT input: streamed data hash for {actual} does not match spec"
+    if ambiguous:
+        stderr += f"\nerror: streamed data hash for {sibling} does not match spec"
+    commands, errors, probes = [], [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="wrapper stdout\n", stderr=stderr + "\n"
+            )
+        report = _fake_rem_object_build(
+            {
+                "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "output_path": Path(cmd[cmd.index("--out") + 1]),
+                "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
+            }
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(report.stdout_report), stderr=""
+        )
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", probe)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        held = list(session.scalars(select(Bundle).where(Bundle.status == "held")))
+        quarantined = {
+            row.member_path for bundle in held for row in _member_rows_for_flush(session, bundle)
+        }
+        assert quarantined == (set() if ambiguous else {actual})
+        expected_message = (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={'wrapper stdout'!r} stderr={stderr[:500]!r}"
+        )
+        assert type(errors[0]) is RuntimeError
+        assert str(errors[0]) == expected_message
+        assert errors[0].__cause__ is None
+        assert len(probes) == 2
+        if ambiguous:
+            assert failure is errors[0]
+            assert backend._counter == 0
+            assert {row.member_path for row in session.scalars(select(BundleMember))} == {
+                actual,
+                sibling,
+            }
+        else:
+            assert failure is None
+            assert (
+                held[0].review_summary["quarantined_members"][0]["reason"] == expected_message[:500]
+            )
+            assert {
+                row.member_path
+                for row in _member_rows_for_flush(session, session.get(Bundle, bundle_id))
+            } == {sibling}
+            assert backend._counter == 1

@@ -112,7 +112,10 @@ def _open_bundles(session: Session) -> list[Bundle]:
     # flusher of their own.
     return list(
         session.scalars(
-            select(Bundle).where(Bundle.status == "open").order_by(Bundle.opened_at, Bundle.id)
+            select(Bundle)
+            .where(Bundle.status == "open")
+            .order_by(Bundle.opened_at, Bundle.id)
+            .execution_options(populate_existing=True)
         )
     )
 
@@ -365,7 +368,11 @@ def due_selection(
     with session.no_autoflush:
         candidates = {bundle.id: bundle for bundle in drain_candidates(session)}
         candidates.update({bundle.id: bundle for bundle in due_bundles(session, now=now)})
-        for bundle in session.scalars(select(Bundle).where(Bundle.status == "flushing")):
+        for bundle in session.scalars(
+            select(Bundle)
+            .where(Bundle.status == "flushing")
+            .execution_options(populate_existing=True)
+        ):
             if bundle.member_count > 0 and (
                 _owns_bundle_claim(session, bundle) or not _bundle_claim_is_live(session, bundle)
             ):

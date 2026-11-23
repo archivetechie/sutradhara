@@ -4554,3 +4554,66 @@ def test_fr1_sweep_entry_window_precedes_reaper_update(engine, tmp_path):
         event.remove(engine, "before_cursor_execute", trace)
     first_update = next(i for i, sql in enumerate(statements) if sql.startswith("UPDATE"))
     assert statements.index("BEGIN IMMEDIATE") < first_update, statements[: first_update + 1]
+
+
+@pytest.mark.parametrize("change", ["claim", "eligibility", "ordering"])
+def test_fr1_due_selection_refreshes_snapshot(tmp_path, change):
+    """A reused session must select current database facts while retaining an old ORM reference."""
+    from sutradhara.archive_sweeper import due_selection
+    from tests.bundle_group_helpers import bundle_kwargs_for_class
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'fresh-selection.db'}")
+    create_all(engine)
+    now = dt.datetime.now(dt.UTC)
+    with session_scope(engine) as session:
+        for index in (1, 2):
+            identifier = f"fresh-{index}"
+            _install_class(session, identifier, pools=(f"pool-{index}",), target_bytes=100)
+            session.add(
+                Bundle(
+                    id=identifier,
+                    status="flushing" if change == "claim" and index == 1 else "open",
+                    member_count=1,
+                    total_bytes=100,
+                    target_bytes=100,
+                    max_age_seconds=0,
+                    opened_at=now - dt.timedelta(hours=3 - index),
+                    **bundle_kwargs_for_class(session, identifier, target_bytes=100),
+                )
+            )
+    with session_scope(engine) as reused:
+        old = reused.get(Bundle, "fresh-1")
+        assert due_selection(reused, None, now=now) == ["fresh-1", "fresh-2"]
+        reused.commit()
+        with session_scope(engine) as other:
+            current = other.get(Bundle, "fresh-1")
+            if change == "claim":
+                current.claimed_by = f"{socket.gethostname()}:{os.getpid()}"
+            elif change == "eligibility":
+                current.total_bytes = 0
+            else:
+                current.opened_at = now
+        statements, commits = [], []
+
+        def sql(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        def committed(session):
+            commits.append(True)
+
+        event.listen(engine, "before_cursor_execute", sql)
+        event.listen(reused, "after_commit", committed)
+        try:
+            assert due_selection(reused, None, now=now) == (
+                ["fresh-2", "fresh-1"] if change == "ordering" else ["fresh-2"]
+            )
+            assert old is reused.get(Bundle, "fresh-1")
+            assert not commits
+            assert not any(
+                statement.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+                for statement in statements
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", sql)
+            event.remove(reused, "after_commit", committed)
+    engine.dispose()

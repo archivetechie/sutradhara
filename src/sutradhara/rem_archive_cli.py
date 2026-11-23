@@ -148,6 +148,9 @@ def run_rem_archive_build(
             f"stdout={completed.stdout.strip()[:500]!r} "
             f"stderr={completed.stderr.strip()[:500]!r}"
         )
+        # Attribution must use raw diagnostic spelling, never repr-escaped names
+        # from the operator-facing message. Keep the exact public exception.
+        vars(error)["_sutradhara_rem_stderr"] = completed.stderr
         if transient:
             raise error from ShareTransientError(completed.stderr.strip())
         raise error
@@ -247,6 +250,12 @@ def recipient_registry_ids(
     if len(set(labels)) != len(labels):
         raise RuntimeError(f"{failure_label} reported duplicate recipient epoch labels")
     return tuple(labels)
+
+
+def _build_failure_diagnostic(error: RuntimeError) -> str:
+    """Expose raw wrapper diagnostics privately; plain builders keep their messages."""
+    raw = vars(error).get("_sutradhara_rem_stderr")
+    return raw if isinstance(raw, str) else str(error)
 
 
 def _resolve_candidate(value: str, *, source: str) -> str:

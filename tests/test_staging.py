@@ -452,3 +452,46 @@ def _appledouble_attr_blob(finder_info_end: int, attrs: dict[str, bytes] | None)
 
 def _align4(value: int) -> int:
     return (value + 3) & ~3
+
+
+@pytest.mark.parametrize("actual_size", [7, 20, 40])
+def test_fr1_compression_uses_actual_size(tmp_path, monkeypatch, actual_size):
+    """One applicability decision governs both the no-read path and compression."""
+    import hashlib
+
+    from sutradhara.artifactclass_policy import CompressionStagingPolicy
+    from sutradhara.staging import StagingError, stage_artifact
+
+    registered = b"R" * (40 if actual_size == 7 else 7)
+    source = tmp_path / "original.bin"
+    source.write_bytes(b"A" * actual_size)
+    digest = hashlib.sha256(registered).digest()
+    opened = []
+    original_open = Path.open
+
+    def counted(path, *args, **kwargs):
+        if path == source:
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    kwargs = dict(
+        source_path=source,
+        staging_root=tmp_path / "stage",
+        policy=StagingPolicy(
+            compression=CompressionStagingPolicy(codec="zstd", level=3, min_bytes=20)
+        ),
+        registered_sha256=digest,
+        registered_size_bytes=len(registered),
+    )
+    if actual_size >= 20:
+        with pytest.raises(StagingError, match="registered digest and size"):
+            stage_artifact(**kwargs)
+        assert opened
+    else:
+        staged = stage_artifact(**kwargs)
+        assert staged.transforms == ()
+        assert opened == []
+        assert staged.staged_path == source
+        assert staged.logical_sha256 == staged.staged_sha256 == digest
+        assert staged.logical_size_bytes == staged.staged_size_bytes == len(registered)
