@@ -50,6 +50,7 @@ class _Helper:
     cancelled: threading.Event = field(default_factory=threading.Event)
     process: subprocess.Popen[bytes] | None = None
     successful: bool = False
+    started: bool = False
 
 
 _ownership = threading.Lock()
@@ -112,11 +113,15 @@ def _kill(helper: _Helper) -> None:
             process.kill()
 
 
-def _run_helper(helper: _Helper, paths: Sequence[Path | str]) -> None:
+def _run_helper(helper: _Helper, paths: tuple[Path | str, ...]) -> None:
     global _active
+    with _ownership:
+        # A cancelled launch may have been replaced before this thread ran.
+        if _active is not helper:
+            return
+        helper.started = True
     try:
-        # Even user-defined sequence iteration and path conversion belong to
-        # the helper, never to the caller's bounded waiting path.
+        # Path conversion stays with the reader, inside the read deadline.
         filenames = tuple(str(path) for path in paths)
         if helper.cancelled.is_set() or time.monotonic() >= helper.deadline:
             return
@@ -165,9 +170,10 @@ def _run_helper(helper: _Helper, paths: Sequence[Path | str]) -> None:
 def probe_share(paths: Sequence[Path | str], timeout_s: float = 20) -> bool:
     """Read every sentinel in one child within one startup/read/cleanup budget."""
     global _active
+    paths = tuple(paths)
     seconds = _timeout(timeout_s)
     deadline = time.monotonic() + seconds
-    if type(paths) in (list, tuple) and not paths:
+    if not paths:
         return True
     helper = _Helper(deadline=deadline)
     claimed = False
@@ -178,18 +184,16 @@ def probe_share(paths: Sequence[Path | str], timeout_s: float = 20) -> bool:
         try:
             if _active is not None or time.monotonic() >= deadline:
                 return False
-            _active = helper
             claimed = True
-            try:
-                # Unlike Thread.start(), this does not wait for a Python-level
-                # startup handshake. All preparation and child I/O run there.
-                _thread.start_new_thread(_run_helper, (helper, paths))
-            except RuntimeError:
-                _active = None
-                helper.done.set()
-                return False
+            _active = helper
         finally:
             _ownership.release()
+        try:
+            # Native creation stays on the caller; worker admission and launch
+            # cancellation arbitrate ownership under the same lock.
+            _thread.start_new_thread(_run_helper, (helper, paths))
+        except RuntimeError:
+            return False
         # Reserve part of the same deadline for ordinary signal delivery/reap.
         cleanup = min(0.05, seconds / 4)
         finished = helper.done.wait(max(0.0, deadline - time.monotonic() - cleanup))
@@ -197,7 +201,13 @@ def probe_share(paths: Sequence[Path | str], timeout_s: float = 20) -> bool:
             return helper.successful and time.monotonic() < deadline
         return False
     finally:
-        if claimed and not helper.done.is_set():
-            helper.cancelled.set()
-            _kill(helper)
-            helper.done.wait(max(0.0, deadline - time.monotonic()))
+        if claimed:
+            with _ownership:
+                if not helper.done.is_set():
+                    helper.cancelled.set()
+                    if not helper.started and _active is helper:
+                        _active = None
+                        helper.done.set()
+            if not helper.done.is_set():
+                _kill(helper)
+                helper.done.wait(max(0.0, deadline - time.monotonic()))

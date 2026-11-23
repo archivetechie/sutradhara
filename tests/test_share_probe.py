@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import UserList
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -263,6 +264,9 @@ def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
             time.sleep(0.2)
             return super().__str__()
 
+    materialisations: list[int] = []
+    materialised_at: list[float] = []
+
     class SlowSequence:
         def __len__(self) -> int:
             time.sleep(0.2)
@@ -270,9 +274,27 @@ def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
 
         def __getitem__(self, index: int) -> Path:
             if index != 0:
+                materialised_at.append(time.monotonic())
                 raise IndexError(index)
+            materialisations.append(threading.get_ident())
             time.sleep(0.2)
             return full
+
+    if kind == "sequence":
+        caller = threading.get_ident()
+        try:
+            probe.probe_share(SlowSequence(), 0.03)
+            returned_at = time.monotonic()
+            assert materialisations == [caller], "sequence was not materialised once on the caller"
+            assert len(materialised_at) == 1
+            assert returned_at - materialised_at[0] < 0.12, (
+                "probe exceeded post-materialisation deadline"
+            )
+        finally:
+            helper = probe._active
+            if helper is not None:
+                assert helper.done.wait(3)
+        return
 
     paths = [SlowPath(full)] if kind == "path" else SlowSequence()
     started = time.monotonic()
@@ -401,3 +423,166 @@ builtins.open = EmptyRead
 """
     monkeypatch.setattr(probe, "_READ_SENTINELS", prefix + probe._READ_SENTINELS)
     assert not probe.probe_share([full]), "probe accepted an empty read from a nonempty file"
+
+
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_interrupted_launch_releases_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    native = probe._thread.start_new_thread
+    popen = subprocess.Popen
+    entered = threading.Event()
+    release = threading.Event()
+    helpers = []
+    worker_done = threading.Event()
+
+    def delayed_popen(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        entered.set()
+        assert release.wait(3)
+        return process
+
+    def interrupted(function, args):
+        helpers.append(args[0])
+        if side == "after":
+
+            def owned():
+                try:
+                    function(*args)
+                finally:
+                    worker_done.set()
+
+            native(owned, ())
+            assert entered.wait(3)
+        raise KeyboardInterrupt("injected launch interrupt")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(probe._thread, "start_new_thread", interrupted)
+            patch.setattr(subprocess, "Popen", delayed_popen)
+            with pytest.raises(KeyboardInterrupt, match="injected launch interrupt"):
+                probe.probe_share([full], 0.05)
+            helper = helpers[0]
+            if side == "before":
+                assert probe._active is None, "unstarted launch kept the probe slot"
+                assert helper.done.is_set()
+            else:
+                assert probe._active is helper, "started worker lost ownership before cleanup"
+                assert not helper.done.is_set()
+    finally:
+        release.set()
+        if helpers and side == "after":
+            assert worker_done.wait(3)
+            assert helpers[0].done.wait(3)
+        # The unfixed before-launch case has no worker to clean up its slot.
+        if helpers and side == "before" and probe._active is helpers[0]:
+            with probe._ownership:
+                probe._active = None
+    assert probe.probe_share([full], 1), "probe did not recover after interrupted launch"
+
+
+def test_revoked_late_worker_preserves_new_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    native = probe._thread.start_new_thread
+    release_old = threading.Event()
+    old_done = threading.Event()
+    old_entered = threading.Event()
+    new_entered = threading.Event()
+    release_new = threading.Event()
+    old_helpers = []
+    outcome = []
+    caller = None
+    popen = subprocess.Popen
+
+    def interrupted(function, args):
+        old_helpers.append(args[0])
+
+        def late():
+            old_entered.set()
+            try:
+                assert release_old.wait(3)
+                function(*args)
+            finally:
+                old_done.set()
+
+        native(late, ())
+        assert old_entered.wait(3)
+        raise KeyboardInterrupt
+
+    def delayed_popen(*args, **kwargs):
+        process = popen(*args, **kwargs)
+        new_entered.set()
+        assert release_new.wait(3)
+        return process
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(probe._thread, "start_new_thread", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                probe.probe_share([full], 0.05)
+        assert probe._active is None, "unstarted launch kept the probe slot"
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", delayed_popen)
+            caller = threading.Thread(target=lambda: outcome.append(probe.probe_share([full], 2)))
+            caller.start()
+            assert new_entered.wait(3)
+            new_helper = probe._active
+            assert new_helper is not None
+            release_old.set()
+            assert old_done.wait(3)
+            assert probe._active is new_helper, "revoked worker cleared a newer probe slot"
+            release_new.set()
+            caller.join(3)
+            assert not caller.is_alive()
+        assert outcome == [True]
+        assert probe.probe_share([full], 1)
+    finally:
+        release_old.set()
+        release_new.set()
+        assert old_done.wait(3)
+        if caller is not None:
+            caller.join(3)
+        if old_helpers and probe._active is old_helpers[0]:
+            assert old_helpers[0].done.wait(3)
+
+
+def test_empty_user_list_bypasses_occupied_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    helper = probe._Helper(deadline=time.monotonic() + 1)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("empty sequence launched a worker")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(probe, "_active", helper)
+        patch.setattr(probe._thread, "start_new_thread", forbidden)
+        assert probe.probe_share(UserList()), "empty sequence was refused by an occupied slot"
+        assert probe._active is helper
+
+
+def test_falsy_nonempty_sequence_probes_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class EqualType(type):
+        def __eq__(cls, other):
+            return True
+
+    class FalsyList(list, metaclass=EqualType):
+        def __bool__(self):
+            return False
+
+    launches = []
+    popen = subprocess.Popen
+
+    def tracked(*args, **kwargs):
+        launches.append(args[0])
+        return popen(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", tracked)
+    result = probe.probe_share(FalsyList([tmp_path / "missing"]), 1)
+    assert len(launches) == 1, "nonempty falsy sequence skipped the child"
+    assert result is False

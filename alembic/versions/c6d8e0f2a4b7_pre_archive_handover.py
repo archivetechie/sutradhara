@@ -87,23 +87,23 @@ def _change(forward: bool) -> None:
             return
 
         was_on = bool(bind.exec_driver_sql("PRAGMA foreign_keys").scalar())
-        bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
         try:
+            bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
             bind.exec_driver_sql("BEGIN IMMEDIATE")
-            try:
-                if not forward:
-                    _refuse_used_data()
-                _rebuild_tables(forward)
-                op.drop_index(
-                    "uq_retention_event_action_operation_once", table_name="retention_event"
-                )
-                _create_once_index(forward)
-                if bind.exec_driver_sql("PRAGMA foreign_key_check").fetchall():
-                    raise RuntimeError("pre-archive handover migration left foreign key violations")
-                bind.exec_driver_sql("COMMIT")
-            except BaseException:
+            if not forward:
+                _refuse_used_data()
+            _rebuild_tables(forward)
+            op.drop_index("uq_retention_event_action_operation_once", table_name="retention_event")
+            _create_once_index(forward)
+            if bind.exec_driver_sql("PRAGMA foreign_key_check").fetchall():
+                raise RuntimeError("pre-archive handover migration left foreign key violations")
+            bind.exec_driver_sql("COMMIT")
+        except BaseException:
+            # An execution hook can raise after the driver already committed.
+            # SQLAlchemy's logical autocommit scope is not the SQLite state.
+            if bind.connection.driver_connection.in_transaction:
                 bind.exec_driver_sql("ROLLBACK")
-                raise
+            raise
         finally:
             bind.exec_driver_sql("PRAGMA foreign_keys=ON" if was_on else "PRAGMA foreign_keys=OFF")
 

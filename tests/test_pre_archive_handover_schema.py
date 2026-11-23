@@ -562,3 +562,66 @@ def test_downgrade_guard_serializes_obligation(
         with sqlite3.connect(db) as conn:
             assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (OLD_HEAD,)
             assert conn.execute("SELECT intake_id FROM intake").fetchall() == [("delivery",)]
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    ["PRAGMA foreign_keys=OFF", "BEGIN IMMEDIATE", "COMMIT"],
+    ids=["off", "begin", "commit"],
+)
+def test_migration_exception_cleanup(tmp_path: Path, historical: Path, boundary: str) -> None:
+    db = tmp_path / "exception.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    before = _snapshot(db)
+    spec = importlib.util.spec_from_file_location(
+        "handover_exception_migration",
+        ROOT / "alembic/versions/c6d8e0f2a4b7_pre_archive_handover.py",
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    injected = RuntimeError("injected immediately after " + boundary)
+    fired = False
+    rollbacks: list[str] = []
+    engine = sa.create_engine(f"sqlite:///{db}")
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            conn.commit()
+
+            def record(connection, cursor, statement, parameters, context, executemany):
+                if statement == "ROLLBACK":
+                    rollbacks.append(statement)
+
+            def interrupt(connection, cursor, statement, parameters, context, executemany):
+                nonlocal fired
+                if not fired and statement == boundary:
+                    fired = True
+                    raise injected
+
+            sa.event.listen(conn, "before_cursor_execute", record)
+            sa.event.listen(conn, "after_cursor_execute", interrupt)
+            caught = None
+            try:
+                with Operations.context(MigrationContext.configure(conn)):
+                    module.upgrade()
+            except BaseException as exc:
+                caught = exc
+            assert fired
+            if boundary == "COMMIT":
+                assert caught is injected, "post-COMMIT exception was masked"
+                assert rollbacks == [], "rollback attempted after successful COMMIT"
+            else:
+                assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1, (
+                    "exception left foreign keys disabled"
+                )
+                assert caught is injected
+                assert _snapshot(db) == before, "pre-DDL exception changed schema or data"
+                assert rollbacks == (["ROLLBACK"] if boundary == "BEGIN IMMEDIATE" else [])
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            assert not conn.connection.driver_connection.in_transaction
+    finally:
+        engine.dispose()
