@@ -255,7 +255,9 @@ print(json.dumps(probe.probe_share(paths)), flush=True)
 
 
 @pytest.mark.parametrize("kind", ["path", "sequence"])
-def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
+def test_probe_preparation_within_deadline(
+    tmp_path: Path, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     full = tmp_path / "full"
     full.write_bytes(b"x")
 
@@ -281,6 +283,14 @@ def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
             return full
 
     if kind == "sequence":
+        deadlines: list[float] = []
+        original_helper = probe._Helper
+
+        def recorded_helper(*, deadline: float):
+            deadlines.append(deadline)
+            return original_helper(deadline=deadline)
+
+        monkeypatch.setattr(probe, "_Helper", recorded_helper)
         caller = threading.get_ident()
         try:
             probe.probe_share(SlowSequence(), 0.03)
@@ -289,6 +299,10 @@ def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
             assert len(materialised_at) == 1
             assert returned_at - materialised_at[0] < 0.12, (
                 "probe exceeded post-materialisation deadline"
+            )
+            assert len(deadlines) == 1
+            assert deadlines[0] >= materialised_at[0] + 0.03, (
+                "deadline started before materialisation"
             )
         finally:
             helper = probe._active
@@ -312,15 +326,19 @@ def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
 def test_probe_start_within_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     full = tmp_path / "full"
     full.write_bytes(b"x")
-    original_start = threading.Thread.start
+    original_start = probe._thread.start_new_thread
+    launches: list[float] = []
 
-    def slow_start(self: threading.Thread) -> None:
-        original_start(self)
-        time.sleep(0.3)
+    def recorded_start(*args, **kwargs):
+        identifier = original_start(*args, **kwargs)
+        launches.append(time.monotonic())
+        return identifier
 
-    monkeypatch.setattr(threading.Thread, "start", slow_start)
+    monkeypatch.setattr(probe._thread, "start_new_thread", recorded_start)
     started = time.monotonic()
     probe.probe_share([full], 0.1)
+    assert len(launches) == 1
+    assert launches[0] < started + 0.1, "native launch finished after probe deadline"
     assert time.monotonic() - started < 0.2, "reader thread startup escaped probe deadline"
 
 
@@ -586,3 +604,14 @@ def test_falsy_nonempty_sequence_probes_child(
     result = probe.probe_share(FalsyList([tmp_path / "missing"]), 1)
     assert len(launches) == 1, "nonempty falsy sequence skipped the child"
     assert result is False
+
+
+def test_public_probe_configuration_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", '["/share/./sentinel", "/preview/sentinel"]')
+    monkeypatch.setenv("SUTRA_SHARE_PROBE_TIMEOUT_SECONDS", "0.2")
+    assert probe.probe_configuration is probe._probe_configuration
+    assert (
+        probe.probe_configuration()
+        == probe._probe_configuration()
+        == (("/share/./sentinel", "/preview/sentinel"), 0.2)
+    )

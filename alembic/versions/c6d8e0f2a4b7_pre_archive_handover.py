@@ -1,4 +1,7 @@
-"""Add pre-archive handover schema without rewriting historical evidence."""
+"""Add pre-archive handover schema without rewriting historical evidence.
+
+SQLite only: on another dialect the DDL would run under autocommit and the downgrade guard would not be serialised with it.
+"""
 
 import sqlalchemy as sa
 from alembic import op

@@ -2,6 +2,8 @@
 
 A daemon thread owns startup and exact-child reaping, including after timeout.
 An unreaped helper retains its slot: callers cannot accumulate stuck readers.
+
+probe_share is not safe against asynchronous exceptions. A KeyboardInterrupt, or any exception raised by a Python signal handler in the calling thread just after the slot lock is acquired, leaves the slot lock held. Later probes in that process return False, and a probe running on another thread may block in its cleanup. A process that probes must use signal handlers that do not raise, or the default SIGTERM. A CLI must exit on KeyboardInterrupt.
 """
 
 from __future__ import annotations
@@ -71,8 +73,12 @@ def _timeout(value: object) -> float:
     return seconds
 
 
-def _probe_configuration() -> tuple[tuple[str, ...], float]:
-    """Parse site configuration without resolving or accessing any share path."""
+def probe_configuration() -> tuple[tuple[str, ...], float]:
+    """Parse site configuration without resolving or accessing any share path.
+
+    Callers pass the returned strings to probe_share unchanged, never wrapped
+    in Path.
+    """
     raw_timeout = os.environ.get("SUTRA_SHARE_PROBE_TIMEOUT_SECONDS", "20")
     try:
         seconds = _timeout(float(raw_timeout))
@@ -103,6 +109,9 @@ def _probe_configuration() -> tuple[tuple[str, ...], float]:
             "SUTRA_SHARE_SENTINELS must be a nonempty JSON array of absolute filenames"
         )
     return tuple(paths), seconds
+
+
+_probe_configuration = probe_configuration
 
 
 def _kill(helper: _Helper) -> None:
