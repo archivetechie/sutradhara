@@ -1,0 +1,414 @@
+"""Contract parity and evidence preservation for the pre-archive handover schema."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy.dialects import postgresql, sqlite
+
+from sutradhara.catalog.models import Base
+from sutradhara.catalog.session import create_all, make_engine
+from sutradhara.catalog.types import RetentionState
+
+ROOT = Path(__file__).resolve().parents[1]
+OLD_HEAD = "b5d7f9a1c3e6"
+NEW_HEAD = "c6d8e0f2a4b7"
+STATES = ("handed_over", "handover_unresolved")
+ACTIONS = (
+    "handover_attempted",
+    "staging_handed_over",
+    "handover_unresolved",
+    "handover_resolved",
+    "skipped_entries_accepted",
+)
+COLUMNS = {
+    "intake": {"skipped_count": "INTEGER", "handover_team_root": "TEXT"},
+    "artifactclass_policy": {
+        "handover_team_root": "VARCHAR(2048)",
+        "handover_name_rule": "VARCHAR(32)",
+    },
+}
+# Literal contract texts, independent of both metadata and migration constants.
+CHECKS = {
+    "intake": {
+        "ck_intake_retention_state": "retention_state IN ('held', 'released', 'tombstoned', 'abandoned', 'purged', 'handed_over', 'handover_unresolved')",
+        "ck_intake_skipped_count": "skipped_count >= 0",
+    },
+    "artifactclass_policy": {
+        "ck_artifactclass_policy_handover_pair": "(handover_team_root IS NULL AND handover_name_rule IS NULL) OR (handover_team_root IS NOT NULL AND handover_name_rule IS NOT NULL)",
+        "ck_artifactclass_policy_handover_name": "handover_name_rule IS NULL OR handover_name_rule = 'label-or-id'",
+    },
+    "retention_event": {
+        "ck_retention_event_action": "action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'batch_invoked', 'batch_refused', 'grace_overridden', 'abandoned', 'correction_recorded', 'offsite_confirmed', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')",
+        "ck_retention_event_subject": "(subject_type = 'intake' AND intake_id IS NOT NULL AND intake_id = subject_id AND action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', 'correction_recorded', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')) OR (subject_type = 'media' AND intake_id IS NULL AND action IN ('offsite_confirmed', 'correction_recorded')) OR (subject_type = 'batch' AND intake_id IS NULL AND action IN ('batch_invoked', 'batch_refused', 'grace_overridden')) OR (subject_type = 'receipt' AND intake_id IS NULL AND action = 'correction_recorded')",
+    },
+}
+ONCE = "action IN ('release_attempted', 'cloud_blob_deleted', 'released', 'purge_attempted', 'staging_tombstoned', 'staging_deleted', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')"
+INDEX = "uq_retention_event_action_operation_once"
+DIAGNOSTIC = "cannot downgrade pre-archive handover: data uses the new contract"
+
+
+def _alembic(db: Path, command: str, revision: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(ROOT / "alembic.ini"), command, revision],
+        cwd=ROOT,
+        env={**os.environ, "SUTRADHARA_DB_URL": f"sqlite:///{db}"},
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+
+
+def _upgrade(db: Path, revision: str = "head") -> None:
+    result = _alembic(db, "upgrade", revision)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.fixture(scope="module")
+def historical(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    db = tmp_path_factory.mktemp("historical") / "base.db"
+    pilot = os.environ.get("PAB_C0_PILOT")
+    if pilot is None:
+        _upgrade(db, OLD_HEAD)
+    else:
+        shutil.copyfile(pilot, db)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (OLD_HEAD,)
+    return db
+
+
+def _seed(db: Path, *, receipt: bool = False) -> None:
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute(
+            "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at) VALUES ('delivery', 'operator', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24')"
+        )
+        conn.execute(
+            "INSERT INTO logical_asset (content_sha256, size_bytes, first_seen_at, validity) VALUES (?, 7, '2026-11-24', 'ok')",
+            (b"x" * 32,),
+        )
+        conn.execute(
+            "INSERT INTO ingest_item (id, intake_id, logical_asset_hash, as_received_path, virtual_path, size_bytes, artifactclass, metadata, created_at) VALUES (101, 'delivery', ?, 'clip.mov', 'clip.mov', 7, 'seg-original', '{}', '2026-11-24')",
+            (b"x" * 32,),
+        )
+        conn.execute(
+            "INSERT INTO artifactclass_policy (artifactclass, ruleset, expect, target_bytes, max_age_seconds, restore_preference, min_copies, min_impl_families, staging_config, hdcache_config, updated_at) VALUES ('seg-original', 'keep-all', 'messy', 1000, 3600, '[]', 1, 1, '{}', '{}', '2026-11-24')"
+        )
+        _event(conn, "correction_recorded", 201, receipt=receipt)
+
+
+def _event(
+    conn: sqlite3.Connection,
+    action: str,
+    event_id: int,
+    *,
+    operation: str | None = None,
+    receipt: bool = False,
+) -> None:
+    conn.execute(
+        "INSERT INTO retention_event (event_id, intake_id, subject_type, subject_id, action, operation_id, actor, at, detail) VALUES (?, ?, ?, ?, ?, ?, 'operator', '2026-11-24', '{}')",
+        (
+            event_id,
+            None if receipt else "delivery",
+            "receipt" if receipt else "intake",
+            "old-receipt" if receipt else "delivery",
+            action,
+            str(event_id) if operation is None else operation,
+        ),
+    )
+
+
+def _snapshot(db: Path) -> tuple[object, ...]:
+    with sqlite3.connect(db) as conn:
+        schema = tuple(
+            conn.execute(
+                "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name"
+            )
+        )
+        tables = [
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        rows = tuple(
+            (table, tuple(conn.execute(f'SELECT * FROM "{table}" ORDER BY rowid')))
+            for table in tables
+        )
+    return schema, rows
+
+
+def _contract(db: Path) -> None:
+    engine = sa.create_engine(f"sqlite:///{db}")
+    try:
+        inspector = sa.inspect(engine)
+        for table, columns in COLUMNS.items():
+            actual = {column["name"]: column for column in inspector.get_columns(table)}
+            assert columns.keys() <= actual.keys(), f"missing {table} columns"
+            for name, kind in columns.items():
+                assert str(actual[name]["type"]) == kind
+                assert actual[name]["nullable"] is True
+                assert actual[name]["default"] is None
+                mapped = Base.metadata.tables[table].c[name]
+                assert mapped.nullable is True
+                assert str(mapped.type) == kind
+                assert mapped.default is None
+                assert mapped.server_default is None
+        for table, expected in CHECKS.items():
+            actual_checks = {
+                c["name"]: c["sqltext"] for c in inspector.get_check_constraints(table)
+            }
+            mapped_checks = {
+                c.name: str(c.sqltext)
+                for c in Base.metadata.tables[table].constraints
+                if isinstance(c, sa.CheckConstraint)
+            }
+            for name, sql in expected.items():
+                assert actual_checks[name] == sql
+                assert mapped_checks[name] == sql
+        with sqlite3.connect(db) as conn:
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (INDEX,)).fetchone()[0]
+            assert sql.split(" WHERE ")[1] == ONCE
+        index = next(i for i in Base.metadata.tables["retention_event"].indexes if i.name == INDEX)
+        assert index.unique
+        assert [c.name for c in index.columns] == ["action", "operation_id"]
+        for dialect in (sqlite.dialect(), postgresql.dialect()):
+            where = index.dialect_options[dialect.name]["where"]
+            actual_sql = str(
+                where.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+            ).replace("retention_event.", "")
+            assert actual_sql == ONCE
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(params=["metadata", "migration"])
+def database(request: pytest.FixtureRequest, tmp_path: Path, historical: Path) -> Path:
+    db = tmp_path / "contract.db"
+    if request.param == "metadata":
+        engine = make_engine(f"sqlite:///{db}")
+        create_all(engine)
+        engine.dispose()
+        # Metadata inspection must reach the nullable/default assertions even
+        # when a mutant would reject an old-column row during fixture seeding.
+        if request.node.originalname != "test_contract_metadata":
+            _seed(db)
+    else:
+        shutil.copyfile(historical, db)
+        _seed(db)
+        _upgrade(db)
+    return db
+
+
+def test_upgrade_populated_base(tmp_path: Path, historical: Path) -> None:
+    db = tmp_path / "populated.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    with sqlite3.connect(db) as conn:
+        before = {
+            table: (
+                tuple(r[1] for r in conn.execute(f"PRAGMA table_info({table})")),
+                tuple(conn.execute(f"SELECT * FROM {table}")),
+            )
+            for table in ("intake", "ingest_item", "artifactclass_policy", "retention_event")
+        }
+        unrelated = {
+            name: sql
+            for name, sql in conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND name != ?", (INDEX,)
+            )
+        }
+    _upgrade(db)
+    with sqlite3.connect(db) as conn:
+        assert {"skipped_count", "handover_team_root"} <= {
+            row[1] for row in conn.execute("PRAGMA table_info(intake)")
+        }
+        for table, (columns, rows) in before.items():
+            assert tuple(conn.execute(f"SELECT {', '.join(columns)} FROM {table}")) == rows
+        assert conn.execute("SELECT skipped_count, handover_team_root FROM intake").fetchone() == (
+            None,
+            None,
+        )
+        assert conn.execute(
+            "SELECT handover_team_root, handover_name_rule FROM artifactclass_policy"
+        ).fetchone() == (None, None)
+        assert {
+            name: sql
+            for name, sql in conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND name != ?", (INDEX,)
+            )
+        } == unrelated
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        for state in STATES:
+            conn.execute("UPDATE intake SET retention_state=?", (state,))
+        for number, action in enumerate(ACTIONS, 300):
+            _event(conn, action, number)
+    _contract(db)
+
+
+def test_upgrade_fk_on_entry_preserves_ids(tmp_path: Path, historical: Path) -> None:
+    db = tmp_path / "fk.db"
+    shutil.copyfile(historical, db)
+    _seed(db, receipt=True)
+    spec = importlib.util.spec_from_file_location(
+        "handover_migration", ROOT / "alembic/versions/c6d8e0f2a4b7_pre_archive_handover.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    engine = sa.create_engine(f"sqlite:///{db}")
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            conn.commit()
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                module.upgrade()
+            assert conn.exec_driver_sql("SELECT intake_id FROM intake").fetchall() == [
+                ("delivery",)
+            ]
+            assert conn.exec_driver_sql("SELECT id FROM ingest_item").fetchall() == [(101,)]
+            assert conn.exec_driver_sql("SELECT event_id FROM retention_event").fetchall() == [
+                (201,)
+            ]
+            assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        engine.dispose()
+
+
+def test_contract_metadata(database: Path) -> None:
+    _contract(database)
+
+
+def test_retention_state_enum() -> None:
+    assert RetentionState.HANDED_OVER.value == "handed_over"
+    assert RetentionState.HANDOVER_UNRESOLVED.value == "handover_unresolved"
+
+
+@pytest.mark.parametrize(
+    "value", [*(f"state:{s}" for s in STATES), *(f"action:{a}" for a in ACTIONS)]
+)
+def test_new_state_action_acceptance(database: Path, value: str) -> None:
+    kind, value = value.split(":")
+    with sqlite3.connect(database) as conn:
+        if kind == "state":
+            # Use INSERT, with only old columns, for the independent base proof.
+            conn.execute(
+                "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at, retention_state) VALUES ('new', 'op', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24', ?)",
+                (value,),
+            )
+        else:
+            _event(conn, value, 302)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "state",
+        "count",
+        "pair-root",
+        "pair-name",
+        "name",
+        "subject",
+        "action",
+        "supersession",
+        "values",
+        *ACTIONS,
+    ],
+)
+def test_contract_constraints(database: Path, case: str) -> None:
+    with sqlite3.connect(database) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        if case == "values":
+            for count in (None, 0, 4):
+                conn.execute(
+                    "UPDATE intake SET skipped_count=?, handover_team_root='/obligation'", (count,)
+                )
+                assert conn.execute(
+                    "SELECT skipped_count, handover_team_root FROM intake"
+                ).fetchone() == (count, "/obligation")
+            assert conn.execute(
+                "SELECT handover_team_root, handover_name_rule FROM artifactclass_policy"
+            ).fetchone() == (None, None)
+            return
+        if case in ACTIONS:
+            _event(conn, case, 301, operation="same")
+            with pytest.raises(sqlite3.IntegrityError):
+                _event(conn, case, 302, operation="same")
+            return
+        statements = {
+            "state": "UPDATE intake SET retention_state='invented'",
+            "count": "UPDATE intake SET skipped_count=-1",
+            "pair-root": "UPDATE artifactclass_policy SET handover_team_root='/team'",
+            "pair-name": "UPDATE artifactclass_policy SET handover_name_rule='label-or-id'",
+            "name": "UPDATE artifactclass_policy SET handover_team_root='/team', handover_name_rule='invented'",
+            "subject": "UPDATE retention_event SET subject_type='media', action='handover_attempted'",
+            "action": "UPDATE retention_event SET action='invented'",
+            "supersession": "UPDATE retention_event SET supersedes_source='retention_event', supersedes_event_id=201, action='handover_attempted'",
+        }
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(statements[case])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "null",
+        "zero",
+        *(f"state:{s}" for s in STATES),
+        *(f"action:{a}" for a in ACTIONS),
+        "positive",
+        "policy-only",
+        "obligation-only",
+    ],
+)
+def test_downgrade_guard_and_clean_roundtrip(tmp_path: Path, historical: Path, case: str) -> None:
+    db = tmp_path / "downgrade.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    _upgrade(db)
+    with sqlite3.connect(db) as conn:
+        if case.startswith("state:"):
+            conn.execute("UPDATE intake SET retention_state=?", (case.split(":")[1],))
+        elif case.startswith("action:"):
+            _event(conn, case.split(":")[1], 301)
+        elif case in ("zero", "positive"):
+            conn.execute("UPDATE intake SET skipped_count=?", (0 if case == "zero" else 2,))
+        elif case == "policy-only":
+            conn.execute(
+                "UPDATE artifactclass_policy SET handover_team_root='/team', handover_name_rule='label-or-id'"
+            )
+        elif case == "obligation-only":
+            conn.execute("UPDATE intake SET handover_team_root='/original-team'")
+            conn.execute(
+                "UPDATE artifactclass_policy SET handover_team_root=NULL, handover_name_rule=NULL"
+            )
+    before = _snapshot(db)
+    result = _alembic(db, "downgrade", OLD_HEAD)
+    if case in ("null", "zero"):
+        assert result.returncode == 0, result.stderr
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (OLD_HEAD,)
+            assert not (
+                COLUMNS["intake"].keys() & {r[1] for r in conn.execute("PRAGMA table_info(intake)")}
+            )
+            assert conn.execute("SELECT id FROM ingest_item").fetchall() == [(101,)]
+        _upgrade(db)
+        _contract(db)
+    else:
+        assert result.returncode != 0, "downgrade accepted used handover data"
+        assert DIAGNOSTIC in result.stderr
+        assert _snapshot(db) == before

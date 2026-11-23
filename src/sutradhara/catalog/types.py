@@ -183,3 +183,5 @@ class RetentionState(StrEnum):
     TOMBSTONED = "tombstoned"
     ABANDONED = "abandoned"
     PURGED = "purged"
+    HANDED_OVER = "handed_over"
+    HANDOVER_UNRESOLVED = "handover_unresolved"

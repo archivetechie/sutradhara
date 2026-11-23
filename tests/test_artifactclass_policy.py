@@ -423,3 +423,222 @@ def test_apply_artifactclass_policy_warns_for_write_fenced_restore_pool(
 
         with pytest.warns(ArtifactClassPolicyWarning, match="write-fenced"):
             apply_artifactclass_policy(s, "o-archive", policy)
+
+
+def test_handover_apply_cli_roundtrip(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real migrated CLI apply persists and clears only the policy's optional pair."""
+    import dataclasses
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from click.testing import CliRunner
+    from sqlalchemy import text
+
+    from sutradhara.bundle_group_report import build_policy_apply_report
+    from sutradhara.cli.main import cli
+
+    db = tmp_path / "handover.db"
+    monkeypatch.setenv("SUTRADHARA_DB_URL", f"sqlite:///{db}")
+    root = Path(__file__).resolve().parents[1]
+    migrated = subprocess.run(
+        [sys.executable, "-m", "alembic", "-c", str(root / "alembic.ini"), "upgrade", "head"],
+        cwd=root,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert migrated.returncode == 0, migrated.stderr
+    eng = make_engine()
+    policy_path = tmp_path / "seg-original.toml"
+    plain = """ruleset = "keep-all.rules"
+expect = "messy"
+[[placements]]
+pool = "seg-tape"
+role = "plain"
+[bundling]
+target_gb = 32
+max_age = "48h"
+[restore]
+preference = ["seg-tape"]
+[durability]
+min_copies = 1
+min_impl_families = 1
+"""
+    handover = '\n[handover]\nteam_root = "/team/delivery"\nname = "label-or-id"\n'
+    try:
+        with session_scope(eng) as session:
+            backend = Backend(
+                name="handover-memory",
+                kind=BackendKind.MEMORY,
+                tier=BackendTier.CATALOG_AUTHORITATIVE,
+                implementation_family="memory",
+            )
+            session.add(backend)
+            session.flush()
+            session.add(
+                Pool(
+                    id="seg-tape",
+                    backend_id=backend.id,
+                    representation=Representation.RAW_BYTES.value,
+                    accepts_writes=True,
+                )
+            )
+            session.flush()
+            membership = ArtifactClassPool(
+                artifactclass="seg-original", pool_id="seg-tape", role="plain", active=True
+            )
+            session.add(membership)
+            session.flush()
+            original_membership_id = membership.id
+        policy_path.write_text(plain + handover)
+        result = CliRunner().invoke(
+            cli, ["archive", "artifactclass", "apply", "seg-original", str(policy_path)]
+        )
+        assert result.exit_code == 0, str(result.exception)
+        with session_scope(eng) as session:
+            row = session.get(ArtifactClassPolicyRecord, "seg-original")
+            assert (row.handover_team_root, row.handover_name_rule) == (
+                "/team/delivery",
+                "label-or-id",
+            )
+            policy_sha = row.policy_sha256
+            fingerprint = row.bundle_group
+            report = build_policy_apply_report(
+                session, applied_artifactclass="seg-original"
+            ).to_json()
+            memberships = list(
+                session.execute(
+                    select(
+                        ArtifactClassPool.id,
+                        ArtifactClassPool.pool_id,
+                        ArtifactClassPool.active,
+                        ArtifactClassPool.role,
+                        ArtifactClassPool.sort_order,
+                    )
+                )
+            )
+            assert memberships[0].id == original_membership_id
+            # Seed only after the first real apply has exercised pair persistence.
+            session.execute(
+                text(
+                    "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at, handover_team_root) VALUES ('delivery', 'op', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24', '/team/delivery')"
+                )
+            )
+        for document in (plain + handover, plain):
+            policy_path.write_text(document)
+            result = CliRunner().invoke(
+                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy_path)]
+            )
+            assert result.exit_code == 0, str(result.exception)
+            with session_scope(eng) as session:
+                row = session.get(ArtifactClassPolicyRecord, "seg-original")
+                expected = (None, None) if document == plain else ("/team/delivery", "label-or-id")
+                assert (row.handover_team_root, row.handover_name_rule) == expected
+                assert row.bundle_group == fingerprint
+                assert (
+                    list(
+                        session.execute(
+                            select(
+                                ArtifactClassPool.id,
+                                ArtifactClassPool.pool_id,
+                                ArtifactClassPool.active,
+                                ArtifactClassPool.role,
+                                ArtifactClassPool.sort_order,
+                            )
+                        )
+                    )
+                    == memberships
+                )
+                assert (
+                    build_policy_apply_report(
+                        session, applied_artifactclass="seg-original"
+                    ).to_json()
+                    == report
+                )
+                assert (
+                    session.execute(
+                        text("SELECT handover_team_root FROM intake WHERE intake_id='delivery'")
+                    ).scalar_one()
+                    == "/team/delivery"
+                )
+                if document == plain:
+                    assert row.policy_sha256 != policy_sha
+                else:
+                    assert row.policy_sha256 == policy_sha
+        assert parse_artifactclass_policy(plain).handover is None
+        parsed = parse_artifactclass_policy(plain + handover)
+        assert parsed.handover.team_root == "/team/delivery"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            parsed.handover.name = "changed"
+        boundary = handover.replace("/team/delivery", "/" + "a" * 2047)
+        assert len(parse_artifactclass_policy(plain + boundary).handover.team_root) == 2048
+    finally:
+        eng.dispose()
+
+
+@pytest.mark.parametrize(
+    ("table", "expected"),
+    [
+        pytest.param('team_root = "/team"', ": missing required key(s): name", id="missing-name"),
+        pytest.param(
+            'name = "label-or-id"', ": missing required key(s): team_root", id="missing-root"
+        ),
+        pytest.param("", ": missing required key(s): name, team_root", id="missing-both"),
+        pytest.param(
+            'team_root = "/team"\nname = "label-or-id"\nextra = true',
+            ": unknown key(s): extra",
+            id="unknown",
+        ),
+        pytest.param("false", " must be a table", id="non-table"),
+        pytest.param(
+            'team_root = false\nname = "label-or-id"',
+            ".team_root must be a non-empty string",
+            id="root-type",
+        ),
+        pytest.param(
+            'team_root = ""\nname = "label-or-id"',
+            ".team_root must be a non-empty string",
+            id="root-empty",
+        ),
+        pytest.param(
+            'team_root = "/team"\nname = 5', ".name must be a non-empty string", id="name-type"
+        ),
+        pytest.param(
+            'team_root = "/team"\nname = ""', ".name must be a non-empty string", id="name-empty"
+        ),
+        pytest.param(
+            'team_root = "relative"\nname = "label-or-id"',
+            ".team_root must be an absolute path of at most 2048 characters without NUL",
+            id="relative",
+        ),
+        pytest.param(
+            'team_root = "/' + "a" * 2048 + '"\nname = "label-or-id"',
+            ".team_root must be an absolute path of at most 2048 characters without NUL",
+            id="long",
+        ),
+        pytest.param(
+            'team_root = "/team\\u0000bad"\nname = "label-or-id"',
+            ".team_root must be an absolute path of at most 2048 characters without NUL",
+            id="nul",
+        ),
+        pytest.param(
+            'team_root = "/team"\nname = "label"', ".name must be 'label-or-id'", id="wrong-name"
+        ),
+    ],
+)
+def test_handover_parser_refusals(table: str, expected: str) -> None:
+    """Each valid TOML refusal reaches the handover parser's exact diagnostic."""
+    import tomllib
+
+    document = (
+        ("handover = false\n" + _policy_text())
+        if table == "false"
+        else (_policy_text() + "\n[handover]\n" + table)
+    )
+    tomllib.loads(document)
+    with pytest.raises(ArtifactClassPolicyError) as caught:
+        parse_artifactclass_policy(document)
+    assert str(caught.value) == "<string>: handover" + expected

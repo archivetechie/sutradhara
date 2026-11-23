@@ -139,9 +139,11 @@ class Intake(Base):
             name="ck_intake_status",
         ),
         CheckConstraint(
-            "retention_state IN ('held', 'released', 'tombstoned', 'abandoned', 'purged')",
+            "retention_state IN ('held', 'released', 'tombstoned', 'abandoned', 'purged', "
+            "'handed_over', 'handover_unresolved')",
             name="ck_intake_retention_state",
         ),
+        CheckConstraint("skipped_count >= 0", name="ck_intake_skipped_count"),
         CheckConstraint(
             "(staging_tombstoned_at IS NULL AND staging_tombstone_path IS NULL) OR "
             "(staging_tombstoned_at IS NOT NULL AND staging_tombstone_path IS NOT NULL)",
@@ -159,6 +161,8 @@ class Intake(Base):
     )
 
     intake_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    skipped_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    handover_team_root: Mapped[str | None] = mapped_column(Text, nullable=True)
     operator: Mapped[str] = mapped_column(String(128), nullable=False)
     source_kind: Mapped[IntakeSourceKind] = mapped_column(String(32), nullable=False)
     source_ref: Mapped[str | None] = mapped_column(String(1024), nullable=True)
@@ -785,7 +789,8 @@ class RetentionEvent(Base):
             "'release_attempted', 'purge_attempted', 'staging_tombstoned', "
             "'staging_purge_held', 'batch_invoked', 'batch_refused', "
             "'grace_overridden', 'abandoned', 'correction_recorded', "
-            "'offsite_confirmed')",
+            "'offsite_confirmed', 'handover_attempted', 'staging_handed_over', "
+            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')",
             name="ck_retention_event_action",
         ),
         CheckConstraint(
@@ -793,7 +798,8 @@ class RetentionEvent(Base):
             "intake_id = subject_id AND action IN "
             "('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', "
             "'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', "
-            "'correction_recorded')) OR "
+            "'correction_recorded', 'handover_attempted', 'staging_handed_over', "
+            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')) OR "
             "(subject_type = 'media' AND intake_id IS NULL AND action IN "
             "('offsite_confirmed', 'correction_recorded')) OR "
             "(subject_type = 'batch' AND intake_id IS NULL AND action IN "
@@ -848,6 +854,11 @@ Index(
             "purge_attempted",
             "staging_tombstoned",
             "staging_deleted",
+            "handover_attempted",
+            "staging_handed_over",
+            "handover_unresolved",
+            "handover_resolved",
+            "skipped_entries_accepted",
         )
     ),
     postgresql_where=RetentionEvent.action.in_(
@@ -858,6 +869,11 @@ Index(
             "purge_attempted",
             "staging_tombstoned",
             "staging_deleted",
+            "handover_attempted",
+            "staging_handed_over",
+            "handover_unresolved",
+            "handover_resolved",
+            "skipped_entries_accepted",
         )
     ),
 )
@@ -986,6 +1002,20 @@ class ArtifactClassPolicyRecord(Base):
     """The active strict policy document bound to an artifactclass."""
 
     __tablename__ = "artifactclass_policy"
+    __table_args__ = (
+        CheckConstraint(
+            "(handover_team_root IS NULL AND handover_name_rule IS NULL) OR "
+            "(handover_team_root IS NOT NULL AND handover_name_rule IS NOT NULL)",
+            name="ck_artifactclass_policy_handover_pair",
+        ),
+        CheckConstraint(
+            "handover_name_rule IS NULL OR handover_name_rule = 'label-or-id'",
+            name="ck_artifactclass_policy_handover_name",
+        ),
+    )
+
+    handover_team_root: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    handover_name_rule: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     artifactclass: Mapped[str] = mapped_column(String(128), primary_key=True)
     ruleset: Mapped[str] = mapped_column(String(256), nullable=False)

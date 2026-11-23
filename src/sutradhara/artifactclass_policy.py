@@ -123,6 +123,14 @@ class DurabilityPolicy:
 
 
 @dataclass(frozen=True)
+class HandoverPolicy:
+    """Explicit destination and naming rule for pre-archive handover obligations."""
+
+    team_root: str
+    name: str
+
+
+@dataclass(frozen=True)
 class ArtifactClassPolicy:
     ruleset: str
     placements: tuple[PlacementPolicy, ...]
@@ -132,6 +140,7 @@ class ArtifactClassPolicy:
     staging: StagingPolicy = StagingPolicy()
     hdcache: HdcachePolicy = HdcachePolicy()
     durability: DurabilityPolicy = DurabilityPolicy()
+    handover: HandoverPolicy | None = None
 
 
 _DURATION_RE = re.compile(r"^(?P<value>[1-9][0-9]*)(?P<unit>s|m|h|d)$")
@@ -232,6 +241,7 @@ def parse_artifactclass_policy(
             "staging",
             "hdcache",
             "durability",
+            "handover",
         },
         source,
     )
@@ -287,6 +297,7 @@ def parse_artifactclass_policy(
         staging=staging,
         hdcache=hdcache,
         durability=durability,
+        handover=_parse_handover(raw.get("handover"), f"{source}: handover"),
     )
 
 
@@ -362,6 +373,8 @@ def apply_artifactclass_policy(
     record.min_impl_families = policy.durability.min_impl_families
     record.staging_config = policy.staging.to_json()
     record.hdcache_config = policy.hdcache.to_json()
+    record.handover_team_root = None if policy.handover is None else policy.handover.team_root
+    record.handover_name_rule = None if policy.handover is None else policy.handover.name
     record.policy_source = source
     record.policy_sha256 = (
         hashlib.sha256(source_text.encode("utf-8")).hexdigest() if source_text is not None else None
@@ -460,6 +473,24 @@ def apply_artifactclass_policy_file(
         source_text=policy_path.read_text(encoding="utf-8"),
     )
     return policy, report
+
+
+def _parse_handover(raw: object, label: str) -> HandoverPolicy | None:
+    """Parse the optional strict handover table without touching its destination."""
+    if raw is None:
+        return None
+    table = _required_table(raw, label)
+    _require_keys(table, {"team_root", "name"}, label)
+    _reject_keys(table, {"team_root", "name"}, label)
+    root = _required_str(table["team_root"], f"{label}.team_root")
+    name = _required_str(table["name"], f"{label}.name")
+    if not Path(root).is_absolute() or len(root) > 2048 or "\0" in root:
+        raise ArtifactClassPolicyError(
+            f"{label}.team_root must be an absolute path of at most 2048 characters without NUL"
+        )
+    if name != "label-or-id":
+        raise ArtifactClassPolicyError(f"{label}.name must be 'label-or-id'")
+    return HandoverPolicy(team_root=root, name=name)
 
 
 def _parse_placement(raw: object, label: str) -> PlacementPolicy:

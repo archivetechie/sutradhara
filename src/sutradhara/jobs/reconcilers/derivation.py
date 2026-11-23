@@ -19,7 +19,7 @@ from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
-from sutradhara.jobs.reconcilers.profiles import DerivationEntry, entries_for, entry_for_job
+from sutradhara.jobs.reconcilers.profiles import DerivationEntry, entries_for
 from sutradhara.jobs.reconcilers.registry import Reconciler, TargetObservation, register_reconciler
 from sutradhara.optional import pfr_core_available
 from sutradhara.receive_novelty import work_suppression_safe
@@ -141,7 +141,8 @@ def _live_prepared_items(
     return list(session.scalars(query))
 
 
-def _matching_entries(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
+def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
+    """Select the existing prepared-profile entries in their declared order."""
     intake = item.intake
     if (
         intake is None
@@ -153,18 +154,21 @@ def _matching_entries(session: Session, item: IngestItem) -> tuple[DerivationEnt
     return entries_for(item.artifactclass, intake.requested_profile, media_kind)
 
 
+def _matching_entries(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
+    return derivation_entries_for_item(session, item)
+
+
 def _matching_entry_for_job(
     session: Session, item: IngestItem, job_kind: str
 ) -> DerivationEntry | None:
-    intake = item.intake
-    if (
-        intake is None
-        or intake.status != IntakeStatus.REGISTERED
-        or work_suppression_safe(session, item)
-    ):
-        return None
-    media_kind = media_kind_for_path(item.as_received_path)
-    return entry_for_job(item.artifactclass, intake.requested_profile, media_kind, job_kind)
+    return next(
+        (
+            entry
+            for entry in derivation_entries_for_item(session, item)
+            if entry.job_kind == job_kind
+        ),
+        None,
+    )
 
 
 def _observe_entry(session: Session, item: IngestItem, entry: DerivationEntry) -> TargetObservation:

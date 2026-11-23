@@ -642,3 +642,181 @@ def _run_transcode_without_output_class(engine: Engine, item_id: int, tmp_path: 
             {"ingest_item_id": item_id, "cache_root": str(tmp_path / "cache")},
         )
         handle_transcode(JobContext(session=session, job=job, granted_leases={"cpu": 8}))
+
+
+def test_public_selection_matches_existing_routes(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One selector retains eligibility/order and serves all three spine routes."""
+    import dataclasses
+
+    from sutradhara.backend.port import VerifyResult
+    from sutradhara.catalog.copies import add_copy
+    from sutradhara.catalog.models import ArtifactClassPolicyRecord
+    from sutradhara.catalog.types import CopyHealth, CopySource, IngestDisposition, IntakeStatus
+    from sutradhara.evidence_recorder import record_measured
+    from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_item
+    from sutradhara.jobs.reconcilers.profiles import entries_for
+    from sutradhara.jobs.reconcilers.spine import discover
+    from sutradhara.receive_novelty import work_suppression_safe
+
+    eligible_id = _register_prepared_video(engine, tmp_path, "eligible", profile="hd-review")
+    durable_id = _register_prepared_video(
+        engine, tmp_path, "durable", profile="hd-review", payload=b"durable video"
+    )
+    unregistered_id = _register_prepared_video(
+        engine, tmp_path, "unregistered", profile="hd-review"
+    )
+    unprepared_id = _register_prepared_video(engine, tmp_path, "unprepared", profile="hd-review")
+    notes_root = _write_intake(tmp_path / "landing", "notes", {"notes.txt": b"notes"})
+    with session_scope(engine) as session:
+        register_intake(
+            session, notes_root, artifactclass="s-masters", cache_root=tmp_path / "cache"
+        )
+        prepare_intake(session, "notes", profile="hd-review")
+        notes = session.scalars(select(IngestItem).where(IngestItem.intake_id == "notes")).one()
+        eligible = session.get(IngestItem, eligible_id)
+        durable = session.get(IngestItem, durable_id)
+        unregistered = session.get(IngestItem, unregistered_id)
+        unprepared = session.get(IngestItem, unprepared_id)
+        assert eligible is not None
+        assert durable is not None
+        assert unregistered is not None
+        assert unprepared is not None
+        unregistered.intake.status = IntakeStatus.VERIFYING
+        unprepared.intake.requested_profile = None
+        backend = Backend(
+            name="selector-memory",
+            kind=BackendKind.MEMORY,
+            tier=BackendTier.CATALOG_AUTHORITATIVE,
+            implementation_family="memory",
+        )
+        session.add(backend)
+        session.flush()
+        pool = Pool(
+            id="selector-pool", backend_id=backend.id, representation=Representation.RAW_BYTES.value
+        )
+        session.add(pool)
+        session.flush()
+        session.add(ArtifactClassPool(artifactclass="s-masters", pool_id=pool.id, active=True))
+        session.add(
+            ArtifactClassPolicyRecord(
+                artifactclass="s-masters",
+                ruleset="keep-all",
+                expect="messy",
+                target_bytes=1024,
+                max_age_seconds=3600,
+                restore_preference=[pool.id],
+                min_copies=1,
+                min_impl_families=1,
+            )
+        )
+        durable.disposition = IngestDisposition.KNOWN_DURABLE
+        copy, _ = add_copy(
+            session,
+            logical_asset_hash=durable.logical_asset_hash,
+            backend_id=backend.id,
+            pool_id=pool.id,
+            native_locator={"object": "durable"},
+            integrity_hash=durable.logical_asset_hash,
+            source=CopySource.INGEST,
+        )
+        record_measured(
+            session,
+            copy,
+            VerifyResult(ok=True, measured=True, actual_hash=copy.integrity_hash),
+            source="fanout",
+            execution_id="selector-fixture",
+        )
+        session.flush()
+        entries = derivation_entries_for_item(session, durable)
+        assert entries == ()
+        assert work_suppression_safe(session, durable)
+        assert derivation_reconciler._matching_entries(session, durable) == entries
+        expected = entries_for("s-masters", "hd-review", MediaKind.VIDEO)
+        assert expected
+        copy.health = CopyHealth.SUSPECT
+        session.flush()
+        assert not work_suppression_safe(session, durable)
+        assert derivation_entries_for_item(session, durable) == expected
+        assert derivation_reconciler._matching_entries(session, durable) == expected
+        copy.health = CopyHealth.OK
+        session.flush()
+        absent = IngestItem(intake=None, artifactclass="s-masters", as_received_path="absent.mov")
+        for item, wanted in (
+            (eligible, expected),
+            (notes, ()),
+            (unregistered, ()),
+            (unprepared, ()),
+            (absent, ()),
+            (durable, ()),
+        ):
+            entries = derivation_entries_for_item(session, item)
+            assert entries == wanted
+            assert derivation_reconciler._matching_entries(session, item) == entries
+            for kind in ("transcode", "pfr-index", "missing"):
+                assert derivation_reconciler._matching_entry_for_job(session, item, kind) == next(
+                    (entry for entry in entries if entry.job_kind == kind), None
+                )
+
+        calls: list[int] = []
+
+        def traced(active_session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
+            calls.append(item.id)
+            return derivation_entries_for_item(active_session, item)
+
+        monkeypatch.setattr(derivation_reconciler, "derivation_entries_for_item", traced)
+        assert discover(session, "derivation") == len(expected)
+        assert set(calls) == {eligible.id, durable.id, notes.id}
+        assert unregistered.id not in calls
+        assert unprepared.id not in calls
+        calls.clear()
+        target_key = derivation_reconciler.make_target_key(eligible.id, expected[0].job_kind)
+        observed = derivation_reconciler.observe(session, target_key)
+        assert observed.desired
+        assert observed.observed_state == "missing"
+        assert calls == [eligible.id]
+        calls.clear()
+        assert not derivation_reconciler.observe(session, "derivation:999999:transcode").desired
+        assert calls == []
+        with monkeypatch.context() as patch:
+            original_get = session.get
+
+            def get_without_intake(entity, ident, **kwargs):
+                return (
+                    absent
+                    if entity is IngestItem and ident == 999998
+                    else original_get(entity, ident, **kwargs)
+                )
+
+            patch.setattr(session, "get", get_without_intake)
+            assert not derivation_reconciler.observe(session, "derivation:999998:transcode").desired
+        assert calls == []
+        condition = _condition(session, target_key)
+        assert condition.condition == CONDITION_OPEN
+        assert condition.next_eligible_at is not None
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Job).where(Job.recon_domain == "derivation")
+            )
+            == 0
+        )
+        assert process(session, "derivation", limit=1) == 1
+        # One observation and one submission lookup both traverse the public selector.
+        assert calls == [eligible.id, eligible.id]
+        assert (
+            session.scalar(
+                select(func.count()).select_from(Job).where(Job.recon_domain == "derivation")
+            )
+            == 1
+        )
+        with monkeypatch.context() as patch:
+            first = expected[0]
+            second = dataclasses.replace(first, output_class="second-match")
+            patch.setattr(
+                derivation_reconciler, "derivation_entries_for_item", lambda *_: (first, second)
+            )
+            assert (
+                derivation_reconciler._matching_entry_for_job(session, eligible, first.job_kind)
+                is first
+            )

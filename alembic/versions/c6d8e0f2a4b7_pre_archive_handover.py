@@ -1,0 +1,95 @@
+"""Add pre-archive handover schema without rewriting historical evidence."""
+
+import sqlalchemy as sa
+from alembic import op
+
+revision, down_revision, branch_labels, depends_on = "c6d8e0f2a4b7", "b5d7f9a1c3e6", None, None
+STATE_OLD = "retention_state IN ('held', 'released', 'tombstoned', 'abandoned', 'purged')"
+STATE_NEW = "retention_state IN ('held', 'released', 'tombstoned', 'abandoned', 'purged', 'handed_over', 'handover_unresolved')"
+ACTION_OLD = "action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'batch_invoked', 'batch_refused', 'grace_overridden', 'abandoned', 'correction_recorded', 'offsite_confirmed')"
+ACTION_NEW = "action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'batch_invoked', 'batch_refused', 'grace_overridden', 'abandoned', 'correction_recorded', 'offsite_confirmed', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')"
+SUBJECT_OLD = "(subject_type = 'intake' AND intake_id IS NOT NULL AND intake_id = subject_id AND action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', 'correction_recorded')) OR (subject_type = 'media' AND intake_id IS NULL AND action IN ('offsite_confirmed', 'correction_recorded')) OR (subject_type = 'batch' AND intake_id IS NULL AND action IN ('batch_invoked', 'batch_refused', 'grace_overridden')) OR (subject_type = 'receipt' AND intake_id IS NULL AND action = 'correction_recorded')"
+SUBJECT_NEW = "(subject_type = 'intake' AND intake_id IS NOT NULL AND intake_id = subject_id AND action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', 'correction_recorded', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')) OR (subject_type = 'media' AND intake_id IS NULL AND action IN ('offsite_confirmed', 'correction_recorded')) OR (subject_type = 'batch' AND intake_id IS NULL AND action IN ('batch_invoked', 'batch_refused', 'grace_overridden')) OR (subject_type = 'receipt' AND intake_id IS NULL AND action = 'correction_recorded')"
+ONCE_OLD = "action IN ('release_attempted', 'cloud_blob_deleted', 'released', 'purge_attempted', 'staging_tombstoned', 'staging_deleted')"
+ONCE_NEW = "action IN ('release_attempted', 'cloud_blob_deleted', 'released', 'purge_attempted', 'staging_tombstoned', 'staging_deleted', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')"
+PAIR = "(handover_team_root IS NULL AND handover_name_rule IS NULL) OR (handover_team_root IS NOT NULL AND handover_name_rule IS NOT NULL)"
+NAME = "handover_name_rule IS NULL OR handover_name_rule = 'label-or-id'"
+
+
+def _change(forward: bool) -> None:
+    bind = op.get_bind()
+    context = op.get_context()
+    with context.autocommit_block():
+        sqlite = bind.dialect.name == "sqlite"
+        was_on = bool(bind.exec_driver_sql("PRAGMA foreign_keys").scalar()) if sqlite else False
+        if sqlite:
+            bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            op.drop_index("uq_retention_event_action_operation_once", table_name="retention_event")
+            with op.batch_alter_table("intake") as b:
+                b.drop_constraint("ck_intake_retention_state", type_="check")
+                b.create_check_constraint(
+                    "ck_intake_retention_state", STATE_NEW if forward else STATE_OLD
+                )
+                if forward:
+                    b.add_column(sa.Column("skipped_count", sa.Integer(), nullable=True))
+                    b.add_column(sa.Column("handover_team_root", sa.Text(), nullable=True))
+                    b.create_check_constraint("ck_intake_skipped_count", "skipped_count >= 0")
+                else:
+                    b.drop_constraint("ck_intake_skipped_count", type_="check")
+                    b.drop_column("handover_team_root")
+                    b.drop_column("skipped_count")
+            with op.batch_alter_table("artifactclass_policy") as b:
+                if forward:
+                    b.add_column(sa.Column("handover_team_root", sa.String(2048), nullable=True))
+                    b.add_column(sa.Column("handover_name_rule", sa.String(32), nullable=True))
+                    b.create_check_constraint("ck_artifactclass_policy_handover_pair", PAIR)
+                    b.create_check_constraint("ck_artifactclass_policy_handover_name", NAME)
+                else:
+                    b.drop_constraint("ck_artifactclass_policy_handover_pair", type_="check")
+                    b.drop_constraint("ck_artifactclass_policy_handover_name", type_="check")
+                    b.drop_column("handover_name_rule")
+                    b.drop_column("handover_team_root")
+            with op.batch_alter_table("retention_event") as b:
+                for name, sql in (
+                    ("ck_retention_event_action", ACTION_NEW if forward else ACTION_OLD),
+                    ("ck_retention_event_subject", SUBJECT_NEW if forward else SUBJECT_OLD),
+                ):
+                    b.drop_constraint(name, type_="check")
+                    b.create_check_constraint(name, sql)
+            predicate = sa.text(ONCE_NEW if forward else ONCE_OLD)
+            op.create_index(
+                "uq_retention_event_action_operation_once",
+                "retention_event",
+                ["action", "operation_id"],
+                unique=True,
+                sqlite_where=predicate,
+                postgresql_where=predicate,
+            )
+            if sqlite and bind.exec_driver_sql("PRAGMA foreign_key_check").fetchall():
+                raise RuntimeError("pre-archive handover migration left foreign key violations")
+        finally:
+            if sqlite:
+                bind.exec_driver_sql(
+                    "PRAGMA foreign_keys=ON" if was_on else "PRAGMA foreign_keys=OFF"
+                )
+
+
+def upgrade() -> None:
+    _change(True)  # Widen checks/add columns; batch rebuild copies rows without backfill.
+
+
+def downgrade() -> None:
+    """Refuse loss of new facts before restoring the old schema."""
+    used = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT 1 FROM intake WHERE retention_state IN ('handed_over', 'handover_unresolved') OR skipped_count <> 0 OR handover_team_root IS NOT NULL UNION ALL SELECT 1 FROM artifactclass_policy WHERE handover_team_root IS NOT NULL OR handover_name_rule IS NOT NULL UNION ALL SELECT 1 FROM retention_event WHERE action IN ('handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted') LIMIT 1"
+            )
+        )
+        .first()
+    )
+    if used is not None:
+        raise RuntimeError("cannot downgrade pre-archive handover: data uses the new contract")
+    _change(False)
