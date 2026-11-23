@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import io
 import json
 import os
 import subprocess
@@ -30,12 +32,19 @@ def test_probe_success_failure_and_empty(tmp_path: Path, monkeypatch: pytest.Mon
     full.write_bytes(b"sentinel")
     assert probe.probe_share([])
 
-    # The sentinel open/read must never happen in the parent.
-    def forbidden(*args: object, **kwargs: object) -> None:
-        raise AssertionError("parent touched sentinel")
+    # Trap every real parent file-access route, allowing only Popen's local
+    # redirection and already-open pipe descriptors.
+    def guarded(original):
+        def checked(file, *args, **kwargs):
+            if isinstance(file, int) or file == os.devnull:
+                return original(file, *args, **kwargs)
+            raise AssertionError("parent touched sentinel")
+
+        return checked
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "open", forbidden)
+        for owner in (builtins, io, os, Path):
+            patch.setattr(owner, "open", guarded(owner.open))
         assert probe.probe_share([empty, str(full)])
     missing = tmp_path / "missing"
     assert not probe.probe_share([full, missing])
@@ -49,10 +58,10 @@ def test_probe_success_failure_and_empty(tmp_path: Path, monkeypatch: pytest.Mon
         assert not probe.probe_share([full])
     with monkeypatch.context() as patch:
 
-        def no_thread(self: threading.Thread) -> None:
+        def no_thread(*args: object) -> None:
             raise RuntimeError("thread unavailable")
 
-        patch.setattr(threading.Thread, "start", no_thread)
+        patch.setattr(probe._thread, "start_new_thread", no_thread)
         assert not probe.probe_share([full])
     assert probe.probe_share([full])
 
@@ -190,7 +199,7 @@ def test_probe_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     assert probe._probe_configuration() == ((), 20)
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", '["/share/a:b", "/previews/sentinel"]')
     monkeypatch.setenv("SUTRA_SHARE_PROBE_TIMEOUT_SECONDS", "0.2")
-    assert probe._probe_configuration() == ((Path("/share/a:b"), Path("/previews/sentinel")), 0.2)
+    assert probe._probe_configuration() == (("/share/a:b", "/previews/sentinel"), 0.2)
     for raw in (
         "",
         "[]",
@@ -214,3 +223,181 @@ def test_probe_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
     for value in (True, False, "1", None, float("nan"), float("inf"), -1, 0, 20.1, 10**1000):
         with pytest.raises(ValueError, match="timeout"):
             probe.probe_share([], value)
+
+
+@pytest.mark.parametrize("mode", ["ignored-sigchld", "missing", "wrong"])
+def test_probe_requires_child_acknowledgement(tmp_path: Path, mode: str) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    script = """
+import json, signal, sys
+import sutradhara.share_probe as probe
+mode, path = sys.argv[1:]
+paths = [path]
+if mode == "ignored-sigchld":
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    paths.append(path + ".missing")
+else:
+    probe._READ_SENTINELS = "pass" if mode == "missing" else "import os; os.write(1, b'wrong')"
+print(json.dumps(probe.probe_share(paths)), flush=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, mode, str(full)],
+        capture_output=True,
+        text=True,
+        timeout=25,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) is False, (
+        "probe accepted a child without positive acknowledgement"
+    )
+
+
+@pytest.mark.parametrize("kind", ["path", "sequence"])
+def test_probe_preparation_within_deadline(tmp_path: Path, kind: str) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+
+    class SlowPath(type(full)):
+        def __str__(self) -> str:
+            time.sleep(0.2)
+            return super().__str__()
+
+    class SlowSequence:
+        def __len__(self) -> int:
+            time.sleep(0.2)
+            return 1
+
+        def __getitem__(self, index: int) -> Path:
+            if index != 0:
+                raise IndexError(index)
+            time.sleep(0.2)
+            return full
+
+    paths = [SlowPath(full)] if kind == "path" else SlowSequence()
+    started = time.monotonic()
+    try:
+        result = probe.probe_share(paths, 0.03)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.12, "path preparation escaped probe deadline"
+        assert not result
+    finally:
+        helper = probe._active
+        if helper is not None:
+            assert helper.done.wait(3)
+
+
+def test_probe_start_within_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    original_start = threading.Thread.start
+
+    def slow_start(self: threading.Thread) -> None:
+        original_start(self)
+        time.sleep(0.3)
+
+    monkeypatch.setattr(threading.Thread, "start", slow_start)
+    started = time.monotonic()
+    probe.probe_share([full], 0.1)
+    assert time.monotonic() - started < 0.2, "reader thread startup escaped probe deadline"
+
+
+def test_probe_cancelled_when_start_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import _thread
+
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    ready = threading.Event()
+    processes: list[subprocess.Popen[bytes]] = []
+    original_popen = subprocess.Popen
+    original_start = threading.Thread.start
+    original_native_start = _thread.start_new_thread
+
+    def tracked(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        process = original_popen(*args, **kwargs)
+        processes.append(process)
+        ready.set()
+        return process
+
+    def interrupted_start(self: threading.Thread) -> None:
+        original_start(self)
+        assert ready.wait(3)
+        raise KeyboardInterrupt
+
+    def interrupted_native_start(*args: object, **kwargs: object) -> int:
+        original_native_start(*args, **kwargs)
+        assert ready.wait(3)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subprocess, "Popen", tracked)
+    monkeypatch.setattr(threading.Thread, "start", interrupted_start)
+    monkeypatch.setattr(_thread, "start_new_thread", interrupted_native_start)
+    helper = None
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            probe.probe_share([fifo], 0.2)
+        helper = probe._active
+        time.sleep(0.25)
+        assert processes
+        assert all(p.poll() is not None for p in processes), (
+            "interrupted startup left a live reader past deadline"
+        )
+        assert probe._active is None
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=3)
+        if helper is not None:
+            assert helper.done.wait(3)
+
+
+@pytest.mark.parametrize("suffix", ["/", "/."])
+def test_configuration_refuses_directory_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(full) + suffix]))
+    with pytest.raises(ValueError, match="SUTRA_SHARE_SENTINELS"):
+        probe._probe_configuration()
+
+
+def test_configuration_preserves_literal_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    literal = str(tmp_path) + "/./sentinel"
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([literal]))
+    paths, _ = probe._probe_configuration()
+    assert str(paths[0]) == literal, "configuration normalized the sentinel path"
+
+
+def test_probe_requires_regular_file() -> None:
+    assert not probe.probe_share(["/dev/null"]), "probe accepted a nonregular sentinel"
+
+
+def test_probe_rejects_zero_read_from_nonempty_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    full = tmp_path / "full"
+    full.write_bytes(b"x")
+    prefix = """
+import builtins
+original_open = builtins.open
+class EmptyRead:
+    def __init__(self, *args, **kwargs):
+        self.file = original_open(*args, **kwargs)
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        self.file.close()
+    def fileno(self):
+        return self.file.fileno()
+    def read(self, size):
+        return b''
+builtins.open = EmptyRead
+"""
+    monkeypatch.setattr(probe, "_READ_SENTINELS", prefix + probe._READ_SENTINELS)
+    assert not probe.probe_share([full]), "probe accepted an empty read from a nonempty file"

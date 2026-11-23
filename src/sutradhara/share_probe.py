@@ -6,6 +6,7 @@ An unreaped helper retains its slot: callers cannot accumulate stuck readers.
 
 from __future__ import annotations
 
+import _thread
 import json
 import math
 import os
@@ -28,16 +29,23 @@ from sutradhara_receive.transient import (
     is_transient_share_error as is_transient_share_error,
 )
 
-_READ_SENTINELS = """
-import sys
+_ACK = b"sutradhara-share-read-ok\n"
+_READ_SENTINELS = f"""
+import os, stat, sys
 for path in sys.argv[1:]:
     with open(path, 'rb', buffering=0) as sentinel:
-        sentinel.read(1)
+        info = os.fstat(sentinel.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("sentinel is not a regular file")
+        if not sentinel.read(1) and info.st_size != 0:
+            raise OSError("empty read from nonempty sentinel")
+os.write(1, {_ACK!r})
 """
 
 
 @dataclass
 class _Helper:
+    deadline: float
     done: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
     process: subprocess.Popen[bytes] | None = None
@@ -62,7 +70,7 @@ def _timeout(value: object) -> float:
     return seconds
 
 
-def _probe_configuration() -> tuple[tuple[Path, ...], float]:
+def _probe_configuration() -> tuple[tuple[str, ...], float]:
     """Parse site configuration without resolving or accessing any share path."""
     raw_timeout = os.environ.get("SUTRA_SHARE_PROBE_TIMEOUT_SECONDS", "20")
     try:
@@ -86,14 +94,14 @@ def _probe_configuration() -> tuple[tuple[Path, ...], float]:
             or not path
             or "\0" in path
             or not Path(path).is_absolute()
-            or not Path(path).name
+            or path.endswith(("/", "/."))
             for path in paths
         )
     ):
         raise ValueError(
             "SUTRA_SHARE_SENTINELS must be a nonempty JSON array of absolute filenames"
         )
-    return tuple(Path(path) for path in paths), seconds
+    return tuple(paths), seconds
 
 
 def _kill(helper: _Helper) -> None:
@@ -104,23 +112,51 @@ def _kill(helper: _Helper) -> None:
             process.kill()
 
 
-def _run_helper(helper: _Helper, paths: tuple[str, ...]) -> None:
+def _run_helper(helper: _Helper, paths: Sequence[Path | str]) -> None:
     global _active
     try:
+        # Even user-defined sequence iteration and path conversion belong to
+        # the helper, never to the caller's bounded waiting path.
+        filenames = tuple(str(path) for path in paths)
+        if helper.cancelled.is_set() or time.monotonic() >= helper.deadline:
+            return
+        if not filenames:
+            helper.successful = True
+            return
         process = subprocess.Popen(
-            [sys.executable, "-I", "-c", _READ_SENTINELS, *paths],
+            [sys.executable, "-I", "-c", _READ_SENTINELS, *filenames],
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
         helper.process = process
-        # Covers timeout during Popen startup, before the caller could signal.
-        if helper.cancelled.is_set():
+        # Covers cancellation during Popen startup, before publication.
+        if helper.cancelled.is_set() or time.monotonic() >= helper.deadline:
             _kill(helper)
-        helper.successful = process.wait() == 0 and not helper.cancelled.is_set()
+        if process.stdout is None:
+            return
+        acknowledgement = process.stdout.read(len(_ACK) + 1)
+        status = process.wait()
+        helper.successful = (
+            acknowledgement == _ACK
+            and status == 0
+            and not helper.cancelled.is_set()
+            and time.monotonic() < helper.deadline
+        )
     except (OSError, ValueError):
         helper.successful = False
     finally:
+        owned_process = helper.process
+        if owned_process is not None:
+            # Only this owner waits. A kernel-blocked child retains the slot
+            # until it can be reaped, even if the caller has already returned.
+            try:
+                if owned_process.poll() is None:
+                    _kill(helper)
+                owned_process.wait()
+            finally:
+                if owned_process.stdout is not None:
+                    owned_process.stdout.close()
         with _ownership:
             _active = None
             helper.done.set()
@@ -131,32 +167,37 @@ def probe_share(paths: Sequence[Path | str], timeout_s: float = 20) -> bool:
     global _active
     seconds = _timeout(timeout_s)
     deadline = time.monotonic() + seconds
-    if not paths:
+    if type(paths) in (list, tuple) and not paths:
         return True
-    filenames = tuple(str(path) for path in paths)
-    if not _ownership.acquire(blocking=False):
-        return False
-    helper = _Helper()
+    helper = _Helper(deadline=deadline)
+    claimed = False
+    # Arm cancellation before publishing ownership or launching the helper.
     try:
-        if _active is not None or time.monotonic() >= deadline:
+        if not _ownership.acquire(blocking=False):
             return False
-        _active = helper
         try:
-            threading.Thread(target=_run_helper, args=(helper, filenames), daemon=True).start()
-        except RuntimeError:
-            _active = None
-            return False
-    finally:
-        _ownership.release()
-    # Reserve part of the same deadline for ordinary signal delivery and reap.
-    cleanup = min(0.05, seconds / 4)
-    try:
+            if _active is not None or time.monotonic() >= deadline:
+                return False
+            _active = helper
+            claimed = True
+            try:
+                # Unlike Thread.start(), this does not wait for a Python-level
+                # startup handshake. All preparation and child I/O run there.
+                _thread.start_new_thread(_run_helper, (helper, paths))
+            except RuntimeError:
+                _active = None
+                helper.done.set()
+                return False
+        finally:
+            _ownership.release()
+        # Reserve part of the same deadline for ordinary signal delivery/reap.
+        cleanup = min(0.05, seconds / 4)
         finished = helper.done.wait(max(0.0, deadline - time.monotonic() - cleanup))
         if finished:
             return helper.successful and time.monotonic() < deadline
         return False
     finally:
-        if not helper.done.is_set():
+        if claimed and not helper.done.is_set():
             helper.cancelled.set()
             _kill(helper)
             helper.done.wait(max(0.0, deadline - time.monotonic()))

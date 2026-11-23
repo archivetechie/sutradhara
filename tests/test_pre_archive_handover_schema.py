@@ -410,5 +410,155 @@ def test_downgrade_guard_and_clean_roundtrip(tmp_path: Path, historical: Path, c
         _contract(db)
     else:
         assert result.returncode != 0, "downgrade accepted used handover data"
-        assert DIAGNOSTIC in result.stderr
+        assert result.stderr.splitlines()[-1] == f"RuntimeError: {DIAGNOSTIC}"
         assert _snapshot(db) == before
+
+
+def _instrumented_upgrade(
+    db: Path, *, fk_on: bool, writer: bool, command: str = "upgrade"
+) -> subprocess.CompletedProcess[str]:
+    """Run the real Alembic CLI with a second writer at the table-copy boundary."""
+    script = r"""
+import runpy
+import sqlite3
+import sys
+from sqlalchemy import Engine, event
+
+config, database, entry_fk, try_writer, command = sys.argv[1:]
+entry_fk = int(entry_fk)
+writer_attempted = False
+
+@event.listens_for(Engine, "connect")
+def entry(dbapi, record):
+    dbapi.execute(f"PRAGMA foreign_keys={entry_fk}")
+    assert dbapi.execute("PRAGMA foreign_keys").fetchone()[0] == entry_fk
+    print(f"ENTRY_FK={entry_fk}", flush=True)
+
+@event.listens_for(Engine, "checkin")
+def leaving(dbapi, record):
+    if dbapi is not None:
+        print(f"EXIT_FK={dbapi.execute('PRAGMA foreign_keys').fetchone()[0]}", flush=True)
+
+@event.listens_for(Engine, "after_cursor_execute")
+def copied(connection, cursor, statement, parameters, context, executemany):
+    global writer_attempted
+    normalized = " ".join(statement.replace('"', '').upper().split())
+    boundary = "INSERT INTO _ALEMBIC_TMP_INTAKE " if command == "upgrade" else "SELECT 1 FROM INTAKE WHERE RETENTION_STATE IN "
+    if try_writer != "1" or writer_attempted or not normalized.startswith(boundary):
+        return
+    writer_attempted = True
+    # The migration has copied intake but has not dropped its old table yet.
+    # This separate connection must either retain its committed row or fail busy.
+    with sqlite3.connect(database, timeout=0.05) as second:
+        second.execute("PRAGMA foreign_keys=ON")
+        try:
+            if command == "upgrade":
+                second.execute("INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at) VALUES ('concurrent', 'second-writer', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24')")
+            else:
+                second.execute("UPDATE intake SET handover_team_root='/concurrent-obligation'")
+            second.commit()
+        except sqlite3.OperationalError as exc:
+            assert "locked" in str(exc), str(exc)
+            second.rollback()
+            print("WRITER=busy", flush=True)
+        else:
+            print("WRITER=committed", flush=True)
+
+sys.argv = ["alembic", "-c", config, command, "head" if command == "upgrade" else "b5d7f9a1c3e6"]
+runpy.run_module("alembic", run_name="__main__")
+"""
+    return subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            str(ROOT / "alembic.ini"),
+            str(db),
+            str(int(fk_on)),
+            str(int(writer)),
+            command,
+        ],
+        cwd=ROOT,
+        env={**os.environ, "SUTRADHARA_DB_URL": f"sqlite:///{db}"},
+        text=True,
+        capture_output=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize("fk_on", [False, True], ids=["fk-off", "fk-on"])
+def test_upgrade_preserves_concurrent_commit(tmp_path: Path, historical: Path, fk_on: bool) -> None:
+    db = tmp_path / "concurrent.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    result = _instrumented_upgrade(db, fk_on=fk_on, writer=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"ENTRY_FK={int(fk_on)}" in result.stdout
+    assert f"EXIT_FK={int(fk_on)}" in result.stdout
+    assert ("WRITER=committed" in result.stdout) != ("WRITER=busy" in result.stdout)
+    with sqlite3.connect(db) as conn:
+        ids = {row[0] for row in conn.execute("SELECT intake_id FROM intake")}
+        committed = (
+            {"delivery", "concurrent"} if "WRITER=committed" in result.stdout else {"delivery"}
+        )
+        assert committed <= ids, "upgrade lost a committed intake row"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (NEW_HEAD,)
+        assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+        if "WRITER=busy" in result.stdout:
+            assert "concurrent" not in ids
+            # The refused writer can commit once the migration releases its lock.
+            conn.execute(
+                "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at) VALUES ('concurrent', 'retry-writer', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24')"
+            )
+    with sqlite3.connect(db) as conn:
+        assert conn.execute(
+            "SELECT intake_id FROM intake WHERE intake_id='concurrent'"
+        ).fetchone() == ("concurrent",)
+
+
+@pytest.mark.parametrize("fk_on", [False, True], ids=["fk-off", "fk-on"])
+def test_upgrade_fk_violation_rolls_back(tmp_path: Path, historical: Path, fk_on: bool) -> None:
+    db = tmp_path / "violation.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.execute("UPDATE ingest_item SET intake_id='nonexistent'")
+        assert conn.execute("PRAGMA foreign_key_check").fetchall()
+    before = _snapshot(db)
+    result = _instrumented_upgrade(db, fk_on=fk_on, writer=False)
+    assert result.returncode != 0
+    assert (
+        result.stderr.splitlines()[-1]
+        == "RuntimeError: pre-archive handover migration left foreign key violations"
+    )
+    assert f"ENTRY_FK={int(fk_on)}" in result.stdout
+    assert f"EXIT_FK={int(fk_on)}" in result.stdout
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (OLD_HEAD,)
+    assert _snapshot(db) == before, "failed upgrade changed schema or data"
+
+
+@pytest.mark.parametrize("fk_on", [False, True], ids=["fk-off", "fk-on"])
+def test_downgrade_guard_serializes_obligation(
+    tmp_path: Path, historical: Path, fk_on: bool
+) -> None:
+    db = tmp_path / "guard-race.db"
+    shutil.copyfile(historical, db)
+    _seed(db)
+    _upgrade(db)
+    result = _instrumented_upgrade(db, fk_on=fk_on, writer=True, command="downgrade")
+    assert f"ENTRY_FK={int(fk_on)}" in result.stdout
+    assert f"EXIT_FK={int(fk_on)}" in result.stdout
+    if "WRITER=committed" in result.stdout:
+        assert result.returncode != 0, "downgrade lost a concurrently committed obligation"
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT handover_team_root FROM intake").fetchone() == (
+                "/concurrent-obligation",
+            )
+    else:
+        assert "WRITER=busy" in result.stdout
+        assert result.returncode == 0, result.stdout + result.stderr
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT version_num FROM alembic_version").fetchone() == (OLD_HEAD,)
+            assert conn.execute("SELECT intake_id FROM intake").fetchall() == [("delivery",)]

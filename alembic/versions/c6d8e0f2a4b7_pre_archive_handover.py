@@ -16,70 +16,51 @@ PAIR = "(handover_team_root IS NULL AND handover_name_rule IS NULL) OR (handover
 NAME = "handover_name_rule IS NULL OR handover_name_rule = 'label-or-id'"
 
 
-def _change(forward: bool) -> None:
-    bind = op.get_bind()
-    context = op.get_context()
-    with context.autocommit_block():
-        sqlite = bind.dialect.name == "sqlite"
-        was_on = bool(bind.exec_driver_sql("PRAGMA foreign_keys").scalar()) if sqlite else False
-        if sqlite:
-            bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        try:
-            op.drop_index("uq_retention_event_action_operation_once", table_name="retention_event")
-            with op.batch_alter_table("intake") as b:
-                b.drop_constraint("ck_intake_retention_state", type_="check")
-                b.create_check_constraint(
-                    "ck_intake_retention_state", STATE_NEW if forward else STATE_OLD
-                )
-                if forward:
-                    b.add_column(sa.Column("skipped_count", sa.Integer(), nullable=True))
-                    b.add_column(sa.Column("handover_team_root", sa.Text(), nullable=True))
-                    b.create_check_constraint("ck_intake_skipped_count", "skipped_count >= 0")
-                else:
-                    b.drop_constraint("ck_intake_skipped_count", type_="check")
-                    b.drop_column("handover_team_root")
-                    b.drop_column("skipped_count")
-            with op.batch_alter_table("artifactclass_policy") as b:
-                if forward:
-                    b.add_column(sa.Column("handover_team_root", sa.String(2048), nullable=True))
-                    b.add_column(sa.Column("handover_name_rule", sa.String(32), nullable=True))
-                    b.create_check_constraint("ck_artifactclass_policy_handover_pair", PAIR)
-                    b.create_check_constraint("ck_artifactclass_policy_handover_name", NAME)
-                else:
-                    b.drop_constraint("ck_artifactclass_policy_handover_pair", type_="check")
-                    b.drop_constraint("ck_artifactclass_policy_handover_name", type_="check")
-                    b.drop_column("handover_name_rule")
-                    b.drop_column("handover_team_root")
-            with op.batch_alter_table("retention_event") as b:
-                for name, sql in (
-                    ("ck_retention_event_action", ACTION_NEW if forward else ACTION_OLD),
-                    ("ck_retention_event_subject", SUBJECT_NEW if forward else SUBJECT_OLD),
-                ):
-                    b.drop_constraint(name, type_="check")
-                    b.create_check_constraint(name, sql)
-            predicate = sa.text(ONCE_NEW if forward else ONCE_OLD)
-            op.create_index(
-                "uq_retention_event_action_operation_once",
-                "retention_event",
-                ["action", "operation_id"],
-                unique=True,
-                sqlite_where=predicate,
-                postgresql_where=predicate,
-            )
-            if sqlite and bind.exec_driver_sql("PRAGMA foreign_key_check").fetchall():
-                raise RuntimeError("pre-archive handover migration left foreign key violations")
-        finally:
-            if sqlite:
-                bind.exec_driver_sql(
-                    "PRAGMA foreign_keys=ON" if was_on else "PRAGMA foreign_keys=OFF"
-                )
+def _rebuild_tables(forward: bool) -> None:
+    with op.batch_alter_table("intake") as b:
+        b.drop_constraint("ck_intake_retention_state", type_="check")
+        b.create_check_constraint("ck_intake_retention_state", STATE_NEW if forward else STATE_OLD)
+        if forward:
+            b.add_column(sa.Column("skipped_count", sa.Integer(), nullable=True))
+            b.add_column(sa.Column("handover_team_root", sa.Text(), nullable=True))
+            b.create_check_constraint("ck_intake_skipped_count", "skipped_count >= 0")
+        else:
+            b.drop_constraint("ck_intake_skipped_count", type_="check")
+            b.drop_column("handover_team_root")
+            b.drop_column("skipped_count")
+    with op.batch_alter_table("artifactclass_policy") as b:
+        if forward:
+            b.add_column(sa.Column("handover_team_root", sa.String(2048), nullable=True))
+            b.add_column(sa.Column("handover_name_rule", sa.String(32), nullable=True))
+            b.create_check_constraint("ck_artifactclass_policy_handover_pair", PAIR)
+            b.create_check_constraint("ck_artifactclass_policy_handover_name", NAME)
+        else:
+            b.drop_constraint("ck_artifactclass_policy_handover_pair", type_="check")
+            b.drop_constraint("ck_artifactclass_policy_handover_name", type_="check")
+            b.drop_column("handover_name_rule")
+            b.drop_column("handover_team_root")
+    with op.batch_alter_table("retention_event") as b:
+        for name, sql in (
+            ("ck_retention_event_action", ACTION_NEW if forward else ACTION_OLD),
+            ("ck_retention_event_subject", SUBJECT_NEW if forward else SUBJECT_OLD),
+        ):
+            b.drop_constraint(name, type_="check")
+            b.create_check_constraint(name, sql)
 
 
-def upgrade() -> None:
-    _change(True)  # Widen checks/add columns; batch rebuild copies rows without backfill.
+def _create_once_index(forward: bool) -> None:
+    predicate = sa.text(ONCE_NEW if forward else ONCE_OLD)
+    op.create_index(
+        "uq_retention_event_action_operation_once",
+        "retention_event",
+        ["action", "operation_id"],
+        unique=True,
+        sqlite_where=predicate,
+        postgresql_where=predicate,
+    )
 
 
-def downgrade() -> None:
+def _refuse_used_data() -> None:
     """Refuse loss of new facts before restoring the old schema."""
     used = (
         op.get_bind()
@@ -92,4 +73,47 @@ def downgrade() -> None:
     )
     if used is not None:
         raise RuntimeError("cannot downgrade pre-archive handover: data uses the new contract")
+
+
+def _change(forward: bool) -> None:
+    bind = op.get_bind()
+    context = op.get_context()
+    with context.autocommit_block():
+        if bind.dialect.name != "sqlite":
+            # Preserve the original non-SQLite DDL order and execution path.
+            op.drop_index("uq_retention_event_action_operation_once", table_name="retention_event")
+            _rebuild_tables(forward)
+            _create_once_index(forward)
+            return
+
+        was_on = bool(bind.exec_driver_sql("PRAGMA foreign_keys").scalar())
+        bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        try:
+            bind.exec_driver_sql("BEGIN IMMEDIATE")
+            try:
+                if not forward:
+                    _refuse_used_data()
+                _rebuild_tables(forward)
+                op.drop_index(
+                    "uq_retention_event_action_operation_once", table_name="retention_event"
+                )
+                _create_once_index(forward)
+                if bind.exec_driver_sql("PRAGMA foreign_key_check").fetchall():
+                    raise RuntimeError("pre-archive handover migration left foreign key violations")
+                bind.exec_driver_sql("COMMIT")
+            except BaseException:
+                bind.exec_driver_sql("ROLLBACK")
+                raise
+        finally:
+            bind.exec_driver_sql("PRAGMA foreign_keys=ON" if was_on else "PRAGMA foreign_keys=OFF")
+
+
+def upgrade() -> None:
+    _change(True)
+
+
+def downgrade() -> None:
+    """Refuse loss of new facts before restoring the old schema."""
+    if op.get_bind().dialect.name != "sqlite":
+        _refuse_used_data()
     _change(False)
