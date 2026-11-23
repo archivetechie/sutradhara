@@ -593,6 +593,86 @@ def _c2_cli_catalog(tmp_path, monkeypatch, *, target=200):
     return eng
 
 
+@pytest.mark.parametrize("source_form", ["absolute", "relative"])
+def test_fr2_recorded_alias_held_rule_path(tmp_path, monkeypatch, source_form):
+    """A held original keeps its recorded lexical spelling through a symlink root."""
+    import sutradhara.archive_enqueue as enqueue
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    physical = "folder/cafe\u0301\\name.bin"
+    _c2_register_bag(engine, tmp_path / "alias-bag", {physical: b"payload"})
+    root = tmp_path / "alias-bag" / "data"
+    alias = tmp_path / "recorded-alias"
+    alias.symlink_to(root, target_is_directory=True)
+    with session_scope(engine) as session:
+        item = session.scalars(select(IngestItem)).one()
+        item.item_metadata = {
+            **item.item_metadata,
+            "payload_root": str(alias),
+            "source_path": str(alias / physical) if source_form == "absolute" else physical,
+        }
+    paths = []
+    actual = enqueue._scan_rule_paths
+
+    def capture(*args, **kwargs):
+        result = actual(*args, **kwargs)
+        paths.extend(result.values())
+        return result
+
+    monkeypatch.setattr(enqueue, "_scan_rule_paths", capture)
+    with session_scope(engine) as session:
+        assert enqueue.enqueue_held_deliveries(session) == ["alias-bag"]
+    assert paths == [physical]
+    with session_scope(engine) as session:
+        member = session.scalars(select(BundleMember)).one()
+        assert member.source_path == str(alias / physical)
+        assert member.member_path == "alias-bag/folder/caf\u00e9\\\\name.bin"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("failure_at", ["root", "source"])
+def test_fr2_recorded_source_lstat_eio(tmp_path, monkeypatch, failure_at):
+    """Strict recorded-root/source resolution propagates the filesystem's EIO unchanged."""
+    import errno
+    import os
+
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    _c2_register_bag(engine, tmp_path / "io-bag", {"member.bin": b"payload"})
+    root = tmp_path / "io-bag" / "data"
+    # Keep the scan-root checks healthy; fault only the recorded alias or source.
+    alias = tmp_path / "recorded-alias"
+    alias.symlink_to(root, target_is_directory=True)
+    with session_scope(engine) as session:
+        item = session.scalars(select(IngestItem)).one()
+        item.item_metadata = {
+            **item.item_metadata,
+            "payload_root": str(alias),
+            "source_path": str(alias / "member.bin"),
+        }
+    fault_path = alias if failure_at == "root" else root / "member.bin"
+    failure = OSError(errno.EIO, "injected lstat EIO", str(fault_path))
+    calls = []
+    actual = os.lstat
+
+    def injected(path, *args, **kwargs):
+        if os.fspath(path) == str(fault_path):
+            calls.append(path)
+            raise failure
+        return actual(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", injected)
+    with session_scope(engine) as session:
+        with pytest.raises(OSError, match="injected lstat EIO") as caught:
+            enqueue_held_deliveries(session)
+        assert caught.value is failure
+    assert calls
+    with session_scope(engine) as session:
+        assert list(session.scalars(select(BundleMember))) == []
+    engine.dispose()
+
+
 def test_c2_rollover_sparse_cli(tmp_path, monkeypatch):
     """One TiB of registered sparse facts rolls five times without opening payloads."""
     import builtins
@@ -1064,7 +1144,10 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
         ):
             with (
                 session_scope(eng) as session,
-                pytest.raises(MemberNamingError, match="conflicting original"),
+                pytest.raises(
+                    ArchiveEnqueueError if call is enqueue_held_deliveries else MemberNamingError,
+                    match="conflicting original",
+                ),
             ):
                 call(session)
     with session_scope(eng) as session:
@@ -1083,7 +1166,10 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     ):
         with (
             session_scope(eng) as session,
-            pytest.raises(MemberNamingError, match="conflicting original"),
+            pytest.raises(
+                ArchiveEnqueueError if call is enqueue_held_deliveries else MemberNamingError,
+                match="conflicting original",
+            ),
         ):
             call(session)
     with session_scope(eng) as session:
@@ -1174,6 +1260,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
         )
 
     _c2_register_bag(eng, tmp_path / "escaping", {"a-valid": b"valid", "z-escape": b"escape"})
+    (tmp_path / "outside").write_bytes(b"escape")
     with session_scope(eng) as session:
         item = session.scalar(
             select(IngestItem).where(
@@ -1696,14 +1783,16 @@ def test_fr1_malformed_delivery_atomicity(tmp_path, monkeypatch, duplicate, rout
     )
     with (
         session_scope(engine) as session,
-        pytest.raises(MemberNamingError if duplicate else ArchiveEnqueueError),
+        pytest.raises(
+            MemberNamingError if duplicate and route == "direct" else ArchiveEnqueueError
+        ),
     ):
         enqueue(session)
     with session_scope(engine) as session:
         members = list(session.scalars(select(BundleMember)))
         assert {m.member_path for m in members} == {
             f"{identifier}/same.bin",
-            *(["a-first/one"] if route == "held" else []),
+            *(["a-first/one", "z-last/one"] if route == "held" else []),
         }
         assert session.get(BundleMember, member_id) is not None
         assert session.get(Intake, identifier).retention_state == "held"
@@ -1801,4 +1890,67 @@ def test_fr1_delivery_id_compatibility(tmp_path, monkeypatch, obligated):
             set() if obligated else {"same.bin"}
         )
         assert session.get(BundleMember, member_id).member_path == f"{identifier}/same.bin"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "share", "conformance"])
+def test_fr2_held_pass_refusals(tmp_path, monkeypatch, fault):
+    """Deterministic refusals aggregate after later commits; share faults stop immediately."""
+    from click.testing import CliRunner
+
+    import sutradhara.archive_enqueue as enqueue_module
+    import sutradhara.cli.archive as archive_cli
+    from sutradhara.cli.main import cli
+    from sutradhara.share_probe import ShareTransientError
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    if fault == "duplicate":
+        occupant = _fr1_malformed_delivery(engine, tmp_path, identifier="a-first", duplicate=True)
+    else:
+        occupant = None
+        _c2_register_bag(engine, tmp_path / "a-first", {"one": b"first"})
+    for identifier in ("b-second", "c-third"):
+        _c2_register_bag(engine, tmp_path / identifier, {"one": identifier.encode()})
+    real_enqueue = enqueue_module.enqueue_intake_batch
+    visits = []
+
+    def visit(session, **kwargs):
+        identifier = kwargs["intake_id"]
+        visits.append(identifier)
+        if fault == "share" and identifier == "b-second":
+            raise ShareTransientError("injected share fault")
+        if fault == "conformance" and identifier == "a-first":
+            raise BatchScanHeld({"clusters": [{"prefix": "bad", "reason": "fixture-deviation"}]})
+        return real_enqueue(session, **kwargs)
+
+    monkeypatch.setattr(enqueue_module, "enqueue_intake_batch", visit)
+    original_path = Path
+    monkeypatch.setattr(
+        archive_cli,
+        "Path",
+        lambda value: (
+            tmp_path / "pass.lock"
+            if str(value) == "/run/sutradhara/enqueue-held.lock"
+            else original_path(value)
+        ),
+    )
+    result = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+    with session_scope(engine) as session:
+        names = {row.member_path for row in session.scalars(select(BundleMember))}
+        if fault == "share":
+            assert names == {"a-first/one"}
+            assert visits == ["a-first", "b-second"]
+            assert isinstance(result.exception, ShareTransientError)
+        else:
+            assert {"b-second/one", "c-third/one"} <= names
+            assert visits == ["a-first", "b-second", "c-third"]
+            assert "a-first" in result.output
+            assert (
+                "duplicate original" if fault == "duplicate" else "fixture-deviation"
+            ) in result.output
+            assert session.get(Intake, "a-first").retention_state == "held"
+            if occupant is not None:
+                assert names == {"a-first/same.bin", "b-second/one", "c-third/one"}
+                assert session.get(BundleMember, occupant).member_path == "a-first/same.bin"
+    assert result.exit_code != 0
     engine.dispose()

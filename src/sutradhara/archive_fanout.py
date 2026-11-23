@@ -1311,10 +1311,15 @@ _MAP_SOURCE_ROOT = Path("/")
 
 # rem names the map *line* for missing-source and size-drift refusals
 # (line 1 is the header, data rows start at line 2)...
-_MAP_LINE_FAILURE = re.compile(r"source map line (\d+)")
+_MAP_LINE_FAILURE = re.compile(r"^error: source map line ([0-9]+) ")
 # ...and the archive path for the writer's streamed-digest refusal
 # (remanence-format/src/writer.rs).
-_WRITER_DIGEST_FAILURE = re.compile(r"streamed data hash for (.+?) does not match spec")
+_WRITER_DIGEST_PREFIXES = (
+    "error: write plaintext REM-OBJECT: invalid REM-OBJECT input: streamed data hash for ",
+    "error: write encrypted REM-OBJECT: invalid REM-OBJECT input: streamed data hash for ",
+    "error: invalid REM-OBJECT input: streamed data hash for ",
+    "error: streamed data hash for ",
+)
 
 
 class _MemberBuildFailure(Exception):
@@ -1734,7 +1739,8 @@ def _fan_out_targets(
     except (AttemptSuperseded, AttemptBoundaryError):
         raise
     except RuntimeError as exc:
-        member_row = _identify_member_failure(_build_failure_diagnostic(exc), member_rows)
+        diagnostic, raw_stderr = _build_failure_diagnostic(exc)
+        member_row = _identify_member_failure(diagnostic, member_rows, raw_stderr=raw_stderr)
         if member_row is not None:
             raise _MemberBuildFailure(member_row, str(exc)) from exc
         raise
@@ -1814,31 +1820,38 @@ def _pool_slug(pool_id: str) -> str:
 def _identify_member_failure(
     message: str,
     member_rows: Sequence[BundleMember],
+    *,
+    raw_stderr: bool = False,
 ) -> BundleMember | None:
     """Attribute only diagnostics that uniquely identify one member in map order."""
     identified = set()
-    for match in _MAP_LINE_FAILURE.finditer(message):
-        # Header is line 1; the renderer preserves row order, so data line N
-        # is sorted row index N - 2.
-        index = int(match.group(1)) - 2
-        if 0 <= index < len(member_rows):
+    for line in message.split("\n"):
+        if not raw_stderr:
+            line = line.removeprefix("rem archive build failed: ")
+            if not line.startswith("error: "):
+                line = "error: " + line
+        match = _MAP_LINE_FAILURE.match(line)
+        if match is not None:
+            # Header is line 1; data line N is sorted row index N - 2.
+            index = int(match.group(1)) - 2
+            if not 0 <= index < len(member_rows):
+                return None
             identified.add(index)
-        else:
-            return None
-    for match in _WRITER_DIGEST_FAILURE.finditer(message):
-        # A name may itself contain the diagnostic's delimiter. Compare all
-        # complete candidate spellings at this offset; ambiguous prefixes
-        # must not nominate a sibling for quarantine.
-        candidates = {
-            index
-            for index, row in enumerate(member_rows)
-            if message.startswith(
-                f"streamed data hash for {row.member_path} does not match spec", match.start()
-            )
-        }
-        if len(candidates) != 1:
-            return None
-        identified.update(candidates)
+            continue
+        for prefix in _WRITER_DIGEST_PREFIXES:
+            if not line.startswith(prefix):
+                continue
+            # Match the entire diagnostic: neither delimiters inside a name
+            # nor a diagnostic phrase inside another error can nominate a row.
+            candidates = {
+                index
+                for index, row in enumerate(member_rows)
+                if line == f"{prefix}{row.member_path} does not match spec"
+            }
+            if len(candidates) != 1:
+                return None
+            identified.update(candidates)
+            break
     return member_rows[identified.pop()] if len(identified) == 1 else None
 
 

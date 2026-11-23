@@ -252,10 +252,10 @@ def recipient_registry_ids(
     return tuple(labels)
 
 
-def _build_failure_diagnostic(error: RuntimeError) -> str:
+def _build_failure_diagnostic(error: RuntimeError) -> tuple[str, bool]:
     """Expose raw wrapper diagnostics privately; plain builders keep their messages."""
     raw = vars(error).get("_sutradhara_rem_stderr")
-    return raw if isinstance(raw, str) else str(error)
+    return (raw, True) if isinstance(raw, str) else (str(error), False)
 
 
 def _resolve_candidate(value: str, *, source: str) -> str:

@@ -2486,8 +2486,8 @@ def test_rba_sweep_superseded_stops_before_later_bundle(engine, tmp_path, monkey
 
     monkeypatch.setattr("sutradhara.archive_sweeper.flush_bundle", superseded)
     monkeypatch.setattr(
-        "sutradhara.archive_sweeper.due_bundles",
-        lambda session, **kw: [session.get(Bundle, bundle_id), Bundle(id="zz-later")],
+        "sutradhara.archive_sweeper.due_selection",
+        lambda session, max_flushes, **kw: [bundle_id, "zz-later"],
     )
     with (
         pytest.raises(AttemptSuperseded, match="superseded proof"),
@@ -4616,4 +4616,64 @@ def test_fr1_due_selection_refreshes_snapshot(tmp_path, change):
         finally:
             event.remove(engine, "before_cursor_execute", sql)
             event.remove(reused, "after_commit", committed)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["dirty", "race"])
+def test_fr2_scalar_selection_snapshot(tmp_path, case):
+    """Selection preserves pending ORM state and cannot combine opposite WAL snapshots."""
+    from sutradhara.archive_sweeper import due_selection
+    from tests.bundle_group_helpers import bundle_kwargs
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'snapshot.db'}")
+    create_all(engine)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA journal_mode=WAL")
+    with session_scope(engine) as session:
+        for identifier, status in (("A", "open"), ("B", "held")):
+            session.add(
+                Bundle(
+                    id=identifier,
+                    status=status,
+                    member_count=1,
+                    total_bytes=1,
+                    target_bytes=1,
+                    max_age_seconds=0,
+                    **bundle_kwargs(seed=identifier),
+                )
+            )
+    with session_scope(engine) as session:
+        if case == "dirty":
+            old = session.get(Bundle, "A")
+            old.status = "held"
+            assert due_selection(session, None) == ["A"]
+            assert old.status == "held"
+            assert old in session.dirty
+        else:
+            committed, statements, loaded = [], [], []
+
+            def switch(conn, cursor, statement, parameters, context, executemany):
+                statements.append(statement)
+                if not committed and "FROM bundle" in statement:
+                    with sqlite3.connect(engine.url.database, timeout=1) as other:
+                        other.execute(
+                            "UPDATE bundle SET status=CASE id WHEN 'A' THEN 'held' ELSE 'open' END"
+                        )
+                    committed.append(True)
+
+            def entity(session, instance):
+                loaded.append(instance)
+
+            event.listen(engine, "after_cursor_execute", switch)
+            event.listen(session, "loaded_as_persistent", entity)
+            try:
+                selected = due_selection(session, None)
+                assert selected in (["A"], ["B"])
+                assert committed == [True]
+                assert loaded == []
+                assert len(statements) == 1
+                assert "UNION ALL" in statements[0]
+            finally:
+                event.remove(engine, "after_cursor_execute", switch)
+                event.remove(session, "loaded_as_persistent", entity)
     engine.dispose()

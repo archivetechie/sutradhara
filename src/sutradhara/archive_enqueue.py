@@ -374,11 +374,13 @@ def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Pa
             value.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ArchiveEnqueueError(f"original {item.id} has a non-UTF-8 physical path") from exc
-    root = Path(raw_root).resolve()
+    recorded_root = Path(raw_root)
+    root = recorded_root.resolve(strict=True)
     source = Path(raw_source)
     if not source.is_absolute():
-        source = root / source
-    if root != scan_root or not source.resolve().is_relative_to(root):
+        source = recorded_root / source
+    resolved_source = source.resolve(strict=True)
+    if root != scan_root or not resolved_source.is_relative_to(root):
         raise ArchiveEnqueueError(f"original {item.id} source escapes its recorded payload root")
     return source
 
@@ -527,6 +529,7 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
     """Visit held obligated deliveries with missing/conflicting originals atomically."""
     selected = _held_delivery_selection(session)
     visited: list[str] = []
+    refused: list[str] = []
     for identifier in selected:
         try:
             intake = _refresh_delivery(session, identifier)
@@ -544,9 +547,19 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
         except StagingHeld:
             session.commit()
             raise
+        except (ArchiveEnqueueError, MemberNamingError) as exc:
+            session.rollback()
+            reason = (
+                json.dumps(exc.summary, sort_keys=True)
+                if isinstance(exc, BatchScanHeld)
+                else str(exc)
+            )
+            refused.append(f"{identifier!r}: {reason}")
         except Exception:
             session.rollback()
             raise
+    if refused:
+        raise ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
     return visited
 
 
@@ -584,21 +597,24 @@ def _scan_rule_paths(session: Session, root: Path, items: list[EnqueueItem]) -> 
     """Match obligated originals using physical spelling, retaining canonical metadata."""
     ids = {item.ingest_item_id for item in items if item.ingest_item_id is not None}
     candidates = func.json_each(json.dumps(sorted(ids))).table_valued("value")
-    obligated = (
-        set(
-            session.scalars(
-                select(IngestItem.id)
+    obligated: dict[int, dict[str, Any]] = (
+        {
+            item_id: metadata
+            for item_id, metadata in session.execute(
+                select(IngestItem.id, IngestItem.item_metadata)
                 .join(candidates, IngestItem.id == candidates.c.value)
                 .join(Intake, Intake.intake_id == IngestItem.intake_id)
                 .where(Intake.handover_team_root.is_not(None))
             )
-        )
+        }
         if ids
-        else set()
+        else {}
     )
     return {
         id(item): (
-            item.source_path.relative_to(root).as_posix()
+            item.source_path.relative_to(
+                Path(obligated[item.ingest_item_id]["payload_root"])
+            ).as_posix()
             if item.ingest_item_id in obligated
             else item.member_path
         )

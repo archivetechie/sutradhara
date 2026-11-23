@@ -48,14 +48,21 @@ import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, and_, literal, select, union_all, update
 from sqlalchemy.orm import Session
 
 from sutradhara.archive_bundle import bundle_due
 from sutradhara.archive_fanout import ArchiveBuilder, flush_bundle
 from sutradhara.bundle_group import compute_group_basis, fingerprint_basis
-from sutradhara.catalog.models import ArtifactClassPolicyRecord, Bundle, BundleCopyWriteAttempt
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    ArtifactClassPool,
+    Bundle,
+    BundleCopyWriteAttempt,
+    Pool,
+)
 from sutradhara.durability import BundleTarget, durable_placements
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
@@ -112,10 +119,7 @@ def _open_bundles(session: Session) -> list[Bundle]:
     # flusher of their own.
     return list(
         session.scalars(
-            select(Bundle)
-            .where(Bundle.status == "open")
-            .order_by(Bundle.opened_at, Bundle.id)
-            .execution_options(populate_existing=True)
+            select(Bundle).where(Bundle.status == "open").order_by(Bundle.opened_at, Bundle.id)
         )
     )
 
@@ -366,29 +370,121 @@ def due_selection(
     """Select the distinct due/drained/reclaimable union without changing state."""
     _validate_max_flushes(max_flushes)
     with session.no_autoflush:
-        candidates = {bundle.id: bundle for bundle in drain_candidates(session)}
-        candidates.update({bundle.id: bundle for bundle in due_bundles(session, now=now)})
-        for bundle in session.scalars(
-            select(Bundle)
-            .where(Bundle.status == "flushing")
-            .execution_options(populate_existing=True)
-        ):
-            if bundle.member_count > 0 and (
-                _owns_bundle_claim(session, bundle) or not _bundle_claim_is_live(session, bundle)
-            ):
-                candidates[bundle.id] = bundle
+        return _scalar_due_selection(session, max_flushes, now=now)
 
-        def opened_key(bundle: Bundle) -> tuple[dt.datetime, str]:
-            # Persisted rows have a timestamp; an unsaved ID-only caller
-            # fixture sorts last without changing its legacy control test.
-            stamp = bundle.opened_at or dt.datetime.max.replace(tzinfo=dt.UTC)
-            stamp = (
-                stamp.replace(tzinfo=dt.UTC) if stamp.tzinfo is None else stamp.astimezone(dt.UTC)
+
+def _scalar_due_selection(
+    session: Session, max_flushes: int | None, *, now: dt.datetime | None
+) -> list[str]:
+    """Read bundle, job and policy facts in one statement without ORM population."""
+    columns = [
+        Bundle.id,
+        Bundle.status,
+        Bundle.opened_at,
+        Bundle.member_count,
+        Bundle.archive_id,
+        Bundle.bundle_group,
+        Bundle.flushed_at,
+        Bundle.total_bytes,
+        Bundle.target_bytes,
+        Bundle.max_age_seconds,
+        Bundle.claimed_by,
+        Bundle.claim_job_id,
+        Bundle.claim_job_attempt,
+        Job.status.label("job_status"),
+        Job.attempts.label("job_attempts"),
+    ]
+    policies: list[ColumnElement[Any]] = [
+        ArtifactClassPolicyRecord.artifactclass.label("policy_class"),
+        ArtifactClassPolicyRecord.bundle_group.label("projected_group"),
+        Pool.id.label("pool_id"),
+        Pool.representation.label("representation"),
+    ]
+    bundles = (
+        select(
+            literal("bundle").label("kind"),
+            *columns,
+            *[literal(None).label(column.key) for column in policies],
+        )
+        .select_from(Bundle)
+        .outerjoin(Job, Job.id == Bundle.claim_job_id)
+        .where(Bundle.status.in_(("open", "flushing")))
+    )
+    placements = (
+        select(literal("policy"), *[literal(None) for _ in columns], *policies)
+        .select_from(ArtifactClassPolicyRecord)
+        .outerjoin(
+            ArtifactClassPool,
+            and_(
+                ArtifactClassPool.artifactclass == ArtifactClassPolicyRecord.artifactclass,
+                ArtifactClassPool.active.is_(True),
+            ),
+        )
+        .outerjoin(Pool, Pool.id == ArtifactClassPool.pool_id)
+    )
+    snapshot = session.execute(union_all(bundles, placements)).mappings().all()
+    bases: dict[str, list[dict[str, str]]] = {}
+    projections = {}
+    for row in snapshot:
+        if row.kind != "policy":
+            continue
+        basis = bases.setdefault(row.policy_class, [])
+        projections[row.policy_class] = row.projected_group
+        if row.pool_id is not None:
+            entry = {"pool": row.pool_id}
+            if row.representation is not None:
+                entry["representation"] = row.representation
+            basis.append(entry)
+    live = set()
+    for artifactclass, basis in bases.items():
+        derived = fingerprint_basis(sorted(basis, key=lambda entry: entry["pool"]))
+        live.add(derived)
+        if projections[artifactclass] != derived:
+            emit_structured_event(
+                "bundle_group_projection_drift",
+                artifactclass=artifactclass,
+                projected=projections[artifactclass],
+                derived=derived,
             )
-            return stamp, bundle.id
+    reference = _selection_utc(now or dt.datetime.now(dt.UTC))
+    point = session.info.get("sutradhara_commit_point")
+    selected = []
+    for row in snapshot:
+        if row.kind != "bundle" or row.member_count <= 0:
+            continue
+        opened = _selection_utc(row.opened_at)
+        if row.status == "flushing":
+            owned = (
+                point is not None
+                and point._job_id is not None
+                and (row.claim_job_id, row.claim_job_attempt) == (point._job_id, point._attempt)
+            )
+            current_job = row.claim_job_id is None or (
+                row.job_status == JobStatus.RUNNING and row.job_attempts == row.claim_job_attempt
+            )
+            eligible = owned or not (current_job and claim_is_live(session, row.claimed_by))
+        else:
+            eligible = (
+                (row.archive_id is None and row.bundle_group not in live)
+                or (
+                    row.archive_id is not None
+                    and row.flushed_at is not None
+                    and row.claimed_by is None
+                )
+                or (row.target_bytes and row.total_bytes >= row.target_bytes)
+                or (
+                    row.max_age_seconds
+                    and (reference - opened).total_seconds() >= row.max_age_seconds
+                )
+            )
+        if eligible:
+            selected.append((opened, row.id))
+    return [identifier for _opened, identifier in sorted(selected)[:max_flushes]]
 
-        ordered = sorted(candidates.values(), key=opened_key)
-        return [bundle.id for bundle in ordered[:max_flushes]]
+
+def _selection_utc(value: dt.datetime) -> dt.datetime:
+    """Compare snapshot timestamps with the catalogue's naive-is-UTC convention."""
+    return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
 
 
 def sweep_bundles(

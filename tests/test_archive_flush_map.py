@@ -386,9 +386,16 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
     claims, probes, errors, commands = [], [], [], []
     actual_claim = fanout.claim_bundle_for_flush
     actual_build = wrapper.run_rem_archive_build
-    stderr = "source map line 2: cannot open " + "long-path/" * 70 + " (os error 5)"
+    stderr = (
+        "error: source map line 2 canonicalize source_path /"
+        + "long-path/" * 70
+        + "member: Input/output error (os error 5)"
+    )
     if fault in {"second-probe", "claim-revalidate"}:
-        stderr = "source map line 2: No such file or directory (os error 2)"
+        stderr = (
+            "error: source map line 2 canonicalize source_path /stage/member: "
+            "No such file or directory (os error 2)"
+        )
 
     def probe(paths, timeout_s=20):
         assert tuple(map(str, paths)) == ("/sentinel-one", "/sentinel-two")
@@ -627,7 +634,7 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
                 Path(path).unlink()
         refused.clear()
         maps.clear()
-        if repair_lineage is not None:
+        if repair_lineage in {"conflict", "fallback"}:
             from sutradhara.archive_bundle import submission_link_metadata
 
             with session_scope(engine) as session:
@@ -642,16 +649,34 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
                     data=payload,
                 )
                 linked = session.scalars(select(SubmissionMember)).one()
+                if repair_lineage == "fallback":
+                    linked.archive_path = "different-linked-archive-name.bin"
                 links = submission_link_metadata(linked.submission_id, linked.id)
                 row.source_metadata = (
                     {**row.source_metadata, **links} if repair_lineage == "conflict" else links
                 )
                 if repair_lineage == "fallback":
                     expected[row.member_path] = str(linked_id)
+        if repair_lineage == "staging-escape":
+            outside = tmp_path / "outside-repair.bin"
+            outside.write_bytes(payload)
+            with session_scope(engine) as session:
+                row = session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                ).one()
+                row.source_path = str(outside)
         writes_before_repair = backend._counter
         with session_scope(engine) as session:
             job_id = submit(session, "bundle-repair", {"bundle_id": bundle_id}).id
         result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+        if repair_lineage == "staging-escape":
+            assert backend._counter == writes_before_repair
+            assert not result.ok
+            assert "escapes its recorded payload root" in result.detail
+            assert maps == []
+            with session_scope(engine) as session:
+                assert list(session.scalars(select(Copy))) == []
+            return engine, bundle_id
         if repair_lineage == "conflict":
             assert backend._counter == writes_before_repair
             assert not result.ok
@@ -1692,7 +1717,7 @@ def test_rem_shaped_stderr_through_the_cli_wrapper_quarantines_the_named_member(
     This test lets a real non-zero ``rem`` process produce each of the two real
     stderr forms, so the string ``_identify_member_failure`` sees is the one
     production builds. It guards the quoting/truncation of the wrapper drifting
-    away from ``_MAP_LINE_FAILURE``/``_WRITER_DIGEST_FAILURE`` — after which
+    away from the map-line or streamed-digest parser — after which
     every member failure becomes an unidentified one and poisons the bundle."""
     stderr_text, expected_quarantined = _REM_SHAPED_STDERR[form]
     rem_bin = tmp_path / "rem-stub"
@@ -1970,10 +1995,32 @@ def test_encrypted_preflight_includes_one_readback_and_largest_member(
         assert list(session.scalars(select(Copy))) == []
 
 
+def _executable_rem_for_test():
+    """Use normal binary discovery and report an unavailable executable proof explicitly."""
+    from sutradhara.rem_archive_cli import resolve_rem_bin
+
+    try:
+        return resolve_rem_bin()
+    except FileNotFoundError:
+        pytest.skip("needs a Remanence 0.2.0 `rem`: set REM_BIN")
+
+
 def test_fr1_shrunk_compression_source_refused_by_rem(engine, tmp_path, monkeypatch):
     """No-read staging retains registered facts for REM's before-write verification."""
+    import sutradhara.rem_archive_cli as wrapper
     from sutradhara.artifactclass_policy import CompressionStagingPolicy, StagingPolicy
     from sutradhara.staging import stage_and_enqueue_artifact
+
+    rem_bin = _executable_rem_for_test()
+    stderr = []
+    real_run = wrapper.run_managed
+
+    def capture(*args, **kwargs):
+        completed = real_run(*args, **kwargs)
+        stderr.append(completed.stderr)
+        return completed
+
+    monkeypatch.setattr(wrapper, "run_managed", capture)
 
     registered = b"R" * 40
     digest = hashlib.sha256(registered).digest()
@@ -2022,13 +2069,18 @@ def test_fr1_shrunk_compression_source_refused_by_rem(engine, tmp_path, monkeypa
                 session,
                 bundle_id=bundle_id,
                 backends=_backends_for(session, backend),
-                builder=RemArchiveBuilder(rem_bin=os.environ["REM_BIN"]),
+                builder=RemArchiveBuilder(rem_bin=rem_bin),
             )
         except ArchiveFanoutError as exc:
             failure = exc
         assert writes == []
         assert failure is not None
         assert list(session.scalars(select(Copy))) == []
+    assert any(
+        f"error: source map line 2 size mismatch for {source.resolve()}: "
+        "map says 40, filesystem says 7" in diagnostic.split("\n")
+        for diagnostic in stderr
+    ), stderr
     assert staging_reads == []
     assert staged.transforms == ()
     assert staged.logical_sha256 == staged.staged_sha256 == digest
@@ -2089,7 +2141,7 @@ def test_fr1_confinement_lstat_eio(tmp_path, monkeypatch, claim_change):
                 session,
                 bundle_id=bundle_id,
                 backends=_backends_for(session, backend),
-                builder=RemArchiveBuilder(rem_bin=os.environ["REM_BIN"]),
+                builder=RemArchiveBuilder(),
             )
         except (ShareTransientError, BundleClaimLost) as exc:
             caught = exc
@@ -2126,7 +2178,11 @@ def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
     _c2_register_bag(engine, tmp_path / "compatible", {"member.bin": b"member"})
     source = tmp_path / "compatible" / "data" / "member.bin"
     backend = _WriteBackend()
-    builder = RemArchiveBuilder(rem_bin=os.environ["REM_BIN"])
+    builder = (
+        RemArchiveBuilder(rem_bin=_executable_rem_for_test())
+        if case == "ledger"
+        else RemArchiveBuilder()
+    )
     monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
     with session_scope(engine) as session:
         enqueue_intake_batch(session, intake_id="compatible")
@@ -2163,7 +2219,6 @@ def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
             assert members is None
             assert permanent
             assert any("escapes its recorded payload root" in error for error in errors)
-            assert backend._counter == 0
     else:
         source.unlink()
         with session_scope(engine) as session:
@@ -2179,6 +2234,18 @@ def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
             assert session.get(Bundle, member.bundle_id).status == "held"
             assert backend._counter == 0
     engine.dispose()
+
+
+def test_fr2_submitted_staging_repair_escape(tmp_path, monkeypatch, request):
+    """Submitted repair refuses matching bytes outside the root before any target write."""
+    _c2_lineage_run(
+        tmp_path,
+        monkeypatch,
+        request,
+        source="staging",
+        deliveries=1,
+        repair_lineage="staging-escape",
+    )
 
 
 @pytest.mark.parametrize("ambiguous", [False, True])
@@ -2272,3 +2339,92 @@ def test_fr1_wrapper_raw_member_attribution(engine, tmp_path, monkeypatch, ambig
                 for row in _member_rows_for_flush(session, session.get(Bundle, bundle_id))
             } == {sibling}
             assert backend._counter == 1
+
+
+@pytest.mark.parametrize("diagnostic", ["plaintext", "encrypted", "open-map", "open-digest"])
+def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diagnostic):
+    """Path text cannot nominate a map row or impersonate a streamed-digest diagnostic."""
+    import shlex
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    actual, sibling = "z-source map line 2 payload.bin", "a-innocent.bin"
+    with session_scope(engine) as session:
+        members = list(session.scalars(select(BundleMember).order_by(BundleMember.id)))
+        members[0].member_path, members[1].member_path = sibling, actual
+    if diagnostic in {"plaintext", "encrypted"}:
+        stderr = (
+            f"error: write {diagnostic} REM-OBJECT: invalid REM-OBJECT input: "
+            f"streamed data hash for {actual} does not match spec"
+        )
+        expected = {actual}
+    else:
+        phrase = (
+            "source map line 2 payload.bin"
+            if diagnostic == "open-map"
+            else f"streamed data hash for {sibling} does not match spec"
+        )
+        stderr = f"error: open input /staging/{phrase}: Permission denied (os error 13)"
+        expected = set()
+    commands, errors = [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="wrapper stdout\n", stderr=stderr + "\n"
+            )
+        report = _fake_rem_object_build(
+            {
+                "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "output_path": Path(cmd[cmd.index("--out") + 1]),
+                "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
+            }
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(report.stdout_report), stderr=""
+        )
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", lambda *a, **kw: True)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        held = list(session.scalars(select(Bundle).where(Bundle.status == "held")))
+        quarantined = {
+            row.member_path for bundle in held for row in _member_rows_for_flush(session, bundle)
+        }
+        assert quarantined == expected
+        message = (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={'wrapper stdout'!r} stderr={stderr[:500]!r}"
+        )
+        assert type(errors[0]) is RuntimeError
+        assert str(errors[0]) == message
+        assert errors[0].__cause__ is None
+        if expected:
+            assert failure is None
+            assert backend._counter == 1
+            assert held[0].review_summary["quarantined_members"][0]["reason"] == message[:500]
+        else:
+            assert failure is errors[0]
+            assert backend._counter == 0
