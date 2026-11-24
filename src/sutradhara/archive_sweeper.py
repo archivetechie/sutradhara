@@ -48,14 +48,20 @@ import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import ColumnElement, and_, literal, select, union_all, update
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import bundle_due
 from sutradhara.archive_fanout import ArchiveBuilder, flush_bundle
 from sutradhara.bundle_group import compute_group_basis, fingerprint_basis
-from sutradhara.catalog.models import ArtifactClassPolicyRecord, Bundle, BundleCopyWriteAttempt
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    ArtifactClassPool,
+    Bundle,
+    BundleCopyWriteAttempt,
+    Pool,
+)
 from sutradhara.durability import BundleTarget, durable_placements
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
@@ -76,6 +82,7 @@ class SweepResult:
     drained: tuple[str, ...] = ()
     flushed: tuple[str, ...] = ()
     failed: list[tuple[str, str]] = field(default_factory=list)
+    selected: tuple[str, ...] = ()
 
     @property
     def acted(self) -> int:
@@ -116,6 +123,17 @@ def _open_bundles(session: Session) -> list[Bundle]:
     )
 
 
+def _bundles_for_ids(session: Session, identifiers: list[str]) -> list[Bundle]:
+    """Load entities for scalar-selected IDs without reevaluating cached attributes."""
+    if not identifiers:
+        return []
+    bundles = {
+        bundle.id: bundle
+        for bundle in session.scalars(select(Bundle).where(Bundle.id.in_(identifiers)))
+    }
+    return [bundles[identifier] for identifier in identifiers if identifier in bundles]
+
+
 def void_seal_orphans(
     session: Session,
     *,
@@ -131,26 +149,35 @@ def void_seal_orphans(
     fingerprints = live_group_fingerprints(session) if live is None else live
     stamp = now or dt.datetime.now(dt.UTC)
     voided: list[str] = []
-    for bundle in _open_bundles(session):
-        if bundle.archive_id is not None or bundle.member_count != 0:
-            continue
-        if bundle.bundle_group in fingerprints:
-            continue
+    eligible = (
+        Bundle.status == "open",
+        Bundle.archive_id.is_(None),
+        Bundle.member_count == 0,
+        Bundle.bundle_group.not_in(fingerprints),
+    )
+    candidates = session.execute(
+        select(Bundle.id, Bundle.bundle_group)
+        .where(*eligible)
+        .order_by(Bundle.opened_at, Bundle.id)
+    ).all()
+    for identifier, group in candidates:
         result = session.execute(
             update(Bundle)
-            .where(Bundle.id == bundle.id, Bundle.status == "open")
+            .where(Bundle.id == identifier, *eligible)
             .values(status=VOID_STATUS, sealed_at=stamp)
+            .execution_options(synchronize_session=False)
         )
-        if result.rowcount != 1:  # pragma: no cover - lost to a concurrent claim
+        if result.rowcount != 1:  # A selected row ceased to be an empty orphan.
             continue
+        bundle = session.get(Bundle, identifier)
         session.expire(bundle, ["status", "sealed_at"])
         emit_structured_event(
             "bundle_void_sealed",
-            bundle_id=bundle.id,
-            bundle_group=bundle.bundle_group,
+            bundle_id=identifier,
+            bundle_group=group,
             reason="no-live-class-derives-fingerprint",
         )
-        voided.append(bundle.id)
+        voided.append(identifier)
     return voided
 
 
@@ -161,13 +188,19 @@ def drain_candidates(session: Session, *, live: set[str] | None = None) -> list[
     will ever be appended to them again, so waiting buys nothing.
     """
     fingerprints = live_group_fingerprints(session) if live is None else live
-    return [
-        bundle
-        for bundle in _open_bundles(session)
-        if bundle.archive_id is None
-        and bundle.member_count > 0
-        and bundle.bundle_group not in fingerprints
-    ]
+    identifiers = list(
+        session.scalars(
+            select(Bundle.id)
+            .where(
+                Bundle.status == "open",
+                Bundle.archive_id.is_(None),
+                Bundle.member_count > 0,
+                Bundle.bundle_group.not_in(fingerprints),
+            )
+            .order_by(Bundle.opened_at, Bundle.id)
+        )
+    )
+    return _bundles_for_ids(session, identifiers)
 
 
 def was_reaped(bundle: Bundle) -> bool:
@@ -202,11 +235,39 @@ def due_bundles(session: Session, *, now: dt.datetime | None = None) -> list[Bun
     ``bundle_due`` returns False forever. Nothing else would ever look at it and
     nothing would alarm — the material would simply never reach media.
     """
-    return [
-        bundle
-        for bundle in _open_bundles(session)
-        if was_reaped(bundle) or bundle_due(bundle, now=now)
+    reference = _selection_utc(now or dt.datetime.now(dt.UTC))
+    rows = session.execute(
+        select(
+            Bundle.id,
+            Bundle.opened_at,
+            Bundle.member_count,
+            Bundle.archive_id,
+            Bundle.flushed_at,
+            Bundle.claimed_by,
+            Bundle.target_bytes,
+            Bundle.total_bytes,
+            Bundle.max_age_seconds,
+        )
+        .where(Bundle.status == "open", Bundle.member_count != 0)
+        .order_by(Bundle.opened_at, Bundle.id)
+    )
+    identifiers = [
+        row.id
+        for row in rows
+        if (
+            row.member_count > 0
+            and row.archive_id is not None
+            and row.flushed_at is not None
+            and row.claimed_by is None
+        )
+        or (row.target_bytes and row.total_bytes >= row.target_bytes)
+        or (
+            row.max_age_seconds
+            and row.opened_at is not None
+            and (reference - _selection_utc(row.opened_at)).total_seconds() >= row.max_age_seconds
+        )
     ]
+    return _bundles_for_ids(session, identifiers)
 
 
 def claim_is_live(session: Session, token: str | None) -> bool:
@@ -348,6 +409,137 @@ def reap_stuck_flushing(session: Session) -> list[str]:
     return reaped
 
 
+def _validate_max_flushes(max_flushes: int | None) -> None:
+    """Reject limits before any catalogue housekeeping or claim."""
+    if max_flushes is not None and (
+        isinstance(max_flushes, bool) or not isinstance(max_flushes, int) or max_flushes <= 0
+    ):
+        raise ValueError("max_flushes must be a positive integer or None")
+
+
+def due_selection(
+    session: Session, max_flushes: int | None, *, now: dt.datetime | None = None
+) -> list[str]:
+    """Select the distinct due/drained/reclaimable union without changing state."""
+    _validate_max_flushes(max_flushes)
+    with session.no_autoflush:
+        return _scalar_due_selection(session, max_flushes, now=now)
+
+
+def _scalar_due_selection(
+    session: Session, max_flushes: int | None, *, now: dt.datetime | None
+) -> list[str]:
+    """Read bundle, job and policy facts in one statement without ORM population."""
+    columns = [
+        Bundle.id,
+        Bundle.status,
+        Bundle.opened_at,
+        Bundle.member_count,
+        Bundle.archive_id,
+        Bundle.bundle_group,
+        Bundle.flushed_at,
+        Bundle.total_bytes,
+        Bundle.target_bytes,
+        Bundle.max_age_seconds,
+        Bundle.claimed_by,
+        Bundle.claim_job_id,
+        Bundle.claim_job_attempt,
+        Job.status.label("job_status"),
+        Job.attempts.label("job_attempts"),
+    ]
+    policies: list[ColumnElement[Any]] = [
+        ArtifactClassPolicyRecord.artifactclass.label("policy_class"),
+        ArtifactClassPolicyRecord.bundle_group.label("projected_group"),
+        Pool.id.label("pool_id"),
+        Pool.representation.label("representation"),
+    ]
+    bundles = (
+        select(
+            literal("bundle").label("kind"),
+            *columns,
+            *[literal(None).label(column.key) for column in policies],
+        )
+        .select_from(Bundle)
+        .outerjoin(Job, Job.id == Bundle.claim_job_id)
+        .where(Bundle.status.in_(("open", "flushing")))
+    )
+    placements = (
+        select(literal("policy"), *[literal(None) for _ in columns], *policies)
+        .select_from(ArtifactClassPolicyRecord)
+        .outerjoin(
+            ArtifactClassPool,
+            and_(
+                ArtifactClassPool.artifactclass == ArtifactClassPolicyRecord.artifactclass,
+                ArtifactClassPool.active.is_(True),
+            ),
+        )
+        .outerjoin(Pool, Pool.id == ArtifactClassPool.pool_id)
+    )
+    snapshot = session.execute(union_all(bundles, placements)).mappings().all()
+    bases: dict[str, list[dict[str, str]]] = {}
+    projections = {}
+    for row in snapshot:
+        if row.kind != "policy":
+            continue
+        basis = bases.setdefault(row.policy_class, [])
+        projections[row.policy_class] = row.projected_group
+        if row.pool_id is not None:
+            entry = {"pool": row.pool_id}
+            if row.representation is not None:
+                entry["representation"] = row.representation
+            basis.append(entry)
+    live = set()
+    for artifactclass, basis in bases.items():
+        derived = fingerprint_basis(sorted(basis, key=lambda entry: entry["pool"]))
+        live.add(derived)
+        if projections[artifactclass] != derived:
+            emit_structured_event(
+                "bundle_group_projection_drift",
+                artifactclass=artifactclass,
+                projected=projections[artifactclass],
+                derived=derived,
+            )
+    reference = _selection_utc(now or dt.datetime.now(dt.UTC))
+    point = session.info.get("sutradhara_commit_point")
+    selected = []
+    for row in snapshot:
+        if row.kind != "bundle" or row.member_count <= 0:
+            continue
+        opened = _selection_utc(row.opened_at)
+        if row.status == "flushing":
+            owned = (
+                point is not None
+                and point._job_id is not None
+                and (row.claim_job_id, row.claim_job_attempt) == (point._job_id, point._attempt)
+            )
+            current_job = row.claim_job_id is None or (
+                row.job_status == JobStatus.RUNNING and row.job_attempts == row.claim_job_attempt
+            )
+            eligible = owned or not (current_job and claim_is_live(session, row.claimed_by))
+        else:
+            eligible = (
+                (row.archive_id is None and row.bundle_group not in live)
+                or (
+                    row.archive_id is not None
+                    and row.flushed_at is not None
+                    and row.claimed_by is None
+                )
+                or (row.target_bytes and row.total_bytes >= row.target_bytes)
+                or (
+                    row.max_age_seconds
+                    and (reference - opened).total_seconds() >= row.max_age_seconds
+                )
+            )
+        if eligible:
+            selected.append((opened, row.id))
+    return [identifier for _opened, identifier in sorted(selected)[:max_flushes]]
+
+
+def _selection_utc(value: dt.datetime) -> dt.datetime:
+    """Compare snapshot timestamps with the catalogue's naive-is-UTC convention."""
+    return value.replace(tzinfo=dt.UTC) if value.tzinfo is None else value.astimezone(dt.UTC)
+
+
 def sweep_bundles(
     session: Session,
     *,
@@ -357,6 +549,7 @@ def sweep_bundles(
     deliverables_dir: Path | str | None = None,
     now: dt.datetime | None = None,
     reap: bool = True,
+    max_flushes: int | None = None,
 ) -> SweepResult:
     """Run one full sweeper pass: reap, void-seal, drain, then flush what is due.
 
@@ -370,6 +563,7 @@ def sweep_bundles(
     handles its own step rollback and durable claim cleanup. Worker control
     exceptions propagate, preserving the claim for a retry of that attempt.
     """
+    _validate_max_flushes(max_flushes)
     point = commit_point_for(session)
     with point.window():
         pass
@@ -380,13 +574,10 @@ def sweep_bundles(
     result.voided = tuple(void_seal_orphans(session, live=live, now=now))
 
     drained = {bundle.id: bundle for bundle in drain_candidates(session, live=live)}
-    due = {bundle.id: bundle for bundle in due_bundles(session, now=now)}
-    for bundle in session.scalars(select(Bundle).where(Bundle.status == "flushing")):
-        if _owns_bundle_claim(session, bundle) or not _bundle_claim_is_live(session, bundle):
-            due[bundle.id] = bundle
     result.drained = tuple(sorted(drained))
+    result.selected = tuple(due_selection(session, max_flushes, now=now))
     flushed: list[str] = []
-    for bundle_id in sorted({**drained, **due}):
+    for bundle_id in result.selected:
         try:
             flush_result = flush_bundle(
                 session,

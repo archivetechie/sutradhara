@@ -21,6 +21,7 @@ from typing import Any
 
 from sutradhara.keys import KEY_DOMAINS
 from sutradhara.resource_control import run_managed
+from sutradhara.share_probe import ShareTransientError, is_transient_share_error
 
 
 @dataclass(frozen=True)
@@ -140,12 +141,19 @@ def run_rem_archive_build(
         check=False,
     )
     if completed.returncode != 0:
-        raise RuntimeError(
+        transient = is_transient_share_error(completed.stderr)
+        error = RuntimeError(
             f"{failure_label} failed (exit {completed.returncode}): "
             f"command={shlex.join(cmd)!r} "
             f"stdout={completed.stdout.strip()[:500]!r} "
             f"stderr={completed.stderr.strip()[:500]!r}"
         )
+        # Attribution must use raw diagnostic spelling, never repr-escaped names
+        # from the operator-facing message. Keep the exact public exception.
+        vars(error)["_sutradhara_rem_stderr"] = completed.stderr
+        if transient:
+            raise error from ShareTransientError(completed.stderr.strip())
+        raise error
     if not output_path.exists():
         raise RuntimeError(f"{failure_label} did not produce expected output: {output_path}")
     return RemArchiveBuildResult(
@@ -242,6 +250,12 @@ def recipient_registry_ids(
     if len(set(labels)) != len(labels):
         raise RuntimeError(f"{failure_label} reported duplicate recipient epoch labels")
     return tuple(labels)
+
+
+def _build_failure_diagnostic(error: RuntimeError) -> tuple[str, bool]:
+    """Expose raw wrapper diagnostics privately; plain builders keep their messages."""
+    raw = vars(error).get("_sutradhara_rem_stderr")
+    return (raw, True) if isinstance(raw, str) else (str(error), False)
 
 
 def _resolve_candidate(value: str, *, source: str) -> str:

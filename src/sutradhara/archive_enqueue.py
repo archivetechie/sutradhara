@@ -28,25 +28,37 @@ Verdicts recorded here:
 
 from __future__ import annotations
 
+import json
+import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, exists, func, or_, select, true, update
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import record_exclusion
+from sutradhara.archive_bundle import MemberNamingError, record_exclusion
 from sutradhara.archive_fanout import (
     ConformanceScan,
     _normalized_rem_scan_report,
     _scan_from_json,
 )
 from sutradhara.artifactclass_policy import get_artifactclass_policy
-from sutradhara.catalog.models import ArtifactClassPolicyRecord, ExclusionRecord, Intake
-from sutradhara.catalog.types import IntakeStatus
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    AssetDerivation,
+    Bundle,
+    BundleMember,
+    ExclusionRecord,
+    IngestItem,
+    Intake,
+)
+from sutradhara.catalog.types import IntakeStatus, RetentionState
 from sutradhara.rem_archive_cli import run_rem_archive_scan
-from sutradhara.staging import stage_and_enqueue_artifact
+from sutradhara.staging import StagingHeld, stage_and_enqueue_artifact
 from sutradhara.structured_logs import emit_structured_event
+from sutradhara_receive.member_name import escape_member_name, unescape_member_name
 
 BLOB_FUNNEL = "cloud-blob"
 _EXCLUDE_REASON = "exclude-rule"
@@ -76,17 +88,22 @@ class EnqueueItem:
     every path-scoped cluster verdict silently misses and the member is
     enqueued exactly as if the rule had never fired.
 
-    - ``member_path`` is what RULES match: the item's path relative to the
-      batch's scan root, POSIX separators.
+    - ``member_path`` is the unprefixed storage name. Generic callers use
+      their scan-relative spelling here. Obligated originals retain receive's
+      canonical spelling for metadata; rules use their recorded physical
+      source relative to the scan root instead.
     - ``archive_path`` overrides the name stored inside the archive. ``None``
-      means "the same as ``member_path``" — the intake-batch case, where the
-      tree-relative path IS the archive name.
+      means "the same as ``member_path``". Obligated intake originals instead
+      supply their delivery-prefixed canonical archive name.
     """
 
     logical_asset_hash: bytes
     source_path: Path
-    member_path: str  # relative to the scan root, POSIX separators
+    member_path: str  # unprefixed storage name, POSIX separators
     archive_path: str | None = None  # stored name override; None = member_path
+    as_received_path: str | None = None
+    size_bytes: int | None = None
+    ingest_item_id: int | None = None
 
     @property
     def stored_archive_path(self) -> str:
@@ -146,6 +163,7 @@ def scan_enqueue_batch(
         # exactly what the hold-split exists to avoid.
         raise BatchScanHeld(scan.to_summary())
 
+    rule_paths = _scan_rule_paths(session, root, items)
     excluded_prefixes = _record_verdict_clusters(
         session,
         scan=scan,
@@ -155,6 +173,7 @@ def scan_enqueue_batch(
         items=items,
         reasons=_exclusion_clusters(scan),
         funnel=None,
+        rule_paths=rule_paths,
     )
     blob_prefixes = _record_verdict_clusters(
         session,
@@ -165,12 +184,13 @@ def scan_enqueue_batch(
         items=items,
         reasons=_blob_clusters(scan),
         funnel=BLOB_FUNNEL,
+        rule_paths=rule_paths,
     )
     skip_prefixes = excluded_prefixes + blob_prefixes
 
     enqueued: list[EnqueuedMember] = []
     for item in items:
-        if any(_prefix_covers(prefix, item.member_path) for prefix in skip_prefixes):
+        if any(_prefix_covers(prefix, rule_paths[id(item)]) for prefix in skip_prefixes):
             continue
         staged = stage_and_enqueue_artifact(
             session,
@@ -179,9 +199,20 @@ def scan_enqueue_batch(
             source_path=item.source_path,
             staging_root=staging_root,
             # The stored name, which is the scan-relative path unless the
-            # caller explicitly overrode it. Rule matching above uses
-            # item.member_path; these two roles never share a field.
+            # caller explicitly overrode it. Rule matching uses rule_paths;
+            # the canonical metadata below retains the registered spelling.
             member_path=item.stored_archive_path,
+            registered_sha256=item.logical_asset_hash if item.ingest_item_id is not None else None,
+            registered_size_bytes=item.size_bytes if item.ingest_item_id is not None else None,
+            source_metadata=(
+                {
+                    "as_received_path": item.as_received_path,
+                    "received_member_path": item.member_path,
+                    "ingest_item_id": item.ingest_item_id,
+                }
+                if item.ingest_item_id is not None
+                else None
+            ),
         )
         if staged.logical_sha256 != item.logical_asset_hash:
             raise ArchiveEnqueueError(
@@ -218,41 +249,81 @@ def enqueue_intake_batch(
     Intake.manifest_path.parent/"data")`` — the same root shape the
     submission path derives (``archive_submission._source_root``).
     """
-    intake = session.get(Intake, intake_id)
+    intake = _refresh_delivery(session, intake_id)
     if intake is None:
         raise ArchiveEnqueueError(f"no intake {intake_id!r}")
     if intake.status != IntakeStatus.REGISTERED:
         raise ArchiveEnqueueError(
             f"intake {intake_id!r} is {intake.status!r}; only registered intakes enqueue"
         )
+    obligated = intake.handover_team_root is not None
+    if obligated:
+        _validate_delivery_id(intake_id)
     if not intake.manifest_path:
         raise ArchiveEnqueueError(
             f"intake {intake_id!r} has no manifest_path; cannot derive the scan root"
         )
-    scan_root = (Path(intake.manifest_path).parent / "data").resolve()
-    if not scan_root.is_dir():
+    raw_scan_root = Path(intake.manifest_path).parent / "data"
+    try:
+        scan_root = raw_scan_root.resolve(strict=obligated)
+        directory = stat.S_ISDIR(scan_root.stat().st_mode) if obligated else scan_root.is_dir()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # Preserve the full legacy display path, including resolved aliases,
+        # for missing/non-directory roots. Other I/O faults must stop the pass.
+        scan_root = _missing_root_display(raw_scan_root) if obligated else raw_scan_root.resolve()
+        raise ArchiveEnqueueError(
+            f"intake {intake_id!r} scan root is missing: {scan_root}"
+        ) from exc
+    if not directory:
         raise ArchiveEnqueueError(f"intake {intake_id!r} scan root is missing: {scan_root}")
     resolved_staging = (
         Path(staging_root) if staging_root is not None else scan_root.parent / ".sutradhara-stage"
     )
 
     items_by_class: dict[str, list[EnqueueItem]] = {}
-    for item in sorted(intake.items, key=lambda entry: entry.as_received_path):
+    originals = list(
+        session.scalars(
+            select(IngestItem)
+            .where(
+                IngestItem.intake_id == intake_id,
+                ~exists().where(AssetDerivation.derived_item_id == IngestItem.id)
+                if obligated
+                else true(),
+            )
+            .order_by(IngestItem.as_received_path)
+            .execution_options(populate_existing=True)
+        )
+    )
+    for item in originals:
         metadata = item.item_metadata or {}
         stored = metadata.get("stored_member_path")
         member_path = stored if isinstance(stored, str) and stored else item.as_received_path
+        archive_path = f"{intake_id}/{member_path}" if obligated else None
+        source = scan_root / member_path
+        if archive_path is not None:
+            source = _original_source(item, scan_root, archive_path)
         items_by_class.setdefault(item.artifactclass, []).append(
             EnqueueItem(
                 logical_asset_hash=item.logical_asset_hash,
-                source_path=scan_root / member_path,
+                source_path=source,
                 member_path=member_path,
+                archive_path=archive_path,
+                as_received_path=item.as_received_path,
+                size_bytes=item.size_bytes,
+                ingest_item_id=item.id,
             )
         )
     if not items_by_class:
         raise ArchiveEnqueueError(f"intake {intake_id!r} has no ingest items to enqueue")
 
     results: list[BatchEnqueueResult] = []
+    if intake.handover_team_root is not None:
+        # All sources have been checked before the first scan, even when the
+        # invalid original is in a later class or already has an occupant.
+        items_by_class = _missing_originals(session, items_by_class)
     for artifactclass in sorted(items_by_class):
+        if not items_by_class[artifactclass]:
+            continue
         policy = get_artifactclass_policy(session, artifactclass)
         results.append(
             scan_enqueue_batch(
@@ -266,6 +337,273 @@ def enqueue_intake_batch(
             )
         )
     return results
+
+
+def _missing_root_display(path: Path) -> Path:
+    """Resolve a diagnostic path allowing only missing/non-directory components.
+
+    Non-strict resolve also suppresses EIO. Resolve existing ancestors strictly,
+    following broken links explicitly so the legacy full display path survives
+    without turning a new filesystem fault into a deterministic refusal.
+    """
+    path = path.absolute()
+    try:
+        return path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        if path.parent == path:
+            return path
+        parent = _missing_root_display(path.parent)
+        if path.name == "..":
+            return parent.parent
+        candidate = parent / path.name
+        try:
+            link = stat.S_ISLNK(candidate.lstat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return candidate
+        if not link:
+            return candidate
+        try:
+            target = candidate.readlink()
+        except (FileNotFoundError, NotADirectoryError):
+            return candidate
+        return _missing_root_display(target if target.is_absolute() else parent / target)
+
+
+def _refresh_delivery(session: Session, intake_id: str) -> Intake | None:
+    """Acquire a real writer transaction, then discard stale intake state."""
+    session.execute(
+        update(Intake)
+        .where(Intake.intake_id == intake_id)
+        .values(intake_id=Intake.intake_id)
+        .execution_options(synchronize_session=False)
+    )
+    return session.get(Intake, intake_id, populate_existing=True)
+
+
+def _validate_delivery_id(identifier: str) -> None:
+    """Require an unchanged receive-canonical UTF-8 component on both sides of decoding."""
+    try:
+        decoded = unescape_member_name(identifier).decode("utf-8")
+        for component in (identifier, decoded):
+            component.encode("utf-8")
+            if (
+                not component
+                or component in {".", ".."}
+                or "/" in component
+                or any(unicodedata.category(char) == "Cc" for char in component)
+            ):
+                raise ValueError("not a nonempty UTF-8 component")
+        canonical = escape_member_name(unicodedata.normalize("NFC", decoded).encode("utf-8"))
+        if canonical != identifier:
+            raise ValueError("not receive-canonical")
+    except (ValueError, UnicodeError) as exc:
+        raise ArchiveEnqueueError(f"invalid obligated intake id {identifier!r}: {exc}") from exc
+
+
+def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Path:
+    """Keep registered physical spelling separate from canonical archive names."""
+    metadata = item.item_metadata or {}
+    raw_source, raw_root = metadata.get("source_path"), metadata.get("payload_root")
+    if not isinstance(raw_source, str) or not isinstance(raw_root, str):
+        raise ArchiveEnqueueError(f"original {item.id} has no recorded physical source/root")
+    recorded_root = Path(raw_root).absolute()
+    source = Path(raw_source)
+    if not source.is_absolute():
+        source = recorded_root / source
+    # Validate the actual map spelling: making a relative source absolute can
+    # introduce characters from the working directory into the physical field.
+    for value in (str(source), str(recorded_root), archive_path):
+        if any(unicodedata.category(char) == "Cc" for char in value):
+            raise ArchiveEnqueueError(
+                f"original {item.id} has a REM-unrepresentable path: {value!r}"
+            )
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ArchiveEnqueueError(f"original {item.id} has a non-UTF-8 physical path") from exc
+    root = recorded_root.resolve(strict=True)
+    resolved_source = source.resolve(strict=True)
+    if root != scan_root or not resolved_source.is_relative_to(root):
+        raise ArchiveEnqueueError(f"original {item.id} source escapes its recorded payload root")
+    return source
+
+
+def _missing_originals(
+    session: Session, items_by_class: dict[str, list[EnqueueItem]]
+) -> dict[str, list[EnqueueItem]]:
+    """Inspect the whole exact-name set; a conflict wins over any consistent row."""
+    expected = set()
+    candidates = []
+    for artifactclass, items in items_by_class.items():
+        for item in items:
+            key = (artifactclass, item.stored_archive_path)
+            if key in expected:
+                raise MemberNamingError(f"duplicate original name for {item.stored_archive_path!r}")
+            expected.add(key)
+            candidates.append(
+                [
+                    "",
+                    artifactclass,
+                    item.stored_archive_path,
+                    item.logical_asset_hash.hex().upper(),
+                    item.ingest_item_id,
+                ]
+            )
+    missing = set()
+    for _intake_id, artifactclass, name, occupant_id in _unoccupied_originals(session, candidates):
+        if occupant_id is not None:
+            raise MemberNamingError(f"conflicting original occupant for {name!r}")
+        missing.add((artifactclass, name))
+    return {
+        artifactclass: [
+            item for item in items if (artifactclass, item.stored_archive_path) in missing
+        ]
+        for artifactclass, items in items_by_class.items()
+    }
+
+
+def _unoccupied_originals(
+    session: Session, candidates: list[list[Any]]
+) -> list[tuple[str, str, str, int | None]]:
+    """Join computed names to projected occupants, returning missing or conflicting rows.
+
+    DISTINCT makes the occupant projection a materialization boundary on SQLite:
+    its automatic class/name index avoids a correlated full scan per original.
+    The JSON relation needs one bind regardless of the batch's member count.
+    """
+    if not candidates:
+        return []
+    occupants = (
+        select(
+            BundleMember.id,
+            BundleMember.artifactclass,
+            BundleMember.member_path,
+            BundleMember.logical_asset_hash,
+            BundleMember.file_sha256,
+            BundleMember.source_metadata,
+        )
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .where(Bundle.status != "void")
+        .distinct()
+        .subquery("occupants")
+    )
+    relation = func.json_each(json.dumps(candidates)).table_valued("value")
+    fields = [func.json_extract(relation.c.value, f"$[{index}]") for index in range(5)]
+    intake_id, artifactclass, member_name_expr, digest, item_id = fields
+    same_id = and_(
+        func.json_type(occupants.c.source_metadata, "$.ingest_item_id") == "integer",
+        func.json_extract(occupants.c.source_metadata, "$.ingest_item_id") == item_id,
+    )
+    consistent = and_(
+        func.hex(occupants.c.logical_asset_hash) == digest,
+        func.hex(occupants.c.file_sha256) == digest,
+        same_id,
+    )
+    return [
+        tuple(row)
+        for row in session.execute(
+            select(intake_id, artifactclass, member_name_expr, occupants.c.id)
+            .select_from(relation)
+            .outerjoin(
+                occupants,
+                and_(
+                    occupants.c.artifactclass == artifactclass,
+                    occupants.c.member_path == member_name_expr,
+                ),
+            )
+            .where(
+                or_(
+                    occupants.c.id.is_(None),
+                    func.coalesce(consistent, False).is_(False),
+                )
+            )
+        )
+    ]
+
+
+def _held_delivery_selection(session: Session) -> list[str]:
+    """Select eligible missing/conflicting or malformed deliveries before fresh visits."""
+    originals = session.execute(
+        select(
+            Intake.intake_id,
+            IngestItem.artifactclass,
+            IngestItem.item_metadata,
+            IngestItem.as_received_path,
+            IngestItem.logical_asset_hash,
+            IngestItem.id,
+        )
+        .outerjoin(
+            IngestItem,
+            and_(
+                Intake.intake_id == IngestItem.intake_id,
+                ~exists()
+                .where(AssetDerivation.derived_item_id == IngestItem.id)
+                .correlate(IngestItem),
+            ),
+        )
+        .where(
+            Intake.status == IntakeStatus.REGISTERED,
+            Intake.retention_state == RetentionState.HELD,
+            Intake.handover_team_root.is_not(None),
+        )
+    )
+    candidates, expected = [], set()
+    invalid, checked = set(), set()
+    for identifier, artifactclass, metadata, received, digest, item_id in originals:
+        if identifier not in checked:
+            try:
+                _validate_delivery_id(identifier)
+            except ArchiveEnqueueError:
+                invalid.add(identifier)
+            checked.add(identifier)
+        if item_id is None or identifier in invalid:
+            continue
+        stored = (metadata or {}).get("stored_member_path")
+        name = f"{identifier}/{stored if isinstance(stored, str) and stored else received}"
+        key = (artifactclass, name)
+        if key in expected:
+            invalid.add(identifier)
+        expected.add(key)
+        candidates.append([identifier, artifactclass, name, digest.hex().upper(), item_id])
+    return sorted(invalid | {row[0] for row in _unoccupied_originals(session, candidates)})
+
+
+def enqueue_held_deliveries(session: Session) -> list[str]:
+    """Visit held obligated deliveries with missing/conflicting originals atomically."""
+    selected = _held_delivery_selection(session)
+    visited: list[str] = []
+    refused: list[str] = []
+    for identifier in selected:
+        try:
+            intake = _refresh_delivery(session, identifier)
+            if (
+                intake is None
+                or intake.status != IntakeStatus.REGISTERED
+                or intake.retention_state != RetentionState.HELD
+                or intake.handover_team_root is None
+            ):
+                session.rollback()
+                continue
+            enqueue_intake_batch(session, intake_id=identifier)
+            session.commit()
+            visited.append(identifier)
+        except StagingHeld:
+            session.commit()
+            raise
+        except (ArchiveEnqueueError, MemberNamingError) as exc:
+            session.rollback()
+            reason = (
+                json.dumps(exc.summary, sort_keys=True)
+                if isinstance(exc, BatchScanHeld)
+                else str(exc)
+            )
+            refused.append(f"{identifier!r}: {reason}")
+        except Exception:
+            session.rollback()
+            raise
+    if refused:
+        raise ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
+    return visited
 
 
 def _exclusion_clusters(scan: ConformanceScan) -> list[tuple[str, str, int, int, tuple[str, ...]]]:
@@ -298,6 +636,36 @@ def _blob_clusters(scan: ConformanceScan) -> list[tuple[str, str, int, int, tupl
     ]
 
 
+def _scan_rule_paths(session: Session, root: Path, items: list[EnqueueItem]) -> dict[int, str]:
+    """Match obligated originals using physical spelling, retaining canonical metadata."""
+    ids = {item.ingest_item_id for item in items if item.ingest_item_id is not None}
+    candidates = func.json_each(json.dumps(sorted(ids))).table_valued("value")
+    obligated: dict[int, dict[str, Any]] = (
+        {
+            item_id: metadata
+            for item_id, metadata in session.execute(
+                select(IngestItem.id, IngestItem.item_metadata)
+                .join(candidates, IngestItem.id == candidates.c.value)
+                .join(Intake, Intake.intake_id == IngestItem.intake_id)
+                .where(Intake.handover_team_root.is_not(None))
+            )
+        }
+        if ids
+        else {}
+    )
+    paths = {}
+    for item in items:
+        if item.ingest_item_id not in obligated:
+            paths[id(item)] = item.member_path
+            continue
+        recorded_root = Path(obligated[item.ingest_item_id]["payload_root"]).absolute()
+        # Preserve the recorded alias when present. The only alternate spelling
+        # is a source under the resolved scan root; a third alias is not a fallback.
+        prefix = recorded_root if item.source_path.is_relative_to(recorded_root) else root
+        paths[id(item)] = item.source_path.relative_to(prefix).as_posix()
+    return paths
+
+
 def _record_verdict_clusters(
     session: Session,
     *,
@@ -308,11 +676,17 @@ def _record_verdict_clusters(
     items: list[EnqueueItem],
     reasons: list[tuple[str, str, int, int, tuple[str, ...]]],
     funnel: str | None,
+    rule_paths: dict[int, str] | None = None,
 ) -> tuple[str, ...]:
     """Record clusters that cover at least one batch item; return their prefixes."""
     recorded: list[str] = []
     for prefix, reason, count, bytes_total, samples in reasons:
-        if not any(_prefix_covers(prefix, item.member_path) for item in items):
+        if not any(
+            _prefix_covers(
+                prefix, rule_paths[id(item)] if rule_paths is not None else item.member_path
+            )
+            for item in items
+        ):
             continue
         recorded.append(prefix)
         detail: dict[str, Any] = {

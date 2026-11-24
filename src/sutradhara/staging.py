@@ -18,9 +18,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 import zstandard as zstd
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from sutradhara.archive_bundle import (
@@ -38,7 +39,13 @@ from sutradhara.artifactclass_policy import (
     StagingPolicy,
     staging_policy_from_json,
 )
-from sutradhara.catalog.models import ArtifactClassPolicyRecord, LogicalAsset, StagingTransform
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    IngestItem,
+    Intake,
+    LogicalAsset,
+    StagingTransform,
+)
 from sutradhara_receive.member_name import escape_path_name, escape_path_text
 
 APPLEDOUBLE_MERGE_KIND = "appledouble-merge-v1"
@@ -126,6 +133,9 @@ def stage_and_enqueue_artifact(
     staging_root: Path | str,
     member_path: str | None = None,
     bundle_id: str | None = None,
+    source_metadata: dict[str, Any] | None = None,
+    registered_sha256: bytes | None = None,
+    registered_size_bytes: int | None = None,
 ) -> StagedArtifact:
     """Stage one source path, enqueue it, and persist transform records.
 
@@ -133,12 +143,41 @@ def stage_and_enqueue_artifact(
     produced by transforms become the bundle member's `file_sha256`.
     """
     staging_policy = staging_policy_from_json(policy.staging_config)
+    metadata = dict(source_metadata or {})
+    item_id = metadata.get("ingest_item_id")
+    obligated = (
+        type(item_id) is int
+        and session.scalar(
+            select(Intake.handover_team_root)
+            .join(IngestItem, IngestItem.intake_id == Intake.intake_id)
+            .where(IngestItem.id == item_id)
+        )
+        is not None
+    )
+    if obligated:
+        from sutradhara.archive_enqueue import ArchiveEnqueueError
+
+        original_name = metadata.get("received_member_path", member_path)
+        if (
+            member_path is None
+            or not isinstance(original_name, str)
+            or staging_policy.appledouble.action == "merge-to-xattrs"
+            or _should_compress(
+                staging_policy.compression, original_name, Path(source_path).stat().st_size
+            )
+        ):
+            raise ArchiveEnqueueError("obligated originals cannot use staging transforms")
     try:
         staged = stage_artifact(
             source_path=source_path,
             staging_root=staging_root,
-            policy=staging_policy,
-            member_path=member_path,
+            policy=StagingPolicy() if obligated else staging_policy,
+            # Byte preparation has no naming authority for an obligated
+            # original. Restore its registered canonical name below without
+            # passing that already escaped name through the generic escaper.
+            member_path=None if obligated else member_path,
+            registered_sha256=registered_sha256,
+            registered_size_bytes=registered_size_bytes,
         )
     except StagingHeld as exc:
         bundle, _ = get_or_create_open_bundle(
@@ -150,6 +189,13 @@ def stage_and_enqueue_artifact(
         hold_bundle(session, bundle, summary=exc.summary)
         raise
 
+    if obligated:
+        staged = dataclasses.replace(
+            staged,
+            logical_member_path=metadata["as_received_path"],
+            stored_member_path=cast(str, member_path),
+        )
+
     asset = session.get(LogicalAsset, staged.logical_sha256)
     if asset is None:
         session.add(
@@ -157,12 +203,14 @@ def stage_and_enqueue_artifact(
         )
         session.flush()
 
-    source_metadata = {
-        "logical_path": staged.logical_member_path,
-        "stored_member_path": staged.stored_member_path,
-        "pfr_original": staged.pfr_original,
-        "transforms": [{"kind": transform.kind} for transform in staged.transforms],
-    }
+    metadata.update(
+        {
+            "logical_path": staged.logical_member_path,
+            "stored_member_path": staged.stored_member_path,
+            "pfr_original": staged.pfr_original,
+            "transforms": [{"kind": transform.kind} for transform in staged.transforms],
+        }
+    )
     _, member, created = enqueue_artifact(
         session,
         artifactclass=artifactclass,
@@ -172,7 +220,9 @@ def stage_and_enqueue_artifact(
         member_path=staged.stored_member_path,
         member_path_is_escaped=True,
         bundle_id=bundle_id,
-        source_metadata=source_metadata,
+        source_metadata=metadata,
+        file_sha256=staged.staged_sha256,
+        size_bytes=staged.staged_size_bytes,
     )
     staged = dataclasses.replace(staged, bundle_id=member.bundle_id)
     if member.member_path != staged.stored_member_path:
@@ -266,9 +316,19 @@ def stage_artifact(
     staging_root: Path | str,
     policy: StagingPolicy,
     member_path: str | None = None,
+    registered_sha256: bytes | None = None,
+    registered_size_bytes: int | None = None,
 ) -> StagedArtifact:
     """Return the staged file and transform specs for one source file."""
     source = Path(source_path)
+    registered = registered_sha256 is not None or registered_size_bytes is not None
+    if registered and (
+        not isinstance(registered_sha256, bytes)
+        or len(registered_sha256) != 32
+        or type(registered_size_bytes) is not int
+        or registered_size_bytes < 0
+    ):
+        raise StagingError("registered digest and size must be a complete valid pair")
     if not source.is_file():
         raise StagingError(f"staging currently requires a regular file: {source}")
     if policy.appledouble.action == "merge-to-xattrs" and _is_appledouble_sidecar(source):
@@ -276,13 +336,21 @@ def stage_artifact(
     logical_member_path = (
         escape_path_name(source) if member_path is None else escape_path_text(member_path)
     )
-    original_size = source.stat().st_size
-    original_hash = _sha256_file(source)
+    actual_size = source.stat().st_size
+    original_size = actual_size if registered_size_bytes is None else registered_size_bytes
     transforms: list[TransformSpec] = []
 
-    needs_copy = policy.appledouble.action == "merge-to-xattrs" or _should_compress(
-        policy.compression, logical_member_path, original_size
-    )
+    compress = _should_compress(policy.compression, logical_member_path, actual_size)
+    needs_copy = policy.appledouble.action == "merge-to-xattrs" or compress
+    if not needs_copy and registered_sha256 is not None:
+        original_hash = registered_sha256
+    else:
+        original_size = actual_size
+        original_hash = _sha256_file(source)
+        if registered and (
+            original_hash != registered_sha256 or original_size != registered_size_bytes
+        ):
+            raise StagingError("source does not match its registered digest and size")
     current_path = source
     current_member_path = logical_member_path
     current_hash = original_hash
@@ -305,7 +373,7 @@ def stage_artifact(
         )
         transforms.append(transform)
 
-    if _should_compress(policy.compression, logical_member_path, original_size):
+    if compress:
         compressed_member_path = f"{logical_member_path}{_ZSTD_SUFFIX}"
         compressed_path = _safe_staging_path(root, compressed_member_path)
         compressed_path.parent.mkdir(parents=True, exist_ok=True)

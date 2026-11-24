@@ -280,6 +280,465 @@ def engine() -> Iterator[Engine]:
     eng.dispose()
 
 
+def test_c2_changed_source_refused_at_build(engine, tmp_path, monkeypatch):
+    """Real REM refuses changed catalogue bytes before any backend append (BASE-green)."""
+    from click.testing import CliRunner
+
+    from sutradhara.catalog.models import AssetLocator
+    from sutradhara.cli.main import cli
+    from sutradhara.rem_archive_cli import resolve_rem_bin
+
+    source = tmp_path / "member.bin"
+    source.write_bytes(b"original")
+    digest = hashlib.sha256(b"original").digest()
+    with session_scope(engine) as session:
+        _install_class(
+            session, "changed", pools=(("rem-pool", "rem-object-v1"),), target_gb=0.000000001
+        )
+        session.add(LogicalAsset(content_sha256=digest, size_bytes=8))
+        session.flush()
+        bundle, _, _ = enqueue_artifact(
+            session,
+            artifactclass="changed",
+            policy=get_artifactclass_policy(session, "changed"),
+            logical_asset_hash=digest,
+            source_path=source,
+            member_path="member.bin",
+        )
+        bundle_id = bundle.id
+    source.write_bytes(b"modified")
+    writes = []
+
+    class SpyBackend(_WriteBackend):
+        def write_object_to_pool(self, *args, **kwargs):
+            writes.append((args, kwargs))
+            return super().write_object_to_pool(*args, **kwargs)
+
+    backend = SpyBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.make_engine", lambda: engine)
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.probe_share", lambda *args, **kwargs: True, raising=False
+    )
+    result = CliRunner().invoke(cli, ["archive", "bundle", "sweep", "--rem-bin", resolve_rem_bin()])
+    assert writes == []
+    assert result.exit_code != 0
+    with session_scope(engine) as session:
+        assert list(session.scalars(select(AssetLocator))) == []
+        assert list(session.scalars(select(Copy))) == []
+        member = session.scalar(select(BundleMember))
+        assert member.bundle_id != bundle_id
+        assert session.get(Bundle, member.bundle_id).status == "held"
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "preclaim",
+        "long-stderr",
+        "second-probe",
+        "cause",
+        "context",
+        "oserror",
+        "revalidate",
+        "claim-revalidate",
+    ],
+)
+def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
+    """A failed share is retryable, including attribution hidden by bounded stderr."""
+    import datetime as dt
+    import errno
+    import shlex
+    import sqlite3
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+    from sutradhara.catalog.models import ExclusionRecord, ReviewDecision
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+    from sutradhara.share_probe import ShareTransientError
+
+    def verdicts(session):
+        return (
+            session.execute(
+                select(LogicalAsset.content_sha256, LogicalAsset.validity).order_by(
+                    LogicalAsset.content_sha256
+                )
+            ).all(),
+            session.execute(
+                select(*ExclusionRecord.__table__.c).order_by(ExclusionRecord.id)
+            ).all(),
+            session.execute(select(*ReviewDecision.__table__.c).order_by(ReviewDecision.id)).all(),
+        )
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'share.db'}")
+    create_all(engine)
+    request.addfinalizer(engine.dispose)
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    with session_scope(engine) as session:
+        bundle = session.get(Bundle, bundle_id)
+        bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+        bundle.archive_id = f"archive-{bundle_id}"
+        before = [(row.id, row.bundle_id) for row in session.scalars(select(BundleMember))]
+        before_verdicts = verdicts(session)
+    claims, probes, errors, commands = [], [], [], []
+    actual_claim = fanout.claim_bundle_for_flush
+    actual_build = wrapper.run_rem_archive_build
+    stderr = (
+        "error: source map line 2 canonicalize source_path /"
+        + "long-path/" * 70
+        + "member: Input/output error (os error 5)"
+    )
+    if fault in {"second-probe", "claim-revalidate"}:
+        stderr = (
+            "error: source map line 2 canonicalize source_path /stage/member: "
+            "No such file or directory (os error 2)"
+        )
+
+    def probe(paths, timeout_s=20):
+        assert tuple(map(str, paths)) == ("/sentinel-one", "/sentinel-two")
+        assert timeout_s == 0.5
+        with sqlite3.connect(engine.url.database, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+            if fault == "revalidate" and not probes:
+                other.execute("UPDATE bundle SET status='held' WHERE id=?", (bundle_id,))
+            if fault == "claim-revalidate" and len(probes) == 1:
+                other.execute(
+                    "UPDATE bundle SET claim_job_attempt=claim_job_attempt+1 WHERE id=?",
+                    (bundle_id,),
+                )
+        probes.append(True)
+        return not (fault == "preclaim" or (fault == "second-probe" and len(probes) == 2))
+
+    def claim(session, bundle):
+        claims.append(bundle.id)
+        return actual_claim(session, bundle)
+
+    def managed(cmd, **kwargs):
+        commands.append(cmd)
+        if len(commands) == 1:
+            if fault == "oserror":
+                raise OSError(errno.EIO, "share read")
+            if fault in {"cause", "context"}:
+                try:
+                    raise OSError(errno.EIO, "share read")
+                except OSError as exc:
+                    if fault == "cause":
+                        raise RuntimeError("source map line 2: wrapped") from exc
+                    raise RuntimeError("source map line 2: wrapped")  # noqa: B904 -- test implicit context
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr)
+        report = _fake_rem_object_build(
+            {
+                "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "output_path": Path(cmd[cmd.index("--out") + 1]),
+                "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
+            }
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(report.stdout_report), stderr=""
+        )
+
+    def capture(**kwargs):
+        try:
+            return actual_build(**kwargs)
+        except Exception as exc:
+            errors.append(exc)
+            raise
+
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", '["/sentinel-one", "/sentinel-two"]')
+    monkeypatch.setenv("SUTRA_SHARE_PROBE_TIMEOUT_SECONDS", "0.5")
+    monkeypatch.setattr(fanout, "probe_share", probe, raising=False)
+    monkeypatch.setattr(fanout, "claim_bundle_for_flush", claim)
+    monkeypatch.setattr(wrapper, "run_managed", managed)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kw: RemArchiveBuilder(),
+    )
+    with session_scope(engine) as session:
+        job_id = submit(session, "bundle-sweep").id
+    result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+    if fault in {"preclaim", "revalidate"}:
+        assert claims == []
+    with session_scope(engine) as session:
+        assert [(row.id, row.bundle_id) for row in session.scalars(select(BundleMember))] == before
+        assert verdicts(session) == before_verdicts
+        current = session.get(Bundle, bundle_id)
+        assert current.archive_id == f"archive-{bundle_id}"
+        if fault not in {"revalidate", "claim-revalidate"}:
+            assert current.status == "open"
+            assert (current.claimed_by, current.claim_job_id, current.claim_job_attempt) == (
+                None,
+                None,
+                None,
+            )
+        elif fault == "revalidate":
+            assert current.status == "held"
+        if fault == "claim-revalidate":
+            row = session.get(Bundle, bundle_id)
+            assert row.claim_job_attempt == 2
+            assert row.claim_job_id == job_id
+            assert row.status == "flushing"
+        assert list(session.scalars(select(Copy))) == []
+        assert all(row.review_summary is None for row in session.scalars(select(Bundle)))
+        attempt = session.scalar(select(JobAttempt).where(JobAttempt.job_id == job_id))
+        observation = attempt.detail["observations"][-1]
+        assert observation["failed"] == [bundle_id]
+        assert observation["flushed"] == []
+    assert backend._counter == 0
+    assert result.ok, result.detail
+    if fault == "long-stderr":
+        assert type(errors[0]) is RuntimeError
+        assert str(errors[0]) == (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={''!r} stderr={stderr.strip()[:500]!r}"
+        )
+        assert isinstance(errors[0].__cause__, ShareTransientError)
+        assert str(errors[0].__cause__) == stderr
+    if fault not in {"preclaim", "revalidate"}:
+        assert len(probes) == 2
+    if fault in {"revalidate", "claim-revalidate"}:
+        return
+    # Retry the same rows through a new submitted pass, now with healthy media.
+    monkeypatch.setattr(fanout, "probe_share", lambda *a, **kw: True, raising=False)
+    if not commands:
+        commands.append([])
+    with session_scope(engine) as session:
+        retry_id = submit(session, "bundle-sweep").id
+    retried = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+    assert retried.ok, retried.detail
+    with session_scope(engine) as session:
+        attempt = session.scalar(select(JobAttempt).where(JobAttempt.job_id == retry_id))
+        assert attempt.detail["observations"][-1]["flushed"] == [bundle_id]
+    assert backend._counter == 1
+
+
+def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repair_lineage=None):
+    """Drive occurrence lineage through CLI enqueue, worker flush, and worker repair."""
+    import datetime as dt
+
+    from click.testing import CliRunner
+
+    from sutradhara.catalog.types import CopyHealth
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import Job
+    from sutradhara.jobs.worker import JobWorker
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'lineage.db'}")
+    create_all(engine)
+    request.addfinalizer(engine.dispose)
+    payload = b"identical originals"
+    digest = _digest(payload)
+    originals = {}
+    with session_scope(engine) as session:
+        _install_class(session, "lineage", pools=(("p1", "rem-object-v1"), ("p2", "rem-object-v1")))
+        session.add(LogicalAsset(content_sha256=digest, size_bytes=len(payload)))
+        for index in range(deliveries):
+            identifier = f"delivery-{index}"
+            root = tmp_path / identifier
+            data = root / "data"
+            data.mkdir(parents=True)
+            path = data / "shared.bin"
+            path.write_bytes(payload)
+            manifest = root / "manifest-sha256.txt"
+            manifest.write_text(f"{digest.hex()}  data/shared.bin\n")
+            session.add(
+                Intake(
+                    intake_id=identifier,
+                    operator="C2",
+                    source_kind=IntakeSourceKind.CARD,
+                    artifactclass="lineage",
+                    status=IntakeStatus.REGISTERED,
+                    manifest_path=str(manifest),
+                    handover_team_root="/team",
+                )
+            )
+            session.flush()
+            item = IngestItem(
+                intake_id=identifier,
+                artifactclass="lineage",
+                logical_asset_hash=digest,
+                as_received_path="shared.bin",
+                virtual_path="shared.bin",
+                size_bytes=len(payload),
+                item_metadata={
+                    "source_path": str(path),
+                    "payload_root": str(data),
+                    "stored_member_path": "shared.bin",
+                },
+            )
+            session.add(item)
+            session.flush()
+            originals[str(path)] = item.id
+    monkeypatch.setattr("sutradhara.cli.archive.make_engine", lambda: engine)
+    monkeypatch.setattr(
+        "sutradhara.archive_enqueue.run_rem_archive_scan",
+        lambda **kw: {"clusters": [], "exclusions": []},
+    )
+    for index in range(deliveries):
+        result = CliRunner().invoke(
+            cli, ["archive", "bundle", "enqueue-intake", f"delivery-{index}"]
+        )
+        assert result.exit_code == 0, result.output or repr(result.exception)
+    with session_scope(engine) as session:
+        bundle = session.scalars(select(Bundle)).one()
+        bundle_id = bundle.id
+        bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+        expected = {row.member_path: str(originals[row.source_path]) for row in bundle.members}
+        assert list(session.scalars(select(SubmissionMember))) == []
+
+    class BackendWithRefusal(_WriteBackend):
+        def write_object_to_pool(self, path, pool, **kwargs):
+            if pool in refused:
+                raise OSError("pool unavailable for initial seal")
+            return super().write_object_to_pool(path, pool, **kwargs)
+
+    refused = {"p1", "p2"} if source == "staging" else {"p2"} if source == "copy" else set()
+    backend = BackendWithRefusal()
+    maps = []
+
+    def build(**kwargs):
+        text = Path(kwargs["map_path"]).read_text()
+        maps.append(text)
+        return _fake_rem_object_build(kwargs)
+
+    monkeypatch.setattr("sutradhara.archive_fanout.run_rem_archive_build", build)
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kw: RemArchiveBuilder(),
+    )
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_repair.make_archive_builder",
+        lambda **kw: RemArchiveBuilder(),
+    )
+    keys = make_test_key_registry(tmp_path / "keys")
+    monkeypatch.setattr("sutradhara.jobs.handlers.bundle_repair.make_key_registry", lambda: keys)
+    with session_scope(engine) as session:
+        submit(session, "bundle-sweep")
+    outcomes = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+    assert outcomes[0].result.ok, outcomes[0].result.detail
+    with session_scope(engine) as session:
+        assert session.get(Bundle, bundle_id).status == "sealed"
+        copies = list(session.scalars(select(Copy)))
+        assert len(copies) == (0 if source == "staging" else 1 if source == "copy" else 2)
+        assert all(copy.health == CopyHealth.OK for copy in copies)
+    if source != "flush":
+        if source == "copy":
+            for path in originals:
+                Path(path).unlink()
+        refused.clear()
+        maps.clear()
+        if repair_lineage in {"conflict", "fallback"}:
+            from sutradhara.archive_bundle import submission_link_metadata
+
+            with session_scope(engine) as session:
+                row = session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                ).one()
+                linked_id = _add_submission_lineage(
+                    session,
+                    artifactclass="lineage",
+                    archive_path=row.member_path,
+                    source_path=row.source_path,
+                    data=payload,
+                )
+                linked = session.scalars(select(SubmissionMember)).one()
+                if repair_lineage == "fallback":
+                    linked.archive_path = "different-linked-archive-name.bin"
+                links = submission_link_metadata(linked.submission_id, linked.id)
+                row.source_metadata = (
+                    {**row.source_metadata, **links} if repair_lineage == "conflict" else links
+                )
+                if repair_lineage == "fallback":
+                    expected[row.member_path] = str(linked_id)
+        if repair_lineage == "staging-escape":
+            outside = tmp_path / "outside-repair.bin"
+            outside.write_bytes(payload)
+            with session_scope(engine) as session:
+                row = session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                ).one()
+                row.source_path = str(outside)
+        writes_before_repair = backend._counter
+        with session_scope(engine) as session:
+            job_id = submit(session, "bundle-repair", {"bundle_id": bundle_id}).id
+        result = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()[0].result
+        if repair_lineage == "staging-escape":
+            assert backend._counter == writes_before_repair
+            assert not result.ok
+            assert "escapes its recorded payload root" in result.detail
+            assert maps == []
+            with session_scope(engine) as session:
+                assert list(session.scalars(select(Copy))) == []
+            return engine, bundle_id
+        if repair_lineage == "conflict":
+            assert backend._counter == writes_before_repair
+            assert not result.ok
+            assert "conflicting explicit lineage" in result.detail
+            assert maps == []
+            with session_scope(engine) as session:
+                assert len(list(session.scalars(select(Copy)))) == 1
+            return engine, bundle_id
+        assert result.ok, result.detail
+        with session_scope(engine) as session:
+            state = session.get(Job, job_id).step_state["bundle_repair"]
+            assert state["source"] == source
+            assert (state["source_copy_id"] is None) == (source == "staging")
+    assert maps
+    for text in maps:
+        rows = [line.split("\t") for line in text.rstrip("\n").split("\n")[1:]]
+        # BASE's single occurrence reaches this assertion with a blank fifth column.
+        assert {row[0]: row[4] for row in rows} == expected
+        assert text.splitlines()[0] == MAP_HEADER
+        assert all(len(row) == 5 for row in rows)
+        assert {row[2] for row in rows} == {digest.hex()}
+        assert {row[3] for row in rows} == {str(len(payload))}
+        assert all(Path(row[1]).is_absolute() for row in rows)
+    assert len(expected) == deliveries
+    assert set(expected) == {f"delivery-{index}/shared.bin" for index in range(deliveries)}
+    return engine, bundle_id
+
+
+@pytest.mark.parametrize("deliveries", [1, 2])
+def test_c2_flush_lineage_map(tmp_path, monkeypatch, request, deliveries):
+    from sutradhara.archive_bundle import submission_link_metadata
+    from sutradhara.archive_fanout import ArchiveFanoutError, _member_inputs_for_flush
+
+    engine, bundle_id = _c2_lineage_run(
+        tmp_path, monkeypatch, request, source="flush", deliveries=deliveries
+    )
+    with session_scope(engine) as session:
+        row = session.scalars(
+            select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+        ).first()
+        original = dict(row.source_metadata)
+        for invalid in (True, False, "1", None):
+            row.source_metadata = {**original, "ingest_item_id": invalid}
+            assert _member_inputs_for_flush(session, [row])[0].ingest_item_id is None
+        linked_id = _add_submission_lineage(
+            session,
+            artifactclass="lineage",
+            archive_path=row.member_path,
+            source_path=row.source_path,
+            data=b"identical originals",
+        )
+        linked = session.scalars(select(SubmissionMember)).one()
+        row.source_metadata = {
+            **original,
+            **submission_link_metadata(linked.submission_id, linked.id),
+        }
+        with pytest.raises(ArchiveFanoutError, match="conflicting explicit lineage"):
+            _member_inputs_for_flush(session, [row])
+        row.source_metadata = submission_link_metadata(linked.submission_id, linked.id)
+        assert _member_inputs_for_flush(session, [row])[0].ingest_item_id == linked_id
+
+
 def _digest(data: bytes) -> bytes:
     return hashlib.sha256(data).digest()
 
@@ -1258,7 +1717,7 @@ def test_rem_shaped_stderr_through_the_cli_wrapper_quarantines_the_named_member(
     This test lets a real non-zero ``rem`` process produce each of the two real
     stderr forms, so the string ``_identify_member_failure`` sees is the one
     production builds. It guards the quoting/truncation of the wrapper drifting
-    away from ``_MAP_LINE_FAILURE``/``_WRITER_DIGEST_FAILURE`` — after which
+    away from the map-line or streamed-digest parser — after which
     every member failure becomes an unidentified one and poisons the bundle."""
     stderr_text, expected_quarantined = _REM_SHAPED_STDERR[form]
     rem_bin = tmp_path / "rem-stub"
@@ -1534,3 +1993,509 @@ def test_encrypted_preflight_includes_one_readback_and_largest_member(
         assert bundle.archive_id is None
         assert bundle.flushed_at is None
         assert list(session.scalars(select(Copy))) == []
+
+
+def _executable_rem_for_test():
+    """Use normal binary discovery and report an unavailable executable proof explicitly."""
+    from sutradhara.rem_archive_cli import resolve_rem_bin
+
+    try:
+        return resolve_rem_bin()
+    except FileNotFoundError:
+        pytest.skip("needs a Remanence 0.2.0 `rem`: set REM_BIN")
+
+
+def test_fr1_shrunk_compression_source_refused_by_rem(engine, tmp_path, monkeypatch):
+    """No-read staging retains registered facts for REM's before-write verification."""
+    import sutradhara.rem_archive_cli as wrapper
+    from sutradhara.artifactclass_policy import CompressionStagingPolicy, StagingPolicy
+    from sutradhara.staging import stage_and_enqueue_artifact
+
+    rem_bin = _executable_rem_for_test()
+    stderr = []
+    real_run = wrapper.run_managed
+
+    def capture(*args, **kwargs):
+        completed = real_run(*args, **kwargs)
+        stderr.append(completed.stderr)
+        return completed
+
+    monkeypatch.setattr(wrapper, "run_managed", capture)
+
+    registered = b"R" * 40
+    digest = hashlib.sha256(registered).digest()
+    source = tmp_path / "shrunk.bin"
+    source.write_bytes(b"changed")
+    source_reads = []
+    original_open = Path.open
+
+    def counted(path, *args, **kwargs):
+        if path == source:
+            source_reads.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    with session_scope(engine) as session:
+        _install_class(session, "shrunk", pools=(("rem-pool", "rem-object-v1"),))
+        policy = get_artifactclass_policy(session, "shrunk")
+        policy.staging_config = StagingPolicy(
+            compression=CompressionStagingPolicy(codec="zstd", level=3, min_bytes=20)
+        ).to_json()
+        staged = stage_and_enqueue_artifact(
+            session,
+            artifactclass="shrunk",
+            policy=policy,
+            source_path=source,
+            staging_root=tmp_path / "stage",
+            registered_sha256=digest,
+            registered_size_bytes=len(registered),
+        )
+        bundle_id = staged.bundle_id
+    staging_reads = list(source_reads)
+    backend = _WriteBackend()
+    writes = []
+    real_write = backend.write_object_to_pool
+
+    def write(*args, **kwargs):
+        writes.append((args, kwargs))
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "write_object_to_pool", write)
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
+    with session_scope(engine) as session:
+        failure = None
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=rem_bin),
+            )
+        except ArchiveFanoutError as exc:
+            failure = exc
+        assert writes == []
+        assert failure is not None
+        assert list(session.scalars(select(Copy))) == []
+    assert any(
+        f"error: source map line 2 size mismatch for {source.resolve()}: "
+        "map says 40, filesystem says 7" in diagnostic.split("\n")
+        for diagnostic in stderr
+    ), stderr
+    assert staging_reads == []
+    assert staged.transforms == ()
+    assert staged.logical_sha256 == staged.staged_sha256 == digest
+    assert staged.logical_size_bytes == staged.staged_size_bytes == len(registered)
+
+
+@pytest.mark.parametrize("claim_change", [None, "held", "foreign"])
+def test_fr1_confinement_lstat_eio(tmp_path, monkeypatch, claim_change):
+    """Filesystem EIO escapes strict resolution into the share guard outside the writer."""
+    import errno
+    import sqlite3
+
+    from sutradhara.archive_bundle import BundleClaimLost
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.share_probe import ShareTransientError
+    from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(engine, tmp_path / "lstat", {"member.bin": b"member"})
+    source = tmp_path / "lstat" / "data" / "member.bin"
+    with session_scope(engine) as session:
+        enqueue_intake_batch(session, intake_id="lstat")
+        row = session.scalars(select(BundleMember)).one()
+        bundle_id, member_id = row.bundle_id, row.id
+        session.get(Bundle, bundle_id).archive_id = f"archive-{bundle_id}"
+    probes, io_calls, writer_free = [], [], []
+    real_lstat = os.lstat
+
+    def injected(path, *args, **kwargs):
+        if os.fspath(path) == str(source):
+            io_calls.append(path)
+            try:
+                with sqlite3.connect(engine.url.database, timeout=0) as other:
+                    other.execute("BEGIN IMMEDIATE")
+                writer_free.append(True)
+            except sqlite3.OperationalError:
+                writer_free.append(False)
+            raise OSError(errno.EIO, "injected filesystem lstat EIO", str(source))
+        return real_lstat(path, *args, **kwargs)
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        with sqlite3.connect(engine.url.database, timeout=0) as other:
+            other.execute("BEGIN IMMEDIATE")
+            if len(probes) == 2 and claim_change == "held":
+                other.execute("UPDATE bundle SET status='held' WHERE id=?", (bundle_id,))
+            if len(probes) == 2 and claim_change == "foreign":
+                other.execute("UPDATE bundle SET claimed_by='foreign' WHERE id=?", (bundle_id,))
+        return True
+
+    monkeypatch.setattr(os, "lstat", injected)
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", probe)
+    backend = _WriteBackend()
+    caught = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(),
+            )
+        except (ShareTransientError, BundleClaimLost) as exc:
+            caught = exc
+        assert len(probes) == 2
+        assert io_calls
+        assert all(writer_free)
+        assert isinstance(caught, ShareTransientError if claim_change is None else BundleClaimLost)
+        assert backend._counter == 0
+        assert session.get(BundleMember, member_id).bundle_id == bundle_id
+        assert session.scalar(select(Bundle.review_summary).where(Bundle.id == bundle_id)) is None
+        assert list(session.scalars(select(Copy))) == []
+        bundle = session.get(Bundle, bundle_id)
+        assert bundle.archive_id == f"archive-{bundle_id}"
+        if claim_change is None:
+            assert bundle.status == "open"
+            assert bundle.claimed_by is None
+        elif claim_change == "held":
+            assert bundle.status == "held"
+        else:
+            assert bundle.claimed_by == "foreign"
+    engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["missing", "staging-escape", "ledger"])
+def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
+    """Keep healthy missing-source quarantine, staging confinement and ledger-only recovery."""
+    from types import SimpleNamespace
+
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.jobs.handlers.bundle_repair import _staging_member_sources
+    from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(engine, tmp_path / "compatible", {"member.bin": b"member"})
+    source = tmp_path / "compatible" / "data" / "member.bin"
+    backend = _WriteBackend()
+    builder = (
+        RemArchiveBuilder(rem_bin=_executable_rem_for_test())
+        if case == "ledger"
+        else RemArchiveBuilder()
+    )
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
+    with session_scope(engine) as session:
+        enqueue_intake_batch(session, intake_id="compatible")
+        row = session.scalars(select(BundleMember)).one()
+        bundle_id, member_id = row.bundle_id, row.id
+    if case == "ledger":
+        with session_scope(engine) as session:
+            first = flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=builder,
+                backends=_backends_for(session, backend),
+            )
+            session.get(Bundle, bundle_id).status = "open"
+        source.unlink()
+        with session_scope(engine) as session:
+            second = flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=builder,
+                backends=_backends_for(session, backend),
+            )
+            assert second.copy_ids == first.copy_ids
+            assert backend._counter == 1
+    elif case == "staging-escape":
+        outside = tmp_path / "outside.bin"
+        outside.write_bytes(b"member")
+        with session_scope(engine) as session:
+            session.get(BundleMember, member_id).source_path = str(outside)
+            session.flush()
+            members, errors, permanent = _staging_member_sources(
+                SimpleNamespace(session=session), bundle_id
+            )
+            assert members is None
+            assert permanent
+            assert any("escapes its recorded payload root" in error for error in errors)
+    else:
+        source.unlink()
+        with session_scope(engine) as session:
+            with pytest.raises(ArchiveFanoutError, match="all were quarantined"):
+                flush_bundle(
+                    session,
+                    bundle_id=bundle_id,
+                    builder=builder,
+                    backends=_backends_for(session, backend),
+                )
+            member = session.get(BundleMember, member_id)
+            assert member.bundle_id != bundle_id
+            assert session.get(Bundle, member.bundle_id).status == "held"
+            assert backend._counter == 0
+    engine.dispose()
+
+
+def test_fr2_submitted_staging_repair_escape(tmp_path, monkeypatch, request):
+    """Submitted repair refuses matching bytes outside the root before any target write."""
+    _c2_lineage_run(
+        tmp_path,
+        monkeypatch,
+        request,
+        source="staging",
+        deliveries=1,
+        repair_lineage="staging-escape",
+    )
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+def test_fr1_wrapper_raw_member_attribution(engine, tmp_path, monkeypatch, ambiguous):
+    """Raw backslashes identify the actual member; conflicting diagnostics identify none."""
+    import shlex
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    actual, sibling = r"literal\\name.bin", r"literal\\\\name.bin"
+    with session_scope(engine) as session:
+        members = list(session.scalars(select(BundleMember).order_by(BundleMember.id)))
+        members[0].member_path, members[1].member_path = actual, sibling
+    stderr = f"error: invalid REM-OBJECT input: streamed data hash for {actual} does not match spec"
+    if ambiguous:
+        stderr += f"\nerror: streamed data hash for {sibling} does not match spec"
+    commands, errors, probes = [], [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="wrapper stdout\n", stderr=stderr + "\n"
+            )
+        report = _fake_rem_object_build(
+            {
+                "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "output_path": Path(cmd[cmd.index("--out") + 1]),
+                "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
+            }
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(report.stdout_report), stderr=""
+        )
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", probe)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        held = list(session.scalars(select(Bundle).where(Bundle.status == "held")))
+        quarantined = {
+            row.member_path for bundle in held for row in _member_rows_for_flush(session, bundle)
+        }
+        assert quarantined == (set() if ambiguous else {actual})
+        expected_message = (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={'wrapper stdout'!r} stderr={stderr[:500]!r}"
+        )
+        assert type(errors[0]) is RuntimeError
+        assert str(errors[0]) == expected_message
+        assert errors[0].__cause__ is None
+        assert len(probes) == 2
+        if ambiguous:
+            assert failure is errors[0]
+            assert backend._counter == 0
+            assert {row.member_path for row in session.scalars(select(BundleMember))} == {
+                actual,
+                sibling,
+            }
+        else:
+            assert failure is None
+            assert (
+                held[0].review_summary["quarantined_members"][0]["reason"] == expected_message[:500]
+            )
+            assert {
+                row.member_path
+                for row in _member_rows_for_flush(session, session.get(Bundle, bundle_id))
+            } == {sibling}
+            assert backend._counter == 1
+
+
+@pytest.mark.parametrize("diagnostic", ["plaintext", "encrypted", "open-map", "open-digest"])
+def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diagnostic):
+    """Path text cannot nominate a map row or impersonate a streamed-digest diagnostic."""
+    import shlex
+    import sys
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    actual, sibling = "z-source map line 2 payload.bin", "a-innocent.bin"
+    with session_scope(engine) as session:
+        members = list(session.scalars(select(BundleMember).order_by(BundleMember.id)))
+        members[0].member_path, members[1].member_path = sibling, actual
+    if diagnostic in {"plaintext", "encrypted"}:
+        stderr = (
+            f"error: write {diagnostic} REM-OBJECT: invalid REM-OBJECT input: "
+            f"streamed data hash for {actual} does not match spec"
+        )
+        expected = {actual}
+    else:
+        phrase = (
+            "source map line 2 payload.bin"
+            if diagnostic == "open-map"
+            else f"streamed data hash for {sibling} does not match spec"
+        )
+        stderr = f"error: open input /staging/{phrase}: Permission denied (os error 13)"
+        expected = set()
+    commands, errors = [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        if len(commands) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="wrapper stdout\n", stderr=stderr + "\n"
+            )
+        report = _fake_rem_object_build(
+            {
+                "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "output_path": Path(cmd[cmd.index("--out") + 1]),
+                "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
+            }
+        )
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps(report.stdout_report), stderr=""
+        )
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", lambda *a, **kw: True)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=sys.executable),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        held = list(session.scalars(select(Bundle).where(Bundle.status == "held")))
+        quarantined = {
+            row.member_path for bundle in held for row in _member_rows_for_flush(session, bundle)
+        }
+        assert quarantined == expected
+        message = (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={'wrapper stdout'!r} stderr={stderr[:500]!r}"
+        )
+        assert type(errors[0]) is RuntimeError
+        assert str(errors[0]) == message
+        assert errors[0].__cause__ is None
+        if expected:
+            assert failure is None
+            assert backend._counter == 1
+            assert held[0].review_summary["quarantined_members"][0]["reason"] == message[:500]
+        else:
+            assert failure is errors[0]
+            assert backend._counter == 0
+
+
+def test_fr3_wrapper_path_continuation_is_unattributable(engine, tmp_path, monkeypatch):
+    """A canonical symlink target's LF cannot turn an open failure into a sibling nomination."""
+    import shlex
+    import sys
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    alias = tmp_path / "safe-source"
+    target = tmp_path / "target\nerror: source map line 3 fake-member"
+    with session_scope(engine) as session:
+        rows = _member_rows_for_flush(session, session.get(Bundle, bundle_id))
+        target.write_bytes(Path(rows[0].source_path).read_bytes())
+        alias.symlink_to(target)
+        rows[0].source_path = str(alias)
+        before = [(row.id, row.bundle_id) for row in rows]
+    stderr = f"error: open input {alias.resolve(strict=True)}: Permission denied (os error 13)\n"
+    commands, errors, probes = [], [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        map_text = Path(cmd[cmd.index("--map") + 1]).read_text()
+        assert "\nerror:" not in map_text
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr)
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", probe)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=sys.executable),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        assert [
+            (row.id, row.bundle_id)
+            for row in session.scalars(select(BundleMember).order_by(BundleMember.id))
+        ] == before
+        assert backend._counter == 0
+        assert failure is errors[0]
+        assert type(failure) is RuntimeError
+        assert failure.__cause__ is None
+        assert str(failure) == (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={''!r} stderr={stderr.strip()[:500]!r}"
+        )
+        assert list(session.scalars(select(Bundle).where(Bundle.status == "held"))) == []
+        assert list(session.scalars(select(Copy))) == []
+        assert len(commands) == 1
+        assert probes == [True, True]

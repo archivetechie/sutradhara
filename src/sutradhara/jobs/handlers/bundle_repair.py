@@ -28,10 +28,12 @@ from sutradhara.archive_fanout import (
     SealKeyUnavailable,
     TransientPoolFanoutError,
     _artifact_from_copy,
+    _check_original_source,
     _copy_problem,
     _copy_run,
     _current_bundle_members,
     _member_inputs_for_flush,
+    _original_source_checks,
     _pool_slug,
     _project_copy_problems,
     _read_copy_result,
@@ -40,6 +42,7 @@ from sutradhara.archive_fanout import (
     _record_existing_copy_result,
     _remember_copy_problem,
     _reset_copy_problems,
+    _resolved_member_lineage,
     _sha256_file,
     build_bundle_copy_for_pool,
     preflight_seal_keys,
@@ -736,6 +739,8 @@ def _extract_member_sources(
     rem_bin: str,
     keys: KeyRegistry,
 ) -> list[MemberInput]:
+    member_rows = _current_bundle_members(ctx.session, bundle.id)
+    lineage = _resolved_member_lineage(ctx.session, member_rows)
     locators = {
         (locator.logical_asset_hash, locator.member_path): locator
         for locator in ctx.session.scalars(
@@ -759,7 +764,7 @@ def _extract_member_sources(
         id=source_copy.id,
     )
     inputs: list[tuple[MemberInput, _ReadAssetLocatorView]] = []
-    for member in _current_bundle_members(ctx.session, bundle.id):
+    for member in member_rows:
         locator = locators.get((member.logical_asset_hash, member.member_path))
         if locator is None:
             raise ArchiveRestoreError(
@@ -774,6 +779,7 @@ def _extract_member_sources(
                     source_path=dest,
                     size_bytes=member.size_bytes,
                     file_sha256=member.file_sha256,
+                    ingest_item_id=lineage.get(member.id),
                 ),
                 _ReadAssetLocatorView(
                     representation=locator.representation,
@@ -837,6 +843,10 @@ def _staging_member_sources(
         members = _member_inputs_for_flush(ctx.session, rows)
     except ArchiveFanoutError as exc:
         return None, [f"staging source: {exc}"], True
+    source_roots = {
+        id(member): root
+        for member, _row, root in _original_source_checks(ctx.session, rows, members)
+    }
     last_steps: dict[int, StagingTransform] = {}
     for step in ctx.session.scalars(
         select(StagingTransform)
@@ -858,6 +868,11 @@ def _staging_member_sources(
     with commit_point_for(ctx.session).window():
         for member, xattrs in zip(members, required_xattrs, strict=True):
             try:
+                if id(member) in source_roots:
+                    try:
+                        _check_original_source(member, source_roots[id(member)])
+                    except (ArchiveFanoutError, FileNotFoundError, NotADirectoryError) as exc:
+                        raise ArchiveRestoreError(str(exc)) from exc
                 _check_member_file(member, xattrs=xattrs, staging=True)
             except (ArchiveRestoreError, OSError) as exc:
                 faults.append((member.member_path, exc))
