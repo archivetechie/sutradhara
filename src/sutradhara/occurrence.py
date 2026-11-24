@@ -207,6 +207,11 @@ def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
 
 def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
     """Return the contract's coverage holds, with not-on-tape first."""
+    return _coverage_holds(session, intake)[0]
+
+
+def _coverage_holds(session: Session, intake: Intake) -> tuple[list[str], int]:
+    """The coverage holds and the count of originals, from the one statement."""
     coverage = occurrence_coverage(session, intake)
     holds: list[str] = []
     missing = coverage.total.files - coverage.verified.files
@@ -214,7 +219,7 @@ def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
         holds.append(f"occurrence-not-on-tape:{missing}")
     if coverage.quarantined.files:
         holds.append(f"occurrence-quarantined:{coverage.quarantined.files}")
-    return holds
+    return holds, coverage.total.files
 
 
 def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
