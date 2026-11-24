@@ -209,6 +209,54 @@ def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
         assert validation.missing == ["nested/clip.mov"]
 
 
+def test_c1f1_validation_walk_is_not_bounded_by_recursion(tmp_path):
+    """A payload nested deeper than the recursion limit validates as it does under the default."""
+    import sys
+
+    def stack_depth():
+        frame = sys._getframe()
+        depth = 0
+        while frame is not None:
+            depth += 1
+            frame = frame.f_back
+        return depth
+
+    current = stack_depth()
+    lowered_limit = current + 100
+    nesting = lowered_limit + 50
+    assert lowered_limit < nesting
+    assert current + nesting < 1000
+    source = tmp_path / "source"
+    deepest = source.joinpath(*(["d"] * nesting))
+    deepest.mkdir(parents=True)
+    (source / "top.mov").write_bytes(b"top")
+    (deepest / "clip.mov").write_bytes(b"deep")
+    bag = receive_source(
+        source,
+        landing=tmp_path / "landing",
+        source_kind="card",
+        operator="ada",
+        artifactclass="seg-original",
+    )
+    default_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(lowered_limit)
+    try:
+        lowered = validate_bag(bag.intake_dir)
+    finally:
+        sys.setrecursionlimit(default_limit)
+    default = validate_bag(bag.intake_dir)
+
+    deep_relpath = "/".join(["d"] * nesting + ["clip.mov"])
+    assert default.valid is True
+    assert sorted(record.relpath for record in default.actual_records) == sorted(
+        [deep_relpath, "top.mov"]
+    )
+    assert lowered.valid == default.valid
+    assert [record.relpath for record in lowered.actual_records] == [
+        record.relpath for record in default.actual_records
+    ]
+
+
 @pytest.mark.parametrize(
     "consumer", ["public-hash", "legacy-register", "verify-destination", "verify-pending"]
 )

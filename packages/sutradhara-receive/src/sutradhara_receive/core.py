@@ -1034,34 +1034,38 @@ def hash_payload_tree(
 def _validation_payload_paths(root: Path) -> Iterator[Path]:
     """Classify validation traversal faults without changing non-transient outcomes."""
 
-    try:
-        scan = os.scandir(root)
-    except OSError as exc:
-        if is_transient_share_error(exc):
-            raise ShareTransientError(str(exc)) from exc
-        return
-    with scan:
+    # An explicit stack, so a deep payload cannot exhaust the interpreter's recursion limit.
+    pending = [root]
+    while pending:
+        current = pending.pop()
         try:
-            entries = list(scan)
+            scan = os.scandir(current)
         except OSError as exc:
             if is_transient_share_error(exc):
                 raise ShareTransientError(str(exc)) from exc
-            raise
-    directories: list[Path] = []
-    for entry in entries:
-        path = Path(entry.path)
-        yield path
-        try:
-            is_directory = entry.is_dir(follow_symlinks=False)
-        except OSError as exc:
-            if is_transient_share_error(exc):
-                raise ShareTransientError(str(exc)) from exc
-            # pathlib's traversal treats a failed entry-type lookup as a file.
-            is_directory = False
-        if is_directory:
-            directories.append(path)
-    for directory in directories:
-        yield from _validation_payload_paths(directory)
+            continue
+        with scan:
+            try:
+                entries = list(scan)
+            except OSError as exc:
+                if is_transient_share_error(exc):
+                    raise ShareTransientError(str(exc)) from exc
+                raise
+        directories: list[Path] = []
+        for entry in entries:
+            path = Path(entry.path)
+            yield path
+            try:
+                is_directory = entry.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                if is_transient_share_error(exc):
+                    raise ShareTransientError(str(exc)) from exc
+                # pathlib's traversal treats a failed entry-type lookup as a file.
+                is_directory = False
+            if is_directory:
+                directories.append(path)
+        # Reversed, so subdirectories are walked in entry order: the recursive pre-order.
+        pending.extend(reversed(directories))
 
 
 def _hash_payload_tree(
