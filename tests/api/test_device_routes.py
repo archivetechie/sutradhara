@@ -14,13 +14,15 @@ from sqlalchemy import Engine, select
 from sutradhara._proto import device_pb2
 from sutradhara.api import store as api_store
 from sutradhara.api.routes_devices import DeviceReceiveRequest, _device_receive_hash
+from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from sutradhara.catalog.session import session_scope
+from sutradhara.catalog.types import IntakeSourceKind, IntakeStatus, RetentionState
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import Card, CommandAck, ConnectedDeviceRegistry, StreamClosed
 from sutradhara.grpc.store import DeviceIdentity
 from sutradhara.verification_progress import write_verification_progress
-from tests.api.conftest import make_api_app, post_headers
+from tests.api.conftest import make_api_app, post_headers, seed_artifactclass
 
 
 def test_get_devices_filters_online_devices_and_includes_durable_receives(
@@ -117,6 +119,7 @@ def test_get_devices_filters_online_devices_and_includes_durable_receives(
             "cardId": "card-1",
             "status": "streaming",
             "releaseSafe": False,
+            "keepUntilHandover": False,
             "destinationPath": str(tmp_path / "intake-1"),
             "bytesReceived": None,
             "bytesTotal": None,
@@ -175,6 +178,7 @@ def test_streaming_receive_reports_live_byte_progress(
             "cardId": None,
             "status": "streaming",
             "releaseSafe": False,
+            "keepUntilHandover": False,
             **expected,
         }
     ]
@@ -185,6 +189,7 @@ def test_streaming_receive_reports_live_byte_progress(
         "errors": [],
         "releaseSafe": False,
         "source_release_safe": False,
+        "keepUntilHandover": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -259,6 +264,7 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
             "cardId": "card-1",
             "status": "verifying",
             "releaseSafe": True,
+            "keepUntilHandover": False,
             "destinationPath": str(tmp_path / "intake-committed"),
             "bytesReceived": 12,
             "bytesTotal": 12,
@@ -273,6 +279,7 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
         "errors": [],
         "releaseSafe": True,
         "source_release_safe": True,
+        "keepUntilHandover": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -1099,6 +1106,7 @@ def test_device_status_reads_same_grpc_marker_logic(api_engine: Engine, tmp_path
         "errors": [],
         "releaseSafe": True,
         "source_release_safe": True,
+        "keepUntilHandover": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -1249,3 +1257,132 @@ def test_stale_intent_with_ejected_card_terminalizes_before_card_resolution(
         record = session.scalars(select(api_store.IdempotencyRecord)).one()
         assert record.status == "failed"
         assert session.get(api_store.SourceClaim, "card-identity:card-1") is None
+
+
+# C1 (F5, H1-H3): live payloads carry the wipe statement beside the eject boolean.
+# Each case: (persisted obligation, retention state, skipped count, expected keep).
+# "policy-no-intake" has no Intake row yet, so the class's current policy decides;
+# "plain" is registered without an obligation while the class's current policy now
+# names a team root, so the persisted absence must win over the changed policy.
+_C1_LIVE_KEEP_CASES: dict[str, tuple[bool, RetentionState, int | None, bool] | None] = {
+    "policy-no-intake": None,
+    "registered-count-1": (True, RetentionState.HELD, 1, True),
+    "registered-count-null": (True, RetentionState.HELD, None, True),
+    "handed-over": (True, RetentionState.HANDED_OVER, 1, False),
+    "unresolved": (True, RetentionState.HANDOVER_UNRESOLVED, 1, True),
+    "plain": (False, RetentionState.HELD, 0, False),
+}
+
+
+@pytest.mark.parametrize(
+    ("route", "case"),
+    [
+        pytest.param(route, case, id=f"{route}-{case}")
+        for route in ("status", "devices")
+        for case in _C1_LIVE_KEEP_CASES
+    ],
+)
+def test_c1_live_payloads_keep_disk_until_handover(
+    api_engine: Engine,
+    tmp_path: Path,
+    route: str,
+    case: str,
+) -> None:
+    """Both live payloads keep the disk until a persisted hand-over is durable."""
+
+    seed_artifactclass(api_engine, "seg-original")
+    registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
+    seeded = _C1_LIVE_KEEP_CASES[case]
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        assert policy is not None
+        policy.handover_team_root = "/srv/seg-team"
+        policy.handover_name_rule = "label-or-id"
+        grpc_store.insert_intake(
+            session,
+            intake_id="c1-keep",
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-c1-keep",
+            source_plan_digest="a" * 64,
+            artifactclass="seg-original",
+            source_kind="card",
+            source_ref="card-1",
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+        grpc_store.set_committed_digest(session, "c1-keep", "b" * 64)
+        if seeded is not None:
+            obligated, retention_state, skipped_count, _ = seeded
+            session.add(
+                Intake(
+                    intake_id="c1-keep",
+                    operator="ada",
+                    source_kind=IntakeSourceKind.CARD,
+                    source_ref="card-1",
+                    artifactclass="seg-original",
+                    label="Card 1",
+                    status=IntakeStatus.REGISTERED,
+                    retention_state=retention_state,
+                    skipped_count=skipped_count,
+                    handover_team_root="/srv/seg-team" if obligated else None,
+                    created_at=registered_at,
+                    updated_at=registered_at,
+                    registered_at=registered_at,
+                )
+            )
+    intake_dir = tmp_path / "c1-keep"
+    intake_dir.mkdir()
+    (intake_dir / "intake.verified.json").write_text("{}", encoding="utf-8")
+    client = TestClient(make_api_app(api_engine))
+
+    if route == "status":
+        response = client.get("/api/intake/c1-keep/status", headers=post_headers("operator"))
+        assert response.status_code == 200
+        payload = response.json()
+    else:
+        response = client.get("/api/devices", headers=post_headers("operator"))
+        assert response.status_code == 200
+        receives = response.json()["receives"]
+        assert [item["intakeId"] for item in receives] == ["c1-keep"]
+        payload = receives[0]
+
+    # H3: live releaseSafe (eject) and the status route's alias keep their base values.
+    assert payload["status"] == "verified"
+    assert payload["releaseSafe"] is True
+    if route == "status":
+        assert payload["source_release_safe"] is True
+    assert "keepUntilHandover" in payload
+    assert payload["keepUntilHandover"] is (True if seeded is None else seeded[3])
+
+
+def test_c1_live_torn_summary(api_engine: Engine, tmp_path: Path) -> None:
+    """Live progress counts complete receipt lines only, ignoring a torn tail."""
+
+    with session_scope(api_engine) as session:
+        grpc_store.insert_intake(
+            session,
+            intake_id="c1-torn",
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-c1-torn",
+            source_plan_digest="a" * 64,
+            artifactclass="s-masters",
+            source_kind="card",
+            source_ref="card-1",
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+    _write_receipts(tmp_path, "c1-torn", [5])
+    with (tmp_path / "c1-torn" / "receive-receipts.jsonl").open("a", encoding="utf-8") as ledger:
+        ledger.write('{"bytes":7,"relpath":"clip-1.mov","server_sha256":"00')
+    client = TestClient(make_api_app(api_engine))
+
+    status = client.get("/api/intake/c1-torn/status", headers=post_headers("operator"))
+    devices = client.get("/api/devices", headers=post_headers("operator"))
+
+    assert status.status_code == 200
+    assert status.json()["status"] == "streaming"
+    assert status.json()["bytesReceived"] == 5
+    assert devices.status_code == 200
+    assert [item["bytesReceived"] for item in devices.json()["receives"]] == [5]
