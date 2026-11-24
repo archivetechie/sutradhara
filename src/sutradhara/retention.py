@@ -1197,6 +1197,144 @@ class _HandoverMove(_Move[HandoverResult]):
         )
 
 
+def resolve_handover(
+    session: Session,
+    intake: Intake | str,
+    *,
+    actor: str,
+    reason: str,
+) -> HandoverResult:
+    """Complete an unresolved hand-over the team finished by hand; rename nothing."""
+    if not actor.strip() or not reason.strip():
+        raise ValueError("actor and reason must be non-blank")
+    row = _get_intake(session, intake)
+    intake_id = row.intake_id
+    if row.retention_state != RetentionState.HANDOVER_UNRESOLVED:
+        raise RetentionError(f"cannot resolve a hand-over in state={row.retention_state}")
+    if row.handover_team_root is None:
+        raise RetentionError("intake has no handover obligation")
+    attempt = _handover_attempt(session, intake_id)
+    if attempt is None:
+        raise RetentionError(f"intake {intake_id!r} has no recorded hand-over attempt")
+    share = _share_setting()
+    refusal = f"cannot resolve the hand-over of {intake_id!r}"
+    if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+        raise RetentionError(f"{refusal}: share-unavailable")
+    move = _ResolveMove(intake_id, actor=actor, reason=reason, share=share, attempt=attempt)
+    try:
+        return _commit_move(session, row, move, witness_answers=None)
+    except _ShareFault as exc:
+        session.rollback()
+        raise RetentionError(f"{refusal}: share-transient") from exc
+    except OSError as exc:
+        session.rollback()
+        raise RetentionError(f"{refusal}: {exc}") from exc
+    except BaseException:
+        session.rollback()
+        raise
+
+
+class _ResolveMove(_Move[HandoverResult]):
+    """The third move: the team moved the data; record it and write the receipt.
+
+    It checks no identity of the source or the destination and never renames,
+    creates or deletes a directory. Every hold refuses, and nothing is written.
+    """
+
+    admitted_state = RetentionState.HANDOVER_UNRESOLVED
+    grace_days = 0
+
+    def __init__(
+        self,
+        intake_id: str,
+        *,
+        actor: str,
+        reason: str,
+        share: _ShareSetting,
+        attempt: _HandoverAttempt,
+    ) -> None:
+        self.intake_id = intake_id
+        self.actor = actor
+        self.reason = reason
+        self.share = share
+        self.attempt = attempt
+        self.operation_id = f"handover:{intake_id}"
+        self.staging_root: Path | None = None
+        self.receipt: _PreparedReceipt | None = None
+        self.reprepared = False
+
+    def _held_folder(self) -> Path:
+        if self.staging_root is None:
+            raise RuntimeError("resolve reached its act without a validated held folder")
+        return self.staging_root
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        self.staging_root, share_holds = _handover_share_holds(row, self.share)
+        holds[:0] = share_holds
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
+        session.rollback()
+        raise RetentionError(
+            f"cannot resolve the hand-over of {self.intake_id!r}: {', '.join(reasons)}"
+        )
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        # The attempt was recorded by the hand-over; resolve writes none.
+        return []
+
+    def prepare_act(self, session: Session, row: Intake) -> list[str]:
+        self.receipt, stopped = _prepare_receipt(
+            session, row, self._held_folder(), destination=self.attempt.destination
+        )
+        return [stopped] if stopped is not None else []
+
+    def validate(
+        self, session: Session, row: Intake, evidence: _GateEvidence
+    ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
+        self.staging_root, holds = _handover_share_holds(row, self.share)
+        if holds:
+            return holds
+        if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
+            if self.reprepared:
+                return ["handover-receipt:stale"]
+            self.reprepared = True
+            return _Reprepare()
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
+        failed = _publish_handover(None, self._held_folder(), self.receipt)
+        return [failed] if failed is not None else []
+
+    def complete(self, session: Session, row: Intake) -> None:
+        if self.receipt is None:
+            raise RuntimeError("resolve completed without a published receipt")
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="handover_resolved",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={"resolution": _HANDOVER_RESOLUTION, "reason": self.reason},
+        )
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="staging_handed_over",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            at=self.receipt.handed_over_at,
+            detail={
+                "source_path": str(self.attempt.source),
+                "destination_path": str(self.attempt.destination),
+                "outcome": "moved-by-team",
+            },
+        )
+        row.retention_state = RetentionState.HANDED_OVER
+
+    def finish(self, session: Session, row: Intake) -> HandoverResult:
+        return HandoverResult(self.intake_id, True, str(self.attempt.destination), "handed-over")
+
+
 def _share_setting() -> _ShareSetting:
     """Read the storage kind and the sentinels once for one call."""
     kind = handover_fs.storage_kind()
@@ -1436,15 +1574,19 @@ def _receipt_is_bound(
 
 
 def _publish_handover(
-    team_root: Path, staging_root: Path, receipt: _PreparedReceipt | None
+    team_root: Path | None, staging_root: Path, receipt: _PreparedReceipt | None
 ) -> str | None:
-    """After the rename: both parents durable, then the receipt; a hold on failure."""
+    """After a rename: both parents durable; then the receipt. A hold on failure.
+
+    ``resolve`` renamed nothing and passes no team root: it publishes the receipt only.
+    """
     if receipt is None:
         raise RuntimeError("the hand-over reached its act without a prepared receipt")
     step = "handover-fsync"
     try:
-        _fsync_directory(team_root)
-        _fsync_directory(staging_root)
+        if team_root is not None:
+            _fsync_directory(team_root)
+            _fsync_directory(staging_root)
         step = "handover-receipt"
         os.replace(receipt.temporary, receipt.final)
         step = "handover-fsync"

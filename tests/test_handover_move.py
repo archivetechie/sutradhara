@@ -830,3 +830,263 @@ def test_first_move_on_a_cifs_mount(cifs_site: Site) -> None:
 def test_no_replace_on_a_cifs_mount(cifs_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     """H18: H4 on the real share, with the real ``share_identity``."""
     _check_no_replace(cifs_site, monkeypatch)
+
+
+def _attempted(site: Site, monkeypatch: pytest.MonkeyPatch, identifier: str = "delivery") -> int:
+    """Record an attempt and leave the source in place: the rename fails once."""
+    real = handover_fs.rename_noreplace
+
+    def failing(source: Path, destination: Path) -> None:
+        raise OSError(errno.EIO, "simulated share fault")
+
+    monkeypatch.setattr(handover_fs, "rename_noreplace", failing)
+    assert _handover(site, identifier).reason == "share-transient"
+    monkeypatch.setattr(handover_fs, "rename_noreplace", real)
+    assert _actions(site, identifier) == ["handover_attempted"]
+    return (site.held / identifier / "data").stat().st_ino
+
+
+def _renames(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    real = handover_fs.rename_noreplace
+    calls: list[tuple[str, str]] = []
+
+    def recording(source: Path, destination: Path) -> None:
+        calls.append((str(source), str(destination)))
+        real(source, destination)
+
+    monkeypatch.setattr(handover_fs, "rename_noreplace", recording)
+    return calls
+
+
+def _hold(site: Site, identifier: str = "delivery", skipped: int = 7) -> None:
+    with Session(site.engine) as other:
+        row = other.get(Intake, identifier)
+        assert row is not None
+        row.skipped_count = skipped
+        other.commit()
+
+
+def test_recovery_retries_the_recorded_destination(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8: the source with its recorded inode and no destination is renamed again."""
+    _deliver(site, label="Wedding 12")
+    inode = _attempted(site, monkeypatch)
+    # A label changed after the attempt chooses nothing: the recorded D stands.
+    with Session(site.engine) as other:
+        row = other.get(Intake, "delivery")
+        assert row is not None
+        row.label = "Another name"
+        other.commit()
+    result = _handover(site)
+    destination = site.team / "Wedding 12"
+    assert result == HandoverResult("delivery", True, str(destination), "handed-over")
+    assert destination.stat().st_ino == inode
+    assert os.listdir(site.team) == ["Wedding 12"]
+    assert _events(site)[-1][1]["outcome"] == "moved"
+
+
+def test_recovery_completes_a_move_already_made(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8: the source is absent when the pass starts; the attempt's values are read."""
+    _deliver(site)
+    inode = _attempted(site, monkeypatch)
+    source, destination = site.held / "delivery" / "data", site.team / "delivery"
+    os.rename(source, destination)
+    renames = _renames(monkeypatch)
+    _hold(site)
+    held = _handover(site)
+    # Completion permits wiping the disk, so it needs the gate to pass.
+    assert held.reasons == ("skipped-entries:7",)
+    assert _state(site) == RetentionState.RELEASED
+    _hold(site, skipped=0)
+    result = _handover(site)
+    assert renames == [], "S is not touched"
+    assert result == HandoverResult("delivery", True, str(destination), "recovered")
+    assert destination.stat().st_ino == inode
+    assert not source.exists()
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert _events(site)[-1] == (
+        "staging_handed_over",
+        {"source_path": str(source), "destination_path": str(destination), "outcome": "recovered"},
+    )
+    assert _receipt(site)["destination_path"] == str(destination)
+
+
+@pytest.mark.parametrize("occupant", ["directory", "file"])
+def test_recovery_holds_on_a_taken_destination(
+    site: Site, monkeypatch: pytest.MonkeyPatch, occupant: str
+) -> None:
+    """H8: with the source intact nothing is ambiguous, whatever sits at D."""
+    _deliver(site)
+    inode = _attempted(site, monkeypatch)
+    destination = site.team / "delivery"
+    if occupant == "directory":
+        destination.mkdir()
+    else:
+        destination.write_bytes(b"theirs")
+    renames = _renames(monkeypatch)
+    result = _handover(site)
+    assert (site.held / "delivery" / "data").stat().st_ino == inode, "S intact"
+    assert renames == []
+    assert result.reasons == ("handover-destination:taken",)
+    assert _state(site) == RetentionState.RELEASED
+    assert (
+        destination.is_dir() if occupant == "directory" else destination.read_bytes() == b"theirs"
+    )
+
+
+def _replace_source(site: Site) -> None:
+    source = site.held / "delivery" / "data"
+    os.rename(source, site.held.parent / "the-original-data")
+    source.mkdir()
+    (source / "other.mov").write_bytes(b"another directory")
+
+
+def _remove_source(site: Site) -> None:
+    os.rename(site.held / "delivery" / "data", site.held.parent / "the-original-data")
+
+
+def _foreign_destination(site: Site) -> None:
+    _remove_source(site)
+    (site.team / "delivery").mkdir()
+
+
+def _file_source(site: Site) -> None:
+    _remove_source(site)
+    (site.held / "delivery" / "data").write_bytes(b"a file where the folder was")
+
+
+_UNRESOLVED: list[tuple[str, Callable[[Site], None]]] = [
+    ("S replaced by another directory", _replace_source),
+    ("S and D absent", _remove_source),
+    ("D with another inode and S absent", _foreign_destination),
+    ("S present but not a directory", _file_source),
+]
+
+
+@pytest.mark.parametrize("held_by_the_gate", [False, True])
+@pytest.mark.parametrize(("case", "change"), _UNRESOLVED, ids=[c[0] for c in _UNRESOLVED])
+def test_recovery_records_an_unresolved_move(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    change: Callable[[Site], None],
+    held_by_the_gate: bool,
+) -> None:
+    """H8: existence alone never proves identity; the gate is not consulted."""
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    change(site)
+    if held_by_the_gate:
+        _hold(site)
+    renames = _renames(monkeypatch)
+    before = sorted(os.listdir(site.team))
+    result = _handover(site)
+    assert renames == [], "never renamed"
+    assert sorted(os.listdir(site.team)) == before
+    assert result == HandoverResult("delivery", False, None, "unresolved"), case
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    paths = {
+        "source_path": str(site.held / "delivery" / "data"),
+        "destination_path": str(site.team / "delivery"),
+    }
+    assert _events(site)[-1] == ("handover_unresolved", paths)
+    # No later pass touches an unresolved intake.
+    count = _event_count(site)
+    assert _handover(site).reason == "state=handover_unresolved"
+    assert renames == []
+    assert _event_count(site) == count
+
+
+def test_a_move_that_becomes_unresolved_inside_the_lock(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H8: the lock that renames classifies again from fresh ``lstat``s."""
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    renames = _renames(monkeypatch)
+    calls = _before_lock(monkeypatch, {2: lambda: _replace_source(site)})
+    result = _handover(site)
+    assert renames == [], "never renamed"
+    assert result.reason == "unresolved"
+    assert calls == [1, 2]
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert _actions(site) == ["handover_attempted", "handover_unresolved"]
+
+
+def _resolve(site: Site, identifier: str = "delivery", reason: str = "moved by hand") -> Any:
+    with session_scope(site.engine) as session:
+        return retention.resolve_handover(session, identifier, actor="ops", reason=reason)
+
+
+def test_resolve_completes_an_unresolved_move(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H9: the gate must pass; then the receipt, both events and ``handed_over``."""
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    _remove_source(site)
+    assert _handover(site).reason == "unresolved"
+    renames = _renames(monkeypatch)
+    _hold(site)
+    count = _event_count(site)
+    refused: retention.RetentionError | None = None
+    try:
+        _resolve(site)
+    except retention.RetentionError as exc:
+        refused = exc
+    assert refused is not None, "refused while the gate holds"
+    assert "skipped-entries:7" in str(refused)
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert _event_count(site) == count
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+    _hold(site, skipped=0)
+    for blank in ("", " \t"):
+        with pytest.raises(ValueError, match="non-blank"):
+            _resolve(site, reason=blank)
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.held / "absent")]))
+    with pytest.raises(retention.RetentionError, match="share-unavailable"):
+        _resolve(site)
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.sentinel)]))
+    assert _event_count(site) == count
+    before = sorted(os.listdir(site.team))
+    result = _resolve(site)
+    destination = site.team / "delivery"
+    assert result == HandoverResult("delivery", True, str(destination), "handed-over")
+    assert _state(site) == RetentionState.HANDED_OVER
+    paths = {
+        "source_path": str(site.held / "delivery" / "data"),
+        "destination_path": str(destination),
+    }
+    assert _events(site)[-2:] == [
+        ("handover_resolved", {"resolution": "moved-by-team", "reason": "moved by hand"}),
+        ("staging_handed_over", {**paths, "outcome": "moved-by-team"}),
+    ]
+    receipt = _receipt(site)
+    assert receipt["destination_path"] == str(destination)
+    assert [entry["as_received_path"] for entry in receipt["files"]] == ["clip.mov"]
+    assert renames == [], "resolve calls no rename"
+    assert sorted(os.listdir(site.team)) == before, "resolve creates no directory"
+    with pytest.raises(retention.RetentionError, match="state=handed_over"):
+        _resolve(site)
+
+
+def test_resolve_refuses_other_states_and_a_missing_attempt(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H9: only an unresolved intake with a recorded attempt; nothing is written."""
+    _deliver(site)
+    _deliver(site, "no-attempt")
+    with Session(site.engine) as session:
+        row = session.get(Intake, "no-attempt")
+        assert row is not None
+        row.retention_state = RetentionState.HANDOVER_UNRESOLVED
+        session.commit()
+    count = _event_count(site)
+    with pytest.raises(retention.RetentionError, match="state=released"):
+        _resolve(site)
+    with pytest.raises(retention.RetentionError, match="no recorded hand-over attempt"):
+        _resolve(site, "no-attempt")
+    assert _event_count(site) == count
+    assert _state(site, "no-attempt") == RetentionState.HANDOVER_UNRESOLVED
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
