@@ -4747,3 +4747,123 @@ def test_fr3_void_write_predicate(tmp_path, changed, monkeypatch):
         if changed == "group":
             assert session.get(Bundle, "ordinary").bundle_group == "now-live"
     engine.dispose()
+
+
+# --- order C3b: the sweep's exclusion and each failure's kind (G3) --------------
+
+
+class _C3bRefusingBuilder(LocalArchiveBuilder):
+    """Fail the build of chosen bundles with an error no caller recognises."""
+
+    def __init__(self, bad_bundle_ids):
+        self.bad_bundle_ids = set(bad_bundle_ids)
+
+    def build(self, *, bundle, **kwargs):
+        if bundle.id in self.bad_bundle_ids:
+            raise RuntimeError("c3b builder refused this bundle")
+        return super().build(bundle=bundle, **kwargs)
+
+
+def _c3b_due_bundles(engine, tmp_path, count):
+    """Due bundles of separate classes and pools, returned oldest first."""
+    now = dt.datetime.now(dt.UTC)
+    identifiers = []
+    with session_scope(engine) as session:
+        for index in range(count):
+            name = f"c3b-{index}"
+            _install_class(session, name, pools=(f"c3b-pool-{index}",), target_bytes=100)
+            for suffix in ("a", "b"):
+                bundle = _enqueue(
+                    session,
+                    artifactclass=name,
+                    source=_source(tmp_path, f"{name}-{suffix}", size=60),
+                    member_path=f"{name}-{suffix}",
+                )
+            bundle.opened_at = now - dt.timedelta(seconds=100 - index)
+            identifiers.append(bundle.id)
+    return identifiers
+
+
+def test_c3b_due_selection_excludes_before_the_limit(engine, tmp_path):
+    from sutradhara.archive_sweeper import due_selection
+
+    first, second, third = _c3b_due_bundles(engine, tmp_path, 3)
+    with session_scope(engine) as session:
+        # Returns the second: the exclusion is applied before the limit.
+        assert due_selection(session, 1, exclude={first}) == [second]
+        assert due_selection(session, 1) == [first]
+        assert due_selection(session, 2, exclude=(second,)) == [first, third]
+        assert due_selection(session, None, exclude=[first, third]) == [second]
+        assert due_selection(session, None, exclude=()) == [first, second, third]
+        assert due_selection(session, 1, exclude=[first, second, third]) == []
+
+
+def test_c3b_sweep_job_takes_exclude_and_names_each_failure_kind(engine, tmp_path, monkeypatch):
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import Job, JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+
+    first, second, third, fourth = _c3b_due_bundles(engine, tmp_path, 4)
+    backend = _WriteBackend(fail_pools=("c3b-pool-2",))
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder",
+        lambda **kw: _C3bRefusingBuilder({fourth}),
+    )
+
+    def run(params):
+        with session_scope(engine) as session:
+            job_id = submit(session, "bundle-sweep", params).id
+        JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+        with session_scope(engine) as session:
+            job = session.get(Job, job_id)
+            attempt = session.scalars(
+                select(JobAttempt).where(JobAttempt.job_id == job_id).order_by(JobAttempt.id)
+            ).all()[-1]
+            observations = attempt.detail["observations"]
+            return job.status, job.last_error, observations[-1] if observations else None
+
+    status, error, observation = run({"max_flushes": 1, "exclude": [first]})
+    assert (status, error) == ("succeeded", None)
+    assert observation["selected"] == [second]
+    assert observation["flushed"] == [second]
+    with session_scope(engine) as session:
+        assert session.get(Bundle, first).status == "open"
+        assert session.get(Bundle, second).status == "sealed"
+
+    status, error, observation = run({"exclude": [first]})
+    assert (status, error) == ("succeeded", None)
+    assert observation["selected"] == [third, fourth]
+    assert observation["failed"] == [third, fourth]
+    kinds = {entry["id"]: entry["kind"] for entry in observation["failures"]}
+    assert kinds == {third: "sealed-without-copy", fourth: "RuntimeError"}
+    assert [sorted(entry) for entry in observation["failures"]] == [["id", "kind", "reason"]] * 2
+    assert observation["failures"][0]["reason"].startswith("sealed with no copy")
+    assert observation["failures"][1]["reason"] == "c3b builder refused this bundle"
+    with session_scope(engine) as session:
+        assert session.get(Bundle, first).status == "open"
+        assert session.get(Bundle, third).status == "sealed"
+        assert session.get(Bundle, fourth).status == "open"
+
+    for invalid in ("not-a-list", [first, 3], {"id": first}):
+        status, error, observation = run({"exclude": invalid})
+        assert status == "failed"
+        assert "bundle-sweep params.exclude must be a list of bundle ids" in error
+        assert observation is None
+    with session_scope(engine) as session:
+        assert session.get(Bundle, first).status == "open"
+
+
+def test_c3b_sweep_result_carries_kinds_beside_failed(engine, tmp_path):
+    first, second = _c3b_due_bundles(engine, tmp_path, 2)
+    backend = _WriteBackend(fail_pools=("c3b-pool-0",))
+    with session_scope(engine) as session:
+        result = sweep_bundles(
+            session,
+            backends=_backends(session, backend),
+            builder=_C3bRefusingBuilder({second}),
+            exclude=(),
+        )
+    assert [bundle_id for bundle_id, _reason in result.failed] == [first, second]
+    assert result.failed_kinds == ["sealed-without-copy", "RuntimeError"]

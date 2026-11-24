@@ -2795,3 +2795,129 @@ def test_media_finding_over_real_grpc():
         with pytest.raises(BackendMediaError):
             backend.read_range(_read_locator(hashlib.sha256(b"x").hexdigest()), ByteRange(0, 0))
     assert servicer.closed
+
+
+# --- order C3b: the bay's state (G1) and the torn-end mark (G2) -----------------
+
+
+class _C3bLibrary:
+    """Live status with a scripted list of assignments, or a scripted failure."""
+
+    def __init__(self, assignments=(), error=None):
+        self.assignments = list(assignments)
+        self.error = error
+        self.timeouts = []
+
+    def GetLiveStatus(self, request, timeout=None):
+        self.timeouts.append(timeout)
+        if self.error is not None:
+            raise self.error
+        return layer5_pb2.GetLiveStatusResponse(drive_assignments=self.assignments)
+
+
+def _c3b_assignment(state: str, *, serial: str = "LIB-A", bay: int = 0):
+    return layer5_pb2.DriveAssignment(
+        library_serial=serial,
+        bay=bay,
+        drive_uuid=bytes.fromhex("11" * 16),
+        state=layer5_pb2.DriveAssignment.State.Value(f"DRIVE_ASSIGNMENT_STATE_{state}"),
+    )
+
+
+def test_c3b_bay_state_reads_one_exact_bay() -> None:
+    def state(library, serial="LIB-A", bay=0):
+        return RemanenceBackend("primary-tape", library=library).bay_state(serial, bay)
+
+    # No matching bay is unknown: an empty list, another bay and another serial
+    # must never read as a free drive.
+    assert state(_C3bLibrary([])) == "unknown"
+    assert state(_C3bLibrary([_c3b_assignment("IDLE", bay=1)])) == "unknown"
+    assert state(_C3bLibrary([_c3b_assignment("IDLE", serial="LIB-B")])) == "unknown"
+
+    idle = _C3bLibrary([_c3b_assignment("IDLE"), _c3b_assignment("ACTIVE", bay=1)])
+    assert state(idle) == "idle"
+    assert idle.timeouts == [remanence_module._PLAN_METADATA_TIMEOUT_SECONDS]
+    assert state(idle, bay=1) == "busy"
+    assert state(_C3bLibrary([_c3b_assignment("ACTIVE")])) == "busy"
+    assert state(_C3bLibrary([_c3b_assignment("UNSPECIFIED")])) == "unknown"
+    # Two assignments for one bay are ambiguous, even when both say idle.
+    assert state(_C3bLibrary([_c3b_assignment("IDLE"), _c3b_assignment("IDLE")])) == "unknown"
+    assert state(_C3bLibrary([_c3b_assignment("IDLE")], error=_LostRaceError())) == "unknown"
+    assert RemanenceBackend("primary-tape").bay_state("LIB-A", 0) == "unknown"
+
+
+class _C3bOpenRefusal(grpc.RpcError):  # type: ignore[misc]
+    def __init__(self, trailers=None):
+        self._trailers = trailers
+
+    def code(self) -> grpc.StatusCode:
+        return grpc.StatusCode.UNAVAILABLE
+
+    def details(self) -> str:
+        return "append suffix at LBA 4096 could not be proven empty"
+
+    def trailing_metadata(self):
+        return self._trailers
+
+
+class _C3bRefusingWriteClient:
+    def __init__(self, error: grpc.RpcError) -> None:
+        self.error = error
+
+    def OpenWriteSession(self, request, timeout=None):
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "case", ["no-key", "none", "absent", "raises", "non-callable", "str-key", "bytes-key"]
+)
+def test_c3b_refused_write_open_carries_the_torn_end_mark(case: str) -> None:
+    base = (
+        "Remanence OpenWriteSession at 'unix:///run/rem.sock' failed: "
+        "UNAVAILABLE: append suffix at LBA 4096 could not be proven empty"
+    )
+    if case == "no-key":
+        error: grpc.RpcError = _C3bOpenRefusal((("remanence-retry", "after-inspection"),))
+    elif case == "none":
+        error = _C3bOpenRefusal(None)
+    elif case == "absent":
+
+        class NoTrailers(grpc.RpcError):  # type: ignore[misc]
+            def code(self):
+                return grpc.StatusCode.UNAVAILABLE
+
+            def details(self):
+                return "append suffix at LBA 4096 could not be proven empty"
+
+        error = NoTrailers()
+    elif case == "raises":
+        error = _C3bOpenRefusal()
+
+        def unreadable():
+            raise RuntimeError("trailers unavailable")
+
+        error.trailing_metadata = unreadable  # type: ignore[method-assign]
+    elif case == "non-callable":
+        error = _C3bOpenRefusal()
+        error.trailing_metadata = "unavailable"  # type: ignore[method-assign,assignment]
+    elif case == "str-key":
+        error = _C3bOpenRefusal(
+            (("remanence-retry", "after-inspection"), ("remanence-torn-tail", "inspect"))
+        )
+    else:
+        error = _C3bOpenRefusal(((b"remanence-torn-tail", b""),))
+    backend = RemanenceBackend(
+        "primary-tape",
+        endpoint="unix:///run/rem.sock",
+        write_session=_C3bRefusingWriteClient(error),  # type: ignore[arg-type]
+    )
+    with pytest.raises(BackendUnavailableError) as caught:
+        backend.open_batch("seg-tape")
+    message = str(caught.value)
+    if case in {"str-key", "bytes-key"}:
+        assert message == f"{base} {remanence_module.TORN_TAIL_MARK}"
+        assert remanence_module.TORN_TAIL_MARK == "[remanence-torn-tail]"
+    else:
+        # Byte-identical to the base's message: nothing but the label adds the mark.
+        assert message == base
+    assert caught.value.__cause__ is error

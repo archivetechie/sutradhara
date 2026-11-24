@@ -497,3 +497,148 @@ def _add_blocked_condition(
             updated_at=dt.datetime.now(dt.UTC),
         )
     )
+
+
+# --- order C3b: process_targets names the job of each condition it works (G4) ---
+
+
+def _c3b_register(monkeypatch, domain: str, *, returns_job: bool = True, desired: bool = True):
+    """Register a throwaway domain whose reconcile step submits one deduplicated job."""
+    from sutradhara.jobs.reconcilers import registry
+
+    submitted: list[int] = []
+
+    def observe(session, target_key):
+        return registry.TargetObservation(
+            target_key=target_key, desired=desired, observed_state=OBSERVED_MISSING
+        )
+
+    def reconcile_target(session, target_key):
+        job = submit(
+            session,
+            "c3b-noop",
+            {"target": target_key},
+            recon_domain=domain,
+            recon_target_key=target_key,
+            dedupe_key=f"{domain}:{target_key}",
+        )
+        submitted.append(job.id)
+        return job if returns_job else None
+
+    monkeypatch.setitem(
+        registry._RECONCILERS,
+        domain,
+        registry.Reconciler(
+            enumerate_targets=lambda session, cursor, batch: [],
+            observe=observe,
+            reconcile_target=reconcile_target,
+        ),
+    )
+    return submitted
+
+
+def _c3b_condition(session, domain: str, key: str, *, due_in: float, condition: str) -> None:
+    now = dt.datetime.now(dt.UTC)
+    session.add(
+        ReconciliationCondition(
+            domain=domain,
+            target_key=key,
+            observed_state=OBSERVED_MISSING,
+            condition=condition,
+            attempt_count=3 if condition == CONDITION_BLOCKED else 0,
+            next_eligible_at=(
+                None if condition == CONDITION_BLOCKED else now + dt.timedelta(seconds=due_in)
+            ),
+            updated_at=now,
+        )
+    )
+    session.flush()
+
+
+def test_c3b_process_targets_returns_each_job_id(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.jobs.reconcilers.spine import ProcessedTarget, process, process_targets
+
+    domain = "c3b-jobs"
+    submitted = _c3b_register(monkeypatch, domain)
+    with session_scope(engine) as session:
+        _c3b_condition(session, domain, "a", due_in=-30, condition=CONDITION_OPEN)
+        _c3b_condition(session, domain, "b", due_in=-20, condition=CONDITION_OPEN)
+        _c3b_condition(session, domain, "blocked", due_in=0, condition=CONDITION_BLOCKED)
+        _c3b_condition(session, domain, "later", due_in=1800, condition=CONDITION_BACKOFF)
+
+        first = process_targets(session, domain, limit=1)
+        assert first == [ProcessedTarget(target_key="a", job_id=submitted[0])]
+        job = session.get(Job, submitted[0])
+        assert job is not None
+        assert job.status == JobStatus.PENDING
+
+        # Called again while that job is live: the same id, and nothing submitted.
+        again = process_targets(session, domain, limit=1)
+        assert again == [ProcessedTarget(target_key="a", job_id=submitted[0])]
+        assert len(submitted) == 1
+        assert session.scalar(select(func.count()).select_from(Job)) == 1
+
+        # An excluded condition is left unworked and does not use up the limit.
+        skipped = process_targets(session, domain, limit=1, exclude={"a"})
+        assert skipped == [ProcessedTarget(target_key="b", job_id=submitted[1])]
+        assert len(submitted) == 2
+
+        # A blocked condition yields no entry, and one in backoff is not due yet.
+        everything = process_targets(session, domain, limit=100)
+        assert everything == [
+            ProcessedTarget(target_key="a", job_id=submitted[0]),
+            ProcessedTarget(target_key="b", job_id=submitted[1]),
+        ]
+        assert process_targets(session, domain, limit=100, exclude=["a", "b"]) == []
+        assert len(submitted) == 2
+
+        # With the caller's clock an hour ahead the backoff has passed. The clock
+        # is given in another zone: the worklist and the gate must read one instant.
+        ahead = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)).astimezone(
+            dt.timezone(dt.timedelta(hours=-8))
+        )
+        later = process_targets(session, domain, limit=100, now=ahead, exclude=("a", "b"))
+        assert later == [ProcessedTarget(target_key="later", job_id=submitted[2])]
+        assert len(submitted) == 3
+
+        # process keeps its result: the count of conditions worked on the real clock.
+        assert process(session, domain, limit=100) == 2
+        assert process(session, domain, limit=1) == 1
+        assert len(submitted) == 3
+
+
+def test_c3b_process_targets_job_id_is_none_without_a_job(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.jobs.reconcilers.spine import ProcessedTarget, process_targets
+
+    silent = _c3b_register(monkeypatch, "c3b-silent", returns_job=False)
+    unwanted = _c3b_register(monkeypatch, "c3b-unwanted", desired=False)
+    with session_scope(engine) as session:
+        _c3b_condition(session, "c3b-silent", "s", due_in=-5, condition=CONDITION_OPEN)
+        _c3b_condition(session, "c3b-unwanted", "u", due_in=-5, condition=CONDITION_OPEN)
+        # A reconciler whose own function returns None gives no id for a new job.
+        assert process_targets(session, "c3b-silent", limit=1) == [
+            ProcessedTarget(target_key="s", job_id=None)
+        ]
+        assert len(silent) == 1
+        # A condition that needed no job (it became satisfied) is an entry without one.
+        assert process_targets(session, "c3b-unwanted", limit=1) == [
+            ProcessedTarget(target_key="u", job_id=None)
+        ]
+        assert unwanted == []
+        assert process_targets(session, "c3b-unwanted", limit=1) == []
+
+
+def test_c3b_bundle_copy_reconcile_target_returns_the_submitted_job(engine: Engine) -> None:
+    from sutradhara.jobs.reconcilers import bundle_copy
+
+    with session_scope(engine) as session:
+        job = bundle_copy.reconcile_target(session, "bundle-c3b")
+        assert isinstance(job, Job)
+        assert (job.kind, job.params) == ("bundle-repair", {"bundle_id": "bundle-c3b"})
+        assert (job.priority, job.required_resources) == (0, [])
+        assert (job.recon_domain, job.recon_target_key) == ("bundle_copy", "bundle-c3b")
+        assert bundle_copy.reconcile_target(session, "bundle-c3b").id == job.id

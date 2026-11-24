@@ -33,7 +33,7 @@ from sutradhara.durability import (
     pending_verification_copy_ids,
 )
 from sutradhara.jobs.engine import submit
-from sutradhara.jobs.models import ReconciliationCondition
+from sutradhara.jobs.models import Job, ReconciliationCondition
 from sutradhara.jobs.reconcilers.conditions import (
     CONDITION_BLOCKED,
     OBSERVED_MISSING,
@@ -158,10 +158,10 @@ def blocked_projection_for_bundle(session: Session, bundle_id: str) -> tuple[str
     return "durability-floor-unsatisfiable", structural_message
 
 
-def reconcile_target(session: Session, target_key: str) -> None:
-    """Enqueue one bundle repair job for a bundle-copy condition."""
+def reconcile_target(session: Session, target_key: str) -> Job:
+    """Enqueue one bundle repair job for a bundle-copy condition and return it."""
 
-    submit(
+    return submit(
         session,
         "bundle-repair",
         {"bundle_id": target_key},

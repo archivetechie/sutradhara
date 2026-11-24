@@ -36,6 +36,13 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
     rem_bin = params.get("rem_bin")
     if rem_bin is not None and not isinstance(rem_bin, str):
         raise ValueError(f"bundle-sweep params.rem_bin must be a string; got {rem_bin!r}")
+    exclude = params.get("exclude")
+    if exclude is None:
+        exclude = []
+    elif not isinstance(exclude, list) or not all(isinstance(item, str) for item in exclude):
+        raise ValueError(
+            f"bundle-sweep params.exclude must be a list of bundle ids; got {exclude!r}"
+        )
 
     backends = sweep_backends(ctx.session)
     for name in sorted({backend.name for backend in backends.values()}):
@@ -46,6 +53,7 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
         builder=make_archive_builder(rem_bin=rem_bin),
         key_epoch=key_epoch,
         max_flushes=params.get("max_flushes"),
+        exclude=exclude,
     )
     ctx.observe(
         {
@@ -56,7 +64,10 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
             "failed": [bundle_id for bundle_id, _ in result.failed],
             "selected": list(result.selected),
             "failures": [
-                {"id": bundle_id, "reason": reason} for bundle_id, reason in result.failed
+                {"id": bundle_id, "reason": reason, "kind": kind}
+                for (bundle_id, reason), kind in zip(
+                    result.failed, result.failed_kinds, strict=True
+                )
             ],
         }
     )

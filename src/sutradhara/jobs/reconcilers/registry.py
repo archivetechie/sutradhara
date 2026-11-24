@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from sutradhara.jobs.models import ReconciliationCondition
+from sutradhara.jobs.models import Job, ReconciliationCondition
 
 
 @dataclass(frozen=True)
@@ -30,7 +30,7 @@ class Reconciler:
 
     enumerate_targets: Callable[[Session, int | None, int], Iterable[TargetObservation]]
     observe: Callable[[Session, str], TargetObservation]
-    reconcile_target: Callable[[Session, str], None]
+    reconcile_target: Callable[[Session, str], Job | None]
     classify_condition: Callable[[Session, str, ReconciliationCondition], None] | None = None
 
 

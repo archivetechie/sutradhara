@@ -45,7 +45,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import socket
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -83,6 +83,9 @@ class SweepResult:
     flushed: tuple[str, ...] = ()
     failed: list[tuple[str, str]] = field(default_factory=list)
     selected: tuple[str, ...] = ()
+    # One kind per entry of ``failed``, in the same order: the exception's
+    # class name, or ``sealed-without-copy`` (the structured event's reason).
+    failed_kinds: list[str] = field(default_factory=list)
 
     @property
     def acted(self) -> int:
@@ -418,16 +421,28 @@ def _validate_max_flushes(max_flushes: int | None) -> None:
 
 
 def due_selection(
-    session: Session, max_flushes: int | None, *, now: dt.datetime | None = None
+    session: Session,
+    max_flushes: int | None,
+    *,
+    now: dt.datetime | None = None,
+    exclude: Collection[str] = (),
 ) -> list[str]:
-    """Select the distinct due/drained/reclaimable union without changing state."""
+    """Select the distinct due/drained/reclaimable union without changing state.
+
+    Bundle ids in ``exclude`` are dropped before the limit is applied, so a
+    caller that skips one bundle still gets the next due one.
+    """
     _validate_max_flushes(max_flushes)
     with session.no_autoflush:
-        return _scalar_due_selection(session, max_flushes, now=now)
+        return _scalar_due_selection(session, max_flushes, now=now, exclude=exclude)
 
 
 def _scalar_due_selection(
-    session: Session, max_flushes: int | None, *, now: dt.datetime | None
+    session: Session,
+    max_flushes: int | None,
+    *,
+    now: dt.datetime | None,
+    exclude: Collection[str] = (),
 ) -> list[str]:
     """Read bundle, job and policy facts in one statement without ORM population."""
     columns = [
@@ -501,9 +516,10 @@ def _scalar_due_selection(
             )
     reference = _selection_utc(now or dt.datetime.now(dt.UTC))
     point = session.info.get("sutradhara_commit_point")
+    excluded = frozenset(exclude)
     selected = []
     for row in snapshot:
-        if row.kind != "bundle" or row.member_count <= 0:
+        if row.kind != "bundle" or row.member_count <= 0 or row.id in excluded:
             continue
         opened = _selection_utc(row.opened_at)
         if row.status == "flushing":
@@ -550,6 +566,7 @@ def sweep_bundles(
     now: dt.datetime | None = None,
     reap: bool = True,
     max_flushes: int | None = None,
+    exclude: Collection[str] = (),
 ) -> SweepResult:
     """Run one full sweeper pass: reap, void-seal, drain, then flush what is due.
 
@@ -575,7 +592,7 @@ def sweep_bundles(
 
     drained = {bundle.id: bundle for bundle in drain_candidates(session, live=live)}
     result.drained = tuple(sorted(drained))
-    result.selected = tuple(due_selection(session, max_flushes, now=now))
+    result.selected = tuple(due_selection(session, max_flushes, now=now, exclude=exclude))
     flushed: list[str] = []
     for bundle_id in result.selected:
         try:
@@ -599,6 +616,7 @@ def sweep_bundles(
             # committed attempts. The result and structured event report the
             # failure, and the CLI exits non-zero.
             result.failed.append((bundle_id, str(exc)))
+            result.failed_kinds.append(type(exc).__name__)
             emit_structured_event(
                 "bundle_sweep_flush_failed",
                 bundle_id=bundle_id,
@@ -615,6 +633,7 @@ def sweep_bundles(
             if flush_result.condition_message:
                 message += f": {flush_result.condition_message}"
             result.failed.append((bundle_id, message))
+            result.failed_kinds.append("sealed-without-copy")
             emit_structured_event(
                 "bundle_sweep_flush_failed",
                 bundle_id=bundle_id,

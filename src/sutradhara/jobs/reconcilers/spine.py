@@ -8,6 +8,8 @@ enqueues one ordinary job when the gate is open.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Collection
+from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -49,6 +51,14 @@ def discover(
     return count
 
 
+@dataclass(frozen=True)
+class ProcessedTarget:
+    """One condition ``process_targets`` worked, with its live job when it has one."""
+
+    target_key: str
+    job_id: int | None
+
+
 def process(
     session: Session,
     domain: str,
@@ -57,9 +67,29 @@ def process(
 ) -> int:
     """Act on due workable conditions for ``domain``."""
 
+    return len(process_targets(session, domain, limit=limit))
+
+
+def process_targets(
+    session: Session,
+    domain: str,
+    *,
+    limit: int = 100,
+    now: dt.datetime | None = None,
+    exclude: Collection[str] = (),
+) -> list[ProcessedTarget]:
+    """Act on due workable conditions for ``domain`` and name each one worked.
+
+    ``job_id`` is the job the reconciler submitted when the gate was open, or
+    the live job of that target when that job is what kept the gate closed;
+    otherwise ``None``. Target keys in ``exclude`` are neither worked nor
+    counted against ``limit``. A given ``now`` replaces the real clock for the
+    worklist and for the gate alike.
+    """
+
     reconciler = get_reconciler(domain)
-    processed = 0
-    for condition in due_workable(session, domain, limit=limit):
+    worked: list[ProcessedTarget] = []
+    for condition in due_workable(session, domain, limit=limit, now=now, exclude=exclude):
         observation = reconciler.observe(session, condition.target_key)
         refreshed = record_observation(
             session,
@@ -70,16 +100,19 @@ def process(
         )
         if reconciler.classify_condition is not None:
             reconciler.classify_condition(session, condition.target_key, refreshed)
-        if gate_open(
+        is_open, job_id = _gate(
             session,
             domain=domain,
             target_key=condition.target_key,
             condition=refreshed,
             desired=observation.desired,
-        ):
-            reconciler.reconcile_target(session, condition.target_key)
-        processed += 1
-    return processed
+            now=now,
+        )
+        if is_open:
+            job = reconciler.reconcile_target(session, condition.target_key)
+            job_id = None if job is None else job.id
+        worked.append(ProcessedTarget(target_key=condition.target_key, job_id=job_id))
+    return worked
 
 
 def reconcile(
@@ -137,20 +170,27 @@ def due_workable(
     *,
     limit: int,
     now: dt.datetime | None = None,
+    exclude: Collection[str] = (),
 ) -> list[ReconciliationCondition]:
-    """Return due open/backoff rows using ``ix_condition_work``."""
+    """Return due open/backoff rows using ``ix_condition_work``.
 
-    due_at = now or _utcnow()
+    Target keys in ``exclude`` are left out before the limit is applied.
+    """
+
+    due_at = _utcnow() if now is None else _as_utc(now)
+    query = select(ReconciliationCondition).where(
+        ReconciliationCondition.domain == domain,
+        ReconciliationCondition.condition.in_((CONDITION_OPEN, CONDITION_BACKOFF)),
+        ReconciliationCondition.next_eligible_at <= due_at,
+    )
+    excluded = sorted(set(exclude))
+    if excluded:
+        query = query.where(ReconciliationCondition.target_key.not_in(excluded))
     return list(
         session.scalars(
-            select(ReconciliationCondition)
-            .where(
-                ReconciliationCondition.domain == domain,
-                ReconciliationCondition.condition.in_((CONDITION_OPEN, CONDITION_BACKOFF)),
-                ReconciliationCondition.next_eligible_at <= due_at,
-            )
-            .order_by(ReconciliationCondition.next_eligible_at, ReconciliationCondition.id)
-            .limit(limit)
+            query.order_by(
+                ReconciliationCondition.next_eligible_at, ReconciliationCondition.id
+            ).limit(limit)
         )
     )
 
@@ -166,14 +206,36 @@ def gate_open(
 ) -> bool:
     """Return true when a condition can enqueue a new attempt."""
 
+    is_open, _live_job_id = _gate(
+        session,
+        domain=domain,
+        target_key=target_key,
+        condition=condition,
+        desired=desired,
+        now=now,
+    )
+    return is_open
+
+
+def _gate(
+    session: Session,
+    *,
+    domain: str,
+    target_key: str,
+    condition: ReconciliationCondition,
+    desired: bool,
+    now: dt.datetime | None = None,
+) -> tuple[bool, int | None]:
+    """``gate_open``'s answer, with the live job's id when that job closed the gate."""
+
     if not desired:
-        return False
+        return False, None
     if condition.condition not in (CONDITION_OPEN, CONDITION_BACKOFF):
-        return False
+        return False, None
     if condition.next_eligible_at is None:
-        return False
+        return False, None
     if _as_utc(condition.next_eligible_at) > _as_utc(now or _utcnow()):
-        return False
+        return False, None
     live_job_id = session.scalars(
         select(Job.id)
         .where(
@@ -183,7 +245,7 @@ def gate_open(
         )
         .limit(1)
     ).first()
-    return live_job_id is None
+    return live_job_id is None, live_job_id
 
 
 def _utcnow() -> dt.datetime:
