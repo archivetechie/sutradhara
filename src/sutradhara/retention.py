@@ -1592,7 +1592,13 @@ def _handover_destination(row: Intake, team_root: Path) -> tuple[Path | None, st
     )
     if not handover_fs.safe_component(name):
         return None, "handover-destination:unsafe-name"
-    for candidate in (team_root / name, team_root / f"{name} ({row.intake_id})"):
+    candidates = [name]
+    # The second name is one more component on the same server: it is tried
+    # only when it is safe there too (D-C3a2-2).
+    second = f"{name} ({row.intake_id})"
+    if handover_fs.safe_component(second):
+        candidates.append(second)
+    for candidate in (team_root / choice for choice in candidates):
         found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
         if hold is not None:
             return None, hold

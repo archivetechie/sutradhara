@@ -21,7 +21,7 @@ import pytest
 from sqlalchemy import Engine, event, update
 from sqlalchemy.orm import Session
 
-from sutradhara import retention
+from sutradhara import handover_fs, retention
 from sutradhara.backend.port import WitnessResult
 from sutradhara.catalog.models import (
     ArtifactClassPool,
@@ -442,3 +442,130 @@ def test_regate_plans_use_selective_indexes(
             assert not forbidden_plans, ("nonselective re-gate plans", profile, forbidden_plans)
     finally:
         engine.dispose()
+
+
+def test_handover_lock_at_scale(
+    tmp_path: Path,
+    scale_environment: list[int],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """H19: what runs under the renaming lock does not grow with the delivery."""
+    sizes = (2000, 200000) if os.environ.get("SUTRA_C3A_SCALE") == "1" else (200, 2000)
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_bytes(b"share")
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "local")
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
+    if handover_fs.share_identity(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
+        real_identity = handover_fs.share_identity
+        print("tmp_path is neither xfs nor ext4: share_identity reports ext4 for this test")
+        monkeypatch.setattr(
+            handover_fs,
+            "share_identity",
+            lambda path: handover_fs.ShareIdentity(0xEF53, real_identity(path).device, False),
+        )
+    under_lock_counts: list[int] = []
+    rows_under_lock: list[list[str]] = []
+    for arm, size in enumerate(sizes):
+        url, root = _seed(tmp_path / f"handover-{arm}", size)
+        team = tmp_path / f"team-{arm}"
+        team.mkdir()
+        engine = make_engine(url)
+        with engine.begin() as conn:
+            conn.execute(update(Intake).values(handover_team_root=str(team)))
+        begins: list[tuple[int, float]] = []
+        commits: list[tuple[int, float]] = []
+        ages: list[float] = []
+        preparations: list[float] = []
+        rows_sql: list[str] = []
+        real_begin = retention._begin_immediate
+        real_stale = retention._witness_answers_stale
+        real_prepare = retention._prepare_receipt
+        real_rows = retention._receipt_rows
+        scale_environment.clear()
+        try:
+            with monkeypatch.context() as patch, _capture_statements(engine) as statements:
+
+                def begin(
+                    session: Session,
+                    begins: list[tuple[int, float]] = begins,
+                    statements: list[_Statement] = statements,
+                    real_begin: Any = real_begin,
+                ) -> None:
+                    real_begin(session)
+                    begins.append((len(statements), time.perf_counter()))
+
+                def committed(
+                    _conn: Any,
+                    commits: list[tuple[int, float]] = commits,
+                    statements: list[_Statement] = statements,
+                ) -> None:
+                    commits.append((len(statements), time.perf_counter()))
+
+                def stale(
+                    answers: Any, ages: list[float] = ages, real_stale: Any = real_stale
+                ) -> bool:
+                    oldest = min(answer.observed_at for answer in answers.values())
+                    ages.append((retention._utcnow() - oldest).total_seconds())
+                    return bool(real_stale(answers))
+
+                def prepare(
+                    *args: Any,
+                    preparations: list[float] = preparations,
+                    real_prepare: Any = real_prepare,
+                    **kwargs: Any,
+                ) -> Any:
+                    started = time.perf_counter()
+                    prepared = real_prepare(*args, **kwargs)
+                    preparations.append(time.perf_counter() - started)
+                    return prepared
+
+                def rows(
+                    session: Session,
+                    intake: Intake,
+                    rows_sql: list[str] = rows_sql,
+                    statements: list[_Statement] = statements,
+                    real_rows: Any = real_rows,
+                ) -> Any:
+                    found = real_rows(session, intake)
+                    rows_sql.append(statements[-1].statement)
+                    return found
+
+                patch.setattr(retention, "_begin_immediate", begin)
+                patch.setattr(retention, "_witness_answers_stale", stale)
+                patch.setattr(retention, "_prepare_receipt", prepare)
+                patch.setattr(retention, "_receipt_rows", rows)
+                event.listen(engine, "commit", committed)
+                try:
+                    with Session(engine) as session:
+                        result = retention.handover_staging(session, "scale", actor="test")
+                finally:
+                    event.remove(engine, "commit", committed)
+        finally:
+            engine.dispose()
+        assert result.handed_over, result
+        receipt = json.loads((root / "handed-over.json").read_text())
+        assert len(receipt["files"]) == size
+        assert (team / "scale").is_dir()
+        # The loop pass that renames is the last lock taken; its commit is the next one.
+        lock_index, lock_started = begins[-1]
+        commit_index, lock_ended = next(mark for mark in commits if mark[1] > lock_started)
+        under_lock = [sql.statement for sql in statements[lock_index:commit_index]]
+        metrics = {
+            "files": size,
+            "lock_seconds": lock_ended - lock_started,
+            "oldest_witness_to_age_check_seconds": ages[-1],
+            "receipt_preparation_seconds": preparations[-1],
+            "loop_passes": len(begins) - 1,
+            "statements_under_lock": len(under_lock),
+            "witness_calls": len(scale_environment),
+            "host_load": os.getloadavg(),
+        }
+        with capsys.disabled():
+            print("H19_MEASUREMENT " + json.dumps(metrics), flush=True)
+        assert rows_sql, metrics
+        assert all("as_received_path" in sql for sql in rows_sql), metrics
+        under_lock_counts.append(len(under_lock))
+        rows_under_lock.append([sql for sql in under_lock if sql in rows_sql])
+    assert under_lock_counts[0] == under_lock_counts[1], (sizes, under_lock_counts)
+    assert rows_under_lock == [[], []], "the receipt's rows statement ran under the renaming lock"

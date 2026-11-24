@@ -609,6 +609,22 @@ def test_names(site: Site) -> None:
     ]
 
 
+def test_the_second_name_must_be_safe_too(site: Site) -> None:
+    """D-C3a2-2: a taken name whose second choice the server would not store holds."""
+    label = "L" * 195
+    _deliver(site, "long-label", label=label)
+    (site.team / label).mkdir()
+    assert handover_fs.safe_component(label)
+    assert not handover_fs.safe_component(f"{label} (long-label)")
+    result = _handover(site, "long-label")
+    assert "handover_attempted" not in _actions(site, "long-label"), "no attempt row"
+    assert (site.held / "long-label" / "data" / "clip.mov").exists(), "nothing renamed"
+    assert os.listdir(site.team) == [label]
+    assert os.listdir(site.team / label) == []
+    assert result.reasons == ("handover-destination:taken",)
+    assert _state(site, "long-label") == RetentionState.RELEASED
+
+
 @pytest.mark.parametrize("name", ["EACCES", "EBUSY", "EPERM", "EINVAL", "EXDEV", "ENOSYS"])
 def test_rename_errors_hold(site: Site, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     """H10: a refused rename is a hold naming its errno; nothing is worked around."""
