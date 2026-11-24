@@ -1032,15 +1032,21 @@ def hash_payload_tree(
 
 
 def _validation_payload_paths(root: Path) -> Iterator[Path]:
-    """Expose transient scandir failures only to validation, preserving partial inventories."""
+    """Classify validation traversal faults without changing non-transient outcomes."""
 
     try:
-        with os.scandir(root) as scan:
-            entries = list(scan)
+        scan = os.scandir(root)
     except OSError as exc:
         if is_transient_share_error(exc):
             raise ShareTransientError(str(exc)) from exc
         return
+    with scan:
+        try:
+            entries = list(scan)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
+            raise
     directories: list[Path] = []
     for entry in entries:
         path = Path(entry.path)

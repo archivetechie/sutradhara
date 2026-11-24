@@ -182,6 +182,11 @@ def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
             register_intake(session, bag.intake_dir, cloud_backend_name="none")
         assert caught.value.__cause__ is fault
         return
+    if case == "advance-eacces":
+        with pytest.raises(PermissionError) as caught, session_scope(engine) as session:
+            register_intake(session, bag.intake_dir, cloud_backend_name="none")
+        assert caught.value is fault
+        return
     with session_scope(engine) as session:
         outcome = register_intake(session, bag.intake_dir, cloud_backend_name="none")
     validation = receive_core.validate_bag(bag.intake_dir)
