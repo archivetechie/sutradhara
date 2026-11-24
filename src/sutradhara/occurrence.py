@@ -1,0 +1,264 @@
+"""Read-only occurrence coverage and preview clock for obligated deliveries.
+
+Catalogue coverage binds the received name and bytes to a measured copy in
+every required pool. Remote retention witnesses remain the gate's concern.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from dataclasses import dataclass
+from typing import Any, cast
+
+from sqlalchemy import and_, case, func, literal, select
+from sqlalchemy.orm import Session
+
+from sutradhara.catalog.models import (
+    AssetDerivation,
+    AssetLocator,
+    Bundle,
+    BundleMember,
+    Copy,
+    IngestItem,
+    Intake,
+    VerifyReceipt,
+)
+from sutradhara.durability import _copy_health_filter, _policy_targets
+from sutradhara.replication import ReplicationError
+
+
+@dataclass(frozen=True)
+class CoverageCount:
+    """Original occurrence count and original byte count."""
+
+    files: int
+    bytes: int
+
+
+@dataclass(frozen=True)
+class OccurrenceCoverage:
+    """Total originals and their disjoint, quarantine-first coverage buckets."""
+
+    total: CoverageCount
+    not_enqueued: CoverageCount
+    enqueued: CoverageCount
+    quarantined: CoverageCount
+    verified: CoverageCount
+
+
+def _original_predicate(intake: Intake) -> Any:
+    return and_(
+        IngestItem.intake_id == intake.intake_id,
+        ~select(AssetDerivation.id)
+        .where(AssetDerivation.derived_item_id == IngestItem.id)
+        .correlate(IngestItem)
+        .exists(),
+    )
+
+
+def _stored_name() -> Any:
+    """C2's registered stored-name expression, shared by every query here."""
+    stored = func.json_extract(IngestItem.item_metadata, "$.stored_member_path")
+    return (
+        IngestItem.intake_id
+        + literal("/")
+        + case(
+            (
+                and_(
+                    func.json_type(IngestItem.item_metadata, "$.stored_member_path") == "text",
+                    stored != "",
+                ),
+                stored,
+            ),
+            else_=IngestItem.as_received_path,
+        )
+    )
+
+
+def _required_pools(session: Session, intake: Intake) -> Any:
+    if intake.handover_team_root is None:
+        raise ValueError("occurrence coverage requires a handover obligation")
+    rows: list[tuple[str, str, int]] = []
+    classes = session.scalars(
+        select(IngestItem.artifactclass).where(_original_predicate(intake)).distinct()
+    )
+    for artifactclass in classes:
+        try:
+            targets = _policy_targets(session, artifactclass)
+        except (ReplicationError, ValueError):
+            continue
+        rows.extend((artifactclass, target.pool_id, target.backend_id) for _, target in targets)
+    bound = func.json_each(json.dumps(rows)).table_valued("value")
+    return select(
+        func.json_extract(bound.c.value, "$[0]").label("artifactclass"),
+        func.json_extract(bound.c.value, "$[1]").label("pool_id"),
+        func.json_extract(bound.c.value, "$[2]").label("backend_id"),
+    ).cte("required_pools")
+
+
+def _covering_query(required: Any) -> Any:
+    """The single copy-qualification predicate, correlated to an original/pool."""
+    name = _stored_name()
+    member = (
+        select(BundleMember.id)
+        .where(
+            BundleMember.logical_asset_hash == IngestItem.logical_asset_hash,
+            BundleMember.bundle_id == AssetLocator.bundle_id,
+            BundleMember.artifactclass == IngestItem.artifactclass,
+            BundleMember.member_path == name,
+        )
+        .correlate(IngestItem, AssetLocator)
+        .exists()
+    )
+    return _copy_health_filter(
+        select(Copy.id)
+        .select_from(AssetLocator)
+        .join(Copy, Copy.id == AssetLocator.copy_id)
+        .join(Bundle, Bundle.id == AssetLocator.bundle_id)
+        .where(
+            AssetLocator.logical_asset_hash == IngestItem.logical_asset_hash,
+            AssetLocator.member_path == name,
+            # Keep SQLite on the hash lookup rather than scanning a whole pool
+            # or backend when catalogue statistics are absent (D-C3a1-2).
+            (AssetLocator.pool_id + "") == required.c.pool_id,
+            (Copy.pool_id + "") == required.c.pool_id,
+            (Copy.backend_id + 0) == required.c.backend_id,
+            Copy.bundle_id == AssetLocator.bundle_id,
+            Bundle.status.not_in(("void", "aborted", "held")),
+            member,
+        )
+        .correlate(IngestItem, required),
+        require_verified=True,
+    )
+
+
+def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
+    """Count each original once, using one aggregate coverage statement."""
+    required = _required_pools(session, intake)
+    name = _stored_name()
+    members = (
+        select(BundleMember.id)
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .where(
+            BundleMember.logical_asset_hash == IngestItem.logical_asset_hash,
+            # A class can contain the entire archive; disqualify its index so
+            # this correlated lookup uses the digest index (D-C3a1-2).
+            (BundleMember.artifactclass + "") == IngestItem.artifactclass,
+            BundleMember.member_path == name,
+        )
+        .correlate(IngestItem)
+    )
+    quarantined_members = func.json_each(
+        Bundle.review_summary, "$.quarantined_members"
+    ).table_valued("value")
+    quarantine = members.where(
+        Bundle.status == "held",
+        select(literal(1))
+        .select_from(quarantined_members)
+        .where(
+            func.json_extract(quarantined_members.c.value, "$.member_path")
+            == BundleMember.member_path,
+            func.json_extract(quarantined_members.c.value, "$.artifactclass")
+            == BundleMember.artifactclass,
+        )
+        .correlate(Bundle, BundleMember)
+        .exists(),
+    ).exists()
+    pools = (
+        select(literal(1))
+        .select_from(required)
+        .where(required.c.artifactclass == IngestItem.artifactclass)
+        .correlate(IngestItem)
+    )
+    verified = and_(pools.exists(), ~pools.where(~_covering_query(required).exists()).exists())
+    bucket = case(
+        (quarantine, "quarantined"),
+        (verified, "verified"),
+        (members.where(Bundle.status.not_in(("void", "aborted"))).exists(), "enqueued"),
+        else_="not_enqueued",
+    )
+    classified = (
+        select(IngestItem.size_bytes.label("size_bytes"), bucket.label("bucket"))
+        .where(_original_predicate(intake))
+        .subquery()
+    )
+    counts = {
+        str(kind): CoverageCount(int(files), int(size))
+        for kind, files, size in session.execute(
+            select(classified.c.bucket, func.count(), func.sum(classified.c.size_bytes)).group_by(
+                classified.c.bucket
+            )
+        )
+    }
+    zero = CoverageCount(0, 0)
+    return OccurrenceCoverage(
+        total=CoverageCount(
+            sum(count.files for count in counts.values()),
+            sum(count.bytes for count in counts.values()),
+        ),
+        not_enqueued=counts.get("not_enqueued", zero),
+        enqueued=counts.get("enqueued", zero),
+        quarantined=counts.get("quarantined", zero),
+        verified=counts.get("verified", zero),
+    )
+
+
+def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
+    """Return the contract's coverage holds, with not-on-tape first."""
+    coverage = occurrence_coverage(session, intake)
+    holds: list[str] = []
+    missing = coverage.total.files - coverage.verified.files
+    if missing:
+        holds.append(f"occurrence-not-on-tape:{missing}")
+    if coverage.quarantined.files:
+        holds.append(f"occurrence-quarantined:{coverage.quarantined.files}")
+    return holds
+
+
+def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
+    """Return distinct covering copies, even when other pools remain uncovered."""
+    required = _required_pools(session, intake)
+    query = (
+        _covering_query(required)
+        .select_from(IngestItem)
+        .join(required, required.c.artifactclass == IngestItem.artifactclass)
+        .where(_original_predicate(intake))
+        .distinct()
+        .order_by(Copy.id)
+    )
+    return tuple(session.scalars(query))
+
+
+def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:
+    """Latest first clean covering receipt per original/pool, plus 24 hours."""
+    required = _required_pools(session, intake)
+    earliest = (
+        _covering_query(required)
+        .with_only_columns(func.min(VerifyReceipt.at))
+        .join(VerifyReceipt, VerifyReceipt.copy_id == Copy.id)
+        .where(
+            VerifyReceipt.measured_digest == VerifyReceipt.expected_digest,
+            VerifyReceipt.backend_ok.is_(True),
+            VerifyReceipt.failure_kind.is_(None),
+        )
+        .scalar_subquery()
+    )
+    pairs = (
+        select(earliest.label("first_receipt"))
+        .select_from(IngestItem)
+        .outerjoin(required, required.c.artifactclass == IngestItem.artifactclass)
+        .where(_original_predicate(intake))
+        .subquery()
+    )
+    total, clean, latest = session.execute(
+        select(
+            func.count(), func.count(pairs.c.first_receipt), func.max(pairs.c.first_receipt)
+        ).select_from(pairs)
+    ).one()
+    if not total or clean != total or latest is None:
+        return None
+    latest = cast(dt.datetime, latest)
+    if latest.tzinfo is None:
+        latest = latest.replace(tzinfo=dt.UTC)
+    return latest.astimezone(dt.UTC) + dt.timedelta(hours=24)

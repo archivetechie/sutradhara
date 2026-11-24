@@ -51,7 +51,12 @@ def handle_cloud_blob(ctx: JobContext) -> JobResult:
     intake = ctx.session.get(Intake, intake_id)
     if intake is None:
         raise ValueError(f"no Intake with id={intake_id!r}")
-    if intake.retention_state in {RetentionState.RELEASED, RetentionState.PURGED}:
+    if intake.retention_state in {
+        RetentionState.RELEASED,
+        RetentionState.PURGED,
+        RetentionState.HANDED_OVER,
+        RetentionState.HANDOVER_UNRESOLVED,
+    }:
         return JobResult(
             ok=True,
             detail="cloud blob skipped for released intake",
