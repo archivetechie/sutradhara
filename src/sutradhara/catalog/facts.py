@@ -8,6 +8,8 @@ the existing occurrence when appropriate and never creates a duplicate row.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from pathlib import Path
 
 from sqlalchemy import select
@@ -20,6 +22,11 @@ from sutradhara.rem_archive_cli import sha256_file
 
 record_copy = add_copy
 record_bundle_copy = add_bundle_copy
+
+PREVIEW_INDEX_KIND = "preview-v1"
+_PREVIEW_METADATA_KEY = "preview_v1"
+_PREVIEW_FACT_KEYS = frozenset({"path", "sha256", "size"})
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def record_derivation(
@@ -114,19 +121,66 @@ def record_index(
     *,
     item: IngestItem,
     index_kind: str,
-    sidecar_path: Path,
+    sidecar_path: Path | None = None,
     metadata_key: str = "pfr_sidecar_path",
+    value: Mapping[str, object] | None = None,
 ) -> None:
-    """Record a sidecar index pointer for an ingest item without creating a Copy.
+    """Record an index fact on an ingest item without creating a Copy.
 
-    ``index_kind`` is part of the domain fact contract. P0.1 preserves the
-    existing v1 metadata shape, so the kind is validated here but not yet
-    persisted; P4.1's typed sidecar/index representation should record it.
+    A sidecar index stores the pointer ``str(sidecar_path)`` under
+    ``metadata_key``; its ``index_kind`` is validated but not persisted (the
+    v1 metadata shape). The preview fact (``index_kind="preview-v1"``) stores
+    the mapping ``{"path", "sha256", "size"}`` under ``preview_v1`` and takes
+    no sidecar path. Every other combination is refused and stores nothing.
     """
 
+    if value is not None:
+        fact = _preview_value(value)
+        if (
+            index_kind != PREVIEW_INDEX_KIND
+            or metadata_key != _PREVIEW_METADATA_KEY
+            or sidecar_path is not None
+            or fact is None
+        ):
+            raise ValueError(
+                "a value is recorded only as index_kind 'preview-v1' under metadata_key "
+                "'preview_v1', with no sidecar_path and exactly a relative POSIX path, a "
+                "lowercase SHA-256 and a non-negative size"
+            )
+        item.item_metadata = {**(item.item_metadata or {}), _PREVIEW_METADATA_KEY: fact}
+        return
+    if index_kind == PREVIEW_INDEX_KIND:
+        raise ValueError("index_kind 'preview-v1' requires a value")
     if not index_kind:
         raise ValueError("index_kind must be non-empty")
+    if sidecar_path is None:
+        raise ValueError(f"index_kind {index_kind!r} requires a sidecar_path")
     item.item_metadata = {**(item.item_metadata or {}), metadata_key: str(sidecar_path)}
+
+
+def preview_fact(item: IngestItem) -> dict[str, object] | None:
+    """Return the item's recorded preview fact, or None when none is validly recorded."""
+
+    return _preview_value((item.item_metadata or {}).get(_PREVIEW_METADATA_KEY))
+
+
+def _preview_value(raw: object) -> dict[str, object] | None:
+    """Return a new mapping of the preview fact's three fields, or None if ``raw`` is not one."""
+
+    if not isinstance(raw, Mapping) or set(raw) != _PREVIEW_FACT_KEYS:
+        return None
+    path, digest, size = raw["path"], raw["sha256"], raw["size"]
+    if not isinstance(path, str) or "\0" in path:
+        return None
+    # An absolute path, a doubled or trailing slash and the empty path all
+    # have an empty component.
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        return None
+    if not isinstance(digest, str) or _SHA256_HEX.fullmatch(digest) is None:
+        return None
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return None
+    return {"path": path, "sha256": digest, "size": size}
 
 
 def record_validity(
@@ -146,6 +200,8 @@ def record_validity(
 
 
 __all__ = [
+    "PREVIEW_INDEX_KIND",
+    "preview_fact",
     "record_bundle_copy",
     "record_copy",
     "record_derivation",
