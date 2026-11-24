@@ -533,7 +533,12 @@ async def post_revoke_device(device_id: str, request: Request) -> dict[str, obje
 def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
     """Return HTTP status for an operator-owned gRPC intake."""
 
-    from sutradhara.grpc.status import keep_until_handover, source_is_partial
+    from sutradhara.grpc.status import (
+        keep_until_handover,
+        source_copy_checked_in_database,
+        source_is_partial,
+        verified_without_errors,
+    )
 
     identity = _require_view(parse_identity(request.headers))
     factory = make_session_factory(request.app.state.engine)
@@ -550,6 +555,11 @@ def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
             session, intake_id=row.intake_id, artifactclass=row.artifactclass
         )
         source_partial = row is not None and source_is_partial(session, row.intake_id)
+        # The database half of "the source's copy is checked", taken before the
+        # markers are read; the marker half is the view's below.
+        checked_in_database = row is not None and source_copy_checked_in_database(
+            session, row.intake_id
+        )
         session.expunge(row)
     view = intake_status(row)
     return {
@@ -560,6 +570,8 @@ def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
         "source_release_safe": view.release_safe,
         "keepUntilHandover": keep,
         "sourcePartial": source_partial,
+        "sourceCopyChecked": checked_in_database
+        and verified_without_errors(view.status, view.errors),
         "novelty": novelty,
         **_receive_progress_payload(row, view.status, _progress_registry(request)),
     }
@@ -1037,7 +1049,12 @@ def _receive_payloads_for_operator(
     operator_username: str,
     progress_registry: ReceiveProgressRegistry,
 ) -> list[dict[str, object]]:
-    from sutradhara.grpc.status import keep_until_handover, source_is_partial
+    from sutradhara.grpc.status import (
+        keep_until_handover,
+        source_copy_checked_in_database,
+        source_is_partial,
+        verified_without_errors,
+    )
 
     factory = make_session_factory(engine)
     with factory() as session:
@@ -1060,6 +1077,11 @@ def _receive_payloads_for_operator(
         source_partial_by_id = {
             row.intake_id: source_is_partial(session, row.intake_id) for row in rows
         }
+        # The database half of "the source's copy is checked", taken before the
+        # markers are read; the marker half is each row's view below.
+        checked_in_database_by_id = {
+            row.intake_id: source_copy_checked_in_database(session, row.intake_id) for row in rows
+        }
         for row in rows:
             session.expunge(row)
     payloads: list[dict[str, object]] = []
@@ -1074,6 +1096,8 @@ def _receive_payloads_for_operator(
                 "releaseSafe": view.release_safe,
                 "keepUntilHandover": keep_by_id[row.intake_id],
                 "sourcePartial": source_partial_by_id[row.intake_id],
+                "sourceCopyChecked": checked_in_database_by_id[row.intake_id]
+                and verified_without_errors(view.status, view.errors),
                 **_receive_progress_payload(row, view.status, progress_registry),
             }
         )

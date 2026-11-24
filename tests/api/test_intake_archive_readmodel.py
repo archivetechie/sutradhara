@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select
+from sqlalchemy.pool import QueuePool
 
 from sutradhara.api.routes_intake_archive import MAX_LIMIT, _intake_payload
 from sutradhara.archive_predicate import intake_archive_state_expr
@@ -43,6 +46,7 @@ from sutradhara.catalog.types import (
     RetentionState,
     SubmissionStatus,
 )
+from sutradhara.grpc import status as grpc_status
 from sutradhara.grpc import store as grpc_store
 from tests.api.conftest import auth_headers, make_api_app, seed_artifactclass
 from tests.bundle_group_helpers import bundle_kwargs
@@ -70,7 +74,7 @@ INTAKE_KEYS = {
     "source_partial",
     "novelty",
 }
-INTAKE_DETAIL_KEYS = INTAKE_KEYS | {"items", "derivations"}
+INTAKE_DETAIL_KEYS = INTAKE_KEYS | {"items", "derivations", "source_copy_checked"}
 INGEST_ITEM_KEYS = {
     "content_sha256",
     "virtual_path",
@@ -1459,3 +1463,222 @@ def test_rbvw_read_model_folder_receive_is_never_wipe_safe(
         assert row["source_release_safe"] is expected[0]
         assert "source_keep_until_handover" in row
         assert row["source_keep_until_handover"] is expected[1]
+
+
+# RBV-2: "the source's copy is checked" (``source_copy_checked``) on the archive detail,
+# and on no list row. The base delivery meets every condition: an agent receive of the
+# whole source, registered and held, nothing skipped, three files committed and three
+# read back, and a clean verified marker. Each case departs from it in the one thing its
+# name says. The detail reads the markers only when the database conditions hold, and
+# never while its database session is open.
+_RBV2_READ_INTAKE = "rbv2-read"
+
+
+@dataclass(frozen=True)
+class _Rbv2ReadDelivery:
+    """What one RBV-2 read-model case seeds: the two rows and the marker files."""
+
+    grpc_row: bool = True
+    source_ref: str | None = None
+    status: IntakeStatus = IntakeStatus.REGISTERED
+    retention_state: RetentionState = RetentionState.HELD
+    skipped_count: int | None = 0
+    # (committed_file_count, readback_file_count); None leaves both columns NULL.
+    counts: tuple[int, int] | None = (3, 3)
+    markers: tuple[tuple[str, str], ...] = (("intake.verified.json", "{}"),)
+
+
+_RBV2_READ_BASE = _Rbv2ReadDelivery()
+# Each case: (the delivery, the fact, how many times the detail reads the markers).
+_RBV2_DETAIL_CASES: dict[str, tuple[_Rbv2ReadDelivery, bool, int]] = {
+    "checked": (_RBV2_READ_BASE, True, 1),
+    "folder": (replace(_RBV2_READ_BASE, source_ref=_RBVW_FOLDER), False, 0),
+    "no-grpc-row": (replace(_RBV2_READ_BASE, grpc_row=False), False, 0),
+    "quarantined": (replace(_RBV2_READ_BASE, status=IntakeStatus.QUARANTINED), False, 0),
+    "handed-over": (
+        replace(_RBV2_READ_BASE, retention_state=RetentionState.HANDED_OVER),
+        False,
+        0,
+    ),
+    "unresolved": (
+        replace(_RBV2_READ_BASE, retention_state=RetentionState.HANDOVER_UNRESOLVED),
+        False,
+        0,
+    ),
+    "skipped-1": (replace(_RBV2_READ_BASE, skipped_count=1), False, 0),
+    "skipped-null": (replace(_RBV2_READ_BASE, skipped_count=None), False, 0),
+    "counts-null": (replace(_RBV2_READ_BASE, counts=None), False, 0),
+    "counts-short": (replace(_RBV2_READ_BASE, counts=(3, 2)), False, 0),
+    "counts-zero": (replace(_RBV2_READ_BASE, counts=(0, 0)), False, 0),
+    "no-marker": (replace(_RBV2_READ_BASE, markers=()), False, 1),
+    "discrepancy": (
+        replace(
+            _RBV2_READ_BASE,
+            markers=(("intake.verified.json", "{}"), ("intake.discrepancy.json", "{}")),
+        ),
+        False,
+        1,
+    ),
+    "marker-unparseable": (
+        replace(_RBV2_READ_BASE, markers=(("intake.verified.json", "{"),)),
+        False,
+        1,
+    ),
+    "marker-errors": (
+        replace(
+            _RBV2_READ_BASE,
+            markers=(("intake.verified.json", '{"details": {"errors": ["x"]}}'),),
+        ),
+        False,
+        1,
+    ),
+}
+
+
+def _rbv2_seed_read_delivery(
+    api_engine: Engine,
+    tmp_path: Path,
+    delivery: _Rbv2ReadDelivery,
+) -> None:
+    """Seed one catalogue row, its committed agent receive and its marker files."""
+
+    seed_artifactclass(api_engine, "seg-original")
+    registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        assert policy is not None
+        policy.handover_team_root = "/srv/seg-team"
+        policy.handover_name_rule = "label-or-id"
+        if delivery.grpc_row:
+            grpc_store.insert_intake(
+                session,
+                intake_id=_RBV2_READ_INTAKE,
+                operator="ada",
+                device_id="mac-1",
+                idempotency_key="key-rbv2-read",
+                source_plan_digest="a" * 64,
+                artifactclass="seg-original",
+                source_kind="card",
+                source_ref=delivery.source_ref,
+                label="Source 1",
+                landing_root=str(tmp_path),
+            )
+            grpc_store.set_committed_digest(session, _RBV2_READ_INTAKE, "b" * 64)
+            if delivery.counts is not None:
+                committed_file_count, readback_file_count = delivery.counts
+                grpc_store.set_readback_counts(
+                    session,
+                    _RBV2_READ_INTAKE,
+                    committed_file_count=committed_file_count,
+                    readback_file_count=readback_file_count,
+                )
+        session.add(
+            Intake(
+                intake_id=_RBV2_READ_INTAKE,
+                operator="ada",
+                source_kind=IntakeSourceKind.CARD,
+                source_ref="source-1",
+                artifactclass="seg-original",
+                label="Source 1",
+                status=delivery.status,
+                retention_state=delivery.retention_state,
+                skipped_count=delivery.skipped_count,
+                handover_team_root="/srv/seg-team",
+                created_at=registered_at,
+                updated_at=registered_at,
+                registered_at=registered_at,
+            )
+        )
+    intake_dir = tmp_path / _RBV2_READ_INTAKE
+    intake_dir.mkdir()
+    for name, text in delivery.markers:
+        (intake_dir / name).write_text(text, encoding="utf-8")
+
+
+def _rbv2_record_marker_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    api_engine: Engine,
+) -> tuple[list[Path], list[int]]:
+    """Wrap ``marker_status``; record each read's folder and the connections then out."""
+
+    pool = api_engine.pool
+    assert isinstance(pool, QueuePool)
+    folders: list[Path] = []
+    checked_out: list[int] = []
+    read_markers = grpc_status.marker_status
+
+    def recording_marker_status(intake_dir: Path) -> tuple[str | None, list[str]]:
+        folders.append(intake_dir)
+        checked_out.append(pool.checkedout())
+        return read_markers(intake_dir)
+
+    monkeypatch.setattr(grpc_status, "marker_status", recording_marker_status)
+    return folders, checked_out
+
+
+@pytest.mark.parametrize("case", list(_RBV2_DETAIL_CASES))
+def test_rbv2_detail_source_copy_checked_and_marker_reads(
+    api_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """The detail reports the fact, reading the markers only when the database allows."""
+
+    delivery, checked, marker_reads = _RBV2_DETAIL_CASES[case]
+    _rbv2_seed_read_delivery(api_engine, tmp_path, delivery)
+    folders, checked_out = _rbv2_record_marker_reads(monkeypatch, api_engine)
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.get(f"/api/ui/intakes/{_RBV2_READ_INTAKE}", headers=auth_headers("viewer"))
+
+    assert response.status_code == 200
+    assert response.json()["source_copy_checked"] is checked
+    assert folders == [tmp_path / _RBV2_READ_INTAKE] * marker_reads
+    # No database connection is out while the share is read.
+    assert checked_out == [0] * len(folders)
+
+
+def test_rbv2_detail_share_error_is_not_checked(
+    api_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A share that cannot be read answers the detail with the fact false, not an error."""
+
+    _rbv2_seed_read_delivery(api_engine, tmp_path, _RBV2_READ_BASE)
+    attempted: list[Path] = []
+
+    def failing_marker_status(intake_dir: Path) -> tuple[str | None, list[str]]:
+        attempted.append(intake_dir)
+        raise OSError(errno.EIO, "Input/output error", str(intake_dir))
+
+    monkeypatch.setattr(grpc_status, "marker_status", failing_marker_status)
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.get(f"/api/ui/intakes/{_RBV2_READ_INTAKE}", headers=auth_headers("viewer"))
+
+    assert response.status_code == 200
+    assert response.json()["source_copy_checked"] is False
+    # The answer came from the failed read, not from a read that was never made.
+    assert attempted == [tmp_path / _RBV2_READ_INTAKE]
+
+
+def test_rbv2_list_row_has_no_fact_and_reads_no_markers(
+    api_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A list row carries no such key, and no list request reads the share."""
+
+    _rbv2_seed_read_delivery(api_engine, tmp_path, _RBV2_READ_BASE)
+    folders, _ = _rbv2_record_marker_reads(monkeypatch, api_engine)
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.get("/api/ui/intakes?limit=10", headers=auth_headers("viewer"))
+
+    assert response.status_code == 200
+    rows = [row for row in response.json()["intakes"] if row["intake_id"] == _RBV2_READ_INTAKE]
+    assert len(rows) == 1
+    assert set(rows[0]) == INTAKE_KEYS
+    assert folders == []

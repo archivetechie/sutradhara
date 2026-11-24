@@ -75,6 +75,50 @@ def keep_until_handover(session: Session, *, intake_id: str, artifactclass: str)
     return policy is not None and policy.handover_team_root is not None
 
 
+def source_copy_checked_in_database(session: Session, intake_id: str) -> bool:
+    """Return the database half of "the source's copy is checked" for a delivery.
+
+    The source is the source as the agent offered it (a removable volume, a
+    fixed drive, an upload root). True exactly when all four hold, and false
+    when either row is missing:
+
+    (a) the delivery has a ``grpc_intake`` row and its receive named no sub-path
+        of the source (``source_is_partial`` is false): a source is not checked
+        because one of its folders is, and a delivery that did not come through
+        the agent has no such row and no counts;
+    (b) its catalogue row is ``registered`` and still ``held``: before
+        registration nothing has validated the delivery, and in any other
+        retention state the copy is handed over (the keep statement already
+        frees the source), in doubt, out of normal retention, going or gone;
+    (c) that row's ``skipped_count`` is 0, NULL being unknown and not zero: a
+        skipped entry is footage that is not in the copy;
+    (d) the ``grpc_intake`` row's ``committed_file_count`` is above zero and its
+        ``readback_file_count`` equals it: a receive with read-back off counts
+        zero read back, and a row committed before the counts existed has NULL.
+
+    This half is not the fact alone: it is true for a registered delivery whose
+    markers later show a discrepancy. The other half is the markers on the
+    share, ``verified_without_errors``, and the fact is both. This is the only
+    place the four conditions are written. It reads the database only and
+    catches nothing.
+    """
+
+    delivery = grpc_store.get_intake(session, intake_id)
+    if delivery is None or source_is_partial(session, intake_id):
+        return False
+    intake = session.get(Intake, intake_id)
+    registered_held_and_whole = intake is not None and (
+        intake.status == IntakeStatus.REGISTERED
+        and intake.retention_state == RetentionState.HELD
+        and intake.skipped_count == 0
+    )
+    committed = delivery.committed_file_count
+    every_file_read_back = (
+        committed is not None and committed > 0 and delivery.readback_file_count == committed
+    )
+    return registered_held_and_whole and every_file_read_back
+
+
 def intake_status(row: grpc_store.GrpcIntake) -> IntakeStatusView:
     """Return the externally visible status and marker errors for an intake row."""
 
@@ -192,6 +236,44 @@ def marker_status(intake_dir: Path) -> tuple[str | None, list[str]]:
         if marker.exists():
             return status, _marker_errors(marker)
     return None, []
+
+
+def verified_without_errors(status: str | None, errors: list[str]) -> bool:
+    """Return the marker half of "the source's copy is checked" for a delivery.
+
+    True exactly when ``status`` is ``verified`` and ``errors`` is empty, the
+    two being what ``marker_status`` returns and what an ``IntakeStatusView``
+    carries. Both are needed: a discrepancy or quarantine marker outranks the
+    verified one, and a verified marker that cannot be parsed or that lists
+    errors still reads as ``verified``, with errors.
+
+    This half is not the fact alone: it is true for a delivery of one folder of
+    its source, with skipped entries or with no read-back. The other half is
+    ``source_copy_checked_in_database``, and the fact is both. This is the only
+    place the marker condition is written.
+    """
+
+    return status == "verified" and not errors
+
+
+def source_copy_verified_on_share(intake_dir: Path) -> bool:
+    """Return the marker half of "the source's copy is checked", read from the share.
+
+    Reads the delivery's markers in ``intake_dir`` once (``marker_status``) and
+    answers ``verified_without_errors`` of them. A share error other than
+    absence (an ``OSError`` from the read) answers false: a copy whose markers
+    cannot be read is not called checked.
+
+    This half is not the fact alone, as ``verified_without_errors`` says: the
+    caller asks ``source_copy_checked_in_database`` first and reads the share
+    only when that is true, outside its database session.
+    """
+
+    try:
+        status, errors = marker_status(intake_dir)
+    except OSError:
+        return False
+    return verified_without_errors(status, errors)
 
 
 def _marker_errors(path: Path) -> list[str]:
