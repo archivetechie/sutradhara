@@ -533,6 +533,8 @@ async def post_revoke_device(device_id: str, request: Request) -> dict[str, obje
 def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
     """Return HTTP status for an operator-owned gRPC intake."""
 
+    from sutradhara.grpc.status import keep_until_handover
+
     identity = _require_view(parse_identity(request.headers))
     factory = make_session_factory(request.app.state.engine)
     with factory() as session:
@@ -542,6 +544,11 @@ def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
         if row.operator != identity.operator_username:
             _raise(403, "forbidden", "intake owner mismatch")
         novelty = novelty_summary(session, intake_id)
+        # `_raise` is not typed NoReturn, so narrow `row` for the type checker;
+        # it is never None here.
+        keep = row is not None and keep_until_handover(
+            session, intake_id=row.intake_id, artifactclass=row.artifactclass
+        )
         session.expunge(row)
     view = intake_status(row)
     return {
@@ -550,6 +557,7 @@ def get_intake_status(intake_id: str, request: Request) -> dict[str, object]:
         "errors": view.errors,
         "releaseSafe": view.release_safe,
         "source_release_safe": view.release_safe,
+        "keepUntilHandover": keep,
         "novelty": novelty,
         **_receive_progress_payload(row, view.status, _progress_registry(request)),
     }
@@ -1027,6 +1035,8 @@ def _receive_payloads_for_operator(
     operator_username: str,
     progress_registry: ReceiveProgressRegistry,
 ) -> list[dict[str, object]]:
+    from sutradhara.grpc.status import keep_until_handover
+
     factory = make_session_factory(engine)
     with factory() as session:
         rows = list(
@@ -1039,6 +1049,12 @@ def _receive_payloads_for_operator(
                 .order_by(grpc_store.GrpcIntake.created_at)
             )
         )
+        keep_by_id = {
+            row.intake_id: keep_until_handover(
+                session, intake_id=row.intake_id, artifactclass=row.artifactclass
+            )
+            for row in rows
+        }
         for row in rows:
             session.expunge(row)
     payloads: list[dict[str, object]] = []
@@ -1051,6 +1067,7 @@ def _receive_payloads_for_operator(
                 "cardId": row.card_id,
                 "status": view.status,
                 "releaseSafe": view.release_safe,
+                "keepUntilHandover": keep_by_id[row.intake_id],
                 **_receive_progress_payload(row, view.status, progress_registry),
             }
         )

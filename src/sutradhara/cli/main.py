@@ -17,6 +17,7 @@ from sutradhara.cli.hdcache import hdcache_group
 from sutradhara.cli.intake import intake_group, prepare_cmd
 from sutradhara.cli.jobs import jobs_group
 from sutradhara.cli.pfr import pfr_group
+from sutradhara.cli.pools import pools_group
 from sutradhara.cli.receive import receive_group
 from sutradhara.cli.reconcile import reconcile_cmd
 from sutradhara.cli.retention import offsite_group, retention_group
@@ -34,6 +35,7 @@ def cli() -> None:
 
 cli.add_command(db_group)
 cli.add_command(backends_group)
+cli.add_command(pools_group)
 cli.add_command(list_group)
 cli.add_command(scrub_cmd)
 cli.add_command(intake_group)

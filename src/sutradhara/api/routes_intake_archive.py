@@ -383,6 +383,9 @@ def _intake_payload(
     archived: bool,
     novelty: dict[str, int] | None = None,
 ) -> dict[str, object]:
+    from sutradhara.catalog.types import RetentionState
+    from sutradhara.grpc.status import keep_until_handover
+
     purge = purge_status(session, intake)
     payload: dict[str, object] = {
         "intake_id": _text(intake.intake_id),
@@ -405,8 +408,19 @@ def _intake_payload(
         "archived": archived,
         "archive_state": archive_state,
         "archiveSemantics": 2,
+        # The archive read model's wipe permission: an intake with a persisted
+        # hand-over obligation may be wiped only once durably handed over, for
+        # every source kind; others keep today's card-and-registered rule.
         "source_release_safe": (
-            intake.source_kind == "card" and intake.status == IntakeStatus.REGISTERED
+            (
+                intake.status == IntakeStatus.REGISTERED
+                and intake.retention_state == RetentionState.HANDED_OVER
+            )
+            if intake.handover_team_root is not None
+            else (intake.source_kind == "card" and intake.status == IntakeStatus.REGISTERED)
+        ),
+        "source_keep_until_handover": keep_until_handover(
+            session, intake_id=intake.intake_id, artifactclass=intake.artifactclass
         ),
         "novelty": novelty
         or {

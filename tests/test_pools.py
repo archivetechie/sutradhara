@@ -192,3 +192,167 @@ def test_set_pool_retired_refuses_live_locator(engine: Engine) -> None:
 
         with pytest.raises(PoolRetirementHasLiveLocators):
             set_pool_retired(s, "archive-pool", retired=True)
+
+
+def _c1_migrate_catalog(tmp_path, monkeypatch):
+    """Use the deployed migration and CLI database configuration for C1 integration."""
+    import os
+    import subprocess
+    from pathlib import Path
+
+    db = tmp_path / "c1-migrated.db"
+    monkeypatch.setenv("SUTRADHARA_DB_URL", f"sqlite:///{db}")
+    root = Path(__file__).resolve().parents[1]
+    migrated = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--offline",
+            "python",
+            "-m",
+            "alembic",
+            "-c",
+            str(root / "alembic.ini"),
+            "upgrade",
+            "head",
+        ],
+        cwd=root,
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert migrated.returncode == 0, migrated.stdout + migrated.stderr
+    return make_engine()
+
+
+def _c1_policy_text(team_root="/srv/seg-team"):
+    """The kit's single-pool hand-over policy, with the existing durability floor."""
+    text = """ruleset = "seg-keep-all.rules"
+expect = "messy"
+[[placements]]
+pool = "seg-tape"
+role = "plain"
+[bundling]
+target_gb = 32
+max_age = "48h"
+[restore]
+preference = ["seg-tape"]
+[durability]
+min_copies = 1
+min_impl_families = 1
+"""
+    if team_root is not None:
+        text += f'\n[handover]\nteam_root = "{team_root}"\nname = "label-or-id"\n'
+    return text
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "defaults",
+        "options",
+        "duplicate-same",
+        "duplicate-different",
+        "unknown-backend",
+        "invalid-representation",
+        "negative-minimum",
+    ],
+)
+def test_c1_pools_add_cli(tmp_path, monkeypatch, case):
+    """The exact kit command persists defaults and rejects duplicate/invalid input."""
+    from click.testing import CliRunner
+
+    from sutradhara.cli.main import cli
+
+    engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    runner = CliRunner()
+    try:
+        added = runner.invoke(cli, ["backends", "add", "seg-rem", "--kind", "memory"])
+        assert added.exit_code == 0, added.output
+        with session_scope(engine) as session:
+            backend_id = session.scalar(select(Backend.id).where(Backend.name == "seg-rem"))
+            if case.startswith("duplicate-"):
+                session.add(
+                    Pool(id="seg-tape", backend_id=backend_id, representation="rem-object-v1")
+                )
+        command = [
+            "pools",
+            "add",
+            "seg-tape",
+            "--backend",
+            "seg-rem",
+            "--representation",
+            "rem-object-v1",
+        ]
+        if case == "duplicate-different":
+            command[-1] = "raw-bytes"
+        elif case == "unknown-backend":
+            command[4] = "nope"
+        elif case == "invalid-representation":
+            command[-1] = "bogus"
+        elif case == "negative-minimum":
+            command += ["--min-object-bytes", "-1"]
+        elif case == "options":
+            command[2] = "seg-tape-options"
+            command += [
+                "--location",
+                "rack 2",
+                "--offsite-gate",
+                "--tier",
+                "archive",
+                "--media-generation",
+                "LTO-9",
+                "--min-object-bytes",
+                "4096",
+            ]
+        result = runner.invoke(cli, command)
+        if case.startswith("duplicate-"):
+            assert result.exit_code == 1
+            assert result.output == "Error: pool 'seg-tape' already exists\n"
+        elif case == "unknown-backend":
+            assert result.exit_code == 1
+            assert result.output == "Error: no Backend named 'nope'\n"
+        elif case in {"invalid-representation", "negative-minimum"}:
+            assert result.exit_code == 2
+            option = (
+                "--representation" if case == "invalid-representation" else "--min-object-bytes"
+            )
+            assert f"Invalid value for '{option}'" in result.output
+        else:
+            assert result.exit_code == 0, result.output
+            assert (
+                result.output
+                == f"Registered pool '{command[2]}' (backend=seg-rem, representation=rem-object-v1).\n"
+            )
+        with session_scope(engine) as session:
+            rows = list(session.scalars(select(Pool)))
+            if case in {"unknown-backend", "invalid-representation", "negative-minimum"}:
+                assert rows == []
+            else:
+                assert len(rows) == 1
+                row = rows[0]
+                assert row.id == command[2]
+                assert row.backend_id == backend_id
+                assert row.representation == "rem-object-v1"
+                assert row.location == ("rack 2" if case == "options" else "")
+                assert row.offsite_gate is (case == "options")
+                assert row.tier == ("archive" if case == "options" else "")
+                assert row.media_generation == ("LTO-9" if case == "options" else None)
+                assert row.min_object_bytes == (4096 if case == "options" else None)
+                assert row.accepts_writes is True
+                assert row.retired is False
+        if case == "defaults":
+            policy = tmp_path / "seg-original.toml"
+            policy.write_text(_c1_policy_text())
+            applied = runner.invoke(
+                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+            )
+            assert applied.exit_code == 0, applied.output
+            with session_scope(engine) as session:
+                assert (
+                    session.get(ArtifactClassPolicyRecord, "seg-original").handover_team_root
+                    == "/srv/seg-team"
+                )
+    finally:
+        engine.dispose()

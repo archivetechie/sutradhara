@@ -620,6 +620,148 @@ def _write_intake(
     return first_path
 
 
+@pytest.mark.parametrize(
+    "stage", ["hash", "manifest", "bag-info", "package-index", "tagmanifest", "manifest-enoent"]
+)
+def test_c1_validator_transients_propagate(engine, tmp_path, monkeypatch, stage):
+    """Every verdict catch rethrows share faults with their original cause."""
+    import errno
+
+    from sutradhara_receive import ReceiveError, core
+    from sutradhara_receive.transient import ShareTransientError
+
+    source = tmp_path / "source"
+    source.mkdir()
+    destination = source
+    if stage == "package-index":
+        destination = source / "Project.fcpbundle"
+        destination.mkdir()
+    (destination / "clip.mov").write_bytes(b"c1 video")
+    result = receive_source(
+        source,
+        landing=tmp_path / "landing",
+        source_kind="card",
+        operator="ada",
+        artifactclass="seg-original",
+    )
+    monkeypatch.setattr(core, "_native", None)
+    fault = (
+        ReceiveError("hash failed (os error 5)")
+        if stage == "hash"
+        else ReceiveError("manifest failed (os error 110)")
+        if stage == "manifest"
+        else FileNotFoundError(errno.ENOENT, "manifest absent")
+        if stage == "manifest-enoent"
+        else OSError(errno.ESTALE if stage == "package-index" else errno.EIO, stage)
+    )
+    names = {
+        "hash": "sha256_file",
+        "manifest": "read_manifest_sha256",
+        "manifest-enoent": "read_manifest_sha256",
+        "bag-info": "read_bag_info",
+        "package-index": "read_package_index",
+        "tagmanifest": "_read_checksum_manifest",
+    }
+    original = getattr(core, names[stage])
+
+    def fail(path, *args, **kwargs):
+        if stage == "tagmanifest" and Path(path).name != core.TAGMANIFEST_NAME:
+            return original(path, *args, **kwargs)
+        raise fault
+
+    monkeypatch.setattr(core, names[stage], fail)
+    if stage == "manifest-enoent":
+        with session_scope(engine) as session:
+            outcome = register_intake(session, result.intake_dir, cloud_backend_name="none")
+        assert outcome.status == "quarantined"
+        return
+    with pytest.raises(ShareTransientError) as caught, session_scope(engine) as session:
+        register_intake(session, result.intake_dir, cloud_backend_name="none")
+    assert caught.value.__cause__ is fault
+    with session_scope(engine) as session:
+        assert session.get(Intake, result.intake_id) is None
+    assert not (result.intake_dir / "intake.quarantined.json").exists()
+    assert not (result.intake_dir / "intake.verified.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        pytest.param("0", 0, id="zero"),
+        pytest.param("123456789012345678", 123456789012345678, id="18-digits"),
+        pytest.param(str(2**63 - 1), 2**63 - 1, id="maximum"),
+        pytest.param(str(2**63), None, id="overflow"),
+        pytest.param(None, None, id="absent"),
+        pytest.param("", None, id="empty"),
+        pytest.param("+1", None, id="plus"),
+        pytest.param("-1", None, id="minus"),
+        pytest.param("1.0", None, id="non-digit"),
+        pytest.param("\u0661", None, id="unicode"),
+        pytest.param("00001", 1, id="leading-zeroes"),
+        pytest.param("legacy", None, id="legacy"),
+    ],
+)
+def test_c1_skipped_count_range(tmp_path, raw, expected):
+    """Persistable counts are ASCII unsigned decimals within signed 64-bit range."""
+    from sutradhara_receive import read_bag_info, read_manifest_sha256
+
+    clip = _write_intake(
+        tmp_path / "landing",
+        "c1-count",
+        source_kind="card",
+        files={"clip.mov": b"video"},
+        manifest=raw != "legacy",
+    )
+    root = clip.parents[1]
+    if raw != "legacy":
+        metadata = read_bag_info(root / "bag-info.txt")
+        if raw is None:
+            metadata.pop("Skipped-Count")
+        else:
+            metadata["Skipped-Count"] = raw
+        write_bagit_files(
+            root, entries=read_manifest_sha256(root / "manifest-sha256.txt"), metadata=metadata
+        )
+    validated = intake_module._validate_payload(intake_module._read_intake_context(root))
+    assert getattr(validated, "skipped_count", None) == expected
+    assert validated.valid is True
+
+
+@pytest.mark.parametrize("state", ["handed_over", "handover_unresolved"])
+def test_c1_prepare_refuses_handover_states(tmp_path, monkeypatch, state):
+    """The installed test profile cannot reopen preparation after hand-over."""
+    from click.testing import CliRunner
+
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.reconcilers import profiles
+    from tests.test_pools import _c1_migrate_catalog
+
+    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    try:
+        with session_scope(engine) as session:
+            session.add(
+                Intake(
+                    intake_id="c1-prepare",
+                    operator="ada",
+                    source_kind="card",
+                    artifactclass="seg-original",
+                    status=IntakeStatus.REGISTERED,
+                    retention_state=state,
+                )
+            )
+        result = CliRunner().invoke(cli, ["prepare", "c1-prepare", "--profile", "pab-c1-test"])
+        assert result.exit_code == 2
+        assert (
+            result.output
+            == f"error: intake 'c1-prepare' is {state}; use virtual arrangements for post-archive organizing\n"
+        )
+        with session_scope(engine) as session:
+            assert session.get(Intake, "c1-prepare").requested_profile is None
+    finally:
+        engine.dispose()
+
+
 def _sentinel_payload(intake_id: str, *, source_kind: str, manifest: bool) -> dict[str, str]:
     if manifest:
         return {

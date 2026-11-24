@@ -183,6 +183,7 @@ class _ValidatedPayload:
     complete: bool
     manifest_digest: str | None
     details: dict[str, Any]
+    skipped_count: int | None = None
 
 
 def inspect_landing_root(
@@ -345,6 +346,11 @@ def register_intake(
     intake.registered_at = _utcnow()
     intake.quarantined_at = None
     intake.updated_at = intake.registered_at
+    intake.skipped_count = validated.skipped_count
+    policy_record = session.get(ArtifactClassPolicyRecord, resolved_class)
+    intake.handover_team_root = (
+        policy_record.handover_team_root if policy_record is not None else None
+    )
     session.flush()
     # SQLite drops timezone metadata on round-trip. The atomic Core insert above
     # flushes catalog state earlier than the former ORM-only path, so normalize
@@ -397,7 +403,12 @@ def prepare_intake(
         raise ValueError(f"intake {intake_id!r} is not registered; register first")
     if intake.status != IntakeStatus.REGISTERED:
         raise ValueError(f"intake {intake_id!r} is {intake.status}; prepare requires registered")
-    if intake.retention_state in {RetentionState.RELEASED, RetentionState.PURGED}:
+    if intake.retention_state in {
+        RetentionState.RELEASED,
+        RetentionState.PURGED,
+        RetentionState.HANDED_OVER,
+        RetentionState.HANDOVER_UNRESOLVED,
+    }:
         raise ValueError(
             f"intake {intake_id!r} is {intake.retention_state}; "
             "use virtual arrangements for post-archive organizing"
@@ -586,6 +597,8 @@ def _enqueue_missing_cloud_job(
     cloud_backend_name: str,
     cloud_pool_id: str,
 ) -> int:
+    if cloud_backend_name == "none":
+        return 0
     if _intake_is_fully_known_durable(session, intake.intake_id):
         return 0
     if _cloud_bundle_has_copy(session, intake.intake_id):
@@ -710,6 +723,7 @@ def _validate_payload(
             complete=validation.complete,
             manifest_digest=digest,
             details=validation.details(),
+            skipped_count=_parse_skipped_count(validation.metadata.get("Skipped-Count")),
         )
     records = _hash_payload(ctx.payload_root, verification_progress=verification_progress)
     return _ValidatedPayload(
@@ -721,6 +735,17 @@ def _validate_payload(
         manifest_digest=_legacy_manifest_digest(records),
         details={},
     )
+
+
+def _parse_skipped_count(raw: str | None) -> int | None:
+    """Read only a known ASCII decimal count that fits the signed SQL integer."""
+
+    if raw is None or not raw.isascii() or not raw.isdecimal():
+        return None
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > 19 or (len(digits) == 19 and digits > "9223372036854775807"):
+        return None
+    return int(digits)
 
 
 def _resolve_artifactclass(

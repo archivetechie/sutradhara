@@ -12,7 +12,7 @@ import datetime as dt
 import logging
 import secrets
 from dataclasses import dataclass
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 from sqlalchemy import (
     JSON,
@@ -25,7 +25,9 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     select,
+    update,
 )
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from sutradhara.catalog.models import Base
@@ -336,6 +338,17 @@ def compare_and_set_state(
     row.state = update
     row.updated_at = _utcnow()
     return True
+
+
+def rollback_committing(session: Session, intake_id: str) -> bool:
+    """Release this commit attempt only while its durable state is committing."""
+
+    result = session.execute(
+        update(GrpcIntake)
+        .where(GrpcIntake.intake_id == intake_id, GrpcIntake.state == "committing")
+        .values(state="streaming", updated_at=_utcnow())
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
 
 
 def set_state(session: Session, intake_id: str, state: GrpcIntakeState) -> None:

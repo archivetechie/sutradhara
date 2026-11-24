@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from sqlalchemy.orm import Session
+
+from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
+from sutradhara.catalog.types import IntakeStatus, RetentionState
 from sutradhara.grpc import store as grpc_store
 
 RECEIPTS_NAME = "receive-receipts.jsonl"
@@ -24,6 +28,28 @@ class IntakeStatusView:
     status: str
     errors: list[str]
     release_safe: bool
+
+
+def keep_until_handover(session: Session, *, intake_id: str, artifactclass: str) -> bool:
+    """Return whether the source must be kept until its hand-over is durable.
+
+    A registered intake answers from its persisted obligation, which later policy
+    changes never touch: an obligated intake keeps the source until it is
+    durably ``handed_over`` (``handover_unresolved`` keeps it), and a
+    registered intake without an obligation never keeps it. Before
+    registration, while no row exists or the row is not registered, the class's
+    current policy decides. This is the wipe statement; ``release_safe`` stays
+    the separate eject statement.
+    """
+
+    intake = session.get(Intake, intake_id)
+    if intake is not None:
+        if intake.handover_team_root is not None:
+            return intake.retention_state != RetentionState.HANDED_OVER
+        if intake.status == IntakeStatus.REGISTERED:
+            return False
+    policy = session.get(ArtifactClassPolicyRecord, artifactclass)
+    return policy is not None and policy.handover_team_root is not None
 
 
 def intake_status(row: grpc_store.GrpcIntake) -> IntakeStatusView:
@@ -112,7 +138,8 @@ def _read_receipt_summary(path: Path) -> IntakeReceiptSummary | None:
     total = 0
     relpaths: set[str] = set()
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        text = path.read_text(encoding="utf-8")
+        for line in text[: text.rfind("\n") + 1].splitlines():
             if not line:
                 continue
             payload = json.loads(line)

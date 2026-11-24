@@ -129,7 +129,8 @@ def _receipt_bytes(row: grpc_store.GrpcIntake) -> int | None:
         return None
     total = 0
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        text = path.read_text(encoding="utf-8")
+        for line in text[: text.rfind("\n") + 1].splitlines():
             if not line:
                 continue
             payload = json.loads(line)

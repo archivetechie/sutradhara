@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 from sqlalchemy import Engine
 
 from sutradhara.api.activity import MAX_ACTIVITY_ROWS, read_activity
@@ -19,6 +20,24 @@ from sutradhara.catalog.session import session_scope
 from sutradhara.grpc import store as grpc_store
 
 BERLIN_SUMMER = dt.timezone(dt.timedelta(hours=2))
+
+
+@pytest.mark.parametrize(
+    "tail", ['{"bytes":', '{"bytes":99}', "{bad}\n"], ids=["torn", "valid-tail", "corrupt"]
+)
+def test_c1_activity_torn_tail(api_engine: Engine, tmp_path: Path, tail: str) -> None:
+    """Activity counts complete receipts only, retaining strict complete-line failures."""
+    now = dt.datetime(2026, 7, 2, 12, 0, tzinfo=BERLIN_SUMMER)
+    _insert_intake(api_engine, tmp_path, intake_id="c1-tail", created_at=now)
+    _write_receipts(tmp_path, "c1-tail", [7])
+    ledger = tmp_path / "c1-tail" / "receive-receipts.jsonl"
+    with ledger.open("a") as handle:
+        handle.write(tail)
+    payload = read_activity(api_engine, days=7, now=now)
+    row = payload["intakes"][0]
+    expected = None if tail.endswith("\n") else 7
+    assert row["bytesReceived"] == expected
+    assert row["bytesTotal"] == expected
 
 
 def test_activity_read_model_materializes_contract_fields_and_aggregates(

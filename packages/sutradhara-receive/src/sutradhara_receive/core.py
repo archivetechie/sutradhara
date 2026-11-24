@@ -35,6 +35,7 @@ from sutradhara_receive.member_name import (
     escape_member_name,
     unescape_member_name,
 )
+from sutradhara_receive.transient import ShareTransientError, is_transient_share_error
 
 try:
     from sutradhara_receive import _native
@@ -1022,6 +1023,56 @@ def hash_payload_tree(
 ) -> list[FileReceipt]:
     """Hash a payload tree using the same canonical relpaths as receive."""
 
+    return _hash_payload_tree(
+        payload_root,
+        reject_native_packages=reject_native_packages,
+        progress=progress,
+        validation=False,
+    )
+
+
+def _validation_payload_paths(root: Path) -> Iterator[Path]:
+    """Classify validation traversal faults without changing non-transient outcomes."""
+
+    try:
+        scan = os.scandir(root)
+    except OSError as exc:
+        if is_transient_share_error(exc):
+            raise ShareTransientError(str(exc)) from exc
+        return
+    with scan:
+        try:
+            entries = list(scan)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
+            raise
+    directories: list[Path] = []
+    for entry in entries:
+        path = Path(entry.path)
+        yield path
+        try:
+            is_directory = entry.is_dir(follow_symlinks=False)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
+            # pathlib's traversal treats a failed entry-type lookup as a file.
+            is_directory = False
+        if is_directory:
+            directories.append(path)
+    for directory in directories:
+        yield from _validation_payload_paths(directory)
+
+
+def _hash_payload_tree(
+    payload_root: Path | str,
+    *,
+    reject_native_packages: bool,
+    progress: Callable[[int, int], None] | None,
+    validation: bool,
+) -> list[FileReceipt]:
+    """Share hashing while keeping strict traversal and classification validation-only."""
+
     root = Path(payload_root)
     if _native is not None and progress is None:
         try:
@@ -1035,8 +1086,15 @@ def hash_payload_tree(
             raise ReceiveError(str(exc)) from exc
         receipts: list[FileReceipt] = []
         actual_paths: dict[str, Path] = {}
-        for candidate in sorted(root.rglob("*")):
-            if candidate.is_file():
+        paths = _validation_payload_paths(root) if validation else root.rglob("*")
+        for candidate in sorted(paths):
+            try:
+                is_file = candidate.is_file()
+            except OSError as exc:
+                if validation and is_transient_share_error(exc):
+                    raise ShareTransientError(str(exc)) from exc
+                raise
+            if is_file:
                 actual_paths[canonicalize_filesystem_path(candidate, root)] = candidate
         for record in records:
             relpath = str(record["relpath"])
@@ -1046,6 +1104,10 @@ def hash_payload_tree(
             except FileNotFoundError:
                 st_dev = None
                 st_ino = None
+            except OSError as exc:
+                if validation and is_transient_share_error(exc):
+                    raise ShareTransientError(str(exc)) from exc
+                raise
             else:
                 st_dev = getattr(stat_result, "st_dev", None)
                 st_ino = getattr(stat_result, "st_ino", None)
@@ -1064,12 +1126,17 @@ def hash_payload_tree(
         return receipts
 
     entries: list[tuple[Path, str, os.stat_result]] = []
-    for path in sorted(root.rglob("*")):
+    paths = _validation_payload_paths(root) if validation else root.rglob("*")
+    for path in sorted(paths):
         relpath = canonicalize_filesystem_path(path, root)
         try:
             stat_result = path.lstat()
         except FileNotFoundError as exc:
             raise SourceScanError(f"payload entry disappeared during hash: {path}") from exc
+        except OSError as exc:
+            if validation and is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
+            raise
         if stat.S_ISDIR(stat_result.st_mode):
             if reject_native_packages and _is_package_boundary(relpath):
                 raise ReceiveError(
@@ -1370,24 +1437,31 @@ def validate_bag(
     else:
         try:
             actual_records = tuple(
-                hash_payload_tree(
+                _hash_payload_tree(
                     data_root,
                     reject_native_packages=True,
                     progress=progress,
+                    validation=True,
                 )
             )
         except ReceiveError as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
             errors.append(f"complete: cannot hash {DATA_DIR_NAME}/: {exc}")
     actual = {record.relpath: record.sha256_hex for record in actual_records}
 
     try:
         manifest = read_manifest_sha256(root / MANIFEST_NAME)
     except (OSError, ReceiveError, ValueError) as exc:
+        if is_transient_share_error(exc):
+            raise ShareTransientError(str(exc)) from exc
         errors.append(f"complete: cannot read {MANIFEST_NAME}: {exc}")
 
     try:
         metadata = read_bag_info(root / BAG_INFO_NAME)
     except (OSError, ReceiveError, ValueError) as exc:
+        if is_transient_share_error(exc):
+            raise ShareTransientError(str(exc)) from exc
         errors.append(f"cannot read {BAG_INFO_NAME}: {exc}")
 
     package_index_path = root / PACKAGE_INDEX_NAME
@@ -1397,6 +1471,8 @@ def validate_bag(
             package_index = read_package_index(package_index_path)
             actual_records = _annotate_package_records(actual_records, package_index)
         except (OSError, ReceiveError, ValueError) as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
             errors.append(f"cannot read {PACKAGE_INDEX_NAME}: {exc}")
 
     actual = {record.relpath: record.sha256_hex for record in actual_records}
@@ -1647,6 +1723,8 @@ def _verify_tagmanifest(
     try:
         expected = _read_checksum_manifest(path, payload_manifest=False)
     except (OSError, ReceiveError, ValueError) as exc:
+        if is_transient_share_error(exc):
+            raise ShareTransientError(str(exc)) from exc
         return [{"path": TAGMANIFEST_NAME, "expected": "readable", "actual": str(exc)}]
 
     for relpath in (*_BAG_TAG_FILES, *tuple(required_tag_files)):

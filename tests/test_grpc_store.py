@@ -21,6 +21,36 @@ def engine() -> Iterator[Engine]:
     eng.dispose()
 
 
+@pytest.mark.parametrize("state", ["missing", "streaming", "committing", "committed", "aborted"])
+def test_c1_rollback_committing(engine: Engine, state: str) -> None:
+    """The conditional rollback cannot overwrite another durable state."""
+
+    if state != "missing":
+        with session_scope(engine) as session:
+            row = store.insert_intake(
+                session,
+                intake_id="c1",
+                operator="ada",
+                device_id="mac-1",
+                idempotency_key="c1",
+                source_plan_digest="a" * 64,
+                artifactclass="seg-original",
+                source_kind="card",
+                source_ref=None,
+                label=None,
+                landing_root="/landing",
+            )
+            row.state = state
+    with session_scope(engine) as session:
+        matched = store.rollback_committing(session, "c1")
+    with session_scope(engine) as session:
+        row = store.get_intake(session, "c1")
+        assert (None if row is None else row.state) == (
+            None if state == "missing" else "streaming" if state == "committing" else state
+        )
+    assert matched is (state == "committing")
+
+
 def test_grpc_store_round_trip_state_digest_and_owner(engine: Engine) -> None:
     with session_scope(engine) as session:
         row = store.insert_intake(

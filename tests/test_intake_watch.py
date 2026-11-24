@@ -201,3 +201,409 @@ def _receive_fixture(
         operator="op",
         artifactclass="video-master",
     )
+
+
+@pytest.fixture
+def c1_committed_bag(tmp_path, monkeypatch):
+    """A migrated catalog and an authorized, servicer-committed nested payload."""
+    from types import SimpleNamespace
+
+    from sutradhara._proto import intake_pb2
+    from sutradhara.grpc import store
+    from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer
+    from tests.test_grpc_servicer import _authorize_receive_intent, _c1_upload, _FakeContext
+    from tests.test_pools import _c1_migrate_catalog
+
+    engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    fingerprint = "AA" * 32
+    with session_scope(engine) as session:
+        store.record_device_enrollment(
+            session, device_id="mac-1", cert_fingerprint=fingerprint, operator="ada"
+        )
+    _authorize_receive_intent(engine, key="c1-watch", device_id="mac-1")
+    landing = tmp_path / "landing"
+    service = IntakeServicer(
+        GrpcIntakeConfig(engine=engine, landing_root=landing, validate_artifactclass=False)
+    )
+    context = _FakeContext("mac-1", fingerprint)
+    started = service.StartIntake(
+        intake_pb2.StartIntakeRequest(
+            idempotency_key="c1-watch",
+            source_plan_digest="a" * 64,
+            artifactclass="seg-original",
+            source_kind="card",
+        ),
+        context,
+    )
+    request = intake_pb2.CommitIntakeRequest(
+        intake_id=started.intake_id,
+        receive_facts=intake_pb2.ReceiveFacts(canonicalization_version="receive-bagit-path-v2"),
+    )
+    _c1_upload(service, context, request, "nested/clip.mov")
+    assert service.CommitIntake(request, context).status == "verifying"
+    yield SimpleNamespace(
+        engine=engine,
+        landing=landing,
+        intake_id=started.intake_id,
+        root=landing / started.intake_id,
+        cache=tmp_path / "cache",
+    )
+    engine.dispose()
+
+
+def _c1_watch_command(bag, *, prepare=False):
+    command = [
+        "intake",
+        "watch",
+        "--once",
+        "--landing-root",
+        str(bag.landing),
+        "--cache-root",
+        str(bag.cache),
+        "--settle-seconds",
+        "0",
+        "--stable-polls",
+        "1",
+        "--validation-attempts",
+        "1",
+        "--json-lines",
+        "--cloud-backend",
+        "none",
+    ]
+    if prepare:
+        command += ["--prepare", "pab-c1-test"]
+    return command
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "inspect",
+        "register",
+        "probe",
+        "enumeration-open",
+        "enumeration-advance",
+        "enumeration-entry-type",
+    ],
+)
+def test_c1_watch_share_faults_leave_no_verdict(c1_committed_bag, monkeypatch, fault):
+    """One-shot share faults leave no verdict, failed intent, or failed progress, then retry."""
+    import errno
+    import json
+
+    from click.testing import CliRunner
+    from sqlalchemy import select
+
+    from sutradhara import intake_watch as watch
+    from sutradhara.api import store as api_store
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.reconcilers import profiles
+    from sutradhara_receive import core
+    from tests.test_receive_front_door import _c1_scandir_fault
+
+    bag = c1_committed_bag
+    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    command = _c1_watch_command(bag, prepare=fault == "register")
+    failures = []
+    remember = watch._remember_error
+
+    def remember_error(*args, **kwargs):
+        failures.append(1)
+        return remember(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "_remember_error", remember_error)
+        if fault == "probe":
+            patch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(bag.cache / "missing-sentinel")]))
+        elif fault.startswith("enumeration-"):
+            armed = [False]
+            stable = watch._observe_stable
+
+            def observe(*args, **kwargs):
+                result = stable(*args, **kwargs)
+                armed[0] = result
+                return result
+
+            patch.setattr(watch, "_observe_stable", observe)
+            patch.setattr(core, "_native", None)
+            _c1_scandir_fault(
+                patch,
+                bag.root / "data" / "nested",
+                fault.removeprefix("enumeration-"),
+                OSError(errno.EIO, "watch enumeration"),
+                enabled=lambda: armed[0],
+            )
+        else:
+            read = core._read_checksum_manifest
+            validations = [0]
+
+            def checksum(path, *args, **kwargs):
+                if Path(path).name == core.TAGMANIFEST_NAME:
+                    validations[0] += 1
+                    if validations[0] == (1 if fault == "inspect" else 2):
+                        raise OSError(errno.EIO, "watch tagmanifest")
+                return read(path, *args, **kwargs)
+
+            patch.setattr(core, "_read_checksum_manifest", checksum)
+        result = CliRunner().invoke(cli, command)
+    assert result.exit_code == 0, result.output
+    events = [json.loads(line) for line in result.output.splitlines()]
+    assert len(events) == 1
+    event = events[0]
+    if fault == "probe":
+        assert (event["event"], event["reason"]) == ("intake-skipped", "share-unavailable")
+    else:
+        assert event["reason"] == "share-transient"
+        assert event["event"] == "intake-validation-retry"
+        assert event["status"] == "retry"
+    assert result.exit_code == 0, result.output
+    assert failures == []
+    with session_scope(bag.engine) as session:
+        assert session.get(Intake, bag.intake_id) is None
+        assert session.scalars(select(api_store.IdempotencyRecord.status)).one() == "started"
+    for marker in ("intake.verified.json", "intake.quarantined.json", "intake.discrepancy.json"):
+        assert not (bag.root / marker).exists()
+    progress = read_verification_progress(bag.root)
+    assert progress is None or progress.state != "failed"
+    healthy = CliRunner().invoke(cli, command)
+    assert healthy.exit_code == 0, healthy.output
+    assert json.loads(healthy.output)["event"] == "intake-registered"
+
+
+@pytest.mark.parametrize("use_lock", [True, False], ids=["locked", "lockless"])
+def test_c1_probe_once_outside_stability_rescans(c1_committed_bag, tmp_path, monkeypatch, use_lock):
+    """Both one-shot modes probe once even when stability causes a genuine second scan."""
+    import json
+
+    from sutradhara import intake_watch as watch
+    from sutradhara.share_probe import probe_share
+
+    bag = c1_committed_bag
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_bytes(b"ok")
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
+    probes = []
+    scans = []
+    scan = watch._run_scan
+
+    def probe(paths, timeout_s):
+        probes.append((paths, timeout_s))
+        return probe_share(paths, timeout_s=timeout_s)
+
+    def scanned(*args, **kwargs):
+        events = scan(*args, **kwargs)
+        scans.append(events)
+        return events
+
+    monkeypatch.setattr(watch, "probe_share", probe, raising=False)
+    monkeypatch.setattr(watch, "_run_scan", scanned)
+    events = process_landing_once(
+        bag.landing,
+        engine=bag.engine,
+        cache_root=bag.cache,
+        settle_seconds=0,
+        stable_polls=2,
+        sleep=lambda seconds: None,
+        use_lock=use_lock,
+        cloud_backend_name="none",
+    )
+    assert len(probes) == 1
+    assert probes[0][0] == (str(sentinel),)
+    assert len(scans) == 2
+    assert scans[0][0].reason == "not-stable"
+    assert scans[1][0].event == "intake-registered"
+    assert events[0].event == "intake-registered"
+
+
+def test_c1_watch_loop_recovers_after_unavailable_pass(c1_committed_bag, monkeypatch):
+    """A false probe consumes only its own iteration; the next healthy scan registers."""
+    from sutradhara import intake_watch as watch
+
+    bag = c1_committed_bag
+    order = []
+    answers = iter((False, True))
+    scan = watch._run_scan
+
+    def probe(*args, **kwargs):
+        order.append("probe")
+        return next(answers)
+
+    def scanned(*args, **kwargs):
+        order.append("scan")
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(watch, "probe_share", probe, raising=False)
+    monkeypatch.setattr(watch, "_run_scan", scanned)
+    events = watch.watch_landing(
+        bag.landing,
+        engine=bag.engine,
+        cache_root=bag.cache,
+        settle_seconds=0,
+        stable_polls=1,
+        max_iterations=2,
+        sleep=lambda seconds: None,
+        cloud_backend_name="none",
+    )
+    assert (events[1].event, events[1].reason) == ("intake-skipped", "share-unavailable")
+    assert order == ["probe", "probe", "scan"]
+    assert [event.event for event in events] == [
+        "watch-start",
+        "intake-skipped",
+        "intake-registered",
+        "watch-stop",
+    ]
+
+
+@pytest.mark.parametrize("setting", ["malformed", "unset"])
+def test_c1_watch_probe_configuration(c1_committed_bag, monkeypatch, setting):
+    """Configuration errors escape, while an unset sentinel list preserves legacy scans."""
+    bag = c1_committed_bag
+    if setting == "malformed":
+        monkeypatch.setenv("SUTRA_SHARE_SENTINELS", "[]")
+        with pytest.raises(ValueError, match="SUTRA_SHARE_SENTINELS"):
+            process_landing_once(
+                bag.landing,
+                engine=bag.engine,
+                cache_root=bag.cache,
+                settle_seconds=0,
+                stable_polls=1,
+                cloud_backend_name="none",
+            )
+    else:
+        monkeypatch.delenv("SUTRA_SHARE_SENTINELS", raising=False)
+        events = process_landing_once(
+            bag.landing,
+            engine=bag.engine,
+            cache_root=bag.cache,
+            settle_seconds=0,
+            stable_polls=1,
+            cloud_backend_name="none",
+        )
+        assert events[0].event == "intake-registered"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["cli", "seeded-skip", "seeded-unknown", "seeded-plain", "replay-count", "replay-obligation"],
+)
+def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch, case):
+    """Migrated CLI registration stores original count/obligation once and suppresses cloud work."""
+    import json
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+    from sqlalchemy import select
+
+    from sutradhara.catalog.models import Backend, Pool
+    from sutradhara.cli.main import cli
+    from sutradhara.jobs.models import Job
+    from sutradhara.jobs.reconcilers import profiles
+    from sutradhara_receive import read_bag_info, read_manifest_sha256, write_bagit_files
+    from tests.test_pools import _c1_migrate_catalog, _c1_policy_text
+
+    engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    runner = CliRunner()
+    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    landing = tmp_path / "landing"
+    cache = tmp_path / "cache"
+    try:
+        backend = runner.invoke(cli, ["backends", "add", "seg-rem", "--kind", "memory"])
+        assert backend.exit_code == 0, backend.output
+        if case == "cli":
+            pool = runner.invoke(
+                cli,
+                [
+                    "pools",
+                    "add",
+                    "seg-tape",
+                    "--backend",
+                    "seg-rem",
+                    "--representation",
+                    "rem-object-v1",
+                ],
+            )
+            assert pool.exit_code == 0, pool.output
+        else:
+            with session_scope(engine) as session:
+                backend_id = session.scalar(select(Backend.id).where(Backend.name == "seg-rem"))
+                session.add(
+                    Pool(id="seg-tape", backend_id=backend_id, representation="rem-object-v1")
+                )
+        policy = tmp_path / "seg-original.toml"
+        policy.write_text(_c1_policy_text())
+        applied = runner.invoke(
+            cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+        )
+        assert applied.exit_code == 0, applied.output
+        bags = []
+        for kind in ("skip", "unknown", "plain"):
+            source = tmp_path / kind
+            source.mkdir()
+            (source / "clip.mov").write_bytes(kind.encode())
+            if kind == "skip":
+                (source / "link.mov").symlink_to("clip.mov")
+            bag = receive_source(
+                source,
+                landing=landing,
+                source_kind="card",
+                operator="ada",
+                artifactclass="plain" if kind == "plain" else "seg-original",
+            )
+            if kind == "unknown":
+                metadata = read_bag_info(bag.intake_dir / "bag-info.txt")
+                metadata.pop("Skipped-Count")
+                write_bagit_files(
+                    bag.intake_dir,
+                    entries=read_manifest_sha256(bag.intake_dir / "manifest-sha256.txt"),
+                    metadata=metadata,
+                )
+            bags.append(bag)
+        command = _c1_watch_command(SimpleNamespace(landing=landing, cache=cache), prepare=True)
+        watched = runner.invoke(cli, command)
+        assert watched.exit_code == 0, watched.output
+        if case.startswith("replay-"):
+            first = bags[0]
+            policy.write_text(_c1_policy_text("/srv/changed-team"))
+            changed = runner.invoke(
+                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+            )
+            assert changed.exit_code == 0, changed.output
+            manifest_before = (first.intake_dir / "manifest-sha256.txt").read_bytes()
+            metadata = read_bag_info(first.intake_dir / "bag-info.txt")
+            metadata["Skipped-Count"] = "7"
+            write_bagit_files(
+                first.intake_dir,
+                entries=read_manifest_sha256(first.intake_dir / "manifest-sha256.txt"),
+                metadata=metadata,
+            )
+            assert (first.intake_dir / "manifest-sha256.txt").read_bytes() == manifest_before
+            (first.intake_dir / "intake.verified.json").unlink()
+            replay = runner.invoke(cli, command)
+            with session_scope(engine) as session:
+                row = session.get(Intake, first.intake_id)
+                if case == "replay-count":
+                    assert row.skipped_count == 1
+                else:
+                    assert row.handover_team_root == "/srv/seg-team"
+            assert replay.exit_code == 0, replay.output
+            events = [json.loads(line) for line in replay.output.splitlines()]
+            event = next(event for event in events if event.get("intake_id") == first.intake_id)
+            assert event["event"] == "intake-already-registered"
+        with session_scope(engine) as session:
+            rows = [session.get(Intake, bag.intake_id) for bag in bags]
+            first_index = {"seeded-unknown": 1, "seeded-plain": 2}.get(case, 0)
+            assert rows[first_index].skipped_count == [1, None, 0][first_index]
+            assert (
+                rows[first_index].handover_team_root
+                == ["/srv/seg-team", "/srv/seg-team", None][first_index]
+            )
+            assert [row.skipped_count for row in rows] == [1, None, 0]
+            assert [row.handover_team_root for row in rows] == [
+                "/srv/seg-team",
+                "/srv/seg-team",
+                None,
+            ]
+            assert all(row.requested_profile == "pab-c1-test" for row in rows)
+            assert list(session.scalars(select(Job).where(Job.kind == "cloud-blob"))) == []
+    finally:
+        engine.dispose()
