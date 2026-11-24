@@ -651,3 +651,67 @@ def test_skipped_acceptance_is_bound_to_its_own_intake(
     assert result.output.strip() == "first: accepted"
     with Session(engine) as session:
         assert "skipped-entries:5" in retention.retention_status(session, "second").holds
+
+
+_HANDOVER_PATHS = {"source_path": "/held/delivery/data", "destination_path": "/team/delivery"}
+
+
+@pytest.mark.parametrize(
+    ("action", "detail"),
+    [
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 0}),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 2**63}),
+        *[
+            ("staging_handed_over", {**_HANDOVER_PATHS, "outcome": outcome})
+            for outcome in ("moved", "recovered", "moved-by-team")
+        ],
+        ("handover_unresolved", dict(_HANDOVER_PATHS)),
+        ("handover_resolved", {"resolution": "moved-by-team", "reason": "the team moved it"}),
+    ],
+)
+def test_handover_event_details_are_accepted(action: str, detail: dict[str, object]) -> None:
+    retention._validate_event_detail(action, detail)
+
+
+@pytest.mark.parametrize(
+    ("action", "detail", "message"),
+    [
+        ("handover_attempted", dict(_HANDOVER_PATHS), "missing=.*source_inode"),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 1, "at": 1}, "unknown=.*at"),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": True}, "source_inode"),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": -1}, "source_inode"),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": "7"}, "source_inode"),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "source_path": "held/data", "source_inode": 1},
+            "source_path",
+        ),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "destination_path": "", "source_inode": 1},
+            "destination_path",
+        ),
+        (
+            "staging_handed_over",
+            {**_HANDOVER_PATHS, "source_path": None, "outcome": "moved"},
+            "source_path",
+        ),
+        ("staging_handed_over", {**_HANDOVER_PATHS, "outcome": "copied"}, "outcome"),
+        ("staging_handed_over", dict(_HANDOVER_PATHS), "missing=.*outcome"),
+        (
+            "handover_unresolved",
+            {"source_path": "/held/data", "destination_path": "team/delivery"},
+            "destination_path",
+        ),
+        ("handover_unresolved", {**_HANDOVER_PATHS, "outcome": "moved"}, "unknown=.*outcome"),
+        ("handover_resolved", {"resolution": "moved", "reason": "r"}, "resolution"),
+        ("handover_resolved", {"resolution": "moved-by-team", "reason": " \t"}, "non-blank"),
+        ("handover_resolved", {"resolution": "moved-by-team", "reason": None}, "non-blank"),
+        ("handover_resolved", {"resolution": "moved-by-team"}, "missing=.*reason"),
+    ],
+)
+def test_handover_event_details_are_refused(
+    action: str, detail: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        retention._validate_event_detail(action, detail)

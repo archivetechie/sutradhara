@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import and_, case, func, literal, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Row, and_, case, func, literal, select
+from sqlalchemy.orm import Session, aliased
 
 from sutradhara.catalog.models import (
     AssetDerivation,
@@ -125,7 +126,7 @@ def _covering_query(required: Any) -> Any:
             (Copy.pool_id + "") == required.c.pool_id,
             (Copy.backend_id + 0) == required.c.backend_id,
             Copy.bundle_id == AssetLocator.bundle_id,
-            Bundle.status.not_in(("void", "aborted", "held")),
+            Bundle.status == "sealed",
             member,
         )
         .correlate(IngestItem, required),
@@ -228,6 +229,40 @@ def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
         .order_by(Copy.id)
     )
     return tuple(session.scalars(query))
+
+
+def _receipt_rows(session: Session, intake: Intake) -> Sequence[Row[Any]]:
+    """One row per original with its lowest covering copy, in one statement.
+
+    The columns are ``as_received_path``, ``member_name``, ``digest``,
+    ``size_bytes`` and the covering copy's ``copy_id``, ``bundle_id`` and
+    ``native_locator``; the three copy columns are NULL for an original that no
+    copy covers. This lists what covers each file and is not a gate: an original
+    covered in one required pool and not in another still gets its row.
+    """
+    required = _required_pools(session, intake)
+    lowest = (
+        _covering_query(required)
+        .with_only_columns(func.min(Copy.id))
+        .where(required.c.artifactclass == IngestItem.artifactclass)
+        .scalar_subquery()
+    )
+    covering = aliased(Copy)
+    return session.execute(
+        select(
+            IngestItem.as_received_path.label("as_received_path"),
+            _stored_name().label("member_name"),
+            IngestItem.logical_asset_hash.label("digest"),
+            IngestItem.size_bytes.label("size_bytes"),
+            covering.id.label("copy_id"),
+            covering.bundle_id.label("bundle_id"),
+            covering.native_locator.label("native_locator"),
+        )
+        .select_from(IngestItem)
+        .outerjoin(covering, covering.id == lowest)
+        .where(_original_predicate(intake))
+        .order_by(IngestItem.as_received_path, IngestItem.id)
+    ).all()
 
 
 def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:

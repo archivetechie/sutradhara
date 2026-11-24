@@ -439,3 +439,90 @@ def test_deadline_first_clean_receipt(session: Session) -> None:
         execution_id="promotion",
     )
     assert occurrence.preview_deadline(session, intake) is None
+
+
+def test_only_a_sealed_bundle_covers(session: Session) -> None:
+    """H16: a copy measured before its bundle seals covers nothing."""
+    pools = [_add_pool(session, artifactclass="original", pool_id=p) for p in ("a", "b")]
+    for status in ("open", "flushing", "sealed"):
+        intake = _intake(session, status)
+        member = _member(session, _item(session, intake, "clip.mov"), status=status)
+        copies = [_copy(session, member, pool) for pool in pools]
+        coverage = occurrence.occurrence_coverage(session, intake)
+        if status == "sealed":
+            assert coverage.verified == CoverageCount(1, 10)
+            assert occurrence._covering_copy_ids(session, intake) == tuple(c.id for c in copies)
+            continue
+        assert coverage.verified == CoverageCount(0, 0), status
+        assert occurrence._covering_copy_ids(session, intake) == (), status
+        assert coverage.enqueued == CoverageCount(1, 10), status
+
+
+def test_receipt_rows(session: Session) -> None:
+    """H11's query: one row per original, bound to its lowest covering copy."""
+    intake = _intake(session)
+    # Pool b is added first, so a file covered in both has its lower copy id there.
+    b = _add_pool(session, artifactclass="original", pool_id="b")
+    a = _add_pool(session, artifactclass="original", pool_id="a")
+    plain = _item(session, intake, "b-plain.mov", size=3)
+    stored = _item(
+        session, intake, "a-received.mov", size=4, metadata={"stored_member_path": "kept/s.mov"}
+    )
+    uncovered = _item(session, intake, "c-uncovered.mov", size=5)
+    derived = _item(session, intake, "d-derived.jpg", size=6)
+    session.add(
+        AssetDerivation(derived_item_id=derived.id, source_item_id=plain.id, kind="preview")
+    )
+    plain_member = _member(session, plain)
+    low = _copy(session, plain_member, b)
+    high = _copy(session, plain_member, a)
+    low.native_locator = {**low.native_locator, "tape_uuid": "tape-b"}
+    # Covered in one required pool only: still a row, for the rows are not a gate.
+    stored_member = _member(session, stored, name="delivery/kept/s.mov")
+    only = _copy(session, stored_member, a)
+    _copy(session, _member(session, derived), a)
+    session.flush()
+    assert low.id < high.id
+    rows = occurrence._receipt_rows(session, intake)
+    by_path = {row.as_received_path: row for row in rows}
+    assert by_path["b-plain.mov"].copy_id == low.id, "lowest covering copy id"
+    assert [row.as_received_path for row in rows] == [
+        "a-received.mov",
+        "b-plain.mov",
+        "c-uncovered.mov",
+    ]
+    assert [tuple(row) for row in rows] == [
+        (
+            "a-received.mov",
+            "delivery/kept/s.mov",
+            stored.logical_asset_hash,
+            4,
+            only.id,
+            stored_member.bundle_id,
+            only.native_locator,
+        ),
+        (
+            "b-plain.mov",
+            "delivery/b-plain.mov",
+            plain.logical_asset_hash,
+            3,
+            low.id,
+            plain_member.bundle_id,
+            {"object": f"{plain_member.bundle_id}-b", "tape_uuid": "tape-b"},
+        ),
+        (
+            "c-uncovered.mov",
+            "delivery/c-uncovered.mov",
+            uncovered.logical_asset_hash,
+            5,
+            None,
+            None,
+            None,
+        ),
+    ]
+    # A covering copy that stops qualifying leaves the other pool's copy.
+    low.health = CopyHealth.SUSPECT
+    session.flush()
+    assert {r.as_received_path: r.copy_id for r in occurrence._receipt_rows(session, intake)}[
+        "b-plain.mov"
+    ] == high.id

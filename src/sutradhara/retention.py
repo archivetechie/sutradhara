@@ -101,7 +101,13 @@ _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "correction_recorded": frozenset({"kind", "reason"}),
     "offsite_confirmed": frozenset({"shipment_id", "confirmed_by"}),
     "skipped_entries_accepted": frozenset({"skipped_count", "reason"}),
+    "handover_attempted": frozenset({"source_path", "destination_path", "source_inode"}),
+    "staging_handed_over": frozenset({"source_path", "destination_path", "outcome"}),
+    "handover_unresolved": frozenset({"source_path", "destination_path"}),
+    "handover_resolved": frozenset({"resolution", "reason"}),
 }
+_HANDOVER_OUTCOMES = frozenset({"moved", "recovered", "moved-by-team"})
+_HANDOVER_RESOLUTION = "moved-by-team"
 
 PurgeStatusValue = Literal[
     "not-applicable",
@@ -2293,6 +2299,23 @@ def _validate_event_detail(action: str, detail: dict[str, object]) -> None:
         "already-absent",
     }:
         raise ValueError("cloud_blob_deleted outcome must be deleted or already-absent")
+    if action in {"handover_attempted", "staging_handed_over", "handover_unresolved"}:
+        for key in ("source_path", "destination_path"):
+            path = detail[key]
+            if not isinstance(path, str) or not path or not os.path.isabs(path):
+                raise ValueError(f"{key} must be a non-empty absolute path")
+    if action == "handover_attempted":
+        inode = detail["source_inode"]
+        if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
+            raise ValueError("source_inode must be a non-negative integer")
+    if action == "staging_handed_over" and detail["outcome"] not in _HANDOVER_OUTCOMES:
+        raise ValueError("staging_handed_over outcome must be moved, recovered or moved-by-team")
+    if action == "handover_resolved":
+        if detail["resolution"] != _HANDOVER_RESOLUTION:
+            raise ValueError("handover_resolved resolution must be moved-by-team")
+        resolved_reason = detail["reason"]
+        if not isinstance(resolved_reason, str) or not resolved_reason.strip():
+            raise ValueError("reason must be a non-blank string")
 
 
 def _batch_limit(value: int | None) -> int:
