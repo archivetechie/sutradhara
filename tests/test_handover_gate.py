@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from sutradhara.backend.port import WitnessResult
 from sutradhara.catalog.models import (
     Arrangement,
     ArtifactClassPolicyRecord,
+    AssetDerivation,
     AssetLocator,
     Bundle,
     BundleMember,
@@ -512,3 +514,140 @@ def test_covering_pool_reasons_are_bare_and_ordered(
         retention.confirm_offsite(session, media_id="tape:tape-b", confirmed_by="ops")
         status = retention.retention_status(session, intake)
         assert status.holds == ("missing-media-id",)
+
+
+def test_in_lock_reload_sees_a_concurrent_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2-1: the gate inside the write lock re-reads the intake row.
+
+    The CLI's own session keeps loaded rows across commits
+    (``expire_on_commit=False``), so the reload after ``BEGIN IMMEDIATE`` has
+    to ask the database. The catalogue is file-backed: a second session is
+    then a second connection, which the in-memory fixture cannot give.
+    """
+    import sutradhara.cli.retention as retention_cli
+
+    file_engine = make_engine(f"sqlite:///{tmp_path}/catalog.db")
+    create_all(file_engine)
+    try:
+        with Session(file_engine) as session:
+            pool = _add_pool(session, artifactclass="original", pool_id="a")
+            _intake, item = _seed(session, tmp_path)
+            _cover(session, item, pool)
+            session.commit()
+        _witnesses(monkeypatch)
+        monkeypatch.setattr(retention_cli, "make_engine", lambda: file_engine)
+        monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+        begin_immediate = retention._begin_immediate
+        writes: list[int] = []
+
+        def second_writer_then_lock(session: Session) -> None:
+            if not writes:
+                # After the pre-lock commit and before the lock is taken,
+                # another writer records skipped entries on this intake.
+                with Session(file_engine) as other:
+                    row = other.get(Intake, "delivery")
+                    assert row is not None
+                    row.skipped_count = 7
+                    other.commit()
+                writes.append(7)
+            begin_immediate(session)
+
+        monkeypatch.setattr(retention, "_begin_immediate", second_writer_then_lock)
+        result = CliRunner().invoke(cli, ["retention", "run", "--intake", "delivery", "--json"])
+        assert writes == [7]
+        assert result.exit_code == 2, result.output
+        batch = json.loads(result.output)
+        # The pre-pass ran before the second writer, so it still saw a candidate.
+        assert batch["candidate_count"] == 1
+        assert batch["holds"] == []
+        assert batch["results"][0]["released"] is False
+        assert batch["results"][0]["reason"] == "skipped-entries:7"
+        with Session(file_engine) as session:
+            row = session.get(Intake, "delivery")
+            assert row is not None
+            assert row.skipped_count == 7
+            assert row.retention_state == RetentionState.HELD
+            assert "skipped-entries:7" in retention.retention_status(session, row).holds
+    finally:
+        file_engine.dispose()
+
+
+@pytest.mark.parametrize("entry", ["direct", "batch"])
+def test_derived_only_obligated_intake_is_empty(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    """FR2-2: coverage counts originals, so an intake of derived items is empty."""
+    import sutradhara.cli.retention as retention_cli
+
+    _witnesses(monkeypatch)
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: engine)
+    monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+    with Session(engine) as session:
+        _add_pool(session, artifactclass="original", pool_id="a")
+        _source_intake, source = _seed(session, tmp_path, "source", obligated=False)
+        _intake, derived = _seed(session, tmp_path)
+        session.add(
+            AssetDerivation(derived_item_id=derived.id, source_item_id=source.id, kind="preview")
+        )
+        session.commit()
+    if entry == "direct":
+        with Session(engine) as session:
+            run = retention.run_retention(session, "delivery", actor="test")
+            assert not run.released
+            assert run.reason == "intake-empty"
+    else:
+        result = CliRunner().invoke(cli, ["retention", "run", "--intake", "delivery", "--json"])
+        assert result.exit_code == 2, result.output
+        batch = json.loads(result.output)
+        assert batch["candidate_count"] == 0
+        assert batch["holds"] == [{"intake_id": "delivery", "reasons": ["intake-empty"]}]
+        assert batch["results"] == []
+    with Session(engine) as session:
+        status = retention.retention_status(session, "delivery")
+        assert status.holds == ("intake-empty",)
+        assert not status.releasable
+        assert status.retention_state == RetentionState.HELD
+
+
+def test_covering_copy_without_a_witness_answer_holds(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2-3: an absent answer for a witnessed covering copy is not consent."""
+    _witnesses(monkeypatch)
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        intake, item = _seed(session, tmp_path)
+        _cover(session, item, pool)
+        session.commit()
+        status = retention._local_gate_status(session, intake, {}, require_held=True)
+        assert status.holds == ("rem-unconfirmed",)
+        run = retention.run_retention(session, "delivery", actor="test", _witness_answers={})
+        assert not run.released
+        assert run.reason == "rem-unconfirmed"
+        row = session.get(Intake, "delivery")
+        assert row is not None
+        assert row.retention_state == RetentionState.HELD
+
+
+def test_skipped_acceptance_is_bound_to_its_own_intake(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2-3: accepting one delivery's skipped entries accepts no other's."""
+    import sutradhara.cli.retention as retention_cli
+
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: engine)
+    monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+    with Session(engine) as session:
+        for identifier, skipped in (("first", 3), ("second", 5)):
+            intake, _ = _seed(session, tmp_path, identifier)
+            intake.skipped_count = skipped
+        session.commit()
+    result = CliRunner().invoke(
+        cli, ["retention", "handover", "accept-skipped", "first", "--reason", "r"]
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "first: accepted"
+    with Session(engine) as session:
+        assert "skipped-entries:5" in retention.retention_status(session, "second").holds

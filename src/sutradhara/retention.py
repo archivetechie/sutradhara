@@ -1120,7 +1120,7 @@ def _obligated_holds(session: Session, intake: Intake, witnesses: WitnessAnswers
     if intake.status != IntakeStatus.REGISTERED:
         holds.append(f"intake-status:{intake.status}")
     if not session.scalar(
-        select(select(IngestItem.id).where(IngestItem.intake_id == intake.intake_id).exists())
+        select(select(IngestItem.id).where(_original_predicate(intake)).exists())
     ):
         holds.append("intake-empty")
     if intake.skipped_count is None:
@@ -2176,7 +2176,7 @@ def _get_intake(session: Session, intake: Intake | str) -> Intake:
 
 
 def _require_intake(session: Session, intake_id: str) -> Intake:
-    row = session.get(Intake, intake_id, options=[lazyload(Intake.items)])
+    row = session.get(Intake, intake_id, options=[lazyload(Intake.items)], populate_existing=True)
     if row is None:
         raise RetentionError(f"intake {intake_id!r} does not exist")
     return row

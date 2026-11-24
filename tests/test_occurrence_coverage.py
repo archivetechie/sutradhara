@@ -163,21 +163,23 @@ def _receipt(
     source: str = "fanout",
     measured: bool = True,
     failed: bool = False,
+    **overrides: Any,
 ) -> None:
-    session.add(
-        VerifyReceipt(
-            copy_id=copy.id,
-            backend_id=copy.backend_id,
-            expected_digest=copy.integrity_hash,
-            measured_digest=copy.integrity_hash if measured else None,
-            backend_ok=not failed,
-            failure_kind="read-error" if failed else None,
-            source=source,
-            execution_id=f"{source}-{at.isoformat()}",
-            producer_process="test",
-            at=at,
-        )
+    receipt = VerifyReceipt(
+        copy_id=copy.id,
+        backend_id=copy.backend_id,
+        expected_digest=copy.integrity_hash,
+        measured_digest=copy.integrity_hash if measured else None,
+        backend_ok=not failed,
+        failure_kind="read-error" if failed else None,
+        source=source,
+        execution_id=f"{source}-{at.isoformat()}",
+        producer_process="test",
+        at=at,
     )
+    for field, value in overrides.items():
+        setattr(receipt, field, value)
+    session.add(receipt)
     session.flush()
 
 
@@ -208,6 +210,17 @@ def test_buckets(session: Session) -> None:
     assert result.not_enqueued == CoverageCount(2, 5)
     assert result.enqueued == CoverageCount(3, 12)
     assert result.total == CoverageCount(7, 28)
+    # Measured copies in both required pools verify nothing from a void or an
+    # aborted bundle. Each status has its own delivery, so each is pinned alone.
+    for status in ("void", "aborted"):
+        other = _intake(session, status)
+        dead = _member(session, _item(session, other, "clip.mov"), status=status)
+        for pool in pools:
+            _copy(session, dead, pool)
+        assert occurrence.occurrence_coverage(session, other).verified == CoverageCount(0, 0), (
+            status
+        )
+        assert occurrence._covering_copy_ids(session, other) == (), status
 
 
 def test_another_deliverys_copy_never_verifies(session: Session) -> None:
@@ -252,6 +265,23 @@ def test_copy_qualification(session: Session) -> None:
     session.flush()
     assert occurrence.occurrence_coverage(session, intake).verified.files == 1
     assert occurrence._covering_copy_ids(session, intake) == (copy.id,)
+    # The locator, not only its copy, must name the required pool.
+    locator = session.scalar(select(AssetLocator).where(AssetLocator.copy_id == copy.id))
+    assert locator is not None
+    locator.pool_id = other_pool.id
+    session.flush()
+    assert occurrence.occurrence_coverage(session, intake).verified.files == 0, "locator pool"
+    locator.pool_id = pool.id
+    # The copy must be a copy of the bundle its locator names.
+    elsewhere = Bundle(id="elsewhere", **bundle_kwargs(seed="elsewhere"), status="sealed")
+    session.add(elsewhere)
+    session.flush()
+    copy.bundle_id = elsewhere.id
+    session.flush()
+    assert occurrence.occurrence_coverage(session, intake).verified.files == 0, "copy bundle"
+    copy.bundle_id = member.bundle_id
+    session.flush()
+    assert occurrence.occurrence_coverage(session, intake).verified.files == 1
     membership = session.scalar(select(ArtifactClassPool).where(ArtifactClassPool.pool_id == "a"))
     assert membership is not None
     membership.active = False
@@ -385,6 +415,18 @@ def test_deadline_first_clean_receipt(session: Session) -> None:
     assert occurrence.preview_deadline(session, intake) == expected, "failed receipt"
     _receipt(session, copies[1], t1 + dt.timedelta(hours=7), source="verify-job", measured=False)
     assert occurrence.preview_deadline(session, intake) == expected, "unmeasured receipt"
+    # Before pool b's clean receipt at t1, three receipts on the same copy each
+    # fail exactly one clean-receipt condition; none becomes its first receipt.
+    for minutes, (condition, fields) in enumerate(
+        (
+            ("digest", {"measured_digest": hashlib.sha256(b"another").digest()}),
+            ("backend_ok", {"backend_ok": False}),
+            ("failure_kind", {"failure_kind": "read-error"}),
+        ),
+        start=1,
+    ):
+        _receipt(session, copies[1], t1 - dt.timedelta(minutes=minutes), **fields)
+        assert occurrence.preview_deadline(session, intake) == expected, condition
     missing = _item(session, intake, "uncovered")
     assert occurrence.preview_deadline(session, intake) is None
     session.delete(missing)

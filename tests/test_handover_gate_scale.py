@@ -394,16 +394,15 @@ def scale_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[i
 def test_regate_within_witness_age(
     tmp_path: Path, scale_environment: list[int], capsys: pytest.CaptureFixture[str]
 ) -> None:
-    sizes = (2000, 200000) if os.environ.get("SUTRA_C3A_SCALE") == "1" else (2000, 2000)
-    counts = []
-    for arm, size in enumerate(sizes):
-        url, root = _seed(tmp_path / str(arm), size)
-        counts.append(
-            [
-                _measure(url, root, size, profile, scale_environment, capsys)
-                for profile in (None, "scale-preview")
-            ]
-        )
+    sizes = (2000, 200000) if os.environ.get("SUTRA_C3A_SCALE") == "1" else (200, 2000)
+    seeds = [_seed(tmp_path / str(arm), size) for arm, size in enumerate(sizes)]
+    counts: list[list[list[int]]] = [[], []]
+    for profile in (None, "scale-preview"):
+        for arm, ((url, root), size) in enumerate(zip(seeds, sizes, strict=True)):
+            counts[arm].append(_measure(url, root, size, profile, scale_environment, capsys))
+        # Case (i) is compared across the two sizes before case (ii) is
+        # measured: at 200,000 files case (ii) may stop on the time limit.
+        assert counts[0][-1] == counts[1][-1], (profile, sizes, counts)
     assert counts[0] == counts[1]
 
 
