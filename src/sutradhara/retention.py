@@ -17,7 +17,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload, lazyload
@@ -247,6 +247,64 @@ WitnessAnswers = dict[int, _WitnessEvidence]
 class _GateAssessment:
     status: IntakeGateStatus
     witnesses: WitnessAnswers
+
+
+_R = TypeVar("_R")
+
+
+@dataclass(frozen=True)
+class _MoveFinished(Generic[_R]):
+    """A move ended the call itself; its own writes are committed or rolled back."""
+
+    result: _R
+
+
+class _Reprepare:
+    """A move's in-lock validation found its no-lock preparation out of date."""
+
+
+class _Move(Generic[_R]):
+    """What one move of the shared commit loop supplies; ``_commit_move`` owns the rest.
+
+    The loop decides the order: the pre-pass with no lock, the reservation, then
+    the lock that acts. A move never begins a transaction for the loop. It may
+    end one only where it ends the call: in ``held``, or by returning
+    ``_MoveFinished``.
+    """
+
+    admitted_state: RetentionState = RetentionState.RELEASED
+    grace_days: int
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        """With no lock, after the gate: prepare, and add the move's own holds."""
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> _R:
+        """Record a hold the move's way, end the transaction and give the result."""
+        raise NotImplementedError
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        """Under the reservation's lock: look the attempt event up, then write it."""
+        raise NotImplementedError
+
+    def prepare_act(self, session: Session, row: Intake) -> list[str]:
+        """With no lock, after the reservation: prepare what the act publishes."""
+        return []
+
+    def validate(self, session: Session, row: Intake) -> list[str] | _MoveFinished[_R] | _Reprepare:
+        """Under the lock that acts, after the gate: the move's own checks."""
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[_R]:
+        """The act itself, the last step before the completion writes."""
+        raise NotImplementedError
+
+    def complete(self, session: Session, row: Intake) -> None:
+        """The state and event writes of a completed act; the loop commits them."""
+        raise NotImplementedError
+
+    def finish(self, session: Session, row: Intake) -> _R:
+        """After the commit: the result."""
+        raise NotImplementedError
 
 
 class _PolicyBackend(StorageBackend):
@@ -593,27 +651,51 @@ def sweep_staging(
     if row.retention_state != RetentionState.RELEASED or row.released_at is None:
         return StagingSweepResult(intake_id, False, None, f"state={row.retention_state}")
 
-    witnesses = _fresh_witness_answers(session, row, _witness_answers)
-    precheck_holds = _purge_holds(
+    return _commit_move(
+        session,
+        row,
+        _PurgeMove(intake_id, actor=actor, grace_days=grace_days),
+        witness_answers=_witness_answers,
+    )
+
+
+def _move_prepass(
+    session: Session,
+    row: Intake,
+    move: _Move[Any],
+    witness_answers: WitnessAnswers | None,
+) -> tuple[WitnessAnswers, list[str]]:
+    """The pre-pass of one move: the gate's holds, then the move's, with no lock."""
+    witnesses = _fresh_witness_answers(session, row, witness_answers)
+    holds = _purge_holds(
         session,
         row,
         witnesses,
-        grace_days=grace_days,
+        grace_days=move.grace_days,
         now=_utcnow(),
+        _admitted_state=move.admitted_state,
     )
-    try:
-        staging_root, tombstone_path = _preflight_staging_paths(row)
-    except RetentionError as exc:
-        precheck_holds.append(f"staging-path:{exc}")
-        staging_root = tombstone_path = None
-    if precheck_holds:
-        _record_purge_hold(session, row, actor=actor, reasons=precheck_holds)
-        session.commit()
-        return StagingSweepResult(intake_id, False, None, precheck_holds[0])
-    if staging_root is None or tombstone_path is None:
-        raise RuntimeError("purge precheck passed without resolved staging and tombstone paths")
+    move.prepare(session, row, holds)
+    return witnesses, holds
 
-    operation_id = f"purge:{intake_id}"
+
+def _commit_move(
+    session: Session,
+    row: Intake,
+    move: _Move[_R],
+    *,
+    witness_answers: WitnessAnswers | None,
+) -> _R:
+    """The one commit loop of the purge and the hand-over (design 3.5).
+
+    Pre-pass with no lock; the reservation, which makes the attempt durable; then
+    the lock that acts, which re-derives the row and the whole gate before the act.
+    """
+    intake_id = row.intake_id
+    witnesses, precheck_holds = _move_prepass(session, row, move, witness_answers)
+    if precheck_holds:
+        return move.held(session, row, precheck_holds)
+
     session.commit()
     row = _require_intake(session, intake_id)
     witnesses = _fresh_witness_answers(session, row, witnesses)
@@ -623,28 +705,25 @@ def sweep_staging(
         session,
         row,
         witnesses,
-        grace_days=grace_days,
+        grace_days=move.grace_days,
         now=_utcnow(),
+        _admitted_state=move.admitted_state,
     )
+    if not reservation_holds:
+        reservation_holds = move.reserve(session, row)
     if reservation_holds:
-        _record_purge_hold(session, row, actor=actor, reasons=reservation_holds)
-        session.commit()
-        return StagingSweepResult(intake_id, False, None, reservation_holds[0])
-    _add_once_event(
-        session,
-        intake_id=intake_id,
-        action="purge_attempted",
-        operation_id=operation_id,
-        actor=actor,
-        detail={"path": str(staging_root), "grace_days": grace_days},
-    )
+        return move.held(session, row, reservation_holds)
     session.commit()
+    stopped = move.prepare_act(session, row)
+    if stopped:
+        return move.held(session, row, stopped)
 
     # Transaction B owns the point-of-no-return decision.  Check witness ages
-    # only after its local re-gate and path hashing, immediately before rename.
+    # only after its local re-gate and path hashing, immediately before the act.
     # A stale observation rolls B back; the one allowed remote refresh executes
     # with no transaction open, then a new B re-derives every local predicate.
     refreshed_after_stale = False
+    reprepared = False
     while True:
         _begin_immediate(session)
         row = _require_intake(session, intake_id)
@@ -652,14 +731,29 @@ def sweep_staging(
             session,
             row,
             witnesses,
-            grace_days=grace_days,
+            grace_days=move.grace_days,
             now=_utcnow(),
+            _admitted_state=move.admitted_state,
         )
         if commitment_holds:
-            _record_purge_hold(session, row, actor=actor, reasons=commitment_holds)
-            session.commit()
-            return StagingSweepResult(intake_id, False, None, commitment_holds[0])
-        staging_root, tombstone_path = _preflight_staging_paths(row)
+            return move.held(session, row, commitment_holds)
+        checked = move.validate(session, row)
+        if isinstance(checked, _MoveFinished):
+            return checked.result
+        if isinstance(checked, _Reprepare):
+            # What the move prepared with no lock no longer matches what this
+            # lock derived: prepare once more with no lock, then derive again.
+            session.rollback()
+            if reprepared:
+                raise RuntimeError("a move asked to prepare its act a third time")
+            row = _require_intake(session, intake_id)
+            stopped = move.prepare_act(session, row)
+            if stopped:
+                return move.held(session, row, stopped)
+            reprepared = True
+            continue
+        if checked:
+            return move.held(session, row, checked)
         if _witness_answers_stale(witnesses):
             requests = (
                 None
@@ -672,10 +766,7 @@ def sweep_staging(
             session.rollback()
             if refreshed_after_stale:
                 row = _require_intake(session, intake_id)
-                reasons = ["rem-unconfirmed"]
-                _record_purge_hold(session, row, actor=actor, reasons=reasons)
-                session.commit()
-                return StagingSweepResult(intake_id, False, None, reasons[0])
+                return move.held(session, row, ["rem-unconfirmed"])
             if requests is None:
                 raise RuntimeError("witness refresh was requested without prepared requests")
             if session.in_transaction():
@@ -684,22 +775,86 @@ def sweep_staging(
             refreshed_after_stale = True
             continue
 
+        acted = move.act(session, row)
+        if isinstance(acted, _MoveFinished):
+            return acted.result
+        if acted:
+            return move.held(session, row, acted)
+        move.complete(session, row)
+        session.commit()
+        return move.finish(session, row)
+
+
+class _PurgeMove(_Move[StagingSweepResult]):
+    """The purge move: tombstone the staging root, then garbage-collect it."""
+
+    def __init__(self, intake_id: str, *, actor: str, grace_days: int) -> None:
+        self.intake_id = intake_id
+        self.actor = actor
+        self.grace_days = grace_days
+        self.operation_id = f"purge:{intake_id}"
+        self._paths: tuple[Path, Path] | None = None
+
+    def _resolved_paths(self) -> tuple[Path, Path]:
+        if self._paths is None:
+            raise RuntimeError("purge precheck passed without resolved staging and tombstone paths")
+        return self._paths
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        try:
+            self._paths = _preflight_staging_paths(row)
+        except RetentionError as exc:
+            holds.append(f"staging-path:{exc}")
+            self._paths = None
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> StagingSweepResult:
+        _record_purge_hold(session, row, actor=self.actor, reasons=reasons)
+        session.commit()
+        return StagingSweepResult(self.intake_id, False, None, reasons[0])
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        staging_root, _tombstone_path = self._resolved_paths()
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="purge_attempted",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={"path": str(staging_root), "grace_days": self.grace_days},
+        )
+        return []
+
+    def validate(
+        self, session: Session, row: Intake
+    ) -> list[str] | _MoveFinished[StagingSweepResult] | _Reprepare:
+        # Unguarded as it always was: a RetentionError here leaves the caller
+        # to roll the transaction back.
+        self._paths = _preflight_staging_paths(row)
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[StagingSweepResult]:
+        staging_root, tombstone_path = self._resolved_paths()
         _atomic_tombstone(staging_root, tombstone_path, row.intake_id)
+        return []
+
+    def complete(self, session: Session, row: Intake) -> None:
+        staging_root, tombstone_path = self._resolved_paths()
         now = _utcnow()
         row.retention_state = RetentionState.TOMBSTONED
         row.staging_tombstoned_at = now
         row.staging_tombstone_path = str(tombstone_path)
         _add_once_event(
             session,
-            intake_id=intake_id,
+            intake_id=self.intake_id,
             action="staging_tombstoned",
-            operation_id=operation_id,
-            actor=actor,
+            operation_id=self.operation_id,
+            actor=self.actor,
             at=now,
             detail={"source_path": str(staging_root), "tombstone_path": str(tombstone_path)},
         )
-        session.commit()
-        return _resume_tombstone_gc(session, row, actor=actor)
+
+    def finish(self, session: Session, row: Intake) -> StagingSweepResult:
+        return _resume_tombstone_gc(session, row, actor=self.actor)
 
 
 def run_retention_batch(
@@ -1039,8 +1194,9 @@ def _purge_holds(
     *,
     grace_days: int,
     now: dt.datetime,
+    _admitted_state: RetentionState = RetentionState.RELEASED,
 ) -> list[str]:
-    if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+    if row.retention_state != _admitted_state or row.released_at is None:
         return [f"state={row.retention_state}"]
     status = _local_gate_status(
         session,
