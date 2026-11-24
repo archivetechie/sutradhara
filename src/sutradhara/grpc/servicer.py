@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -66,6 +67,7 @@ class _RuntimeState:
     ledger_lock: threading.Lock = field(default_factory=threading.Lock)
     lease_renewal_lock: threading.Lock = field(default_factory=threading.Lock)
     next_lease_renewal_at: float = 0.0
+    next_marker_touch_at: float = 0.0
     lease_lost: bool = False
     in_flight: int = 0
 
@@ -201,6 +203,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         if row.state == "committed":
             if row.manifest_digest != request.manifest_digest:
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "manifest digest conflict")
+            (_intake_dir(row) / ".receiving.json").unlink(missing_ok=True)
+            _fsync_dir(_intake_dir(row))
+            self.progress_registry.discard(row.intake_id)
             return intake_pb2.CommitIntakeResponse(
                 intake_id=row.intake_id,
                 status=self._live_status(row),
@@ -221,32 +226,50 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 ):
                     _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
 
-        missing = _reupload_relpaths(_read_receipts(_intake_dir(row)), request.files)
-        if missing:
-            self._rollback_to_streaming(row.intake_id)
-            return intake_pb2.CommitIntakeResponse(
-                intake_id=row.intake_id,
-                status="streaming",
-                reupload_relpaths=missing,
-            )
-
+        rollback_attempted = False
         try:
-            if assembly.manifest_digest(request.files) != request.manifest_digest:
-                raise assembly.AssemblyError("manifest_digest does not match commit files")
-            assembly.assemble_committed_bag(
-                _intake_dir(row),
-                row=row,
-                files=request.files,
-                receive_facts=request.receive_facts,
-                package_indexes=request.package_indexes,
-            )
-        except ReceiveError as exc:
-            self._rollback_to_streaming(row.intake_id)
-            _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+            missing = _reupload_relpaths(_read_receipts(_intake_dir(row)), request.files)
+            if missing:
+                rollback_attempted = True
+                try:
+                    matched = self._rollback_to_streaming(row.intake_id)
+                except BaseException:
+                    LOG.exception("receive rollback failed: intake_id=%s", row.intake_id)
+                    raise
+                if not matched:
+                    LOG.error("receive rollback matched no row: intake_id=%s", row.intake_id)
+                    _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
+                return intake_pb2.CommitIntakeResponse(
+                    intake_id=row.intake_id,
+                    status="streaming",
+                    reupload_relpaths=missing,
+                )
 
-        factory = make_session_factory(self.config.engine)
-        with factory.begin() as session:
-            grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+            try:
+                if assembly.manifest_digest(request.files) != request.manifest_digest:
+                    raise assembly.AssemblyError("manifest_digest does not match commit files")
+                assembly.assemble_committed_bag(
+                    _intake_dir(row),
+                    row=row,
+                    files=request.files,
+                    receive_facts=request.receive_facts,
+                    package_indexes=request.package_indexes,
+                )
+            except ReceiveError as exc:
+                _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+
+            factory = make_session_factory(self.config.engine)
+            with factory.begin() as session:
+                grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+        except BaseException:
+            if not rollback_attempted:
+                rollback_attempted = True
+                try:
+                    if not self._rollback_to_streaming(row.intake_id):
+                        LOG.error("receive rollback matched no row: intake_id=%s", row.intake_id)
+                except BaseException:
+                    LOG.exception("receive rollback failed: intake_id=%s", row.intake_id)
+            raise
         (_intake_dir(row) / ".receiving.json").unlink(missing_ok=True)
         _fsync_dir(_intake_dir(row))
         self.progress_registry.discard(row.intake_id)
@@ -311,7 +334,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 for chunk in itertools.chain((first,), iterator):
                     if chunk.intake_id != row.intake_id or chunk.relpath != relpath:
                         _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "chunk identity changed")
-                    self._renew_lease_on_activity(row.intake_id, runtime, context)
+                    self._renew_lease_on_activity(row.intake_id, intake_dir, runtime, context)
                     if chunk.file_size > 0:
                         total = max(total, int(chunk.file_size))
                     if chunk.data:
@@ -360,6 +383,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
     def _renew_lease_on_activity(
         self,
         intake_id: str,
+        intake_dir: Path,
         runtime: _RuntimeState,
         context: Any,
     ) -> None:
@@ -370,9 +394,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         with runtime.lease_renewal_lock:
             if runtime.lease_lost:
                 renewal = "lost"
-            elif now < runtime.next_lease_renewal_at:
-                return
-            else:
+            elif now >= runtime.next_lease_renewal_at:
                 runtime.next_lease_renewal_at = now + max(
                     0.0,
                     self.config.lease_renewal_floor.total_seconds(),
@@ -390,9 +412,20 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                         intake_id,
                         exc_info=True,
                     )
-                    return
                 if renewal == "lost":
                     runtime.lease_lost = True
+            if renewal != "lost" and now >= runtime.next_marker_touch_at:
+                runtime.next_marker_touch_at = now + max(
+                    0.0, self.config.lease_renewal_floor.total_seconds()
+                )
+                try:
+                    os.utime(intake_dir / ".receiving.json", None)
+                except OSError:
+                    LOG.warning(
+                        "receive marker touch failed; upload continues: intake_id=%s",
+                        intake_id,
+                        exc_info=True,
+                    )
         if renewal != "lost":
             return
         self._fail_intake_after_lease_loss(intake_id)
@@ -435,10 +468,11 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         with self._runtime_lock:
             return self._runtime.setdefault(intake_id, _RuntimeState())
 
-    def _rollback_to_streaming(self, intake_id: str) -> None:
+    def _rollback_to_streaming(self, intake_id: str) -> bool:
         factory = make_session_factory(self.config.engine)
         with factory.begin() as session:
-            grpc_store.set_state(session, intake_id, "streaming")
+            matched = grpc_store.rollback_committing(session, intake_id)
+        return matched  # noqa: RET504 -- report success only after transaction exit.
 
     def _live_status(self, row: grpc_store.GrpcIntake) -> str:
         return intake_status(row).status
@@ -508,7 +542,8 @@ def _read_receipts(intake_dir: Path) -> dict[str, tuple[str, int]]:
     records: dict[str, tuple[str, int]] = {}
     if not path.exists():
         return records
-    for line in path.read_text(encoding="utf-8").splitlines():
+    text = path.read_text(encoding="utf-8")
+    for line in text[: text.rfind("\n") + 1].splitlines():
         if not line:
             continue
         payload = json.loads(line)
@@ -529,8 +564,47 @@ def _clear_incoming(intake_dir: Path) -> None:
 
 
 def _append_receipt(intake_dir: Path, *, relpath: str, digest: str, size: int) -> None:
+    """Publish a complete prefix before appending, preserving open readers' inodes."""
+
     path = intake_dir / "receive-receipts.jsonl"
     payload = {"relpath": relpath, "server_sha256": digest, "bytes": size}
+    with path.open("a+b") as ledger:
+        size_bytes = ledger.tell()
+        if size_bytes:
+            ledger.seek(-1, os.SEEK_END)
+            if ledger.read(1) != b"\n":
+                end = size_bytes
+                prefix_length = 0
+                while end:
+                    start = max(0, end - 65536)
+                    ledger.seek(start)
+                    block = ledger.read(end - start)
+                    newline = block.rfind(b"\n")
+                    if newline >= 0:
+                        prefix_length = start + newline + 1
+                        break
+                    end = start
+                temp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=intake_dir, delete=False) as repaired:
+                        temp_path = Path(repaired.name)
+                        ledger.seek(0)
+                        remaining = prefix_length
+                        while remaining:
+                            block = ledger.read(min(65536, remaining))
+                            repaired.write(block)
+                            remaining -= len(block)
+                        repaired.flush()
+                        os.fsync(repaired.fileno())
+                    os.replace(temp_path, path)
+                    directory_fd = os.open(intake_dir, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                finally:
+                    if temp_path is not None:
+                        temp_path.unlink(missing_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
         handle.flush()

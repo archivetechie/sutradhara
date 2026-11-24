@@ -30,6 +30,7 @@ from sutradhara.intake import (
     publish_intake_marker,
     register_intake,
 )
+from sutradhara.share_probe import is_transient_share_error, probe_configuration, probe_share
 from sutradhara.verification_progress import read_verification_progress, write_verification_progress
 from sutradhara_receive import (
     BAG_INFO_NAME,
@@ -154,9 +155,15 @@ def process_landing_once(
                         reason="locked",
                     )
                 ]
+            unavailable = _share_unavailable(root)
+            if unavailable is not None:
+                return [unavailable]
             return _run_once_with_stability(
                 scan, stable_polls=stable_polls, sleep=sleep, interval=interval_seconds
             )
+    unavailable = _share_unavailable(root)
+    if unavailable is not None:
+        return [unavailable]
     return _run_once_with_stability(
         scan, stable_polls=stable_polls, sleep=sleep, interval=interval_seconds
     )
@@ -210,26 +217,41 @@ def watch_landing(
             )
         )
         while stop is None or not stop():
-            for event in _run_scan(
-                root,
-                session_factory=factory,
-                settle_seconds=settle_seconds,
-                stable_polls=stable_polls,
-                validation_attempts=validation_attempts,
-                artifactclass=artifactclass,
-                prepare_profile=prepare_profile,
-                cache_root=final_cache_root,
-                cloud_backend_name=cloud_backend_name,
-                cloud_pool_id=cloud_pool_id,
-                state=current_state,
-            ):
-                emit(event)
+            unavailable = _share_unavailable(root)
+            if unavailable is not None:
+                emit(unavailable)
+            else:
+                for event in _run_scan(
+                    root,
+                    session_factory=factory,
+                    settle_seconds=settle_seconds,
+                    stable_polls=stable_polls,
+                    validation_attempts=validation_attempts,
+                    artifactclass=artifactclass,
+                    prepare_profile=prepare_profile,
+                    cache_root=final_cache_root,
+                    cloud_backend_name=cloud_backend_name,
+                    cloud_pool_id=cloud_pool_id,
+                    state=current_state,
+                ):
+                    emit(event)
             iteration += 1
             if max_iterations is not None and iteration >= max_iterations:
                 break
             sleep(interval_seconds)
         emit(WatchEvent(event="watch-stop", path=root))
     return events
+
+
+def _share_unavailable(root: Path) -> WatchEvent | None:
+    """Probe once per pass before scanning, preserving configured sentinel strings."""
+
+    paths, timeout = probe_configuration()
+    if probe_share(paths, timeout_s=timeout):
+        return None
+    return WatchEvent(
+        event="intake-skipped", path=root, status="skipped", reason="share-unavailable"
+    )
 
 
 def _run_once_with_stability(
@@ -361,6 +383,14 @@ def _process_candidate(
             verification_progress=progress.for_pass(0),
         )
     except Exception as exc:
+        if is_transient_share_error(exc):
+            return WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                status="retry",
+                reason="share-transient",
+                error=str(exc),
+            )
         _remember_error(candidate, state)
         _write_verification_failed(candidate)
         return WatchEvent(
@@ -479,6 +509,14 @@ def _register_candidate(
         )
     except Exception as exc:
         session.rollback()
+        if is_transient_share_error(exc):
+            return WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                status="retry",
+                reason="share-transient",
+                error=str(exc),
+            )
         from sutradhara.api.store import transition_device_intent_terminal
 
         with suppress(Exception), session.begin():

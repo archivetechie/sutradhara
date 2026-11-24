@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
+import json
 import os
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import grpc
@@ -16,12 +19,14 @@ from sutradhara._proto import intake_pb2
 from sutradhara.api import store as api_store
 from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.grpc import servicer as servicer_module
 from sutradhara.grpc import store
 from sutradhara.grpc.assembly import manifest_digest
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.server import sweep_landing_once, validate_bind_address
 from sutradhara.grpc.servicer import LEASE_LOST_DETAIL, GrpcIntakeConfig, IntakeServicer
 from sutradhara.intake_watch import process_landing_once
+from sutradhara_receive import ReceiveError
 
 
 @pytest.fixture
@@ -713,3 +718,605 @@ def test_validate_card_id_accepts_real_agent_volume_ids() -> None:
 
     for card_id in ("volume:9AA5-66F8", "volume:abcdef012345abcdef012345", "volume:test"):
         assert validate_card_id(card_id) == card_id
+
+
+@pytest.fixture
+def c1_receive(tmp_path: Path):
+    """Use a file database so independent writers observe durable RPC boundaries."""
+    eng = make_engine(f"sqlite:///{tmp_path / 'c1.db'}")
+    create_all(eng)
+    fingerprint = "AA" * 32
+    with session_scope(eng) as session:
+        store.record_device_enrollment(
+            session, device_id="mac-1", cert_fingerprint=fingerprint, operator="ada"
+        )
+    _authorize_receive_intent(eng, key="c1", device_id="mac-1")
+    service = IntakeServicer(
+        GrpcIntakeConfig(
+            engine=eng,
+            landing_root=tmp_path / "landing",
+            validate_artifactclass=False,
+            lease_renewal_floor=dt.timedelta(0),
+        )
+    )
+    context = _FakeContext("mac-1", fingerprint)
+    started = service.StartIntake(
+        intake_pb2.StartIntakeRequest(
+            idempotency_key="c1",
+            source_plan_digest="a" * 64,
+            artifactclass="seg-original",
+            source_kind="card",
+        ),
+        context,
+    )
+    request = intake_pb2.CommitIntakeRequest(
+        intake_id=started.intake_id,
+        receive_facts=intake_pb2.ReceiveFacts(
+            canonicalization_version="receive-bagit-path-v2",
+            skipped_count=0,
+        ),
+    )
+    yield service, context, request
+    eng.dispose()
+
+
+def _c1_upload(service, context, request, relpath="clip.mov", payload=b"video"):
+    receipt = service.UploadFile(
+        iter(
+            [
+                intake_pb2.FileChunk(
+                    intake_id=request.intake_id,
+                    relpath=relpath,
+                    data=payload,
+                    offset=0,
+                    file_size=len(payload),
+                    is_last=True,
+                )
+            ]
+        ),
+        context,
+    )
+    item = intake_pb2.ManifestEntry(
+        relpath=relpath, client_sha256=receipt.server_sha256, bytes=len(payload)
+    )
+    request.files.append(item)
+    request.manifest_digest = manifest_digest(request.files)
+    return receipt
+
+
+def _c1_state(service, intake_id):
+    with session_scope(service.config.engine) as session:
+        return store.get_intake(session, intake_id).state
+
+
+class _C1Interrupt(BaseException):
+    """Exercise the commit guarantee beyond ordinary Exception subclasses."""
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "receipts",
+        "assembly",
+        "digest-body",
+        "digest-exit",
+        "base-exception",
+        "receive-error",
+        "rollback-error",
+        "newer-aborted",
+        "newer-committed",
+        "missing-error",
+        "missing-zero",
+        "missing-ok",
+        "cas-refusal",
+        "post-digest",
+    ],
+)
+def test_c1_commit_rollback_boundary(c1_receive, monkeypatch, caplog, fault):
+    """Rollback owns only the successfully acquired, not-yet-durable commit span."""
+    service, context, request = c1_receive
+    _c1_upload(service, context, request)
+    root = service.config.landing_root / request.intake_id
+    original = (
+        _C1Interrupt("c1 interrupt") if fault == "base-exception" else OSError(errno.EIO, fault)
+    )
+    rollback_error = OSError(errno.EIO, "rollback failed")
+    rollback = service._rollback_to_streaming
+    calls = []
+    digest_sessions = []
+
+    def counted_rollback(intake_id):
+        calls.append(intake_id)
+        if fault == "digest-exit":
+            assert digest_sessions
+            assert not digest_sessions[0].in_transaction()
+            # A second writer must succeed before rollback opens its transaction.
+            with session_scope(service.config.engine) as session:
+                row = store.get_intake(session, intake_id)
+                row.updated_at = dt.datetime.now(dt.UTC)
+        if fault in {"rollback-error", "missing-error"}:
+            raise rollback_error
+        if fault == "missing-zero":
+            return False
+        return rollback(intake_id)
+
+    def fail(*args, **kwargs):
+        raise original
+
+    def assembly_fail(*args, **kwargs):
+        if fault.startswith("newer-"):
+            with session_scope(service.config.engine) as session:
+                store.set_state(session, request.intake_id, fault.removeprefix("newer-"))
+        raise ReceiveError("c1 assembly verdict")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_rollback_to_streaming", counted_rollback)
+        if fault == "receipts":
+            patch.setattr(servicer_module, "_read_receipts", fail)
+        elif fault in {"assembly", "base-exception"}:
+            patch.setattr(servicer_module.assembly, "assemble_committed_bag", fail)
+        elif fault in {"receive-error", "rollback-error", "newer-aborted", "newer-committed"}:
+            patch.setattr(servicer_module.assembly, "assemble_committed_bag", assembly_fail)
+        elif fault == "digest-body":
+            patch.setattr(store, "set_committed_digest", fail)
+        elif fault == "digest-exit":
+            real_factory = servicer_module.make_session_factory
+            real_set_digest = store.set_committed_digest
+
+            def set_digest(session, *args):
+                real_set_digest(session, *args)
+                session.info["c1_digest"] = True
+
+            class Factory:
+                def __init__(self, engine):
+                    self.factory = real_factory(engine)
+
+                def __call__(self):
+                    return self.factory()
+
+                @contextmanager
+                def begin(self):
+                    with self.factory.begin() as session:
+                        yield session
+                        if session.info.get("c1_digest"):
+                            digest_sessions.append(session)
+                            raise original
+
+            patch.setattr(store, "set_committed_digest", set_digest)
+            patch.setattr(servicer_module, "make_session_factory", Factory)
+        elif fault.startswith("missing-"):
+            (root / "receive-receipts.jsonl").unlink()
+        elif fault == "cas-refusal":
+            with session_scope(service.config.engine) as session:
+                store.set_state(session, request.intake_id, "committing")
+        elif fault == "post-digest":
+            unlink = Path.unlink
+
+            def fail_unlink(path, *args, **kwargs):
+                if path == root / ".receiving.json":
+                    raise original
+                return unlink(path, *args, **kwargs)
+
+            patch.setattr(Path, "unlink", fail_unlink)
+        caught = None
+        response = None
+        try:
+            response = service.CommitIntake(request, context)
+        except BaseException as exc:
+            caught = exc
+
+    if fault.startswith("newer-"):
+        assert _c1_state(service, request.intake_id) == fault.removeprefix("newer-")
+    elif fault not in {
+        "rollback-error",
+        "missing-error",
+        "missing-zero",
+        "cas-refusal",
+        "post-digest",
+    }:
+        assert _c1_state(service, request.intake_id) == "streaming"
+    if fault in {"receive-error", "rollback-error", "newer-aborted", "newer-committed"}:
+        assert isinstance(caught, _Abort)
+        assert (caught.code, caught.details) == (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "c1 assembly verdict",
+        )
+    elif fault in {"cas-refusal", "missing-zero"}:
+        assert isinstance(caught, _Abort)
+        assert (caught.code, caught.details) == (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "intake is not streaming",
+        )
+    elif fault == "missing-ok":
+        assert caught is None
+        assert response.status == "streaming"
+        assert list(response.reupload_relpaths) == ["clip.mov"]
+    else:
+        assert caught is (rollback_error if fault == "missing-error" else original)
+    if fault in {
+        "rollback-error",
+        "missing-error",
+        "missing-zero",
+        "newer-aborted",
+        "newer-committed",
+    }:
+        assert request.intake_id in caplog.text
+        assert "rollback" in caplog.text
+    assert len(calls) == (0 if fault in {"cas-refusal", "post-digest"} else 1)
+    assert (root / ".receiving.json").exists()
+    if fault == "post-digest":
+        assert _c1_state(service, request.intake_id) == "committed"
+    if fault in {
+        "receipts",
+        "assembly",
+        "digest-body",
+        "digest-exit",
+        "base-exception",
+        "receive-error",
+    }:
+        assert service.CommitIntake(request, context).status == "verifying"
+
+
+@pytest.mark.parametrize(
+    "state", ["streaming", "committing", "same", "verified", "conflict", "aborted", "in-flight"]
+)
+def test_c1_commit_replay_by_starting_state(c1_receive, monkeypatch, state):
+    """Replay clears receiving hints and keeps the existing wire refusal vocabulary."""
+    service, context, request = c1_receive
+    _c1_upload(service, context, request)
+    root = service.config.landing_root / request.intake_id
+    if state in {"same", "verified", "conflict"}:
+        service.CommitIntake(request, context)
+        (root / ".receiving.json").write_text("{}")
+        if state == "verified":
+            (root / "intake.verified.json").write_text("{}")
+        elif state == "conflict":
+            request.manifest_digest = "f" * 64
+    elif state in {"committing", "aborted"}:
+        with session_scope(service.config.engine) as session:
+            store.set_state(session, request.intake_id, state)
+    elif state == "in-flight":
+        service._runtime_for(request.intake_id).in_flight = 1
+    calls = []
+    rollback = service._rollback_to_streaming
+
+    def counted(intake_id):
+        calls.append(intake_id)
+        return rollback(intake_id)
+
+    monkeypatch.setattr(service, "_rollback_to_streaming", counted)
+    refusals = {
+        "committing": "intake is not streaming",
+        "aborted": "intake is aborted",
+        "conflict": "manifest digest conflict",
+        "in-flight": "upload in flight",
+    }
+    if state in refusals:
+        with pytest.raises(_Abort) as exc:
+            service.CommitIntake(request, context)
+        assert exc.value.code == grpc.StatusCode.FAILED_PRECONDITION
+        assert exc.value.details == refusals[state]
+        assert (root / ".receiving.json").exists()
+    else:
+        result = service.CommitIntake(request, context)
+        assert not (root / ".receiving.json").exists()
+        assert result.status == ("verified" if state == "verified" else "verifying")
+        assert service.progress_registry.snapshot(request.intake_id) is None
+    assert calls == []
+
+
+def _c1_torn_ledger(c1_receive):
+    service, context, request = c1_receive
+    _c1_upload(service, context, request, "a.mov", b"first")
+    _c1_upload(service, context, request, "b.mov", b"second")
+    path = service.config.landing_root / request.intake_id / "receive-receipts.jsonl"
+    complete = path.read_bytes()
+    first, second = complete.splitlines(keepends=True)
+    old = first + second[:20]
+    path.write_bytes(old)
+    return path, complete, old
+
+
+def test_c1_torn_receipt_tail(c1_receive):
+    """Only complete receipts authorize commit; reupload repairs the published ledger."""
+    service, context, request = c1_receive
+    path, complete, _ = _c1_torn_ledger(c1_receive)
+    listed = service.ListIntakeFiles(
+        intake_pb2.ListIntakeFilesRequest(intake_id=request.intake_id), context
+    )
+    assert [item.relpath for item in listed.files] == ["a.mov"]
+    response = service.CommitIntake(request, context)
+    assert list(response.reupload_relpaths) == ["b.mov"]
+    retry_request = intake_pb2.CommitIntakeRequest(intake_id=request.intake_id)
+    _c1_upload(service, context, retry_request, "b.mov", b"second")
+    assert path.read_bytes() == complete
+    assert service.CommitIntake(request, context).status == "verifying"
+
+
+def test_c1_receipt_repair_preserves_open_reader(c1_receive):
+    """A reader spanning repair keeps the complete old inode, never a regrown prefix."""
+    service, context, request = c1_receive
+    path, complete, old = _c1_torn_ledger(c1_receive)
+    with path.open("rb", buffering=0) as reader:
+        prefix = reader.read(7)
+        retry = intake_pb2.CommitIntakeRequest(intake_id=request.intake_id)
+        _c1_upload(service, context, retry, "b.mov", b"second")
+        observed = prefix + reader.read()
+    assert observed == old
+    assert [
+        json.loads(line)["relpath"] for line in observed[: observed.rfind(b"\n") + 1].splitlines()
+    ] == ["a.mov"]
+    assert path.read_bytes() == complete
+
+
+def test_c1_complete_corrupt_receipt_stays_strict(c1_receive):
+    service, context, request = c1_receive
+    root = service.config.landing_root / request.intake_id
+    (root / "receive-receipts.jsonl").write_text("{bad}\n")
+    with pytest.raises(json.JSONDecodeError):
+        service.ListIntakeFiles(
+            intake_pb2.ListIntakeFilesRequest(intake_id=request.intake_id), context
+        )
+
+
+def test_c1_activity_touch_survives_sweep(c1_receive):
+    """Successful activity refresh protects the receive; missing markers stay missing."""
+    service, context, request = c1_receive
+    root = service.config.landing_root / request.intake_id
+    marker = root / ".receiving.json"
+    old = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=25)).timestamp()
+    os.utime(marker, (old, old))
+    idle = service.config.landing_root / "idle"
+    idle.mkdir()
+    (idle / ".receiving.json").write_text("{}")
+    os.utime(idle / ".receiving.json", (old, old))
+    start = dt.datetime.now(dt.UTC).timestamp()
+    _c1_upload(service, context, request)
+    sweep_landing_once(service.config.landing_root)
+    assert root.is_dir()
+    assert marker.stat().st_mtime >= start
+    assert not idle.exists()
+    marker.unlink()
+    _c1_upload(service, context, request, "second.mov")
+    assert not marker.exists()
+
+
+def test_c1_marker_attempt_deadline_is_independent(c1_receive, monkeypatch, caplog):
+    """Database retry resets cannot make failed marker touches exceed their floor."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    service, context, request = c1_receive
+    service.config = replace(service.config, lease_renewal_floor=dt.timedelta(seconds=5))
+    clock = [100.0]
+    monkeypatch.setattr(servicer_module, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    renewals = []
+    touches = []
+
+    def renewal(*args, **kwargs):
+        renewals.append(clock[0])
+        raise OSError(errno.EIO, "DB unavailable")
+
+    def touch(path, times):
+        touches.append(clock[0])
+        raise OSError(errno.EIO, "share unavailable")
+
+    monkeypatch.setattr(api_store, "renew_device_intake_lease", renewal)
+    monkeypatch.setattr(servicer_module.os, "utime", touch)
+    for now in (100.0, 101.0, 104.9, 105.0, 106.0):
+        clock[0] = now
+        _c1_upload(service, context, request, f"clip-{now}.mov")
+        assert touches == [t for t in (100.0, 105.0) if t <= now]
+    assert renewals == [100.0, 101.0, 104.9, 105.0, 106.0]
+    assert request.intake_id in caplog.text
+
+
+def test_c1_lost_and_cached_lost_never_touch(c1_receive, monkeypatch):
+    """Both streams are admitted before one discovers loss and the other sees its cache."""
+    service, context, request = c1_receive
+    touches = []
+    renewals = iter(("renewed", "lost"))
+    monkeypatch.setattr(api_store, "renew_device_intake_lease", lambda *a, **k: next(renewals))
+    monkeypatch.setattr(servicer_module.os, "utime", lambda *a, **k: touches.append(1))
+    losses = []
+
+    def chunks():
+        yield intake_pb2.FileChunk(
+            intake_id=request.intake_id, relpath="outer.mov", data=b"a", file_size=2
+        )
+        touches.clear()
+        with pytest.raises(_Abort) as loss:
+            service.UploadFile(
+                iter(
+                    [
+                        intake_pb2.FileChunk(
+                            intake_id=request.intake_id,
+                            relpath="inner.mov",
+                            data=b"a",
+                            is_last=True,
+                        )
+                    ]
+                ),
+                context,
+            )
+        losses.append(loss.value)
+        assert touches == []
+        yield intake_pb2.FileChunk(
+            intake_id=request.intake_id, relpath="outer.mov", offset=1, data=b"b", is_last=True
+        )
+
+    caught = None
+    try:
+        service.UploadFile(chunks(), context)
+    except _Abort as exc:
+        caught = exc
+    assert touches == []
+    assert caught is not None
+    losses.append(caught)
+    assert len(losses) == 2
+    assert all(error.details == LEASE_LOST_DETAIL for error in losses)
+
+
+@pytest.mark.parametrize("case", ["touch", "assembly", "replay"])
+def test_c1_serve_assembly_commit_recovery(tmp_path: Path, monkeypatch, case):
+    """Production mTLS assembly, HTTP authorization, commit recovery, and watcher admission."""
+    import socket
+
+    from fastapi.testclient import TestClient
+
+    from sutradhara._proto import intake_pb2_grpc
+    from sutradhara.grpc import ca
+    from sutradhara.grpc.registry import Card, CommandAck, ConnectedDeviceRegistry
+    from sutradhara.grpc.server import GrpcServerConfig, make_server
+    from tests.api.conftest import make_api_app, post_headers, seed_artifactclass
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'socket.db'}")
+    create_all(engine)
+    seed_artifactclass(engine, "seg-original")
+    pki = tmp_path / "pki"
+    material = ca.generate_device_csr(tmp_path / "client", device_id="c1-socket")
+    with session_scope(engine) as session:
+        token = store.issue_enroll_token(session, operator="ada", device_id="c1-socket")
+    signed = ca.sign_device_csr(engine, pki_dir=pki, csr_path=material.csr_path, token=token)
+    registry = ConnectedDeviceRegistry()
+    stream = registry.register(
+        store.DeviceIdentity(
+            operator="ada",
+            device_id="c1-socket",
+            fingerprint=signed.fingerprint,
+        )
+    )
+    stream.update_cards(
+        [Card(card_id="card-c1", label="C1", kind="card", size_bytes=5, status="available")]
+    )
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    parts = make_server(
+        GrpcServerConfig(
+            engine=engine,
+            landing_root=tmp_path / "landing",
+            pki_dir=pki,
+            bind="127.0.0.1",
+            port=port,
+            validate_artifactclass=False,
+            registry=registry,
+        )
+    )
+    parts.restore_service.start(background=False)
+    parts.server.start()
+    ca_cert, _ = ca.ensure_ca(pki)
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=ca_cert.read_bytes(),
+        private_key=material.key_path.read_bytes(),
+        certificate_chain=signed.cert_path.read_bytes(),
+    )
+    try:
+        with grpc.secure_channel(f"localhost:{port}", credentials) as channel:
+            grpc.channel_ready_future(channel).result(timeout=10)
+            stub = intake_pb2_grpc.IntakeServiceStub(channel)
+            started = []
+            dispatch = registry.send_start_receive
+
+            def acknowledge(**kwargs):
+                pending = dispatch(**kwargs)
+                result = stub.StartIntake(
+                    intake_pb2.StartIntakeRequest(
+                        idempotency_key=kwargs["idempotency_key"],
+                        artifactclass="seg-original",
+                        source_kind="card",
+                        source_ref="card-c1",
+                        source_plan_digest="a" * 64,
+                    ),
+                    timeout=10,
+                )
+                started.append(result.intake_id)
+                pending.future.set_result(
+                    CommandAck(
+                        command_id=pending.command_id,
+                        accepted=True,
+                        reason=None,
+                        intake_id=result.intake_id,
+                    )
+                )
+                return pending
+
+            monkeypatch.setattr(registry, "send_start_receive", acknowledge)
+            app = make_api_app(engine)
+            app.state.registry = registry
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/devices/c1-socket/receive",
+                    headers=post_headers(),
+                    json={
+                        "card_id": "card-c1",
+                        "artifactclass": "seg-original",
+                        "idempotencyKey": "00000000-0000-4000-8000-000000000001",
+                    },
+                )
+            assert response.status_code == 200, response.text
+            intake_id = started[0]
+            root = tmp_path / "landing" / intake_id
+            marker = root / ".receiving.json"
+            if case == "touch":
+                old = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=25)).timestamp()
+                os.utime(marker, (old, old))
+            receipt = stub.UploadFile(
+                iter(
+                    [
+                        intake_pb2.FileChunk(
+                            intake_id=intake_id,
+                            relpath="clip.mov",
+                            data=b"video",
+                            file_size=5,
+                            is_last=True,
+                        )
+                    ]
+                ),
+                timeout=10,
+            )
+            if case == "touch":
+                sweep_landing_once(tmp_path / "landing")
+                assert root.is_dir()
+            files = [
+                intake_pb2.ManifestEntry(
+                    relpath="clip.mov", client_sha256=receipt.server_sha256, bytes=5
+                )
+            ]
+            request = intake_pb2.CommitIntakeRequest(
+                intake_id=intake_id,
+                files=files,
+                manifest_digest=manifest_digest(files),
+                receive_facts=intake_pb2.ReceiveFacts(
+                    canonicalization_version="receive-bagit-path-v2"
+                ),
+            )
+            if case == "assembly":
+                with monkeypatch.context() as patch:
+
+                    def fail(*args, **kwargs):
+                        raise OSError(errno.EIO, "socket assembly")
+
+                    patch.setattr(servicer_module.assembly, "assemble_committed_bag", fail)
+                    with pytest.raises(grpc.RpcError):
+                        stub.CommitIntake(request, timeout=10)
+                with session_scope(engine) as session:
+                    assert store.get_intake(session, intake_id).state == "streaming"
+            assert stub.CommitIntake(request, timeout=10).status == "verifying"
+            if case == "replay":
+                marker.write_text("{}")
+                assert stub.CommitIntake(request, timeout=10).status == "verifying"
+                assert not marker.exists()
+            events = process_landing_once(
+                tmp_path / "landing",
+                engine=engine,
+                settle_seconds=0,
+                stable_polls=1,
+                cache_root=tmp_path / "cache",
+                cloud_backend_name="none",
+            )
+            assert [event.event for event in events] == ["intake-registered"]
+    finally:
+        parts.server.stop(grace=0).wait()
+        parts.restore_service.stop()
+        engine.dispose()

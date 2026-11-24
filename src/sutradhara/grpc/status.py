@@ -112,7 +112,8 @@ def _read_receipt_summary(path: Path) -> IntakeReceiptSummary | None:
     total = 0
     relpaths: set[str] = set()
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
+        text = path.read_text(encoding="utf-8")
+        for line in text[: text.rfind("\n") + 1].splitlines():
             if not line:
                 continue
             payload = json.loads(line)

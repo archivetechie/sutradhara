@@ -62,6 +62,198 @@ def engine() -> Iterator[Engine]:
     eng.dispose()
 
 
+def _c1_scandir_fault(monkeypatch, target, operation, fault, enabled=lambda: True):
+    """Fail the real traversal at one directory operation without patching a hash helper."""
+    real_scandir = os.scandir
+
+    class Entry:
+        def __init__(self, entry):
+            self.entry = entry
+
+        def __getattr__(self, name):
+            return getattr(self.entry, name)
+
+        def is_dir(self, *args, **kwargs):
+            if operation == "entry-type" and enabled() and Path(self.entry.path) == target:
+                raise fault
+            return self.entry.is_dir(*args, **kwargs)
+
+    class Scan:
+        def __init__(self, path, iterator):
+            self.path = Path(path)
+            self.iterator = iterator
+
+        def __enter__(self):
+            self.iterator.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.iterator.__exit__(*args)
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if operation == "advance" and enabled() and self.path == target:
+                raise fault
+            return Entry(next(self.iterator))
+
+    def scandir(path):
+        if operation == "open" and enabled() and Path(path) == target:
+            raise fault
+        return Scan(path, real_scandir(path))
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def _c1_nested_bag(tmp_path, name="source"):
+    """Build a real healthy bag with a nested payload and a top-level control file."""
+    source = tmp_path / name
+    (source / "nested").mkdir(parents=True)
+    (source / "top.mov").write_bytes(b"top")
+    (source / "nested" / "clip.mov").write_bytes(b"nested")
+    return receive_source(
+        source,
+        landing=tmp_path / "landing",
+        source_kind="card",
+        operator="ada",
+        artifactclass="seg-original",
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "open",
+        "advance",
+        "entry-type",
+        "native-aux",
+        "native-stat",
+        "open-eacces",
+        "advance-eacces",
+        "entry-type-eacces",
+        "native-aux-eacces",
+        "native-stat-missing",
+    ],
+)
+def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
+    """Validation sees share faults even with native receipts, while fallback stays compatible."""
+    import errno
+
+    from sutradhara.intake import register_intake
+    from sutradhara_receive.transient import ShareTransientError
+
+    bag = _c1_nested_bag(tmp_path)
+    native = receive_core._native
+    armed = [not case.startswith("native-")]
+    if case.startswith("native-"):
+        assert native is not None, "native proof requires supervisor execution if unavailable"
+
+        class Native:
+            def __getattr__(self, name):
+                return getattr(native, name)
+
+            def hash_payload_tree_json(self, *args, **kwargs):
+                result = native.hash_payload_tree_json(*args, **kwargs)
+                armed[0] = True
+                return result
+
+        monkeypatch.setattr(receive_core, "_native", Native())
+    else:
+        monkeypatch.setattr(receive_core, "_native", None)
+    fault = OSError(errno.EACCES if case.endswith("eacces") else errno.EIO, "c1 enumeration")
+    target = bag.intake_dir / "data" / "nested"
+    if case.startswith("native-stat"):
+        lstat = Path.lstat
+        if case.endswith("missing"):
+            fault = FileNotFoundError(errno.ENOENT, "c1 identity unavailable")
+
+        def failed_stat(path, *args, **kwargs):
+            if armed[0] and path == target / "clip.mov":
+                raise fault
+            return lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "lstat", failed_stat)
+    else:
+        operation = "open" if case.startswith("native-") else case.removesuffix("-eacces")
+        _c1_scandir_fault(monkeypatch, target, operation, fault, enabled=lambda: armed[0])
+    if case in {"open", "advance", "entry-type", "native-aux", "native-stat"}:
+        with pytest.raises(ShareTransientError) as caught, session_scope(engine) as session:
+            register_intake(session, bag.intake_dir, cloud_backend_name="none")
+        assert caught.value.__cause__ is fault
+        return
+    with session_scope(engine) as session:
+        outcome = register_intake(session, bag.intake_dir, cloud_backend_name="none")
+    validation = receive_core.validate_bag(bag.intake_dir)
+    if case.startswith("native-"):
+        assert outcome.status == "registered"
+        assert {record.relpath for record in validation.actual_records} == {
+            "top.mov",
+            "nested/clip.mov",
+        }
+        nested = next(
+            record for record in validation.actual_records if record.relpath == "nested/clip.mov"
+        )
+        assert nested.source_path == target / "clip.mov"
+        if case.endswith("missing"):
+            assert nested.st_dev is None
+            assert nested.st_ino is None
+    else:
+        assert outcome.status == "quarantined"
+        assert {record.relpath for record in validation.actual_records} == {"top.mov"}
+        assert validation.missing == ["nested/clip.mov"]
+
+
+@pytest.mark.parametrize(
+    "consumer", ["public-hash", "legacy-register", "verify-destination", "verify-pending"]
+)
+def test_c1_shared_hash_consumers_unchanged(engine, tmp_path, monkeypatch, consumer):
+    """The validation-only classifier cannot change legacy inventory or verification batches."""
+    import errno
+
+    from sutradhara.intake import register_intake
+    from tests.test_intake import _write_intake
+
+    first = _c1_nested_bag(tmp_path)
+    second = _c1_nested_bag(tmp_path, "second") if consumer == "verify-pending" else None
+    target_root = first.intake_dir / "data"
+    if consumer == "legacy-register":
+        clip = _write_intake(
+            tmp_path / "legacy",
+            "legacy",
+            source_kind="card",
+            files={"top.mov": b"top", "nested/clip.mov": b"nested"},
+            manifest=False,
+        )
+        target_root = clip.parent
+    monkeypatch.setattr(receive_core, "_native", None)
+    _c1_scandir_fault(
+        monkeypatch, target_root / "nested", "open", OSError(errno.EIO, "legacy scan fault")
+    )
+    if consumer == "public-hash":
+        assert [record.relpath for record in receive_core.hash_payload_tree(target_root)] == [
+            "top.mov"
+        ]
+    elif consumer == "legacy-register":
+        with session_scope(engine) as session:
+            outcome = register_intake(
+                session, target_root.parent, artifactclass="seg-original", cloud_backend_name="none"
+            )
+        assert outcome.status == "registered"
+        assert outcome.item_count == 1
+    elif consumer == "verify-destination":
+        result = receive_core.verify_destination(first.intake_dir)
+        assert result.verified is False
+        assert result.stage == "failed"
+    else:
+        for bag in (first, second):
+            (bag.intake_dir / VERIFY_SIDECAR_NAME).unlink(missing_ok=True)
+        result = receive_core.verify_pending([tmp_path / "landing"])
+        assert set(result.checked) == {first.intake_dir, second.intake_dir}
+        assert result.failed == (first.intake_dir,)
+        assert json.loads((second.intake_dir / VERIFY_SIDECAR_NAME).read_text())["stage"] == "full"
+
+
 def test_bagit_writer_round_trips_to_shared_reader_and_payload_oxum(tmp_path: Path) -> None:
     bag = tmp_path / "bag"
     data = bag / "data"
