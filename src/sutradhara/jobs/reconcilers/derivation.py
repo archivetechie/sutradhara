@@ -7,26 +7,65 @@ and reconciliation enqueues ordinary transcode/index jobs for missing facts.
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy.orm import Session, joinedload, lazyload
 
-from sutradhara.catalog.models import AssetDerivation, IngestItem, Intake
-from sutradhara.catalog.types import IntakeStatus
+from sutradhara.catalog.facts import PREVIEW_INDEX_KIND, _preview_value, preview_fact
+from sutradhara.catalog.models import AssetDerivation, IngestItem, Intake, RetentionEvent
+from sutradhara.catalog.types import IngestDisposition, IntakeStatus, RetentionState
 from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
 from sutradhara.jobs.engine import submit
+from sutradhara.jobs.reconcilers import profiles as _profiles
 from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, entries_for
 from sutradhara.jobs.reconcilers.registry import Reconciler, TargetObservation, register_reconciler
+from sutradhara.occurrence import preview_deadline
 from sutradhara.optional import pfr_core_available
 from sutradhara.receive_novelty import work_suppression_safe
 
 DOMAIN = "derivation"
 TARGET_PREFIX = "derivation"
 LOGGER = logging.getLogger(__name__)
+
+# The preview rule's fixed figures (contract lines 120 and 128).
+_PREVIEW_MIN_BYTES = 1_000_000
+_PREVIEW_WINDOW_STATES = (RetentionState.HELD, RetentionState.RELEASED)
+_PFR_INDEX_KIND = "pfr-index-v1"
+
+
+@dataclass(frozen=True)
+class _Occurrence:
+    """The columns of one ingest item that the selection rule reads."""
+
+    as_received_path: str
+    size_bytes: int
+    artifactclass: str
+    logical_asset_hash: bytes
+
+
+@dataclass
+class _Window:
+    """What one evaluation of an intake's preview window has read so far."""
+
+    admits: bool  # held or released, and no hand-over attempt recorded
+    deadline_read: bool = False
+    deadline: dt.datetime | None = None
+
+
+_WINDOW_MEMO: ContextVar[dict[str, _Window] | None] = ContextVar(
+    "derivation_window_memo", default=None
+)
 
 
 def make_target_key(source_item_id: int, job_kind: str) -> str:
@@ -113,10 +152,47 @@ def reconcile_target(session: Session, target_key: str) -> None:
         entry.job_kind,
         params,
         required_resources=[dict(resource) for resource in entry.resources],
+        priority=entry.priority,
         recon_domain=DOMAIN,
         recon_target_key=target_key,
         dedupe_key=f"{DOMAIN}:{target_key}",
     )
+
+
+def discovery_page_end(session: Session, cursor: int | None, batch: int) -> int | None:
+    """Return the last item id the next discovery page would read, or None for no page."""
+
+    page = _live_prepared_statement(cursor=cursor, batch=batch)
+    ids = page.with_only_columns(IngestItem.id).subquery()
+    last: int | None = session.scalar(select(func.max(ids.c.id)))
+    return last
+
+
+def _live_prepared_statement(*, cursor: int | None, batch: int) -> Select[tuple[IngestItem]]:
+    """One discovery page: items of registered, profiled intakes in id order."""
+
+    query = (
+        select(IngestItem)
+        .join(Intake, IngestItem.intake_id == Intake.intake_id)
+        .where(
+            Intake.status == IntakeStatus.REGISTERED,
+            Intake.requested_profile.is_not(None),
+        )
+        .order_by(IngestItem.id)
+        .limit(batch)
+    )
+    preview_only = _preview_only_profile_names()
+    if preview_only:
+        # Such a profile wants nothing once the delivery has left the window's states.
+        query = query.where(
+            or_(
+                Intake.requested_profile.not_in(preview_only),
+                Intake.retention_state.in_(_PREVIEW_WINDOW_STATES),
+            )
+        )
+    if cursor is not None:
+        query = query.where(IngestItem.id > cursor)
+    return query
 
 
 def _live_prepared_items(
@@ -125,33 +201,270 @@ def _live_prepared_items(
     cursor: int | None,
     batch: int,
 ) -> list[IngestItem]:
-    query = (
-        select(IngestItem)
-        .join(Intake, IngestItem.intake_id == Intake.intake_id)
-        .options(joinedload(IngestItem.intake))
-        .where(
-            Intake.status == IntakeStatus.REGISTERED,
-            Intake.requested_profile.is_not(None),
-        )
-        .order_by(IngestItem.id)
-        .limit(batch)
+    query = _live_prepared_statement(cursor=cursor, batch=batch).options(
+        joinedload(IngestItem.intake),
+        lazyload(IngestItem.derived_from_edges),
+        lazyload(IngestItem.source_for_edges),
     )
-    if cursor is not None:
-        query = query.where(IngestItem.id > cursor)
     return list(session.scalars(query))
 
 
+def _preview_only_profile_names() -> list[str]:
+    """Profile names that have an entry and whose every entry, in every class, is preview-mode."""
+
+    by_name: dict[str, list[DerivationEntry]] = {}
+    for (_artifactclass, name), entries in _profiles.PROFILES.items():
+        by_name.setdefault(name, []).extend(entries)
+    return sorted(
+        name
+        for name, entries in by_name.items()
+        if entries and all(_is_preview_mode(entry) for entry in entries)
+    )
+
+
+def _is_preview_mode(entry: DerivationEntry) -> bool:
+    return entry.params.get("mode") == "preview"
+
+
+@contextmanager
+def intake_window_memo() -> Iterator[None]:
+    """Evaluate each intake's preview window once for every selection made inside the block.
+
+    The memo is keyed by intake id, so it may span several sessions, and it
+    holds nothing once the block exits. It belongs to the calling context: a
+    job handler on a worker thread never reads another thread's memo.
+    """
+
+    token = _WINDOW_MEMO.set({})
+    try:
+        yield
+    finally:
+        _WINDOW_MEMO.reset(token)
+
+
 def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
-    """Select the existing prepared-profile entries in their declared order."""
+    """Select the prepared-profile entries wanted for one item, in their declared order."""
     intake = item.intake
-    if (
-        intake is None
-        or intake.status != IntakeStatus.REGISTERED
-        or work_suppression_safe(session, item)
-    ):
+    if intake is None or intake.status != IntakeStatus.REGISTERED:
         return ()
-    media_kind = media_kind_for_path(item.as_received_path)
-    return entries_for(item.artifactclass, intake.requested_profile, media_kind)
+    return _select_entries(
+        session,
+        intake.requested_profile,
+        _Occurrence(
+            as_received_path=item.as_received_path,
+            size_bytes=item.size_bytes,
+            artifactclass=item.artifactclass,
+            logical_asset_hash=item.logical_asset_hash,
+        ),
+        suppression_safe=lambda: work_suppression_safe(session, item),
+        window_open=lambda: _window_open(session, intake, now=_utcnow(), with_deadline=True),
+    )
+
+
+def derivation_entries_for_intake(
+    session: Session,
+    intake: Intake,
+    *,
+    now: dt.datetime | None = None,
+    with_deadline: bool = True,
+) -> list[tuple[int, DerivationEntry]]:
+    """Select the wanted entries of every original of one intake, as ``(item id, entry)``.
+
+    The answer is ``derivation_entries_for_item``'s for each item no derivation
+    edge names as its output, in item-id order then entry order, read as
+    columns in one statement. ``with_deadline=False`` leaves out the clock, and
+    only the clock, of the preview window: the caller then owes the comparison
+    with ``preview_deadline`` for every preview-mode entry it is given.
+    """
+
+    profile_name = intake.requested_profile
+    if intake.status != IntakeStatus.REGISTERED or profile_name is None:
+        return []
+    # Classes the profile gives nothing are not read; where every entry of a
+    # class is preview-mode, neither are its rows below the size floor.
+    whole: list[str] = []
+    floored: list[str] = []
+    for (artifactclass, name), entries in _profiles.PROFILES.items():
+        if name != profile_name or not entries:
+            continue
+        preview_only = all(_is_preview_mode(entry) for entry in entries)
+        (floored if preview_only else whole).append(artifactclass)
+    wanted: list[Any] = []
+    if whole:
+        wanted.append(IngestItem.artifactclass.in_(whole))
+    if floored:
+        wanted.append(
+            and_(
+                IngestItem.artifactclass.in_(floored),
+                IngestItem.size_bytes >= _PREVIEW_MIN_BYTES,
+            )
+        )
+    if not wanted:
+        return []
+    rows = session.execute(
+        select(
+            IngestItem.id,
+            IngestItem.as_received_path,
+            IngestItem.size_bytes,
+            IngestItem.artifactclass,
+            IngestItem.disposition,
+            IngestItem.logical_asset_hash,
+        )
+        .where(
+            IngestItem.intake_id == intake.intake_id,
+            or_(*wanted),
+            ~select(AssetDerivation.id)
+            .where(AssetDerivation.derived_item_id == IngestItem.id)
+            .correlate(IngestItem)
+            .exists(),
+        )
+        .order_by(IngestItem.id)
+    ).all()
+    moment = now if now is not None else _utcnow()
+    window_open = _once(
+        lambda: _window_open(session, intake, now=moment, with_deadline=with_deadline)
+    )
+    pairs: list[tuple[int, DerivationEntry]] = []
+    for item_id, as_received_path, size_bytes, artifactclass, disposition, asset_hash in rows:
+        entries = _select_entries(
+            session,
+            profile_name,
+            _Occurrence(as_received_path, size_bytes, artifactclass, asset_hash),
+            suppression_safe=partial(_row_suppression_safe, session, item_id, disposition),
+            window_open=window_open,
+        )
+        pairs.extend((item_id, entry) for entry in entries)
+    return pairs
+
+
+def _select_entries(
+    session: Session,
+    profile_name: str | None,
+    occurrence: _Occurrence,
+    *,
+    suppression_safe: Callable[[], bool],
+    window_open: Callable[[], bool],
+) -> tuple[DerivationEntry, ...]:
+    """The selection rule, one body for the per-item and the grouped reader.
+
+    An entry that is not preview-mode is kept unless work is safely suppressed
+    for the item. A preview-mode entry is kept for a file of at least
+    1,000,000 bytes whose name does not start with ``._``, while the intake's
+    window is open, unless the content is safely durable and already has a
+    recorded preview. The two callables are asked last, and at most once.
+    """
+
+    candidates = entries_for(
+        occurrence.artifactclass,
+        profile_name,
+        media_kind_for_path(occurrence.as_received_path),
+    )
+    if not candidates:
+        return ()
+    safe = _once(suppression_safe)
+    window = _once(window_open)
+    kept: list[DerivationEntry] = []
+    for entry in candidates:
+        if not _is_preview_mode(entry):
+            if not safe():
+                kept.append(entry)
+            continue
+        if occurrence.as_received_path.rsplit("/", 1)[-1].startswith("._"):
+            continue
+        if occurrence.size_bytes < _PREVIEW_MIN_BYTES:
+            continue
+        if not window():
+            continue
+        if safe() and _content_has_preview(session, occurrence.logical_asset_hash):
+            continue
+        kept.append(entry)
+    return tuple(kept)
+
+
+def _once(read: Callable[[], bool]) -> Callable[[], bool]:
+    """Return a callable that asks ``read`` on its first call and repeats the answer."""
+
+    answers: list[bool] = []
+
+    def cached() -> bool:
+        if not answers:
+            answers.append(read())
+        return answers[0]
+
+    return cached
+
+
+def _row_suppression_safe(session: Session, item_id: int, disposition: str) -> bool:
+    """``work_suppression_safe`` for a row read as columns; only a known-durable item is loaded."""
+
+    if disposition != IngestDisposition.KNOWN_DURABLE:
+        return False
+    item = session.get(
+        IngestItem,
+        item_id,
+        options=(
+            lazyload(IngestItem.derived_from_edges),
+            lazyload(IngestItem.source_for_edges),
+        ),
+    )
+    return item is not None and work_suppression_safe(session, item)
+
+
+def _content_has_preview(session: Session, asset_hash: bytes) -> bool:
+    """Whether any occurrence of this content, in any intake, has a valid preview fact."""
+
+    candidates = session.scalars(
+        select(IngestItem.item_metadata).where(
+            IngestItem.logical_asset_hash == asset_hash,
+            func.json_type(IngestItem.item_metadata, "$.preview_v1") == "object",
+        )
+    )
+    return any(
+        _preview_value((metadata or {}).get("preview_v1")) is not None for metadata in candidates
+    )
+
+
+def _window_open(
+    session: Session,
+    intake: Intake,
+    *,
+    now: dt.datetime,
+    with_deadline: bool,
+) -> bool:
+    """Whether previews are still made for this intake: its state, then its events, then its clock."""
+
+    memo = _WINDOW_MEMO.get()
+    window = None if memo is None else memo.get(intake.intake_id)
+    if window is None:
+        window = _Window(admits=_window_admits(session, intake))
+        if memo is not None:
+            memo[intake.intake_id] = window
+    if not window.admits:
+        return False
+    if not with_deadline or intake.handover_team_root is None:
+        return True
+    if not window.deadline_read:
+        window.deadline = preview_deadline(session, intake)
+        window.deadline_read = True
+    return window.deadline is None or now < window.deadline
+
+
+def _window_admits(session: Session, intake: Intake) -> bool:
+    if intake.retention_state not in _PREVIEW_WINDOW_STATES:
+        return False
+    attempted = session.scalar(
+        select(RetentionEvent.event_id)
+        .where(
+            RetentionEvent.intake_id == intake.intake_id,
+            RetentionEvent.action == "handover_attempted",
+        )
+        .limit(1)
+    )
+    return attempted is None
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
 
 
 def _matching_entries(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
@@ -187,11 +500,13 @@ def _entry_facts_present(session: Session, item: IngestItem, entry: DerivationEn
         return False
 
     index_kinds = {fact.kind for fact in entry.produces if fact.fact_type == "index"}
+    if index_kinds == {PREVIEW_INDEX_KIND}:
+        return preview_fact(item) is not None
     if index_kinds:
-        if index_kinds != {"pfr-index-v1"}:
+        if index_kinds != {_PFR_INDEX_KIND}:
             raise ValueError(
-                "only pfr-index-v1 sidecar observation is supported before typed sidecars; "
-                f"got {sorted(index_kinds)!r}"
+                "only pfr-index-v1 sidecar and preview-v1 fact observation is supported "
+                f"before typed sidecars; got {sorted(index_kinds)!r}"
             )
         if not _has_pfr_sidecar(item):
             return False

@@ -10,17 +10,20 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
 from sutradhara.catalog import facts
 from sutradhara.catalog.facts import PREVIEW_INDEX_KIND, preview_fact, record_index
 from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
     AssetDerivation,
     Copy,
     IngestItem,
     Intake,
     LogicalAsset,
+    Pool,
+    RetentionEvent,
 )
 from sutradhara.catalog.session import create_all, make_engine
 from sutradhara.catalog.types import (
@@ -30,8 +33,23 @@ from sutradhara.catalog.types import (
     MediaKind,
     RetentionState,
 )
-from sutradhara.jobs.reconcilers import profiles
+from sutradhara.intake import prepare_intake
+from sutradhara.jobs.config import override_derivation_cache_root
+from sutradhara.jobs.models import Job
+from sutradhara.jobs.reconcilers import derivation, profiles
+from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
+from sutradhara.jobs.reconcilers.derivation import (
+    derivation_entries_for_intake,
+    derivation_entries_for_item,
+    discovery_page_end,
+    intake_window_memo,
+    make_target_key,
+)
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec, validate_profiles
+from sutradhara.jobs.reconcilers.spine import discover
+from sutradhara.receive_novelty import work_suppression_safe
+from tests.test_handover_gate import _cover
+from tests.test_retention import _add_pool
 
 SEG_KEY = ("seg-original", "seg-preview")
 DIGEST = "ab" * 32
@@ -290,3 +308,585 @@ def test_t2_preview_fact(engine: Engine) -> None:
         }
         assert preview_fact(item) == _GOOD
         assert _row_counts(session) == counts
+
+
+# --- fixtures of the rule (T3 to T9) ----------------------------------------------------------
+
+T0 = dt.datetime(2026, 11, 20, 12, tzinfo=dt.UTC)
+DEADLINE = T0 + dt.timedelta(hours=24)
+SECOND = dt.timedelta(seconds=1)
+T3_ITEMS: tuple[tuple[str, int, bool], ...] = (
+    ("a.mov", 1_000_000, True),
+    ("b.mov", 999_999, False),
+    ("._a.mov", 2_000_000, False),
+    ("sub/._b.mov", 2_000_000, False),
+    ("notes.txt", 2_000_000, False),
+    ("C.MXF", 5_000_000, True),
+)
+CLOSED_STATES = (
+    RetentionState.HANDED_OVER,
+    RetentionState.HANDOVER_UNRESOLVED,
+    RetentionState.PURGED,
+    RetentionState.TOMBSTONED,
+    RetentionState.ABANDONED,
+)
+MIXED_KEY = ("seg-original", "n1-mixed")
+MIXED_PREVIEW = DerivationEntry(
+    "transcode",
+    MediaKind.VIDEO,
+    (FactSpec("preview-v1", "index"),),
+    None,
+    params={"mode": "preview"},
+)
+MIXED_PLAIN = DerivationEntry("index", MediaKind.VIDEO, (FactSpec("mezz", "derivation"),), None)
+
+
+def _clock(monkeypatch: pytest.MonkeyPatch, moment: dt.datetime) -> None:
+    monkeypatch.setattr(derivation, "_utcnow", lambda: moment)
+
+
+def _set_state(session: Session, intake: Intake, state: RetentionState) -> None:
+    now = dt.datetime.now(dt.UTC)
+    if state == RetentionState.TOMBSTONED:
+        intake.staging_tombstoned_at = now
+        intake.staging_tombstone_path = "/tombstone"
+    if state == RetentionState.PURGED:
+        intake.staging_deleted_at = now
+    intake.retention_state = state
+    session.flush()
+
+
+def _handover_attempted(session: Session, intake: Intake) -> None:
+    session.add(
+        RetentionEvent(
+            intake_id=intake.intake_id,
+            subject_type="intake",
+            subject_id=intake.intake_id,
+            action="handover_attempted",
+            operation_id=f"handover-{intake.intake_id}",
+            actor="test",
+        )
+    )
+    session.flush()
+
+
+def _policy(session: Session, artifactclass: str = "seg-original") -> None:
+    session.add(
+        ArtifactClassPolicyRecord(
+            artifactclass=artifactclass,
+            ruleset="keep-all",
+            expect="messy",
+            target_bytes=1000,
+            max_age_seconds=3600,
+            restore_preference=[],
+            min_copies=1,
+            min_impl_families=1,
+        )
+    )
+    session.flush()
+
+
+def _t3_delivery(
+    session: Session,
+    pool: Pool | None,
+    intake_id: str = "delivery",
+    *,
+    profile: str = "seg-preview",
+    obligated: bool = True,
+) -> tuple[Intake, dict[str, IngestItem]]:
+    """T3's six items; with a pool every original gets a sealed covering copy verified at T0."""
+    intake = _add_intake(session, intake_id, profile=profile, obligated=obligated)
+    items = {name: _add_item(session, intake, name, size) for name, size, _kept in T3_ITEMS}
+    if pool is not None:
+        for item in items.values():
+            _cover(session, item, pool, at=T0)
+    return intake, items
+
+
+def _wrong(
+    session: Session, items: dict[str, IngestItem], *, open_window: bool = True
+) -> list[str]:
+    """Names whose per-item answer differs from T3's table (nothing kept in a closed window)."""
+    wrong = []
+    for name, size, kept in T3_ITEMS:
+        entries = derivation_entries_for_item(session, items[name])
+        expected = profiles.PROFILES[SEG_KEY] if kept and open_window else ()
+        if entries != expected:
+            wrong.append(f"{name} ({size} bytes): {entries!r}")
+    return wrong
+
+
+def _originals(session: Session, intake: Intake) -> list[IngestItem]:
+    derived = select(AssetDerivation.derived_item_id)
+    return list(
+        session.scalars(
+            select(IngestItem)
+            .where(IngestItem.intake_id == intake.intake_id, IngestItem.id.not_in(derived))
+            .order_by(IngestItem.id)
+        )
+    )
+
+
+def _per_item_pairs(session: Session, intake: Intake) -> list[tuple[int, DerivationEntry]]:
+    return [
+        (item.id, entry)
+        for item in _originals(session, intake)
+        for entry in derivation_entries_for_item(session, item)
+    ]
+
+
+class _Statements:
+    """Statements issued on an engine while the block is open."""
+
+    def __init__(self, engine: Engine) -> None:
+        self.engine = engine
+        self.seen: list[str] = []
+
+    def _before(self, _conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        self.seen.append(statement)
+
+    def __enter__(self) -> _Statements:
+        event.listen(self.engine, "before_cursor_execute", self._before)
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        event.remove(self.engine, "before_cursor_execute", self._before)
+
+    @property
+    def clock_reads(self) -> int:
+        return sum("verify_receipt" in statement for statement in self.seen)
+
+
+def _is_preview_mode(entry: DerivationEntry) -> bool:
+    return entry.params.get("mode") == "preview"
+
+
+# --- T3 -----------------------------------------------------------------------------------
+
+
+def test_t3_the_rule_by_table(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        intake = _add_intake(session, "delivery", profile=None)
+        assert prepare_intake(session, "delivery", profile="seg-preview").profile == "seg-preview"
+        items = {name: _add_item(session, intake, name, size) for name, size, _kept in T3_ITEMS}
+        for item in items.values():
+            _cover(session, item, pool, at=T0)
+
+        # The item rules, in a held delivery before its deadline.
+        _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+        assert derivation.preview_deadline(session, intake) == DEADLINE
+        assert _wrong(session, items) == []
+        _set_state(session, intake, RetentionState.RELEASED)
+        assert _wrong(session, items) == [], "released"
+        for state in CLOSED_STATES:
+            _set_state(session, intake, state)
+            assert _wrong(session, items, open_window=False) == [], state
+        _set_state(session, intake, RetentionState.RELEASED)
+
+        # The clock: open until the deadline, closed at it.
+        _clock(monkeypatch, DEADLINE - SECOND)
+        assert _wrong(session, items) == [], "one second before the deadline"
+        _clock(monkeypatch, DEADLINE)
+        assert _wrong(session, items, open_window=False) == [], "at the deadline"
+        _clock(monkeypatch, DEADLINE + dt.timedelta(days=30))
+        assert _wrong(session, items, open_window=False) == [], "after the deadline"
+
+        # No clock: an original with no verified copy gives no deadline, and the window stays open.
+        uncovered, uncovered_items = _t3_delivery(session, None, "uncovered")
+        assert derivation.preview_deadline(session, uncovered) is None
+        assert _wrong(session, uncovered_items) == [], "clock None"
+
+        # No obligation: the clock is not asked at all.
+        def refuse(*_args: object) -> None:
+            raise AssertionError("preview_deadline called for an intake with no obligation")
+
+        legacy, legacy_items = _t3_delivery(session, None, "legacy", obligated=False)
+        with monkeypatch.context() as patch:
+            patch.setattr(derivation, "preview_deadline", refuse)
+            assert _wrong(session, legacy_items) == [], "no obligation"
+            assert derivation_entries_for_intake(session, legacy) == [
+                (legacy_items[name].id, profiles.PROFILES[SEG_KEY][0])
+                for name, _size, kept in T3_ITEMS
+                if kept
+            ]
+
+        # A status other than registered.
+        legacy.status = IntakeStatus.QUARANTINED
+        session.flush()
+        assert _wrong(session, legacy_items, open_window=False) == [], "not registered"
+        assert derivation_entries_for_intake(session, legacy) == []
+
+        # A hand-over attempt closes the window, in a released delivery before its deadline.
+        _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+        assert _wrong(session, items) == []
+        _handover_attempted(session, intake)
+        assert _wrong(session, items, open_window=False) == [], "handover_attempted"
+        _set_state(session, intake, RetentionState.HELD)
+        assert _wrong(session, items, open_window=False) == [], "handover_attempted, held"
+
+
+# --- T4 -----------------------------------------------------------------------------------
+
+
+def _durable_cases(
+    session: Session, pool: Pool, intake: Intake
+) -> tuple[IngestItem, IngestItem, IngestItem, IngestItem]:
+    """T4's four known-durable items and their twins in an earlier, handed-over delivery."""
+    earlier = _add_intake(session, f"earlier-{intake.intake_id}", state=RetentionState.HANDED_OVER)
+    good = {"path": "earlier/x.preview.mp4", "sha256": DIGEST, "size": 9}
+
+    def durable(name: str, *, covered: bool, twin: Any = None) -> IngestItem:
+        content = f"{intake.intake_id}:{name}".encode()
+        item = _add_item(
+            session,
+            intake,
+            name,
+            3_000_000,
+            content=content,
+            disposition=IngestDisposition.KNOWN_DURABLE,
+        )
+        if covered:
+            _cover(session, item, pool, at=T0)
+        if twin is not None:
+            _add_item(
+                session, earlier, name, 3_000_000, content=content, metadata={"preview_v1": twin}
+            )
+        return item
+
+    no_twin = durable("durable-alone.mov", covered=True)
+    with_twin = durable("durable-twin.mov", covered=True, twin=good)
+    unqualified = durable("durable-unqualified.mov", covered=False, twin=good)
+    malformed = durable("durable-malformed.mov", covered=True, twin={})
+    assert work_suppression_safe(session, no_twin)
+    assert work_suppression_safe(session, with_twin)
+    assert not work_suppression_safe(session, unqualified)
+    assert work_suppression_safe(session, malformed)
+    return no_twin, with_twin, unqualified, malformed
+
+
+def test_t4_known_durable_content(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        _policy(session)
+        intake = _add_intake(session, "delivery")
+        no_twin, with_twin, unqualified, malformed = _durable_cases(session, pool, intake)
+        kept = profiles.PROFILES[SEG_KEY]
+        assert derivation_entries_for_item(session, no_twin) == kept, "no preview of the content"
+        assert derivation_entries_for_item(session, with_twin) == (), "a twin holds a preview"
+        assert derivation_entries_for_item(session, unqualified) == kept, "not policy-qualified"
+        assert derivation_entries_for_item(session, malformed) == kept, "the twin's fact is {}"
+        # A fact on the item itself is a preview of its content too.
+        record_index(
+            session,
+            item=no_twin,
+            index_kind="preview-v1",
+            metadata_key="preview_v1",
+            value={"path": "delivery/durable-alone.mov.preview.mp4", "sha256": DIGEST, "size": 1},
+        )
+        session.flush()
+        assert derivation_entries_for_item(session, no_twin) == ()
+
+
+# --- T5 -----------------------------------------------------------------------------------
+
+
+def test_t5_other_entries_keep_todays_rule(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        _policy(session)
+        intake = _add_intake(session, "delivery", profile="n1-mixed")
+        durable = _add_item(
+            session, intake, "durable.mov", 2_000_000, disposition=IngestDisposition.KNOWN_DURABLE
+        )
+        _cover(session, durable, pool, at=T0)
+        fresh = _add_item(session, intake, "fresh.mov", 2_000_000)
+        small = _add_item(session, intake, "small.mov", 10)
+        assert work_suppression_safe(session, durable)
+        assert derivation_entries_for_item(session, durable) == (MIXED_PREVIEW,)
+        assert derivation_entries_for_item(session, fresh) == (MIXED_PREVIEW, MIXED_PLAIN)
+        assert derivation_entries_for_item(session, small) == (MIXED_PLAIN,)
+        _set_state(session, intake, RetentionState.HANDED_OVER)
+        assert derivation_entries_for_item(session, durable) == ()
+        assert derivation_entries_for_item(session, fresh) == (MIXED_PLAIN,)
+
+
+# --- T6 -----------------------------------------------------------------------------------
+
+
+def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        _policy(session)
+        # Every item case of T3 to T5 under the mixed profile, each original covered, one derived.
+        intake, items = _t3_delivery(session, pool, profile="n1-mixed")
+        no_twin, with_twin, _unqualified, malformed = _durable_cases(session, pool, intake)
+        unqualified_copy = _cover(session, _unqualified, pool, at=T0)
+        unqualified_copy.health = "suspect"
+        derived = _add_item(session, intake, "derived/1/preview.mp4", 2_000_000)
+        session.add(
+            AssetDerivation(
+                derived_item_id=derived.id, source_item_id=items["a.mov"].id, kind="preview"
+            )
+        )
+        # The same under the real profile, where rows below the size floor are not read.
+        real, real_items = _t3_delivery(session, pool, "real")
+        # An uncovered delivery: no clock.
+        bare, _bare_items = _t3_delivery(session, None, "bare", profile="n1-mixed")
+        session.flush()
+        assert derivation_entries_for_item(session, derived) == (MIXED_PREVIEW, MIXED_PLAIN)
+
+        moments = (T0, DEADLINE - SECOND, DEADLINE, DEADLINE + dt.timedelta(days=2))
+        states = (RetentionState.HELD, RetentionState.RELEASED, *CLOSED_STATES)
+        compared = 0
+        for delivery in (intake, real, bare):
+            for state in states:
+                _set_state(session, delivery, state)
+                for moment in moments:
+                    _clock(monkeypatch, moment)
+                    expected = _per_item_pairs(session, delivery)
+                    # The grouped reader is given the time; the module clock must not be read.
+                    _clock(monkeypatch, DEADLINE + dt.timedelta(days=365))
+                    grouped = derivation_entries_for_intake(session, delivery, now=moment)
+                    assert grouped == expected, (delivery.intake_id, state, moment)
+                    assert derived.id not in {item_id for item_id, _entry in grouped}
+                    compared += len(expected)
+            _set_state(session, delivery, RetentionState.RELEASED)
+        assert compared > 0
+        # The fixture does hold both answers for each kind of entry.
+        _clock(monkeypatch, T0)
+        open_pairs = derivation_entries_for_intake(session, intake, now=T0)
+        assert (items["a.mov"].id, MIXED_PREVIEW) in open_pairs
+        assert (items["b.mov"].id, MIXED_PLAIN) in open_pairs
+        assert (items["b.mov"].id, MIXED_PREVIEW) not in open_pairs
+        assert (no_twin.id, MIXED_PREVIEW) in open_pairs
+        assert (malformed.id, MIXED_PREVIEW) in open_pairs
+        assert (_unqualified.id, MIXED_PLAIN) in open_pairs
+        assert with_twin.id not in {item_id for item_id, _entry in open_pairs}
+        assert [item_id for item_id, _entry in open_pairs] == sorted(
+            item_id for item_id, _entry in open_pairs
+        )
+        assert derivation_entries_for_intake(session, real, now=T0) == [
+            (real_items[name].id, profiles.PROFILES[SEG_KEY][0])
+            for name, _size, kept in T3_ITEMS
+            if kept
+        ]
+
+        # The clock left out: nothing else of the window is.
+        before = derivation_entries_for_intake(session, real, now=DEADLINE - SECOND)
+        assert len(before) == 2
+        assert derivation_entries_for_intake(session, real, now=DEADLINE + SECOND) == []
+        with _Statements(engine) as default:
+            derivation_entries_for_intake(session, real, now=DEADLINE - SECOND)
+        assert default.clock_reads == 1
+        with _Statements(engine) as deferred:
+            after = derivation_entries_for_intake(
+                session, real, now=DEADLINE + SECOND, with_deadline=False
+            )
+        assert after == before
+        assert deferred.clock_reads == 0
+        assert deferred.seen, "the grouped read and the event read are statements"
+        mixed_before = derivation_entries_for_intake(session, intake, now=DEADLINE - SECOND)
+        assert (
+            derivation_entries_for_intake(
+                session, intake, now=DEADLINE + SECOND, with_deadline=False
+            )
+            == mixed_before
+        )
+        _handover_attempted(session, real)
+        _handover_attempted(session, intake)
+        for with_deadline in (True, False):
+            assert (
+                derivation_entries_for_intake(
+                    session, real, now=DEADLINE - SECOND, with_deadline=with_deadline
+                )
+                == []
+            ), with_deadline
+            remaining = derivation_entries_for_intake(
+                session, intake, now=DEADLINE - SECOND, with_deadline=with_deadline
+            )
+            assert remaining, "plain entries do not depend on the window"
+            assert [pair for pair in remaining if _is_preview_mode(pair[1])] == [], with_deadline
+
+
+def test_t6_grouped_statement_count_does_not_grow(engine: Engine) -> None:
+    counts = {}
+    with Session(engine) as session:
+        for size in (50, 500):
+            intake = _add_intake(session, f"delivery-{size}")
+            for index in range(size):
+                suffix = "mov" if index % 2 == 0 else "txt"
+                _add_item(session, intake, f"clip-{index}.{suffix}", 2_000_000)
+            session.flush()
+            with _Statements(engine) as statements:
+                pairs = derivation_entries_for_intake(session, intake)
+            assert len(pairs) == size // 2
+            counts[size] = len(statements.seen)
+        assert counts[50] == counts[500], counts
+
+
+# --- T7 -----------------------------------------------------------------------------------
+
+
+def test_t7_window_memo(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        intake, items = _t3_delivery(session, pool)
+        other, other_items = _t3_delivery(session, pool, "other")
+        item = items["a.mov"]
+        kept = profiles.PROFILES[SEG_KEY]
+
+        with _Statements(engine) as outside:
+            for _ in range(10):
+                assert derivation_entries_for_item(session, item) == kept
+        assert outside.clock_reads == 10
+
+        with intake_window_memo():
+            with _Statements(engine) as inside:
+                for _ in range(10):
+                    assert derivation_entries_for_item(session, item) == kept
+                assert len(derivation_entries_for_intake(session, intake)) == 2
+            assert inside.clock_reads == 1
+            with _Statements(engine) as second:
+                assert derivation_entries_for_item(session, other_items["C.MXF"]) == kept
+                assert derivation_entries_for_item(session, other_items["a.mov"]) == kept
+            assert second.clock_reads == 1, "one evaluation for each intake"
+            # The window is evaluated once: a change inside the block is not read again.
+            _set_state(session, intake, RetentionState.HANDED_OVER)
+            assert derivation_entries_for_item(session, item) == kept
+
+        assert derivation_entries_for_item(session, item) == (), "seen after the block"
+        _set_state(session, intake, RetentionState.HELD)
+        with intake_window_memo():
+            with _Statements(engine) as fresh:
+                assert derivation_entries_for_item(session, item) == kept
+            assert fresh.clock_reads == 1, "a new block holds nothing of the last"
+        assert other.retention_state == RetentionState.HELD
+
+
+# --- T9 -----------------------------------------------------------------------------------
+
+
+def test_t9_observation_and_submission(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        intake, items = _t3_delivery(session, pool)
+        item = items["a.mov"]
+        key = make_target_key(item.id, "transcode")
+
+        observed = derivation.observe(session, key)
+        assert (observed.desired, observed.observed_state) == (True, OBSERVED_MISSING)
+        item.item_metadata = {**item.item_metadata, "preview_v1": {}}
+        observed = derivation.observe(session, key)
+        assert (observed.desired, observed.observed_state) == (True, OBSERVED_MISSING), "malformed"
+        record_index(
+            session,
+            item=item,
+            index_kind="preview-v1",
+            metadata_key="preview_v1",
+            value={"path": "delivery/a.mov.preview.mp4", "sha256": DIGEST, "size": 3},
+        )
+        observed = derivation.observe(session, key)
+        assert (observed.desired, observed.observed_state) == (True, OBSERVED_PRESENT)
+        _set_state(session, intake, RetentionState.HANDED_OVER)
+        assert not derivation.observe(session, key).desired, "the window is closed"
+        _set_state(session, intake, RetentionState.HELD)
+        assert not derivation.observe(
+            session, make_target_key(items["b.mov"].id, "transcode")
+        ).desired
+
+        with override_derivation_cache_root(tmp_path / "previews"):
+            derivation.reconcile_target(session, key)
+        job = session.scalars(select(Job)).one()
+        assert job.kind == "transcode"
+        assert job.priority == 10
+        assert job.required_resources == [{"pool": "cpu", "count": 8}]
+        assert job.params == {
+            "ingest_item_id": item.id,
+            "output_class": None,
+            "cache_root": str((tmp_path / "previews").resolve()),
+            "mode": "preview",
+            "timeout_seconds": 14400,
+            "resource_role": "low",
+        }
+        assert (job.recon_domain, job.recon_target_key) == ("derivation", key)
+
+        masters = _add_intake(
+            session, "masters", artifactclass="s-masters", profile="proxy-review", obligated=False
+        )
+        master = _add_item(session, masters, "clip.mov", 10)
+        master_key = make_target_key(master.id, "transcode")
+        with override_derivation_cache_root(tmp_path / "previews"):
+            derivation.reconcile_target(session, master_key)
+        master_job = session.scalars(select(Job).where(Job.recon_target_key == master_key)).one()
+        assert master_job.priority == 0
+        assert master_job.params["output_class"] == "s-proxy"
+        assert "mode" not in master_job.params
+
+
+def test_t9_discovery_reads_preview_only_profiles_while_held_or_released(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    _clock(monkeypatch, T0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        held, held_items = _t3_delivery(session, None, "held")
+        released, released_items = _t3_delivery(session, None, "released")
+        _set_state(session, released, RetentionState.RELEASED)
+        gone, gone_items = _t3_delivery(session, None, "gone")
+        _set_state(session, gone, RetentionState.HANDED_OVER)
+        mixed, mixed_items = _t3_delivery(session, None, "mixed", profile="n1-mixed")
+        _set_state(session, mixed, RetentionState.HANDED_OVER)
+        masters = _add_intake(
+            session, "masters", artifactclass="s-masters", profile="proxy-review", obligated=False
+        )
+        _set_state(session, masters, RetentionState.HANDED_OVER)
+        master = _add_item(session, masters, "clip.mov", 10)
+        unprepared, unprepared_items = _t3_delivery(session, None, "unprepared")
+        unprepared.requested_profile = None
+        session.flush()
+
+        def ids(rows: dict[str, IngestItem]) -> list[int]:
+            return [row.id for row in rows.values()]
+
+        readable = sorted([*ids(held_items), *ids(released_items), *ids(mixed_items), master.id])
+        read = [row.id for row in derivation._live_prepared_items(session, cursor=None, batch=1000)]
+        assert read == readable
+        assert not set(read) & set(ids(gone_items)), "a preview-only profile is read while held"
+        assert not set(read) & set(ids(unprepared_items))
+        page = derivation._live_prepared_items(session, cursor=None, batch=1)[0]
+        assert "derived_from_edges" not in page.__dict__, "the edge collections load lazily"
+        assert "source_for_edges" not in page.__dict__
+        assert page.__dict__["intake"] is held
+
+        # The page end is the last id the same page reads, to the end and not beyond.
+        cursor: int | None = None
+        pages = []
+        while (end := discovery_page_end(session, cursor, 5)) is not None:
+            rows = derivation._live_prepared_items(session, cursor=cursor, batch=5)
+            assert rows[-1].id == end
+            pages.append([row.id for row in rows])
+            cursor = end
+        assert [row_id for rows in pages for row_id in rows] == readable
+        assert all(len(rows) == 5 for rows in pages[:-1])
+        assert discovery_page_end(session, readable[-1], 5) is None
+        assert discovery_page_end(session, None, 1000) == readable[-1]
+
+        # Discovery observes the kept targets of the readable intakes and nothing of the rest.
+        observed = discover(session, "derivation", batch=1000)
+        # Two previews in each window, the five videos' plain entries, the master's transcode.
+        assert observed == 2 + 2 + 5 + 1
+        derivation.enumerate_targets(session, None, 1000)
+        targets = {row.target_key for row in derivation.enumerate_targets(session, None, 1000)}
+        assert make_target_key(held_items["a.mov"].id, "transcode") in targets
+        assert make_target_key(gone_items["a.mov"].id, "transcode") not in targets
+        assert make_target_key(mixed_items["a.mov"].id, "index") in targets
+        assert make_target_key(mixed_items["a.mov"].id, "transcode") not in targets
