@@ -80,6 +80,7 @@ from sutradhara.restore import _fsync_directory
 
 DEFAULT_STAGING_GRACE_DAYS = 30
 DEFAULT_BATCH_LIMIT = 25
+HANDOVER_BATCH_LIMIT = 50
 RECENT_FLIP_WINDOW = dt.timedelta(hours=24)
 WITNESS_MAX_AGE = dt.timedelta(seconds=5)
 CLOUD_BLOB_PREFIX = "cloud-blob:"
@@ -202,6 +203,18 @@ class HandoverResult:
     destination_path: str | None
     reason: str
     reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HandoverBatchResult:
+    """One pass of the hand-over stage over the released, obligated deliveries."""
+
+    limit: int
+    candidate_count: int
+    refused: bool
+    share_available: bool
+    share_fault: str | None
+    results: tuple[HandoverResult, ...]
 
 
 @dataclass(frozen=True)
@@ -610,21 +623,32 @@ def run_retention(
         else "deleted"
     )
 
+    # The gate passed before the deletions; a covering copy may have turned
+    # since. Witness answers are refreshed outside the lock, and the lock that
+    # writes the release evaluates the whole gate again, for every class.
+    row = _require_intake(session, intake_id)
+    witnesses = _fresh_witness_answers(session, row, witnesses)
     _begin_immediate(session)
     row = _require_intake(session, intake_id)
     if row.retention_state != RetentionState.HELD:
         session.rollback()
         return RetentionRunResult(intake_id, False, (), f"state={row.retention_state}")
+    second_gate = _local_gate_status(session, row, witnesses, require_held=True)
     now = _utcnow()
     copy_ids = tuple(copy.id for copy in cloud_copies)
     for copy_id in copy_ids:
         copy = session.get(Copy, copy_id)
         if copy is not None and copy.deleted_at is None:
             copy.deleted_at = now
-    row.retention_state = RetentionState.RELEASED
-    row.released_at = now
-    row.release_policy_fingerprint = fingerprint
-    _add_once_event(
+    if second_gate.releasable:
+        row.retention_state = RetentionState.RELEASED
+        row.released_at = now
+        row.release_policy_fingerprint = fingerprint
+    elif not copy_ids:
+        session.commit()
+        return RetentionRunResult(intake_id, False, copy_ids, _hold_reason(second_gate))
+    # A completed deletion is recorded even when the intake must stay held.
+    deleted = _add_once_event(
         session,
         intake_id=intake_id,
         action="cloud_blob_deleted",
@@ -638,6 +662,11 @@ def run_retention(
             "copy_outcomes": outcomes,
         },
     )
+    if not second_gate.releasable:
+        session.commit()
+        return RetentionRunResult(intake_id, False, copy_ids, _hold_reason(second_gate))
+    # A release that completes on a later pass still names the copies an
+    # earlier pass of this operation deleted.
     _add_once_event(
         session,
         intake_id=intake_id,
@@ -645,7 +674,7 @@ def run_retention(
         operation_id=operation_id,
         actor=actor,
         at=now,
-        detail={"copy_ids": list(copy_ids)},
+        detail={"copy_ids": list((deleted.detail or {}).get("copy_ids", copy_ids))},
     )
     session.commit()
     return RetentionRunResult(intake_id, True, copy_ids, "released")
@@ -974,6 +1003,90 @@ def handover_staging(
     except BaseException:
         session.rollback()
         raise
+
+
+def handover_staging_batch(
+    session: Session,
+    *,
+    actor: str,
+    batch_limit: int | None = None,
+) -> HandoverBatchResult:
+    """The hand-over stage of one pass: a pre-pass with no write, a brake, the moves."""
+    if not actor:
+        raise ValueError("actor must be non-empty")
+    limit = HANDOVER_BATCH_LIMIT if batch_limit is None else batch_limit
+    if limit <= 0:
+        raise ValueError("batch_limit must be greater than zero")
+    rows = [
+        row
+        for row in _candidate_intakes(session, None, (RetentionState.RELEASED,))
+        if row.handover_team_root is not None and row.released_at is not None
+    ]
+    if not rows:
+        return HandoverBatchResult(limit, 0, False, True, None, ())
+    share = _share_setting()
+    if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+        return HandoverBatchResult(limit, 0, False, False, None, ())
+
+    # Step 1 of the hand-over for every row, without its writes.
+    looked: list[tuple[Intake, _HandoverMove, WitnessAnswers | None, list[str]]] = []
+    for row in rows:
+        move = _HandoverMove(row.intake_id, actor=actor, share=share)
+        try:
+            move.look(session, row)
+            if move.plan == _PLAN_UNRESOLVED:
+                looked.append((row, move, None, []))
+                continue
+            witnesses, holds = _move_prepass(session, row, move, None)
+        except _ShareFault:
+            session.rollback()
+            return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
+        except OSError as exc:
+            session.rollback()
+            if share_probe.is_transient_share_error(exc):
+                return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
+            raise RetentionError(
+                f"hand-over of {row.intake_id!r} met a file-system error: {exc}"
+            ) from exc
+        looked.append((row, move, witnesses, holds))
+
+    results: list[HandoverResult] = []
+    candidates: list[tuple[str, WitnessAnswers | None]] = []
+    for row, move, answers, holds in looked:
+        if move.would_act(holds):
+            candidates.append((row.intake_id, answers))
+        else:
+            results.append(move.held(session, row, holds))
+    refused = len(candidates) > limit
+    if candidates:
+        _record_batch_invocation(
+            session,
+            operation_id=f"batch:handover:{uuid.uuid4()}",
+            actor=actor,
+            action="handover",
+            limit=limit,
+            candidate_count=len(candidates),
+            dry_run=False,
+            refused=refused,
+        )
+        session.commit()
+    share_fault: str | None = None
+    if not refused:
+        for intake_id, answers in candidates:
+            result = handover_staging(
+                session,
+                intake_id,
+                actor=actor,
+                _witness_answers=answers,
+                _share_probed=True,
+                _share=share,
+            )
+            if result.reason == "share-transient":
+                # Never a verdict: the pass ends here and the next one recovers.
+                share_fault = intake_id
+                break
+            results.append(result)
+    return HandoverBatchResult(limit, len(candidates), refused, True, share_fault, tuple(results))
 
 
 class _HandoverMove(_Move[HandoverResult]):
@@ -1658,16 +1771,19 @@ def run_retention_batch(
     )
     operation_id = f"batch:release:{uuid.uuid4()}"
     refused = len(candidates) > limit
-    _record_batch_invocation(
-        session,
-        operation_id=operation_id,
-        actor=actor,
-        action="release",
-        limit=limit,
-        candidate_count=len(candidates),
-        dry_run=dry_run,
-        refused=refused,
-    )
+    # The hand-over's release step runs every few minutes: with nothing to
+    # release it stays quiet.
+    if candidates or not handover_only:
+        _record_batch_invocation(
+            session,
+            operation_id=operation_id,
+            actor=actor,
+            action="release",
+            limit=limit,
+            candidate_count=len(candidates),
+            dry_run=dry_run,
+            refused=refused,
+        )
     session.commit()
     results: list[RetentionRunResult] = []
     if not refused and not dry_run:
@@ -1943,11 +2059,7 @@ def _purge_projection(
         return "grace-active"
     if row.release_policy_fingerprint is None:
         return "blocked:missing-policy-fingerprint"
-    if (
-        _intake_policy_fingerprint(session, row)
-        if row.handover_team_root is not None
-        else _policy_fingerprint(session, items)
-    ) != row.release_policy_fingerprint:
+    if _policy_fingerprint(session, items) != row.release_policy_fingerprint:
         return "blocked:policy-changed"
     if holds:
         return f"blocked:{holds[0]}"
@@ -2536,9 +2648,11 @@ def _policy_fingerprint(session: Session, items: tuple[IngestItem, ...]) -> str:
 def _intake_policy_fingerprint(session: Session, intake: Intake) -> str:
     if intake.handover_team_root is None:
         return _policy_fingerprint(session, tuple(_intake_items(session, intake)))
+    # Originals only, as the gate's policy loop reads them: a derived item of
+    # another class recorded after release must not change the fingerprint.
     classes = session.scalars(
         select(IngestItem.artifactclass)
-        .where(IngestItem.intake_id == intake.intake_id)
+        .where(_original_predicate(intake))
         .distinct()
         .order_by(IngestItem.artifactclass)
     )

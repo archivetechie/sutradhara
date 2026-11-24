@@ -221,6 +221,11 @@ def test_buckets(session: Session) -> None:
             status
         )
         assert occurrence._covering_copy_ids(session, other) == (), status
+        if status == "void":
+            # X1: a member of a void bundle is not enqueued either.
+            assert occurrence.occurrence_coverage(session, other).not_enqueued == CoverageCount(
+                1, 10
+            )
 
 
 def test_another_deliverys_copy_never_verifies(session: Session) -> None:

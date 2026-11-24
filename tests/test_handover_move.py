@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
@@ -36,9 +37,10 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.catalog.session import create_all, locator_key, make_engine, session_scope
 from sutradhara.catalog.types import CopyHealth, CopySource, RetentionState
+from sutradhara.cli.main import cli
 from sutradhara.retention import HandoverResult
 from tests.test_handover_gate import _cover, _seed, _witnesses
-from tests.test_retention import _add_pool
+from tests.test_retention import _add_cloud_copy, _add_pool
 
 CIFS_MAGIC = 0xFE534D42
 TMPFS_MAGIC = 0x01021994
@@ -129,8 +131,9 @@ def _deliver(
     *,
     label: str | None = None,
     pools: tuple[str, ...] = ("a",),
+    released: bool = True,
 ) -> None:
-    """One released, obligated delivery of one original, covered in every pool."""
+    """One obligated delivery of one original, covered in every pool, released."""
     with Session(site.engine) as session:
         rows = [_pool(session, pool_id) for pool_id in pools]
         intake, item = _seed(session, site.held, identifier)
@@ -138,8 +141,29 @@ def _deliver(
         intake.label = label
         for pool in rows:
             _cover(session, item, pool, suffix=pool.id)
-        _release(session, intake)
+        if released:
+            _release(session, intake)
         session.commit()
+
+
+def _run_cli(site: Site, monkeypatch: pytest.MonkeyPatch, *args: str) -> Any:
+    import sutradhara.cli.retention as retention_cli
+
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: site.engine)
+    monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+    return CliRunner().invoke(cli, ["retention", *args])
+
+
+def _batch_events(site: Site) -> list[tuple[str, dict[str, Any]]]:
+    with Session(site.engine) as session:
+        return [
+            (event.action, dict(event.detail or {}))
+            for event in session.scalars(
+                select(RetentionEvent)
+                .where(RetentionEvent.subject_type == "batch")
+                .order_by(RetentionEvent.event_id)
+            )
+        ]
 
 
 def _handover(site: Site, identifier: str = "delivery", **private: Any) -> HandoverResult:
@@ -267,14 +291,14 @@ def test_first_move(site: Site, monkeypatch: pytest.MonkeyPatch, kind: str) -> N
     """H1: the data moves, the tags and the receipt stay, the state is handed over."""
     if kind == "cifs":
         _cifs(monkeypatch)
-    _check_first_move(site)
+    _check_first_move(site, monkeypatch)
 
 
-def _check_first_move(site: Site) -> None:
+def _check_first_move(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     _deliver(site, label="Wedding 12")
     staging_root = site.held / "delivery"
     inode = (staging_root / "data").stat().st_ino
-    result = _handover(site)
+    result = _run_cli(site, monkeypatch, "handover", "run")
     assert not (staging_root / "data").exists(), "S is gone"
     destination = site.team / "Wedding 12"
     assert destination.stat().st_ino == inode
@@ -284,8 +308,21 @@ def _check_first_move(site: Site) -> None:
         "intake.json",
         "manifest-sha256.txt",
     ]
-    assert result == HandoverResult("delivery", True, str(destination), "handed-over")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [f"delivery: handed over to {destination}"]
     assert _state(site) == RetentionState.HANDED_OVER
+    assert _batch_events(site) == [
+        (
+            "batch_invoked",
+            {
+                "action": "handover",
+                "limit": 50,
+                "candidate_count": 1,
+                "dry_run": False,
+                "refused": False,
+            },
+        )
+    ]
     events = _events(site)
     assert [action for action, _ in events] == ["handover_attempted", "staging_handed_over"]
     paths = {"source_path": str(staging_root / "data"), "destination_path": str(destination)}
@@ -482,51 +519,65 @@ def test_no_sentinel_means_no_handover(site: Site, monkeypatch: pytest.MonkeyPat
     assert _handover(site) == HandoverResult("delivery", False, None, "share-unavailable")
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.held / "absent")]))
     assert _handover(site) == HandoverResult("delivery", False, None, "share-unavailable")
+    unavailable = _run_cli(site, monkeypatch, "handover", "run")
+    assert unavailable.exit_code == 0, unavailable.output
+    assert unavailable.output.splitlines() == ["share unavailable: no hand-over this pass"]
     assert _event_count(site) == before
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.sentinel)]))
     monkeypatch.setenv("SUTRA_SHARE_KIND", "smb")
     with pytest.raises(ValueError, match="SUTRA_SHARE_KIND must be 'cifs' or 'local'"):
         _handover(site)
+    wrong = _run_cli(site, monkeypatch, "handover", "run")
+    assert wrong.exit_code == 1, wrong.output
+    assert "SUTRA_SHARE_KIND must be 'cifs' or 'local'" in wrong.output
     assert _event_count(site) == before
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
 
 
 def test_path_errors_are_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    """H6b: a bad path holds its own delivery and stops nothing else."""
-    for identifier in ("missing", "file", "linked", "no-folder", "fine"):
+    """H6b: a bad path holds its own delivery and never ends the pass as a failure."""
+    roots = {
+        "t-missing": site.team.parent / "absent",
+        "t-file": site.team.parent / "a-file",
+        "t-linked": site.team.parent / "link",
+        "t-under-a-file": site.team.parent / "a-file" / "team",
+    }
+    for identifier in (*roots, "no-folder", "fine"):
         _deliver(site, identifier)
     (site.team.parent / "a-file").write_bytes(b"not a directory")
     (site.team.parent / "link").symlink_to(site.team)
     with Session(site.engine) as session:
-        for identifier, root in (
-            ("missing", site.team.parent / "absent"),
-            ("file", site.team.parent / "a-file"),
-            ("linked", site.team.parent / "link"),
-        ):
+        for identifier, root in roots.items():
             row = session.get(Intake, identifier)
             assert row is not None
             row.handover_team_root = str(root)
         session.commit()
     (site.held / "no-folder").rename(site.held.parent / "taken-away")
-    # One of two sentinels is missing; the other is on the share.
+    # One of two sentinels is missing and the other is on the share. The real
+    # probe reads every sentinel, so here alone it is replaced by one that passes.
     monkeypatch.setenv(
         "SUTRA_SHARE_SENTINELS", json.dumps([str(site.held / "absent"), str(site.sentinel)])
     )
     monkeypatch.setattr(retention.share_probe, "probe_share", lambda paths, timeout: True)
-    reasons = {
-        identifier: _handover(site, identifier).reasons
-        for identifier in ("missing", "file", "linked", "no-folder")
-    }
-    assert reasons == {
-        "missing": ("handover-destination:team-root",),
-        "file": ("handover-destination:team-root",),
-        "linked": ("handover-destination:team-root",),
-        "no-folder": ("staging-path:ENOENT",),
-    }
-    assert _handover(site, "fine").handed_over
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert sorted(result.output.splitlines()) == sorted(
+        [
+            *[f"{identifier}: held: handover-destination:team-root" for identifier in roots],
+            "no-folder: held: staging-path:ENOENT",
+            f"fine: handed over to {site.team / 'fine'}",
+        ]
+    )
     assert (site.team / "fine" / "clip.mov").exists()
-    for identifier in ("missing", "file", "linked"):
+    for identifier in roots:
         assert (site.held / identifier / "data" / "clip.mov").exists()
         assert _actions(site, identifier) == ["staging_purge_held"]
+    # A second pass is quiet about the same holds and still exits 0.
+    count = _event_count(site)
+    again = _run_cli(site, monkeypatch, "handover", "run")
+    assert again.exit_code == 0, again.output
+    assert _event_count(site) == count
 
 
 def test_names(site: Site) -> None:
@@ -822,9 +873,9 @@ def cifs_site(
     shutil.rmtree(root, ignore_errors=True)
 
 
-def test_first_move_on_a_cifs_mount(cifs_site: Site) -> None:
+def test_first_move_on_a_cifs_mount(cifs_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     """H18: H1 on the real share, with the real ``share_identity``."""
-    _check_first_move(cifs_site)
+    _check_first_move(cifs_site, monkeypatch)
 
 
 def test_no_replace_on_a_cifs_mount(cifs_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1050,9 +1101,15 @@ def test_resolve_completes_an_unresolved_move(site: Site, monkeypatch: pytest.Mo
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.sentinel)]))
     assert _event_count(site) == count
     before = sorted(os.listdir(site.team))
-    result = _resolve(site)
+    resolve = ("handover", "resolve", "delivery", "--reason", "moved by hand")
+    usage = _run_cli(site, monkeypatch, *resolve)
+    assert usage.exit_code == 2, usage.output
+    assert "--moved-by-team" in usage.output
+    assert _event_count(site) == count
+    result = _run_cli(site, monkeypatch, *resolve, "--moved-by-team")
     destination = site.team / "delivery"
-    assert result == HandoverResult("delivery", True, str(destination), "handed-over")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["delivery: resolved (moved-by-team)"]
     assert _state(site) == RetentionState.HANDED_OVER
     paths = {
         "source_path": str(site.held / "delivery" / "data"),
@@ -1069,6 +1126,9 @@ def test_resolve_completes_an_unresolved_move(site: Site, monkeypatch: pytest.Mo
     assert sorted(os.listdir(site.team)) == before, "resolve creates no directory"
     with pytest.raises(retention.RetentionError, match="state=handed_over"):
         _resolve(site)
+    refused_again = _run_cli(site, monkeypatch, *resolve, "--moved-by-team")
+    assert refused_again.exit_code == 1, refused_again.output
+    assert "state=handed_over" in refused_again.output
 
 
 def test_resolve_refuses_other_states_and_a_missing_attempt(
@@ -1090,3 +1150,189 @@ def test_resolve_refuses_other_states_and_a_missing_attempt(
     assert _event_count(site) == count
     assert _state(site, "no-attempt") == RetentionState.HANDOVER_UNRESOLVED
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
+
+
+def test_a_share_fault_ends_the_pass(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H10: a transient errno ends the batch before the next candidate."""
+    _deliver(site, "first")
+    _deliver(site, "second")
+
+    def timed_out(source: Path, destination: Path) -> None:
+        raise OSError(errno.ETIMEDOUT, "simulated")
+
+    monkeypatch.setattr(handover_fs, "rename_noreplace", timed_out)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert _actions(site, "second") == [], "the next candidate is not tried"
+    assert _actions(site, "first") == ["handover_attempted"]
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["first: share fault, pass ended"]
+    assert (site.held / "second" / "data" / "clip.mov").exists()
+
+
+def test_the_brake(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H12: more candidates than the limit refuses the whole stage before any move."""
+    _deliver(site, "first")
+    _deliver(site, "second")
+    refused = _run_cli(site, monkeypatch, "handover", "run", "--limit", "1")
+    for identifier in ("first", "second"):
+        assert (site.held / identifier / "data" / "clip.mov").exists(), "nothing moves"
+        assert _actions(site, identifier) == []
+    assert os.listdir(site.team) == []
+    assert refused.exit_code == 2, refused.output
+    assert refused.output.splitlines() == [
+        "handover batch refused: 2 eligible deliveries exceed the limit 1; "
+        "to proceed run: sutra retention handover run --limit 2"
+    ]
+    detail = {
+        "action": "handover",
+        "limit": 1,
+        "candidate_count": 2,
+        "dry_run": False,
+        "refused": True,
+    }
+    assert _batch_events(site) == [
+        ("batch_invoked", detail),
+        ("batch_refused", {**detail, "reason": "batch-limit-exceeded"}),
+    ]
+    assert _run_cli(site, monkeypatch, "handover", "run", "--limit", "0").exit_code == 2
+    moved = _run_cli(site, monkeypatch, "handover", "run", "--limit", "2")
+    assert moved.exit_code == 0, moved.output
+    assert moved.output.splitlines() == [
+        f"first: handed over to {site.team / 'first'}",
+        f"second: handed over to {site.team / 'second'}",
+    ]
+    assert sorted(os.listdir(site.team)) == ["first", "second"]
+    assert _batch_events(site)[-1] == (
+        "batch_invoked",
+        {**detail, "limit": 2, "refused": False},
+    )
+
+
+def test_quiet_passes(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """H13: a pass with nothing new to say writes no event at all."""
+    empty = _run_cli(site, monkeypatch, "handover", "run")
+    assert (empty.exit_code, empty.output, _event_count(site)) == (0, "", 0)
+    _deliver(site)
+    _hold(site)
+    # Not releasable either: the release step has no candidate and stays quiet.
+    _deliver(site, "waiting", released=False)
+    _hold(site, "waiting", skipped=3)
+    first = _run_cli(site, monkeypatch, "handover", "run")
+    assert _event_count(site) == 1, "one staging_purge_held and no batch event"
+    assert first.exit_code == 0, first.output
+    assert first.output.splitlines() == ["delivery: held: skipped-entries:7"]
+    with Session(site.engine) as session:
+        held = session.scalars(select(RetentionEvent)).one()
+        assert (held.action, held.operation_id, held.intake_id, held.detail) == (
+            "staging_purge_held",
+            "handover:delivery",
+            "delivery",
+            {"reasons": ["skipped-entries:7"]},
+        )
+    second = _run_cli(site, monkeypatch, "handover", "run")
+    assert _event_count(site) == 1, "unchanged reasons write nothing"
+    assert (second.exit_code, second.output) == (0, first.output)
+    _hold(site, skipped=9)
+    third = _run_cli(site, monkeypatch, "handover", "run")
+    assert _event_count(site) == 2, "a changed reason writes one more"
+    assert third.exit_code == 0, third.output
+    assert _events(site)[-1] == ("staging_purge_held", {"reasons": ["skipped-entries:9"]})
+    assert _batch_events(site) == []
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+
+
+def test_release_and_handover_in_one_pass(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """G8: the release step, then the hand-over stage, each with its own batch event."""
+    _deliver(site, released=False)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "delivery: released",
+        f"delivery: handed over to {site.team / 'delivery'}",
+    ]
+    assert [detail["action"] for _, detail in _batch_events(site)] == ["release", "handover"]
+    assert _state(site) == RetentionState.HANDED_OVER
+    _deliver(site, "second", released=False)
+    _deliver(site, "third", released=False)
+    refused = _run_cli(site, monkeypatch, "handover", "run", "--limit", "1")
+    assert refused.exit_code == 2, refused.output
+    assert refused.output.splitlines() == [
+        "release batch refused: 2 eligible deliveries exceed the limit 1; "
+        "to proceed run: sutra retention handover run --limit 2"
+    ]
+    assert _state(site, "second") == RetentionState.HELD
+
+
+def test_the_second_lock_of_run_retention_rederives_the_gate(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H15: a covering copy that turns between the two locks keeps the intake held."""
+    for identifier in ("delivery", "cloudy"):
+        _deliver(site, identifier, released=False)
+    with Session(site.engine) as session:
+        covering = {
+            copy.bundle_id: copy.id
+            for copy in session.scalars(select(Copy).where(Copy.bundle_id.like("bundle-%")))
+        }
+        cloud_id = _add_cloud_copy(session, "cloudy", {"key": "cloud-cloudy"}).id
+        items = {item.intake_id: item.id for item in session.scalars(select(IngestItem))}
+        session.commit()
+    copy_of = {name: covering[f"bundle-{items[name]}-a"] for name in items}
+    run = ("run", "--json", "--intake")
+    real_begin_immediate = retention._begin_immediate
+    calls = _before_lock(monkeypatch, {2: lambda: _suspect(site, copy_of["delivery"])})
+    result = _run_cli(site, monkeypatch, *run, "delivery")
+    assert result.exit_code == 2, result.output
+    payload = json.loads(result.output)
+    assert payload["results"][0]["released"] is False
+    assert "occurrence-not-on-tape:1" in payload["results"][0]["reason"]
+    assert calls == [1, 2]
+    assert _state(site) == RetentionState.HELD
+    assert _actions(site) == ["release_attempted"]
+    # With a cloud copy deleted in that window, the deletion is recorded.
+    monkeypatch.setattr(retention, "_begin_immediate", real_begin_immediate)
+    _before_lock(monkeypatch, {2: lambda: _suspect(site, copy_of["cloudy"])})
+    held = _run_cli(site, monkeypatch, *run, "cloudy")
+    assert held.exit_code == 2, held.output
+    held_result = json.loads(held.output)["results"][0]
+    assert held_result["released"] is False
+    assert held_result["deleted_copy_ids"] == [cloud_id]
+    assert _state(site, "cloudy") == RetentionState.HELD
+    assert _actions(site, "cloudy") == ["release_attempted", "cloud_blob_deleted"]
+    with Session(site.engine) as session:
+        cloud = session.get(Copy, cloud_id)
+        assert cloud is not None
+        assert cloud.deleted_at is not None
+        turned = session.get(Copy, copy_of["cloudy"])
+        assert turned is not None
+        turned.health = CopyHealth.OK
+        session.commit()
+    released = _run_cli(site, monkeypatch, *run, "cloudy")
+    assert released.exit_code == 0, released.output
+    assert _state(site, "cloudy") == RetentionState.RELEASED
+    events = _events(site, "cloudy")
+    assert [action for action, _ in events] == [
+        "release_attempted",
+        "cloud_blob_deleted",
+        "released",
+    ]
+    assert events[-1][1] == {"copy_ids": [cloud_id]}
+
+
+def test_a_derived_item_of_another_class_does_not_hold(site: Site) -> None:
+    """H20: the release fingerprint reads the classes of the originals only."""
+    _deliver(site)
+    with Session(site.engine) as session:
+        intake = session.get(Intake, "delivery")
+        assert intake is not None
+        source = session.scalars(select(IngestItem)).one()
+        derived = _add_original(session, site, intake, "clip.jpg", {})
+        derived.artifactclass = "proxy"
+        session.add(
+            AssetDerivation(derived_item_id=derived.id, source_item_id=source.id, kind="preview")
+        )
+        session.commit()
+    result = _handover(site)
+    assert result.handed_over, "handed over"
+    assert "policy-changed" not in result.reasons
+    assert [entry["as_received_path"] for entry in _receipt(site)["files"]] == ["clip.mov"]

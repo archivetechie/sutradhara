@@ -414,8 +414,8 @@ def test_skipped_and_accept_cli(
     assert help_result.exit_code == 0
     commands = help_result.output.split("Commands:")[1]
     assert "accept-skipped" in commands
-    assert "run" not in commands
-    assert "resolve" not in commands
+    assert "run" in commands
+    assert "resolve" in commands
     with Session(engine) as session:
         for actor, reason in ((" ", "r"), ("ops", " ")):
             with pytest.raises(ValueError, match="non-blank"):
@@ -715,3 +715,70 @@ def test_handover_event_details_are_refused(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         retention._validate_event_detail(action, detail)
+
+
+def test_hold_order_of_the_last_groups(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T11: arrangement, then preview-running, then the profile holds."""
+    _profile(monkeypatch)
+    with Session(engine) as session:
+        _add_pool(session, artifactclass="original", pool_id="a")
+        intake, item = _seed(session, tmp_path)
+        intake.requested_profile = "gate-test"
+        session.add(
+            Arrangement(
+                id=99,
+                intake_id=intake.intake_id,
+                label="arr",
+                artifactclass="original",
+                status=ArrangementStatus.DRAFT,
+            )
+        )
+        session.add(
+            Job(
+                kind="transcode",
+                status=JobStatus.RUNNING,
+                recon_domain="derivation",
+                recon_target_key=make_target_key(item.id, "transcode"),
+            )
+        )
+        session.flush()
+        assert intake.status == IntakeStatus.REGISTERED
+        status = retention.retention_status(session, intake)
+        assert status.holds[-4:] == (
+            "arrangement:99:draft",
+            "preview-running:1",
+            "derivation:index:missing-condition:1",
+            "derivation:transcode:missing-condition:1",
+        )
+        assert status.holds == ("occurrence-not-on-tape:1", *status.holds[-4:])
+
+
+def test_offsite_confirmation_is_the_release_condition(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G12: an obligated delivery releases on its covering copy's offsite confirmation."""
+    _witnesses(monkeypatch)
+    with Session(engine) as session:
+        pool = _add_pool(
+            session,
+            artifactclass="original",
+            pool_id="a",
+            offsite_gate=True,
+            kind=BackendKind.REM_TAPE,
+        )
+        _intake, item = _seed(session, tmp_path)
+        measured = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+        copy = _cover(session, item, pool, at=measured)
+        copy.native_locator = {**copy.native_locator, "tape_uuid": "tape-a"}
+        session.commit()
+        waiting = retention.run_retention_batch(session, actor="ops", handover_only=True)
+        assert waiting.candidates == ()
+        assert waiting.holds == (retention.BatchHold("delivery", ("offsite-unconfirmed",)),)
+        retention.confirm_offsite(session, media_id="tape:tape-a", confirmed_by="ops")
+        session.commit()
+        result = retention.run_retention_batch(session, actor="ops", handover_only=True)
+        assert [c.release_condition for c in result.candidates] == ["offsite-confirmed:tape:tape-a"]
+        assert [r.released for r in result.results] == [True]
+        assert session.get(Intake, "delivery").retention_state == RetentionState.RELEASED
