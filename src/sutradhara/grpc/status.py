@@ -30,8 +30,29 @@ class IntakeStatusView:
     release_safe: bool
 
 
+def source_is_partial(session: Session, intake_id: str) -> bool:
+    """Return whether this delivery's agent receive named a sub-path of its source.
+
+    True exactly when the delivery has a ``grpc_intake`` row whose ``source_ref``
+    is neither NULL nor the empty string. The gRPC receive stores the folder's
+    path there when the receive named a sub-path of the source as the agent
+    offered it (a removable volume, a fixed drive, an upload root) and NULL for
+    the whole of it; the empty string reads as the whole of it too. A delivery
+    with no ``grpc_intake`` row (the HTTP receive route, the CLI) is false:
+    nothing here says which part of a source such a receive read. This is the
+    only place the condition is written; every other site calls it.
+    """
+
+    row = grpc_store.get_intake(session, intake_id)
+    return row is not None and row.source_ref not in (None, "")
+
+
 def keep_until_handover(session: Session, *, intake_id: str, artifactclass: str) -> bool:
     """Return whether the source must be kept until its hand-over is durable.
+
+    A delivery received through the agent that named a sub-path of its source
+    (``source_is_partial``) keeps the source before anything below is read,
+    whatever its retention state, its obligation or its class's policy.
 
     A registered intake answers from its persisted obligation, which later policy
     changes never touch: an obligated intake keeps the source until it is
@@ -42,6 +63,8 @@ def keep_until_handover(session: Session, *, intake_id: str, artifactclass: str)
     the separate eject statement.
     """
 
+    if source_is_partial(session, intake_id):
+        return True
     intake = session.get(Intake, intake_id)
     if intake is not None:
         if intake.handover_team_root is not None:

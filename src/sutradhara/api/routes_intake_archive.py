@@ -384,9 +384,10 @@ def _intake_payload(
     novelty: dict[str, int] | None = None,
 ) -> dict[str, object]:
     from sutradhara.catalog.types import RetentionState
-    from sutradhara.grpc.status import keep_until_handover
+    from sutradhara.grpc.status import keep_until_handover, source_is_partial
 
     purge = purge_status(session, intake)
+    source_partial = source_is_partial(session, intake.intake_id)
     payload: dict[str, object] = {
         "intake_id": _text(intake.intake_id),
         "operator": _text(intake.operator),
@@ -411,7 +412,11 @@ def _intake_payload(
         # The archive read model's wipe permission: an intake with a persisted
         # hand-over obligation may be wiped only once durably handed over, for
         # every source kind; others keep today's card-and-registered rule.
-        "source_release_safe": (
+        # Before either: a delivery received through the agent that named a
+        # sub-path of its source (`source_is_partial`) is never safe to wipe,
+        # whatever its retention state.
+        "source_release_safe": not source_partial
+        and (
             (
                 intake.status == IntakeStatus.REGISTERED
                 and intake.retention_state == RetentionState.HANDED_OVER
@@ -422,6 +427,7 @@ def _intake_payload(
         "source_keep_until_handover": keep_until_handover(
             session, intake_id=intake.intake_id, artifactclass=intake.artifactclass
         ),
+        "source_partial": source_partial,
         "novelty": novelty
         or {
             "total": 0,
