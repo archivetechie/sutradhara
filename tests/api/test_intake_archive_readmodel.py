@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -42,6 +43,7 @@ from sutradhara.catalog.types import (
     RetentionState,
     SubmissionStatus,
 )
+from sutradhara.grpc import store as grpc_store
 from tests.api.conftest import auth_headers, make_api_app, seed_artifactclass
 from tests.bundle_group_helpers import bundle_kwargs
 
@@ -65,6 +67,7 @@ INTAKE_KEYS = {
     "archiveSemantics",
     "source_release_safe",
     "source_keep_until_handover",
+    "source_partial",
     "novelty",
 }
 INTAKE_DETAIL_KEYS = INTAKE_KEYS | {"items", "derivations"}
@@ -1366,3 +1369,93 @@ def test_c1_read_model_release_and_keep(api_engine: Engine, route: str, case: st
     assert row["source_release_safe"] is expected[0]
     assert "source_keep_until_handover" in row
     assert row["source_keep_until_handover"] is expected[1]
+
+
+# RBV-W: the archive read model never calls the source safe to wipe for a delivery
+# received through the agent that named a sub-path of its source (a non-empty
+# ``grpc_intake.source_ref``). "whole" has a ``grpc_intake`` row with NULL there and
+# "no-row" has none (a receive that did not come through the agent): both keep the
+# case's own C1 answers.
+_RBVW_FOLDER = "DCIM/100APPLE"
+
+
+@pytest.mark.parametrize(
+    ("route", "case", "variant"),
+    [
+        pytest.param(route, case, variant, id=f"{route}-{case}-{variant}")
+        for route in ("list", "detail")
+        for case in _C1_READ_MODEL_CASES
+        for variant in ("folder", "whole", "no-row")
+    ],
+)
+def test_rbvw_read_model_folder_receive_is_never_wipe_safe(
+    api_engine: Engine,
+    tmp_path: Path,
+    route: str,
+    case: str,
+    variant: str,
+) -> None:
+    """An agent receive of one folder is partial: never wipe-safe, always kept."""
+
+    source_kind, retention_state, skipped_count, obligated, expected = _C1_READ_MODEL_CASES[case]
+    artifactclass = "seg-original" if obligated else "s-masters"
+    seed_artifactclass(api_engine, "seg-original")
+    registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        assert policy is not None
+        policy.handover_team_root = "/srv/seg-team"
+        policy.handover_name_rule = "label-or-id"
+        if variant != "no-row":
+            grpc_store.insert_intake(
+                session,
+                intake_id="rbvw-read",
+                operator="ada",
+                device_id="mac-1",
+                idempotency_key="key-rbvw-read",
+                source_plan_digest="a" * 64,
+                artifactclass=artifactclass,
+                source_kind=source_kind.value,
+                source_ref=_RBVW_FOLDER if variant == "folder" else None,
+                label="Source 1",
+                landing_root=str(tmp_path),
+            )
+        session.add(
+            Intake(
+                intake_id="rbvw-read",
+                operator="ada",
+                source_kind=source_kind,
+                source_ref="source-1",
+                artifactclass=artifactclass,
+                label="Source 1",
+                status=IntakeStatus.REGISTERED,
+                retention_state=retention_state,
+                skipped_count=skipped_count,
+                handover_team_root="/srv/seg-team" if obligated else None,
+                created_at=registered_at,
+                updated_at=registered_at,
+                registered_at=registered_at,
+            )
+        )
+    client = TestClient(make_api_app(api_engine))
+
+    if route == "list":
+        response = client.get("/api/ui/intakes?limit=10", headers=auth_headers("viewer"))
+        assert response.status_code == 200
+        rows = [row for row in response.json()["intakes"] if row["intake_id"] == "rbvw-read"]
+        assert len(rows) == 1
+        row = rows[0]
+    else:
+        response = client.get("/api/ui/intakes/rbvw-read", headers=auth_headers("viewer"))
+        assert response.status_code == 200
+        row = response.json()
+
+    if variant == "folder":
+        assert row["source_partial"] is True
+        assert row["source_release_safe"] is False
+        assert row["source_keep_until_handover"] is True
+    else:
+        assert row["source_partial"] is False
+        assert row["source_release_safe"] is expected[0]
+        assert "source_keep_until_handover" in row
+        assert row["source_keep_until_handover"] is expected[1]
