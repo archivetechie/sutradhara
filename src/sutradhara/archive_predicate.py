@@ -48,7 +48,12 @@ from sutradhara.catalog.models import (
 from sutradhara.catalog.types import CopyHealth, RetentionState
 
 ARCHIVE_AUDIT_SCHEMA = "sutradhara.archive-predicate-audit/v2"
-_RETENTION_PASSED = (RetentionState.RELEASED.value, RetentionState.PURGED.value)
+_RETENTION_PASSED = (
+    RetentionState.RELEASED.value,
+    RetentionState.PURGED.value,
+    RetentionState.HANDED_OVER.value,
+    RetentionState.HANDOVER_UNRESOLVED.value,
+)
 
 
 def verified_bundle_copy_count(bundle_id: Any) -> Any:

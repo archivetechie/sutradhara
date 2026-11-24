@@ -620,7 +620,12 @@ def _source_path_for_item(item: IngestItem) -> str:
 
 
 def _assert_intake_accepts_landing_work(intake: Intake) -> None:
-    if intake.retention_state in {RetentionState.RELEASED, RetentionState.PURGED}:
+    if intake.retention_state in {
+        RetentionState.RELEASED,
+        RetentionState.PURGED,
+        RetentionState.HANDED_OVER,
+        RetentionState.HANDOVER_UNRESOLVED,
+    }:
         raise ArrangementError(
             f"intake {intake.intake_id!r} is {intake.retention_state}; "
             "use virtual arrangements for post-archive organizing"

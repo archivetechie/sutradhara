@@ -1,0 +1,514 @@
+"""Obligated release, aggregate profile/skipped holds, and witness identity."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from sutradhara import retention
+from sutradhara.backend.port import WitnessResult
+from sutradhara.catalog.models import (
+    Arrangement,
+    ArtifactClassPolicyRecord,
+    AssetLocator,
+    Bundle,
+    BundleMember,
+    Copy,
+    IngestItem,
+    Intake,
+    VerifyReceipt,
+)
+from sutradhara.catalog.session import create_all, locator_key, make_engine
+from sutradhara.catalog.types import (
+    ArrangementStatus,
+    BackendKind,
+    CopyHealth,
+    CopySource,
+    IngestDisposition,
+    IntakeStatus,
+    MediaKind,
+    RetentionState,
+)
+from sutradhara.cli.main import cli
+from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
+from sutradhara.jobs.reconcilers import profiles
+from sutradhara.jobs.reconcilers.derivation import make_target_key
+from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec
+from tests.bundle_group_helpers import bundle_kwargs
+from tests.test_retention import _add_condition, _add_intake_with_item, _add_pool, _DeleteBackend
+
+
+@pytest.fixture
+def engine() -> Iterator[Engine]:
+    engine = make_engine("sqlite:///:memory:")
+    create_all(engine)
+    yield engine
+    engine.dispose()
+
+
+def _seed(
+    session: Session,
+    tmp_path: Path,
+    identifier: str = "delivery",
+    *,
+    obligated: bool = True,
+    artifactclass: str = "original",
+) -> tuple[Intake, IngestItem]:
+    item = _add_intake_with_item(
+        session, tmp_path, identifier, artifactclass=artifactclass, data=identifier.encode()
+    )
+    intake = session.get(Intake, identifier)
+    assert intake is not None
+    intake.handover_team_root = "/team" if obligated else None
+    intake.skipped_count = 0
+    session.flush()
+    return intake, item
+
+
+def _cover(
+    session: Session,
+    item: IngestItem,
+    pool: Any,
+    *,
+    suffix: str = "",
+    name: str | None = None,
+    at: dt.datetime | None = None,
+) -> Copy:
+    identifier = f"bundle-{item.id}-{suffix}"
+    member_name = name or f"{item.intake_id}/{item.as_received_path}"
+    session.add(Bundle(id=identifier, **bundle_kwargs(seed=identifier), status="sealed"))
+    session.flush()
+    session.add(
+        BundleMember(
+            bundle_id=identifier,
+            logical_asset_hash=item.logical_asset_hash,
+            artifactclass=item.artifactclass,
+            member_path=member_name,
+            size_bytes=item.size_bytes,
+            file_sha256=item.logical_asset_hash,
+        )
+    )
+    digest = hashlib.sha256(identifier.encode()).digest()
+    locator = {"object": identifier}
+    copy = Copy(
+        bundle_id=identifier,
+        pool_id=pool.id,
+        backend_id=pool.backend_id,
+        native_locator=locator,
+        native_locator_key=locator_key(locator),
+        integrity_hash=digest,
+        last_measured_digest=digest,
+        last_measured_at=at or dt.datetime.now(dt.UTC),
+        health=CopyHealth.OK,
+        source=CopySource.INGEST,
+    )
+    session.add(copy)
+    session.flush()
+    copy.native_locator = {"object": identifier, "copy_id": copy.id}
+    session.add(
+        AssetLocator(
+            logical_asset_hash=item.logical_asset_hash,
+            pool_id=pool.id,
+            copy_id=copy.id,
+            bundle_id=identifier,
+            native_locator=locator,
+            member_path=member_name,
+            representation="raw-bytes",
+        )
+    )
+    session.add(
+        VerifyReceipt(
+            copy_id=copy.id,
+            backend_id=pool.backend_id,
+            expected_digest=digest,
+            measured_digest=digest,
+            backend_ok=True,
+            source="fanout",
+            execution_id=identifier,
+            producer_process="test",
+            at=at or dt.datetime.now(dt.UTC),
+        )
+    )
+    session.flush()
+    return copy
+
+
+def _witnesses(
+    monkeypatch: pytest.MonkeyPatch, *, confirmed: bool = True, backend_id: int | None = None
+) -> list[int]:
+    calls: list[int] = []
+
+    class Witness(_DeleteBackend):
+        def witness_copy(self, locator: dict[str, Any], *, expected_hash: bytes) -> WitnessResult:
+            calls.append(locator["copy_id"])
+            return WitnessResult(confirmed)
+
+    monkeypatch.setattr(
+        retention.factory,
+        "backend_declares_retention_witness",
+        lambda row: backend_id is None or row.id == backend_id,
+    )
+    monkeypatch.setattr(retention.factory, "backend_from_row", lambda row: Witness())
+    return calls
+
+
+def _profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(
+        profiles.PROFILES,
+        ("original", "gate-test"),
+        (
+            DerivationEntry("transcode", MediaKind.VIDEO, (FactSpec("preview-v1", "index"),), None),
+            DerivationEntry("index", MediaKind.VIDEO, (FactSpec("index-v1", "index"),), None),
+        ),
+    )
+
+
+def _profile_holds(session: Session, intake: Intake) -> list[str]:
+    return [
+        h for h in retention.retention_status(session, intake).holds if h.startswith("derivation:")
+    ]
+
+
+def test_obligated_profile_holds_with_clock(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _profile(monkeypatch)
+    _witnesses(monkeypatch)
+    t0 = dt.datetime(2026, 11, 20, tzinfo=dt.UTC)
+    monkeypatch.setattr(retention, "_utcnow", lambda: t0 + dt.timedelta(hours=1))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        intake, item = _seed(session, tmp_path)
+        intake.requested_profile = "gate-test"
+        session.flush()
+        assert _profile_holds(session, intake) == [
+            "derivation:index:missing-condition:1",
+            "derivation:transcode:missing-condition:1",
+        ]
+        _cover(session, item, pool, at=t0)
+        for kind in ("index", "transcode"):
+            _add_condition(session, make_target_key(item.id, kind), "open")
+        assert _profile_holds(session, intake) == [
+            "derivation:index:open:1",
+            "derivation:transcode:open:1",
+        ]
+        conditions = list(session.scalars(select(ReconciliationCondition)))
+        for condition in conditions:
+            condition.condition = "blocked"
+        session.flush()
+        assert _profile_holds(session, intake) == ["derivation:index:blocked:1"]
+        for condition in conditions:
+            if condition.target_key.endswith(":transcode"):
+                condition.condition = "open"
+        session.flush()
+        monkeypatch.setattr(retention, "_utcnow", lambda: t0 + dt.timedelta(hours=24))
+        assert _profile_holds(session, intake) == ["derivation:index:blocked:1"], "after deadline"
+        session.add(
+            ArtifactClassPolicyRecord(
+                artifactclass="original",
+                ruleset="keep-all",
+                expect="messy",
+                target_bytes=1000,
+                max_age_seconds=3600,
+                restore_preference=[],
+                min_copies=1,
+                min_impl_families=1,
+            )
+        )
+        item.disposition = IngestDisposition.KNOWN_DURABLE
+        session.flush()
+        assert _profile_holds(session, intake) == []
+        twin, twin_item = _seed(session, tmp_path, "legacy", obligated=False)
+        twin.requested_profile = "gate-test"
+        session.flush()
+        assert _profile_holds(session, twin) == [
+            f"derivation:derivation:{twin_item.id}:transcode:missing-condition",
+            f"derivation:derivation:{twin_item.id}:index:missing-condition",
+        ]
+
+
+def test_preview_running(engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _witnesses(monkeypatch)
+    t0 = dt.datetime(2026, 11, 20, tzinfo=dt.UTC)
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        intake, item = _seed(session, tmp_path)
+        _cover(session, item, pool, at=t0)
+        job = Job(
+            kind="transcode",
+            status=JobStatus.RUNNING,
+            recon_domain="derivation",
+            recon_target_key=make_target_key(item.id, "transcode"),
+        )
+        session.add(job)
+        session.flush()
+        for hours in (1, 25):
+            monkeypatch.setattr(
+                retention, "_utcnow", lambda hours=hours: t0 + dt.timedelta(hours=hours)
+            )
+            assert "preview-running:1" in retention.retention_status(session, intake).holds
+        job.status = JobStatus.PENDING
+        session.flush()
+        assert not any(
+            h.startswith("preview-running:")
+            for h in retention.retention_status(session, intake).holds
+        ), "pending"
+
+
+def test_obligated_release_cli(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sutradhara.cli.retention as retention_cli
+
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        _intake, item = _seed(session, tmp_path)
+        covering = _cover(session, item, pool)
+        other = _cover(session, item, pool, suffix="other", name="another/clip.mov")
+        legacy_pool = _add_pool(session, artifactclass="legacy", pool_id="legacy")
+        _legacy, legacy_item = _seed(
+            session, tmp_path, "legacy", obligated=False, artifactclass="legacy"
+        )
+        _cover(session, legacy_item, legacy_pool)
+        covered_id, other_id, backend_id = covering.id, other.id, pool.backend_id
+        session.commit()
+    calls = _witnesses(monkeypatch, backend_id=backend_id)
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: engine)
+    monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+    result = CliRunner().invoke(cli, ["retention", "run", "--json"])
+    assert result.exit_code == 0, result.output
+    assert calls == [covered_id]
+    assert other_id not in calls
+    with Session(engine) as session:
+        assert session.get(Intake, "delivery").retention_state == RetentionState.RELEASED
+        assert session.get(Intake, "legacy").retention_state == RetentionState.RELEASED
+        row = session.get(Intake, "delivery")
+        status = retention.retention_status(session, row)
+        assert status.assets == ()
+        assert not any(h.startswith("asset:") for h in status.holds)
+        candidate = retention._batch_candidate(
+            session, status, release_condition=retention._release_condition(session, status)
+        )
+        assert candidate.evidence == (f"pool:a:copy:{covered_id}",)
+        assert candidate.release_condition == "verified:a"
+        row.retention_state = RetentionState.HELD
+        session.commit()
+    _witnesses(monkeypatch, confirmed=False, backend_id=backend_id)
+    with Session(engine) as session:
+        status = retention.retention_status(session, "delivery")
+        assert status.holds == ("rem-unconfirmed",)
+        assert not retention.run_retention(session, "delivery", actor="test").released
+        assert session.get(Intake, "delivery").retention_state == RetentionState.HELD
+
+
+def test_hold_order(engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _profile(monkeypatch)
+    with Session(engine) as session:
+        intake, item = _seed(session, tmp_path)
+        intake.skipped_count = None
+        intake.status = IntakeStatus.QUARANTINED
+        intake.requested_profile = "gate-test"
+        session.add(
+            Arrangement(
+                id=99,
+                intake_id=intake.intake_id,
+                label="arr",
+                artifactclass="original",
+                status=ArrangementStatus.DRAFT,
+            )
+        )
+        session.add(
+            Job(
+                kind="transcode",
+                status=JobStatus.RUNNING,
+                recon_domain="derivation",
+                recon_target_key=make_target_key(item.id, "transcode"),
+            )
+        )
+        session.flush()
+        status = retention.retention_status(session, intake)
+        assert status.holds == (
+            "occurrence-not-on-tape:1",
+            "policy-missing",
+            "intake-status:quarantined",
+            "skipped-unknown",
+            "arrangement:99:draft",
+            "preview-running:1",
+        )
+        assert status.assets == ()
+
+
+def test_skipped_and_accept_cli(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sutradhara.cli.retention as retention_cli
+    from sutradhara.catalog.models import RetentionEvent
+
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: engine)
+    monkeypatch.setattr(retention_cli, "_export_after_mutation", lambda engine: None)
+    runner = CliRunner()
+    args = ["retention", "handover", "accept-skipped", "delivery", "--reason", "r"]
+    with Session(engine) as session:
+        intake, _ = _seed(session, tmp_path)
+        intake.skipped_count = None
+        session.commit()
+        assert "skipped-unknown" in retention.retention_status(session, intake).holds
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 1, result.output
+    with Session(engine) as session:
+        intake = session.get(Intake, "delivery")
+        assert intake.skipped_count is None
+        intake.skipped_count = 3
+        session.commit()
+        assert "skipped-entries:3" in retention.retention_status(session, intake).holds
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.output.strip() == "delivery: accepted"
+    with Session(engine) as session:
+        events = list(
+            session.scalars(
+                select(RetentionEvent).where(RetentionEvent.action == "skipped_entries_accepted")
+            )
+        )
+        assert len(events) == 1
+        assert events[0].detail == {"skipped_count": 3, "reason": "r"}
+        assert "skipped-entries:3" not in retention.retention_status(session, "delivery").holds, (
+            "hold gone"
+        )
+    result = runner.invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    with Session(engine) as session:
+        events = list(
+            session.scalars(
+                select(RetentionEvent).where(RetentionEvent.action == "skipped_entries_accepted")
+            )
+        )
+        assert len(events) == 1, "one acceptance event"
+        assert events[0].operation_id == "accept-skipped:delivery"
+        assert session.get(Intake, "delivery").skipped_count == 3
+    assert result.output.strip() == "delivery: already-accepted"
+    assert runner.invoke(cli, [*args[:-1], "   "]).exit_code == 1
+    with Session(engine) as session:
+        legacy, _ = _seed(session, tmp_path, "legacy", obligated=False)
+        legacy.skipped_count = 3
+        _seed(session, tmp_path, "zero")
+        session.commit()
+    for identifier in ("legacy", "zero"):
+        assert (
+            runner.invoke(
+                cli, ["retention", "handover", "accept-skipped", identifier, "--reason", "r"]
+            ).exit_code
+            == 1
+        )
+    help_result = runner.invoke(cli, ["retention", "handover", "--help"])
+    assert help_result.exit_code == 0
+    commands = help_result.output.split("Commands:")[1]
+    assert "accept-skipped" in commands
+    assert "run" not in commands
+    assert "resolve" not in commands
+    with Session(engine) as session:
+        for actor, reason in ((" ", "r"), ("ops", " ")):
+            with pytest.raises(ValueError, match="non-blank"):
+                retention.accept_skipped_entries(session, "delivery", actor=actor, reason=reason)
+        row = session.get(Intake, "delivery")
+        row.retention_state = RetentionState.HANDED_OVER
+        session.flush()
+        assert not retention.accept_skipped_entries(session, row, actor="ops", reason="r")
+        zero = session.get(Intake, "zero")
+        zero.skipped_count = 1
+        zero.staging_tombstoned_at = dt.datetime.now(dt.UTC)
+        zero.staging_tombstone_path = str(tmp_path / "tombstone")
+        zero.staging_deleted_at = dt.datetime.now(dt.UTC)
+        for state in (
+            RetentionState.HANDED_OVER,
+            RetentionState.HANDOVER_UNRESOLVED,
+            RetentionState.ABANDONED,
+            RetentionState.TOMBSTONED,
+            RetentionState.PURGED,
+        ):
+            zero.retention_state = state
+            with pytest.raises(retention.RetentionError, match="state"):
+                retention.accept_skipped_entries(session, zero, actor="ops", reason="r")
+        zero.retention_state = RetentionState.RELEASED
+        assert retention.accept_skipped_entries(session, zero, actor="ops", reason="r")
+
+
+@pytest.mark.parametrize("handover_only", [True, False])
+def test_release_filter(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handover_only: bool
+) -> None:
+    _witnesses(monkeypatch)
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        for name, obligated in (("delivery", True), ("legacy", False)):
+            _, item = _seed(session, tmp_path, name, obligated=obligated)
+            _cover(session, item, pool)
+        session.commit()
+        if handover_only:
+            result = retention.run_retention_batch(
+                session, actor="ops", handover_only=True, intake_id="legacy"
+            )
+            assert result.candidate_count == 0
+        result = retention.run_retention_batch(session, actor="ops", handover_only=handover_only)
+        assert result.candidate_count == (1 if handover_only else 2)
+        assert session.get(Intake, "delivery").retention_state == RetentionState.RELEASED
+        assert session.get(Intake, "legacy").retention_state == (
+            RetentionState.HELD if handover_only else RetentionState.RELEASED
+        )
+
+
+@pytest.mark.parametrize("count", [True, False, 0, -1, "3", None])
+def test_acceptance_validator_rejects_invalid_counts(count: object) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        retention._validate_event_detail(
+            "skipped_entries_accepted", {"skipped_count": count, "reason": "r"}
+        )
+
+
+@pytest.mark.parametrize("reason", [None, 1, "", " \t"])
+def test_acceptance_validator_rejects_invalid_reasons(reason: object) -> None:
+    with pytest.raises(ValueError, match="non-blank string"):
+        retention._validate_event_detail(
+            "skipped_entries_accepted", {"skipped_count": 3, "reason": reason}
+        )
+
+
+def test_covering_pool_reasons_are_bare_and_ordered(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _witnesses(monkeypatch, confirmed=False)
+    with Session(engine) as session:
+        a = _add_pool(
+            session,
+            artifactclass="original",
+            pool_id="a",
+            offsite_gate=True,
+            kind=BackendKind.REM_TAPE,
+        )
+        b = _add_pool(
+            session,
+            artifactclass="original",
+            pool_id="b",
+            offsite_gate=True,
+            kind=BackendKind.REM_TAPE,
+        )
+        intake, item = _seed(session, tmp_path)
+        _cover(session, item, a)
+        copy_b = _cover(session, item, b, suffix="b")
+        copy_b.native_locator = {**copy_b.native_locator, "tape_uuid": "tape-b"}
+        session.flush()
+        status = retention.retention_status(session, intake)
+        assert status.holds == ("rem-unconfirmed", "missing-media-id", "offsite-unconfirmed")
+        assert status.assets == ()
+        _witnesses(monkeypatch)
+        retention.confirm_offsite(session, media_id="tape:tape-b", confirmed_by="ops")
+        status = retention.retention_status(session, intake)
+        assert status.holds == ("missing-media-id",)

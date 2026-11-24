@@ -22,6 +22,7 @@ from sutradhara.retention import (
     RetentionBatchResult,
     RetentionError,
     abandon_retention,
+    accept_skipped_entries,
     confirm_offsite,
     retention_status,
     revoke_offsite,
@@ -283,6 +284,26 @@ def retention_abandon_cmd(
         as_json=as_json,
         human=f"{intake_id}: {'abandoned' if changed else 'already-abandoned'}",
     )
+
+
+@retention_group.group("handover")
+def handover_group() -> None:
+    """Record acceptance of skipped entries for obligated deliveries."""
+
+
+@handover_group.command("accept-skipped")
+@click.argument("intake_id")
+@click.option("--reason", required=True, help="Why the skipped entries are accepted.")
+def handover_accept_skipped_cmd(intake_id: str, reason: str) -> None:
+    """Accept a known positive skipped count without changing its recorded value."""
+    try:
+        engine = make_engine()
+        with session_scope(engine) as session:
+            changed = accept_skipped_entries(session, intake_id, actor=_actor(None), reason=reason)
+        _export_after_mutation(engine)
+    except (RetentionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"{intake_id}: {'accepted' if changed else 'already-accepted'}")
 
 
 @retention_group.group("journal")

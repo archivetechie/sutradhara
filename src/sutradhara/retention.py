@@ -14,12 +14,13 @@ import os
 import shutil
 import stat
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, joinedload, lazyload
 
 from sutradhara.archive_predicate import submission_is_archived
 from sutradhara.backend import factory
@@ -50,11 +51,21 @@ from sutradhara.catalog.types import (
 )
 from sutradhara.durability import AssetTarget, durable_placements
 from sutradhara.intake import media_kind_for_path
-from sutradhara.jobs.models import ReconciliationCondition
+from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers.conditions import CONDITION_SATISFIED
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
-from sutradhara.jobs.reconcilers.derivation import make_target_key
+from sutradhara.jobs.reconcilers.derivation import (
+    derivation_entries_for_item,
+    make_target_key,
+    parse_target_key,
+)
 from sutradhara.jobs.reconcilers.profiles import entries_for
+from sutradhara.occurrence import (
+    _covering_copy_ids,
+    _original_predicate,
+    occurrence_coverage_holds,
+    preview_deadline,
+)
 from sutradhara.replication import (
     PoolTarget,
     ReplicationError,
@@ -89,6 +100,7 @@ _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "abandoned": frozenset({"reason", "previous_state"}),
     "correction_recorded": frozenset({"kind", "reason"}),
     "offsite_confirmed": frozenset({"shipment_id", "confirmed_by"}),
+    "skipped_entries_accepted": frozenset({"skipped_count", "reason"}),
 }
 
 PurgeStatusValue = Literal[
@@ -391,6 +403,41 @@ def releasable(session: Session, intake: Intake | str) -> bool:
     return retention_status(session, intake).releasable
 
 
+def accept_skipped_entries(
+    session: Session, intake: Intake | str, *, actor: str, reason: str
+) -> bool:
+    """Accept a known positive skipped count once, without rewriting the count."""
+    if not actor.strip() or not reason.strip():
+        raise ValueError("actor and reason must be non-blank")
+    row = _get_intake(session, intake)
+    if row.handover_team_root is None:
+        raise RetentionError("intake has no handover obligation")
+    if row.skipped_count is None or row.skipped_count <= 0:
+        raise RetentionError("acceptance requires a known positive skipped count")
+    operation_id = f"accept-skipped:{row.intake_id}"
+    if (
+        session.scalar(
+            select(RetentionEvent.event_id).where(
+                RetentionEvent.action == "skipped_entries_accepted",
+                RetentionEvent.operation_id == operation_id,
+            )
+        )
+        is not None
+    ):
+        return False
+    if row.retention_state not in (RetentionState.HELD, RetentionState.RELEASED):
+        raise RetentionError(f"cannot accept skipped entries in state {row.retention_state}")
+    _add_once_event(
+        session,
+        intake_id=row.intake_id,
+        action="skipped_entries_accepted",
+        operation_id=operation_id,
+        actor=actor,
+        detail={"skipped_count": row.skipped_count, "reason": reason},
+    )
+    return True
+
+
 def retention_status(
     session: Session,
     intake: Intake | str,
@@ -416,6 +463,8 @@ def purge_status(
         return PurgeStatus("abandoned", now)
     if row.retention_state != RetentionState.RELEASED:
         return PurgeStatus("not-applicable", now)
+    if row.handover_team_root is not None:
+        return PurgeStatus("not-applicable", now)
     return _assess_intake(session, row, grace_days=grace_days).status.purge_status
 
 
@@ -434,8 +483,7 @@ def run_retention(
     if row.retention_state != RetentionState.HELD:
         return RetentionRunResult(intake_id, False, (), f"state={row.retention_state}")
 
-    items = tuple(_intake_items(session, row))
-    witnesses = _fresh_witness_answers(session, items, _witness_answers)
+    witnesses = _fresh_witness_answers(session, row, _witness_answers)
     precheck = _local_gate_status(session, row, witnesses, require_held=True)
     if not precheck.releasable:
         return RetentionRunResult(intake_id, False, (), _hold_reason(precheck))
@@ -443,15 +491,14 @@ def run_retention(
     operation_id = f"release:{intake_id}"
     session.commit()
     row = _require_intake(session, intake_id)
-    items = tuple(_intake_items(session, row))
-    witnesses = _fresh_witness_answers(session, items, witnesses)
+    witnesses = _fresh_witness_answers(session, row, witnesses)
     _begin_immediate(session)
     row = _require_intake(session, intake_id)
     reserved = _local_gate_status(session, row, witnesses, require_held=True)
     if not reserved.releasable:
         session.rollback()
         return RetentionRunResult(intake_id, False, (), _hold_reason(reserved))
-    fingerprint = _policy_fingerprint(session, tuple(_intake_items(session, row)))
+    fingerprint = _intake_policy_fingerprint(session, row)
     _add_once_event(
         session,
         intake_id=intake_id,
@@ -529,6 +576,8 @@ def sweep_staging(
         raise ValueError("actor must be non-empty")
     row = _get_intake(session, intake)
     intake_id = row.intake_id
+    if row.handover_team_root is not None:
+        return StagingSweepResult(intake_id, False, None, "handover-obligation")
     if row.retention_state == RetentionState.PURGED:
         return StagingSweepResult(intake_id, False, None, "already-purged")
     if row.retention_state == RetentionState.ABANDONED:
@@ -544,8 +593,7 @@ def sweep_staging(
     if row.retention_state != RetentionState.RELEASED or row.released_at is None:
         return StagingSweepResult(intake_id, False, None, f"state={row.retention_state}")
 
-    items = tuple(_intake_items(session, row))
-    witnesses = _fresh_witness_answers(session, items, _witness_answers)
+    witnesses = _fresh_witness_answers(session, row, _witness_answers)
     precheck_holds = _purge_holds(
         session,
         row,
@@ -568,8 +616,7 @@ def sweep_staging(
     operation_id = f"purge:{intake_id}"
     session.commit()
     row = _require_intake(session, intake_id)
-    items = tuple(_intake_items(session, row))
-    witnesses = _fresh_witness_answers(session, items, witnesses)
+    witnesses = _fresh_witness_answers(session, row, witnesses)
     _begin_immediate(session)
     row = _require_intake(session, intake_id)
     reservation_holds = _purge_holds(
@@ -619,7 +666,7 @@ def sweep_staging(
                 if refreshed_after_stale
                 else _prepare_witness_requests(
                     session,
-                    tuple(_intake_items(session, row)),
+                    row,
                 )
             )
             session.rollback()
@@ -662,12 +709,15 @@ def run_retention_batch(
     intake_id: str | None = None,
     batch_limit: int | None = None,
     dry_run: bool = False,
+    handover_only: bool = False,
 ) -> RetentionBatchResult:
     """Logged stage-1 batch funnel with a read-only pre-pass and tripwire."""
     if not actor:
         raise ValueError("actor must be non-empty")
     limit = _batch_limit(batch_limit)
     rows = _candidate_intakes(session, intake_id, (RetentionState.HELD,))
+    if handover_only:
+        rows = [row for row in rows if row.handover_team_root is not None]
     assessments = [(_assess_intake(session, row), row.intake_id) for row in rows]
     candidates = tuple(
         _batch_candidate(
@@ -792,6 +842,12 @@ def sweep_staging_batch(
         intake_id,
         (RetentionState.RELEASED, RetentionState.TOMBSTONED),
     )
+    obligated_holds = tuple(
+        BatchHold(row.intake_id, ("handover-obligation",))
+        for row in rows
+        if row.handover_team_root is not None
+    )
+    rows = [row for row in rows if row.handover_team_root is None]
     assessments = [
         (_assess_intake(session, row, grace_days=grace_days), row.intake_id) for row in rows
     ]
@@ -808,7 +864,7 @@ def sweep_staging_batch(
         for assessment, _ in assessments
         if assessment.status.purge_status.status in ("eligible", "tombstone-gc-pending")
     )
-    holds = tuple(
+    holds = obligated_holds + tuple(
         BatchHold(candidate_id, (assessment.status.purge_status.status,))
         for assessment, candidate_id in assessments
         if assessment.status.purge_status.status not in ("eligible", "tombstone-gc-pending")
@@ -875,12 +931,17 @@ def _assess_intake(
     grace_days: int = DEFAULT_STAGING_GRACE_DAYS,
 ) -> _GateAssessment:
     row = _get_intake(session, intake)
-    items = tuple(_intake_items(session, row))
     witnesses = (
         {}
         if row.retention_state
-        in (RetentionState.TOMBSTONED, RetentionState.ABANDONED, RetentionState.PURGED)
-        else _collect_witness_answers(session, items)
+        in (
+            RetentionState.TOMBSTONED,
+            RetentionState.ABANDONED,
+            RetentionState.PURGED,
+            RetentionState.HANDED_OVER,
+            RetentionState.HANDOVER_UNRESOLVED,
+        )
+        else _collect_witness_answers(session, row)
     )
     status = _local_gate_status(session, row, witnesses, require_held=True, grace_days=grace_days)
     return _GateAssessment(status, witnesses)
@@ -894,23 +955,31 @@ def _local_gate_status(
     require_held: bool,
     grace_days: int = DEFAULT_STAGING_GRACE_DAYS,
 ) -> IntakeGateStatus:
-    items = tuple(_intake_items(session, row))
-    eligibility_holds = _intake_eligibility_holds(row, items)
-    base_holds = [
-        *eligibility_holds,
-        *_arrangement_holds(session, row),
-        *_prepared_profile_holds(session, row),
-    ]
-    assets = (
-        tuple(_asset_gate_status(session, item, witnesses=witnesses) for item in items)
-        if not eligibility_holds
-        else ()
-    )
-    asset_holds = _asset_holds(assets)
-    holds = tuple([*base_holds, *asset_holds])
-    assets_releasable = bool(assets) and all(asset.releasable for asset in assets)
+    items: tuple[IngestItem, ...]
+    assets: tuple[AssetGateStatus, ...]
     state_allows = not require_held or row.retention_state == RetentionState.HELD
-    is_releasable = state_allows and not base_holds and assets_releasable
+    if row.handover_team_root is not None:
+        items = ()
+        assets = ()
+        holds = tuple(_obligated_holds(session, row, witnesses))
+        is_releasable = state_allows and not holds
+    else:
+        items = tuple(_intake_items(session, row))
+        eligibility_holds = _intake_eligibility_holds(row, items)
+        base_holds = [
+            *eligibility_holds,
+            *_arrangement_holds(session, row),
+            *_prepared_profile_holds(session, row),
+        ]
+        assets = (
+            tuple(_asset_gate_status(session, item, witnesses=witnesses) for item in items)
+            if not eligibility_holds
+            else ()
+        )
+        asset_holds = _asset_holds(assets)
+        holds = tuple([*base_holds, *asset_holds])
+        assets_releasable = bool(assets) and all(asset.releasable for asset in assets)
+        is_releasable = state_allows and not base_holds and assets_releasable
     now = _utcnow()
     deadline = (
         _as_utc(row.released_at) + dt.timedelta(days=grace_days)
@@ -946,11 +1015,17 @@ def _purge_projection(
         return "abandoned"
     if row.retention_state != RetentionState.RELEASED:
         return "not-applicable"
+    if row.handover_team_root is not None:
+        return "not-applicable"
     if deadline is None or deadline >= now:
         return "grace-active"
     if row.release_policy_fingerprint is None:
         return "blocked:missing-policy-fingerprint"
-    if _policy_fingerprint(session, items) != row.release_policy_fingerprint:
+    if (
+        _intake_policy_fingerprint(session, row)
+        if row.handover_team_root is not None
+        else _policy_fingerprint(session, items)
+    ) != row.release_policy_fingerprint:
         return "blocked:policy-changed"
     if holds:
         return f"blocked:{holds[0]}"
@@ -978,12 +1053,165 @@ def _purge_holds(
     deadline = _as_utc(row.released_at) + dt.timedelta(days=grace_days)
     if deadline >= now:
         holds.append("grace-active")
-    items = tuple(_intake_items(session, row))
     if row.release_policy_fingerprint is None:
         holds.append("missing-policy-fingerprint")
-    elif _policy_fingerprint(session, items) != row.release_policy_fingerprint:
+    elif _intake_policy_fingerprint(session, row) != row.release_policy_fingerprint:
         holds.append("policy-changed")
     return holds
+
+
+def _covering_copies(session: Session, intake: Intake) -> tuple[Copy, ...]:
+    """Load exactly the covering copies and their gate inputs in one statement."""
+    ids = func.json_each(json.dumps(_covering_copy_ids(session, intake))).table_valued("value")
+    return tuple(
+        session.scalars(
+            select(Copy)
+            .options(
+                lazyload("*"),
+                joinedload(Copy.backend).lazyload("*"),
+                joinedload(Copy.pool).lazyload("*"),
+            )
+            .where(Copy.id.in_(select(ids.c.value)))
+            .order_by(Copy.id)
+        )
+    )
+
+
+def _obligated_holds(session: Session, intake: Intake, witnesses: WitnessAnswers) -> list[str]:
+    """Aggregate the obligated gate in the contract's evidence-first order."""
+    holds = occurrence_coverage_holds(session, intake)
+    copies = _covering_copies(session, intake)
+    confirmed = (
+        _confirmed_media_ids(session)
+        if any(c.pool is not None and c.pool.offsite_gate for c in copies)
+        else set()
+    )
+    pool_holds: list[str] = []
+    for copy in copies:
+        witness = witnesses.get(copy.id)
+        if witness is None:
+            try:
+                eligible = factory.backend_declares_retention_witness(copy.backend)
+            except Exception:
+                eligible = True
+            if eligible:
+                pool_holds.append("rem-unconfirmed")
+        elif witness.eligible and (witness.result is None or not witness.result.confirmed):
+            pool_holds.append("rem-unconfirmed")
+        if copy.pool is not None and copy.pool.offsite_gate:
+            media_id = _copy_media_id(copy)
+            if not media_id:
+                pool_holds.append("missing-media-id")
+            elif media_id not in confirmed:
+                pool_holds.append("offsite-unconfirmed")
+    classes = session.scalars(
+        select(IngestItem.artifactclass)
+        .where(_original_predicate(intake))
+        .distinct()
+        .order_by(IngestItem.artifactclass)
+    )
+    for artifactclass in classes:
+        try:
+            _policy_targets(session, artifactclass)
+        except (ReplicationError, ValueError) as exc:
+            pool_holds.append(_policy_expansion_hold(exc))
+    reason_order = {"rem-unconfirmed": 0, "missing-media-id": 1, "offsite-unconfirmed": 2}
+    holds.extend(sorted(dict.fromkeys(pool_holds), key=lambda reason: reason_order.get(reason, 3)))
+    if intake.status != IntakeStatus.REGISTERED:
+        holds.append(f"intake-status:{intake.status}")
+    if not session.scalar(
+        select(select(IngestItem.id).where(IngestItem.intake_id == intake.intake_id).exists())
+    ):
+        holds.append("intake-empty")
+    if intake.skipped_count is None:
+        holds.append("skipped-unknown")
+    elif intake.skipped_count > 0 and not session.scalar(
+        select(
+            select(RetentionEvent.event_id)
+            .where(
+                RetentionEvent.intake_id == intake.intake_id,
+                RetentionEvent.action == "skipped_entries_accepted",
+            )
+            .exists()
+        )
+    ):
+        holds.append(f"skipped-entries:{intake.skipped_count}")
+    holds.extend(_arrangement_holds(session, intake))
+    holds.extend(_preview_running_holds(session, intake))
+    holds.extend(_obligated_profile_holds(session, intake))
+    return holds
+
+
+def _preview_running_holds(session: Session, intake: Intake) -> list[str]:
+    ids: set[int] = set()
+    for key in session.scalars(
+        select(Job.recon_target_key).where(
+            Job.kind == "transcode",
+            Job.status == JobStatus.RUNNING,
+            Job.recon_domain == DERIVATION_DOMAIN,
+        )
+    ):
+        if key is None:
+            continue
+        try:
+            item_id, _ = parse_target_key(key)
+        except ValueError:
+            continue
+        ids.add(item_id)
+    bound = func.json_each(json.dumps(sorted(ids))).table_valued("value")
+    count = session.scalar(
+        select(func.count(IngestItem.id)).where(
+            _original_predicate(intake),
+            IngestItem.id.in_(select(bound.c.value)),
+        )
+    )
+    return [f"preview-running:{count}"] if count else []
+
+
+def _obligated_profile_holds(session: Session, intake: Intake) -> list[str]:
+    if intake.requested_profile is None:
+        return []
+    deadline = preview_deadline(session, intake)
+    before_deadline = deadline is None or _utcnow() < deadline
+    items = session.scalars(
+        select(IngestItem)
+        .options(
+            lazyload(IngestItem.derived_from_edges),
+            lazyload(IngestItem.source_for_edges),
+        )
+        .where(_original_predicate(intake))
+    )
+    entries = [
+        (
+            make_target_key(item.id, entry.job_kind),
+            entry.job_kind,
+            any(f.kind == "preview-v1" for f in entry.produces),
+        )
+        for item in items
+        for entry in derivation_entries_for_item(session, item)
+    ]
+    keys = func.json_each(json.dumps([key for key, _, _ in entries])).table_valued("value")
+    conditions: dict[str, str] = {
+        key: condition
+        for key, condition in session.execute(
+            select(
+                ReconciliationCondition.target_key,
+                ReconciliationCondition.condition,
+            ).where(
+                ReconciliationCondition.domain == DERIVATION_DOMAIN,
+                ReconciliationCondition.target_key.in_(select(keys.c.value)),
+            )
+        ).all()
+    }
+    held: Counter[tuple[str, str]] = Counter()
+    for key, job_kind, preview in entries:
+        condition = conditions.get(key)
+        if condition == CONDITION_SATISFIED:
+            continue
+        if preview and (not before_deadline or condition == "blocked"):
+            continue
+        held[job_kind, condition if condition is not None else "missing-condition"] += 1
+    return [f"derivation:{kind}:{reason}:{count}" for (kind, reason), count in sorted(held.items())]
 
 
 def _intake_eligibility_holds(intake: Intake, items: tuple[IngestItem, ...]) -> list[str]:
@@ -1187,7 +1415,7 @@ def _qualifying_copies_for_pool(
 
 def _collect_witness_answers(
     session: Session,
-    items: tuple[IngestItem, ...],
+    items: tuple[IngestItem, ...] | Intake,
 ) -> WitnessAnswers:
     """Perform bounded adapter witness calls before any write reservation."""
 
@@ -1196,10 +1424,14 @@ def _collect_witness_answers(
 
 def _prepare_witness_requests(
     session: Session,
-    items: tuple[IngestItem, ...],
+    items: tuple[IngestItem, ...] | Intake,
 ) -> tuple[_WitnessRequest, ...]:
     """Resolve witness adapters and copy inputs without contacting a backend."""
 
+    if isinstance(items, Intake):
+        if items.handover_team_root is not None:
+            return tuple(_prepare_copy_witness(copy) for copy in _covering_copies(session, items))
+        items = tuple(_intake_items(session, items))
     requests: list[_WitnessRequest] = []
     seen: set[int] = set()
     for item in items:
@@ -1217,67 +1449,58 @@ def _prepare_witness_requests(
                 if copy.id in seen:
                     continue
                 seen.add(copy.id)
-                try:
-                    eligible = factory.backend_declares_retention_witness(copy.backend)
-                except Exception as exc:
-                    requests.append(
-                        _WitnessRequest(
-                            copy_id=copy.id,
-                            eligible=True,
-                            adapter=None,
-                            locator=dict(copy.native_locator),
-                            expected_hash=bytes(copy.integrity_hash),
-                            error=f"witness capability unavailable: {exc}",
-                        )
-                    )
-                    continue
-                if not eligible:
-                    requests.append(
-                        _WitnessRequest(
-                            copy_id=copy.id,
-                            eligible=False,
-                            adapter=None,
-                            locator=dict(copy.native_locator),
-                            expected_hash=bytes(copy.integrity_hash),
-                        )
-                    )
-                    continue
-                try:
-                    adapter = factory.backend_from_row(copy.backend)
-                except Exception as exc:
-                    requests.append(
-                        _WitnessRequest(
-                            copy_id=copy.id,
-                            eligible=True,
-                            adapter=None,
-                            locator=dict(copy.native_locator),
-                            expected_hash=bytes(copy.integrity_hash),
-                            error=f"witness unavailable: {exc}",
-                        )
-                    )
-                    continue
-                if not isinstance(adapter, RetentionWitnessBackend):
-                    requests.append(
-                        _WitnessRequest(
-                            copy_id=copy.id,
-                            eligible=True,
-                            adapter=None,
-                            locator=dict(copy.native_locator),
-                            expected_hash=bytes(copy.integrity_hash),
-                            error="adapter declares but does not implement witness capability",
-                        )
-                    )
-                    continue
-                requests.append(
-                    _WitnessRequest(
-                        copy_id=copy.id,
-                        eligible=True,
-                        adapter=adapter,
-                        locator=dict(copy.native_locator),
-                        expected_hash=bytes(copy.integrity_hash),
-                    )
-                )
+                requests.append(_prepare_copy_witness(copy))
     return tuple(requests)
+
+
+def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
+    """Resolve one copy's adapter without performing remote I/O."""
+    try:
+        eligible = factory.backend_declares_retention_witness(copy.backend)
+    except Exception as exc:
+        return _WitnessRequest(
+            copy_id=copy.id,
+            eligible=True,
+            adapter=None,
+            locator=dict(copy.native_locator),
+            expected_hash=bytes(copy.integrity_hash),
+            error=f"witness capability unavailable: {exc}",
+        )
+    if not eligible:
+        return _WitnessRequest(
+            copy_id=copy.id,
+            eligible=False,
+            adapter=None,
+            locator=dict(copy.native_locator),
+            expected_hash=bytes(copy.integrity_hash),
+        )
+    try:
+        adapter = factory.backend_from_row(copy.backend)
+    except Exception as exc:
+        return _WitnessRequest(
+            copy_id=copy.id,
+            eligible=True,
+            adapter=None,
+            locator=dict(copy.native_locator),
+            expected_hash=bytes(copy.integrity_hash),
+            error=f"witness unavailable: {exc}",
+        )
+    if not isinstance(adapter, RetentionWitnessBackend):
+        return _WitnessRequest(
+            copy_id=copy.id,
+            eligible=True,
+            adapter=None,
+            locator=dict(copy.native_locator),
+            expected_hash=bytes(copy.integrity_hash),
+            error="adapter declares but does not implement witness capability",
+        )
+    return _WitnessRequest(
+        copy_id=copy.id,
+        eligible=True,
+        adapter=adapter,
+        locator=dict(copy.native_locator),
+        expected_hash=bytes(copy.integrity_hash),
+    )
 
 
 def _execute_witness_requests(
@@ -1320,7 +1543,7 @@ def _execute_witness_requests(
 
 def _fresh_witness_answers(
     session: Session,
-    items: tuple[IngestItem, ...],
+    items: tuple[IngestItem, ...] | Intake,
     answers: WitnessAnswers | None,
 ) -> WitnessAnswers:
     """Reuse witness evidence only while every observation remains fresh."""
@@ -1374,7 +1597,22 @@ def _policy_targets(session: Session, artifactclass: str) -> list[PoolTarget]:
 
 
 def _policy_fingerprint(session: Session, items: tuple[IngestItem, ...]) -> str:
-    artifactclasses = sorted({item.artifactclass for item in items})
+    return _policy_fingerprint_classes(session, sorted({item.artifactclass for item in items}))
+
+
+def _intake_policy_fingerprint(session: Session, intake: Intake) -> str:
+    if intake.handover_team_root is None:
+        return _policy_fingerprint(session, tuple(_intake_items(session, intake)))
+    classes = session.scalars(
+        select(IngestItem.artifactclass)
+        .where(IngestItem.intake_id == intake.intake_id)
+        .distinct()
+        .order_by(IngestItem.artifactclass)
+    )
+    return _policy_fingerprint_classes(session, list(classes))
+
+
+def _policy_fingerprint_classes(session: Session, artifactclasses: list[str]) -> str:
     snapshot: list[dict[str, object]] = []
     for artifactclass in artifactclasses:
         pools: list[dict[str, object]] = []
@@ -1662,6 +1900,13 @@ def _batch_candidate(
 ) -> BatchCandidate:
     """Capture one candidate under the explicit condition that releases it."""
 
+    row = _get_intake(session, status.intake_id)
+    if row.handover_team_root is not None:
+        copies = _covering_copies(session, row)
+        evidence = tuple(f"pool:{copy.pool_id}:copy:{copy.id}" for copy in copies)
+        cutoff = _utcnow() - RECENT_FLIP_WINDOW
+        recent = any(_as_utc(copy.health_changed_at) >= cutoff for copy in copies)
+        return BatchCandidate(status.intake_id, release_condition, evidence, recent)
     selected = [pool for asset in status.assets for pool in asset.pools if pool.satisfied]
     evidence = tuple(
         f"asset:{asset.ingest_item_id}:pool:{pool.pool_id}:copy:{pool.copy_id}"
@@ -1683,6 +1928,28 @@ def _release_condition(session: Session, status: IntakeGateStatus) -> str:
     """Name the latest concrete evidence item that completed the gate."""
 
     evidence: list[tuple[dt.datetime, str]] = []
+    row = _get_intake(session, status.intake_id)
+    if row.handover_team_root is not None:
+        for covering_copy in _covering_copies(session, row):
+            if covering_copy.last_measured_at is None:
+                continue
+            evidence.append(
+                (_as_utc(covering_copy.last_measured_at), f"verified:{covering_copy.pool_id}")
+            )
+            media_id = _copy_media_id(covering_copy)
+            if (
+                covering_copy.pool is not None
+                and covering_copy.pool.offsite_gate
+                and media_id is not None
+            ):
+                confirmation = session.get(OffsiteConfirmation, media_id)
+                if confirmation is not None and confirmation.revoked_at is None:
+                    evidence.append(
+                        (
+                            _as_utc(confirmation.confirmed_at),
+                            f"offsite-confirmed:{media_id}",
+                        )
+                    )
     for asset in status.assets:
         for pool in asset.pools:
             if not pool.satisfied or pool.copy_id is None:
@@ -1858,6 +2125,13 @@ def _validate_event_detail(action: str, detail: dict[str, object]) -> None:
         missing = sorted(expected - actual)
         unknown = sorted(actual - expected)
         raise ValueError(f"invalid {action} detail keys: missing={missing!r} unknown={unknown!r}")
+    if action == "skipped_entries_accepted":
+        count = detail["skipped_count"]
+        reason = detail["reason"]
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ValueError("skipped_count must be a positive integer")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-blank string")
     if action == "cloud_blob_deleted" and detail["outcome"] not in {
         "deleted",
         "already-absent",
@@ -1877,7 +2151,7 @@ def _candidate_intakes(
     intake_id: str | None,
     states: tuple[RetentionState, ...],
 ) -> list[Intake]:
-    query = select(Intake).order_by(Intake.intake_id)
+    query = select(Intake).options(lazyload(Intake.items)).order_by(Intake.intake_id)
     if intake_id is not None:
         query = query.where(Intake.intake_id == intake_id)
     else:
@@ -1902,7 +2176,7 @@ def _get_intake(session: Session, intake: Intake | str) -> Intake:
 
 
 def _require_intake(session: Session, intake_id: str) -> Intake:
-    row = session.get(Intake, intake_id)
+    row = session.get(Intake, intake_id, options=[lazyload(Intake.items)])
     if row is None:
         raise RetentionError(f"intake {intake_id!r} does not exist")
     return row
