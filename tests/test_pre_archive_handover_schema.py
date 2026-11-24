@@ -69,7 +69,7 @@ def _alembic(db: Path, command: str, revision: str) -> subprocess.CompletedProce
     )
 
 
-def _upgrade(db: Path, revision: str = "head") -> None:
+def _upgrade(db: Path, revision: str = NEW_HEAD) -> None:
     result = _alembic(db, "upgrade", revision)
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -464,7 +464,7 @@ def copied(connection, cursor, statement, parameters, context, executemany):
         else:
             print("WRITER=committed", flush=True)
 
-sys.argv = ["alembic", "-c", config, command, "head" if command == "upgrade" else "b5d7f9a1c3e6"]
+sys.argv = ["alembic", "-c", config, command, "c6d8e0f2a4b7" if command == "upgrade" else "b5d7f9a1c3e6"]
 runpy.run_module("alembic", run_name="__main__")
 """
     return subprocess.run(

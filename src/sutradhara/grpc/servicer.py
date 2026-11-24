@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -30,7 +30,7 @@ from sutradhara._proto import intake_pb2, intake_pb2_grpc
 from sutradhara.api import store as api_store
 from sutradhara.artifactclass_policy import ArtifactClassPolicyError, get_artifactclass_policy
 from sutradhara.catalog.session import make_session_factory
-from sutradhara.grpc import assembly
+from sutradhara.grpc import assembly, readback
 from sutradhara.grpc import ca as grpc_ca
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
@@ -57,6 +57,11 @@ class GrpcIntakeConfig:
     validate_artifactclass: bool = True
     progress_registry: ReceiveProgressRegistry | None = None
     lease_renewal_floor: dt.timedelta = api_store.DEFAULT_HEARTBEAT_INTERVAL
+    # Read-back verification: both unset means none. The root is a second, read-only,
+    # uncached mount of the landing root; the events file takes one line per difference.
+    readback_root: Path | None = None
+    readback_events: Path | None = None
+    readback_mount_check: Callable[[int, int], None] = readback.check_mount
 
 
 @dataclass
@@ -190,7 +195,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         with runtime.lock:
             if row.state == "streaming" and runtime.in_flight == 0:
                 _clear_incoming(_intake_dir(row))
-        records = _read_receipts(_intake_dir(row))
+        records = _read_receipts(
+            _intake_dir(row), require_readback=self.config.readback_root is not None
+        )
         return intake_pb2.ListIntakeFilesResponse(
             files=[
                 intake_pb2.FileRecord(relpath=relpath, server_sha256=digest, bytes=size)
@@ -228,7 +235,12 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
 
         rollback_attempted = False
         try:
-            missing = _reupload_relpaths(_read_receipts(_intake_dir(row)), request.files)
+            missing = _reupload_relpaths(
+                _read_receipts(
+                    _intake_dir(row), require_readback=self.config.readback_root is not None
+                ),
+                request.files,
+            )
             if missing:
                 rollback_attempted = True
                 try:
@@ -258,8 +270,25 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             except ReceiveError as exc:
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
 
+            # Measured once, here: the files of this commit, and how many of them have a
+            # receipt with read-back evidence. Both become durable with the commit itself.
+            committed_relpaths = {
+                canonicalize_manifest_path(str(item.relpath)) for item in request.files
+            }
+            receipts = _parse_receipts(_intake_dir(row))
+            readback_file_count = sum(
+                1
+                for relpath in committed_relpaths
+                if relpath in receipts and receipts[relpath][2] == receipts[relpath][0]
+            )
             factory = make_session_factory(self.config.engine)
             with factory.begin() as session:
+                grpc_store.set_readback_counts(
+                    session,
+                    row.intake_id,
+                    committed_file_count=len(committed_relpaths),
+                    readback_file_count=readback_file_count,
+                )
                 grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
         except BaseException:
             if not rollback_attempted:
@@ -315,6 +344,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         context: Any,
     ) -> Any:
         intake_dir = _intake_dir(row)
+        readback_root = self.config.readback_root
+        if readback_root is not None:
+            self._check_readback_mount(readback_root / row.intake_id, intake_dir, context)
         incoming = intake_dir / ".incoming"
         incoming.mkdir(exist_ok=True)
         temp_path = incoming / f"{uuid.uuid4().hex}.tmp"
@@ -329,8 +361,20 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             bytes_received=0,
             bytes_total=total,
         )
+        verifier: readback.Verifier | None = None
         try:
             with temp_path.open("xb") as handle:
+                if readback_root is not None:
+                    verifier = readback.Verifier(
+                        path=readback_root / row.intake_id / ".incoming" / temp_path.name,
+                        written_dev=os.fstat(handle.fileno()).st_dev,
+                        mount_check=self.config.readback_mount_check,
+                        events_path=self.config.readback_events,
+                        intake_id=row.intake_id,
+                        relpath=relpath,
+                        is_active=context.is_active,
+                        in_flight=runtime,
+                    )
                 for chunk in itertools.chain((first,), iterator):
                     if chunk.intake_id != row.intake_id or chunk.relpath != relpath:
                         _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "chunk identity changed")
@@ -342,8 +386,17 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                             _abort(
                                 context, grpc.StatusCode.INVALID_ARGUMENT, "unexpected chunk offset"
                             )
-                        digest.update(chunk.data)
-                        handle.write(chunk.data)
+                        crossed: list[tuple[int, Any]] = []
+                        if verifier is None:
+                            digest.update(chunk.data)
+                            handle.write(chunk.data)
+                        elif verifier.failed():
+                            # A difference or a read-back fault never ends the upload: the rest
+                            # is taken with every check above, and nothing more is written.
+                            digest.update(chunk.data)
+                        else:
+                            crossed = verifier.hash_chunk(digest, received, chunk.data)
+                            handle.write(chunk.data)
                         received += len(chunk.data)
                         self.progress_registry.update_file(
                             row.intake_id,
@@ -351,17 +404,41 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                             bytes_received=received,
                             bytes_total=total,
                         )
+                        if verifier is not None and crossed:
+                            # Flush precedes read: a boundary is handed over only once durable.
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                            for boundary, prefix_digest in crossed:
+                                verifier.hand_over(boundary, prefix_digest)
                     if chunk.is_last:
                         last_seen = True
                         break
                 if not last_seen:
                     _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "stream ended before is_last")
-                handle.flush()
-                os.fsync(handle.fileno())
+                if verifier is None or not verifier.failed():
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                else:
+                    # The reader is stopped and joined before the writing handle closes.
+                    verifier.stop()
+            server_sha = digest.hexdigest()
+            if verifier is not None:
+                agreed = not verifier.failed() and verifier.finish(received, server_sha)
+                reader_ended = verifier.stop()
+                if not (agreed and reader_ended):
+                    # Not receipted: the commit asks for the file again. A reader that could
+                    # not be joined still holds the file, which then stays where it is.
+                    if reader_ended:
+                        temp_path.unlink(missing_ok=True)
+                    self.progress_registry.complete_file(row.intake_id, relpath=relpath)
+                    return intake_pb2.FileReceipt(
+                        relpath=relpath,
+                        server_sha256=server_sha,
+                        received_bytes=received,
+                    )
             destination.parent.mkdir(parents=True, exist_ok=True)
             temp_path.replace(destination)
             _fsync_dir(destination.parent)
-            server_sha = digest.hexdigest()
             self.progress_registry.update_file(
                 row.intake_id,
                 relpath=relpath,
@@ -369,7 +446,13 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 bytes_total=max(total, received),
             )
             with runtime.ledger_lock:
-                _append_receipt(intake_dir, relpath=relpath, digest=server_sha, size=received)
+                _append_receipt(
+                    intake_dir,
+                    relpath=relpath,
+                    digest=server_sha,
+                    size=received,
+                    readback_sha256=None if verifier is None else verifier.readback_sha256,
+                )
             self.progress_registry.complete_file(row.intake_id, relpath=relpath)
             return intake_pb2.FileReceipt(
                 relpath=relpath,
@@ -377,8 +460,39 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 received_bytes=received,
             )
         except Exception:
-            temp_path.unlink(missing_ok=True)
+            if verifier is None or verifier.stop():
+                temp_path.unlink(missing_ok=True)
             raise
+        except BaseException:
+            # Whatever ends the call, the reader is stopped and joined before it does.
+            if verifier is not None:
+                verifier.stop()
+            raise
+
+    def _check_readback_mount(self, readback_dir: Path, intake_dir: Path, context: Any) -> None:
+        """Refuse a file before its first byte unless the read-back mount is usable now.
+
+        The check is made afresh for every file; no verdict is remembered.
+        """
+
+        written_dev = os.stat(intake_dir).st_dev
+        reason: str | None = None
+        try:
+            fd = os.open(readback_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                self.config.readback_mount_check(fd, written_dev)
+            finally:
+                os.close(fd)
+        except readback.ReadbackMountError as exc:
+            reason = exc.reason
+        except OSError as exc:
+            reason = f"open-failed: {exc.strerror or exc}"
+        if reason is not None:
+            _abort(
+                context,
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"read-back mount unusable: {reason}",
+            )
 
     def _renew_lease_on_activity(
         self,
@@ -537,9 +651,15 @@ def _validate_wire_relpath(raw: str, context: Any) -> str:
     return canonical
 
 
-def _read_receipts(intake_dir: Path) -> dict[str, tuple[str, int]]:
+def _parse_receipts(intake_dir: Path) -> dict[str, tuple[str, int, str | None]]:
+    """Read the ledger, cut at its last newline: each relpath's latest line.
+
+    The values are the arrival hash, the byte count and the read-back hash, None on
+    a line that carries no read-back evidence.
+    """
+
     path = intake_dir / "receive-receipts.jsonl"
-    records: dict[str, tuple[str, int]] = {}
+    records: dict[str, tuple[str, int, str | None]] = {}
     if not path.exists():
         return records
     data = path.read_bytes()
@@ -549,7 +669,26 @@ def _read_receipts(intake_dir: Path) -> dict[str, tuple[str, int]]:
             continue
         payload = json.loads(line)
         relpath = canonicalize_manifest_path(str(payload["relpath"]))
-        records[relpath] = (str(payload["server_sha256"]), int(payload["bytes"]))
+        digest, size = str(payload["server_sha256"]), int(payload["bytes"])
+        evidence = payload.get("readback_sha256")
+        records[relpath] = (digest, size, None if evidence is None else str(evidence))
+    return records
+
+
+def _read_receipts(
+    intake_dir: Path, *, require_readback: bool = False
+) -> dict[str, tuple[str, int]]:
+    """Return the landed files of the ledger.
+
+    With ``require_readback`` a file whose latest line lacks a read-back hash equal
+    to its arrival hash is left out: a receipt without evidence is not landed.
+    """
+
+    records: dict[str, tuple[str, int]] = {}
+    for relpath, (digest, size, evidence) in _parse_receipts(intake_dir).items():
+        if require_readback and evidence != digest:
+            continue
+        records[relpath] = (digest, size)
     return records
 
 
@@ -564,11 +703,20 @@ def _clear_incoming(intake_dir: Path) -> None:
             child.unlink(missing_ok=True)
 
 
-def _append_receipt(intake_dir: Path, *, relpath: str, digest: str, size: int) -> None:
+def _append_receipt(
+    intake_dir: Path,
+    *,
+    relpath: str,
+    digest: str,
+    size: int,
+    readback_sha256: str | None = None,
+) -> None:
     """Publish a complete prefix before appending, preserving open readers' inodes."""
 
     path = intake_dir / "receive-receipts.jsonl"
-    payload = {"relpath": relpath, "server_sha256": digest, "bytes": size}
+    payload: dict[str, str | int] = {"relpath": relpath, "server_sha256": digest, "bytes": size}
+    if readback_sha256 is not None:
+        payload["readback_sha256"] = readback_sha256
     temp_path: Path | None = None
     try:
         with path.open("a+b") as ledger:

@@ -71,6 +71,10 @@ class GrpcIntake(Base):
     updated_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: _utcnow()
     )
+    # Measured once, in the commit's transaction: the files of the commit, and how many of
+    # them had a receipt carrying read-back evidence. Null on a row that never committed.
+    committed_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    readback_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
 class GrpcLogicalDevice(Base):
@@ -359,6 +363,22 @@ def set_state(session: Session, intake_id: str, state: GrpcIntakeState) -> None:
         raise KeyError(intake_id)
     row.state = state
     row.updated_at = _utcnow()
+
+
+def set_readback_counts(
+    session: Session,
+    intake_id: str,
+    *,
+    committed_file_count: int,
+    readback_file_count: int,
+) -> None:
+    """Store the two counts measured at commit; the caller's transaction makes them durable."""
+
+    row = session.get(GrpcIntake, intake_id)
+    if row is None:
+        raise KeyError(intake_id)
+    row.committed_file_count = committed_file_count
+    row.readback_file_count = readback_file_count
 
 
 def set_committed_digest(session: Session, intake_id: str, manifest_digest: str) -> None:

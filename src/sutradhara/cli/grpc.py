@@ -9,7 +9,7 @@ import click
 
 from sutradhara.catalog.session import create_all, make_engine, make_session_factory
 from sutradhara.cli._server_shutdown import ServerShutdown
-from sutradhara.grpc import ca
+from sutradhara.grpc import ca, readback
 from sutradhara.grpc.admin import revoke_device as revoke_device_admin
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import ConnectedDeviceRegistry
@@ -59,6 +59,21 @@ from sutradhara.grpc.store import issue_enroll_token as issue_enroll_token_row
     default=False,
     help="Development/testing only: allow unknown artifactclasses.",
 )
+@click.option(
+    "--readback-root",
+    envvar="SUTRA_RECEIVE_READBACK_ROOT",
+    type=click.Path(path_type=Path, file_okay=False),
+    default=None,
+    help="Read-only, uncached second mount of the landing root: received files are read back "
+    "through it before they are receipted. Give it together with --readback-events.",
+)
+@click.option(
+    "--readback-events",
+    envvar="SUTRA_RECEIVE_READBACK_EVENTS",
+    type=click.Path(path_type=Path, dir_okay=False),
+    default=None,
+    help="File that takes one line for each read-back difference; its folder must exist.",
+)
 def serve_grpc_cmd(
     bind: str,
     port: int,
@@ -72,6 +87,8 @@ def serve_grpc_cmd(
     cert_out: Path | None,
     token: str | None,
     skip_artifactclass_validation: bool,
+    readback_root: Path | None,
+    readback_events: Path | None,
 ) -> None:
     """Serve streaming intake over gRPC+mTLS, or run enrollment admin actions."""
 
@@ -110,6 +127,12 @@ def serve_grpc_cmd(
             click.echo(f"fingerprint: {signed.fingerprint}")
             return
 
+    # After the admin actions, so that none of them is refused for it, and before anything
+    # is started. The read-back root itself is not looked at here.
+    readback_problem = readback.options_error(readback_root, readback_events)
+    if readback_problem is not None:
+        raise click.UsageError(readback_problem)
+
     parts: GrpcServerParts | None = None
     sweep_stop: threading.Event | None = None
     sweep_thread: threading.Thread | None = None
@@ -140,6 +163,8 @@ def serve_grpc_cmd(
                 validate_artifactclass=not skip_artifactclass_validation,
                 registry=registry,
                 progress_registry=progress_registry,
+                readback_root=readback_root,
+                readback_events=readback_events,
             )
         )
         if gate.check_pending():

@@ -41,6 +41,8 @@ class GrpcServerConfig:
     registry: ConnectedDeviceRegistry | None = None
     progress_registry: ReceiveProgressRegistry | None = None
     restore: RestoreServiceConfig | None = None
+    readback_root: Path | None = None
+    readback_events: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -80,6 +82,8 @@ def make_server(config: GrpcServerConfig) -> GrpcServerParts:
                 landing_root=config.landing_root,
                 validate_artifactclass=config.validate_artifactclass,
                 progress_registry=progress_registry,
+                readback_root=config.readback_root,
+                readback_events=config.readback_events,
             )
         ),
         server,
