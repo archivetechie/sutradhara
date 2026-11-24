@@ -4677,3 +4677,73 @@ def test_fr2_scalar_selection_snapshot(tmp_path, case):
                 event.remove(engine, "after_cursor_execute", switch)
                 event.remove(session, "loaded_as_persistent", entity)
     engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["helpers", "void"])
+def test_fr3_cached_orphan_filled_elsewhere(tmp_path, operation):
+    """Current scalar eligibility and void guards survive a stale zero-count ORM object."""
+    from tests.bundle_group_helpers import bundle_kwargs
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'stale.db'}")
+    create_all(engine)
+    with session_scope(engine) as session:
+        session.add(Bundle(id="ordinary", target_bytes=1, **bundle_kwargs(seed="orphan")))
+    with session_scope(engine) as reused:
+        cached = reused.get(Bundle, "ordinary")
+        assert cached.member_count == 0
+        with session_scope(engine) as other:
+            filled = other.get(Bundle, "ordinary")
+            filled.member_count = filled.total_bytes = 1
+        if operation == "helpers":
+            assert [bundle.id for bundle in drain_candidates(reused)] == ["ordinary"]
+            assert [bundle.id for bundle in due_bundles(reused)] == ["ordinary"]
+        assert void_seal_orphans(reused) == []
+    with session_scope(engine) as session:
+        assert session.execute(select(Bundle.status, Bundle.member_count)).one() == ("open", 1)
+    engine.dispose()
+
+
+@pytest.mark.parametrize("changed", ["count", "status", "mark", "group"])
+def test_fr3_void_write_predicate(tmp_path, changed, monkeypatch):
+    """Changing any empty-orphan fact after selection prevents the void write and event."""
+    import sutradhara.archive_sweeper as sweeper
+    from tests.bundle_group_helpers import bundle_kwargs
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'void-race.db'}")
+    create_all(engine)
+    with session_scope(engine) as session:
+        session.add(Bundle(id="ordinary", **bundle_kwargs(seed="orphan")))
+    changes = {
+        "count": ("member_count=1,total_bytes=1", ("open", 1, None)),
+        "status": ("status='held'", ("held", 0, None)),
+        "mark": ("archive_id='archive-ordinary'", ("open", 0, "archive-ordinary")),
+        "group": ("bundle_group='now-live'", ("open", 0, None)),
+    }
+    assignment, expected = changes[changed]
+    switches, events = [], []
+
+    def switch(conn, cursor, statement, parameters, context, executemany):
+        if not switches and statement.startswith("UPDATE bundle"):
+            # This separate committed writer runs after candidate selection,
+            # immediately before the production UPDATE's predicate is evaluated.
+            with sqlite3.connect(engine.url.database, timeout=1) as other:
+                other.execute(f"UPDATE bundle SET {assignment} WHERE id='ordinary'")
+            switches.append(True)
+
+    monkeypatch.setattr(sweeper, "emit_structured_event", lambda *a, **kw: events.append((a, kw)))
+    event.listen(engine, "before_cursor_execute", switch)
+    try:
+        with session_scope(engine) as session:
+            assert void_seal_orphans(session, live={"now-live"}) == []
+        assert switches == [True]
+        assert events == []
+    finally:
+        event.remove(engine, "before_cursor_execute", switch)
+    with session_scope(engine) as session:
+        assert (
+            session.execute(select(Bundle.status, Bundle.member_count, Bundle.archive_id)).one()
+            == expected
+        )
+        if changed == "group":
+            assert session.get(Bundle, "ordinary").bundle_group == "now-live"
+    engine.dispose()

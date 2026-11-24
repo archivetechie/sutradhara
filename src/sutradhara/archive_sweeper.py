@@ -53,7 +53,6 @@ from typing import Any
 from sqlalchemy import ColumnElement, and_, literal, select, union_all, update
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import bundle_due
 from sutradhara.archive_fanout import ArchiveBuilder, flush_bundle
 from sutradhara.bundle_group import compute_group_basis, fingerprint_basis
 from sutradhara.catalog.models import (
@@ -124,6 +123,17 @@ def _open_bundles(session: Session) -> list[Bundle]:
     )
 
 
+def _bundles_for_ids(session: Session, identifiers: list[str]) -> list[Bundle]:
+    """Load entities for scalar-selected IDs without reevaluating cached attributes."""
+    if not identifiers:
+        return []
+    bundles = {
+        bundle.id: bundle
+        for bundle in session.scalars(select(Bundle).where(Bundle.id.in_(identifiers)))
+    }
+    return [bundles[identifier] for identifier in identifiers if identifier in bundles]
+
+
 def void_seal_orphans(
     session: Session,
     *,
@@ -139,26 +149,35 @@ def void_seal_orphans(
     fingerprints = live_group_fingerprints(session) if live is None else live
     stamp = now or dt.datetime.now(dt.UTC)
     voided: list[str] = []
-    for bundle in _open_bundles(session):
-        if bundle.archive_id is not None or bundle.member_count != 0:
-            continue
-        if bundle.bundle_group in fingerprints:
-            continue
+    eligible = (
+        Bundle.status == "open",
+        Bundle.archive_id.is_(None),
+        Bundle.member_count == 0,
+        Bundle.bundle_group.not_in(fingerprints),
+    )
+    candidates = session.execute(
+        select(Bundle.id, Bundle.bundle_group)
+        .where(*eligible)
+        .order_by(Bundle.opened_at, Bundle.id)
+    ).all()
+    for identifier, group in candidates:
         result = session.execute(
             update(Bundle)
-            .where(Bundle.id == bundle.id, Bundle.status == "open")
+            .where(Bundle.id == identifier, *eligible)
             .values(status=VOID_STATUS, sealed_at=stamp)
+            .execution_options(synchronize_session=False)
         )
-        if result.rowcount != 1:  # pragma: no cover - lost to a concurrent claim
+        if result.rowcount != 1:  # A selected row ceased to be an empty orphan.
             continue
+        bundle = session.get(Bundle, identifier)
         session.expire(bundle, ["status", "sealed_at"])
         emit_structured_event(
             "bundle_void_sealed",
-            bundle_id=bundle.id,
-            bundle_group=bundle.bundle_group,
+            bundle_id=identifier,
+            bundle_group=group,
             reason="no-live-class-derives-fingerprint",
         )
-        voided.append(bundle.id)
+        voided.append(identifier)
     return voided
 
 
@@ -169,13 +188,19 @@ def drain_candidates(session: Session, *, live: set[str] | None = None) -> list[
     will ever be appended to them again, so waiting buys nothing.
     """
     fingerprints = live_group_fingerprints(session) if live is None else live
-    return [
-        bundle
-        for bundle in _open_bundles(session)
-        if bundle.archive_id is None
-        and bundle.member_count > 0
-        and bundle.bundle_group not in fingerprints
-    ]
+    identifiers = list(
+        session.scalars(
+            select(Bundle.id)
+            .where(
+                Bundle.status == "open",
+                Bundle.archive_id.is_(None),
+                Bundle.member_count > 0,
+                Bundle.bundle_group.not_in(fingerprints),
+            )
+            .order_by(Bundle.opened_at, Bundle.id)
+        )
+    )
+    return _bundles_for_ids(session, identifiers)
 
 
 def was_reaped(bundle: Bundle) -> bool:
@@ -210,11 +235,39 @@ def due_bundles(session: Session, *, now: dt.datetime | None = None) -> list[Bun
     ``bundle_due`` returns False forever. Nothing else would ever look at it and
     nothing would alarm — the material would simply never reach media.
     """
-    return [
-        bundle
-        for bundle in _open_bundles(session)
-        if was_reaped(bundle) or bundle_due(bundle, now=now)
+    reference = _selection_utc(now or dt.datetime.now(dt.UTC))
+    rows = session.execute(
+        select(
+            Bundle.id,
+            Bundle.opened_at,
+            Bundle.member_count,
+            Bundle.archive_id,
+            Bundle.flushed_at,
+            Bundle.claimed_by,
+            Bundle.target_bytes,
+            Bundle.total_bytes,
+            Bundle.max_age_seconds,
+        )
+        .where(Bundle.status == "open", Bundle.member_count != 0)
+        .order_by(Bundle.opened_at, Bundle.id)
+    )
+    identifiers = [
+        row.id
+        for row in rows
+        if (
+            row.member_count > 0
+            and row.archive_id is not None
+            and row.flushed_at is not None
+            and row.claimed_by is None
+        )
+        or (row.target_bytes and row.total_bytes >= row.target_bytes)
+        or (
+            row.max_age_seconds
+            and row.opened_at is not None
+            and (reference - _selection_utc(row.opened_at)).total_seconds() >= row.max_age_seconds
+        )
     ]
+    return _bundles_for_ids(session, identifiers)
 
 
 def claim_is_live(session: Session, token: str | None) -> bool:

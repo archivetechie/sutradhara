@@ -1824,6 +1824,13 @@ def _identify_member_failure(
     raw_stderr: bool = False,
 ) -> BundleMember | None:
     """Attribute only diagnostics that uniquely identify one member in map order."""
+    if raw_stderr:
+        # REM emits one error record. A resolved pathname can contain LF even
+        # though its supplied map spelling cannot. Refuse multiline records:
+        # neither a continuation nor a conflicting second record is a safe ID.
+        message = message.rstrip("\n")
+        if "\n" in message:
+            return None
     identified = set()
     for line in message.split("\n"):
         if not raw_stderr:

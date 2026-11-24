@@ -593,6 +593,191 @@ def _c2_cli_catalog(tmp_path, monkeypatch, *, target=200):
     return eng
 
 
+@pytest.mark.parametrize("phase", ["initial", "display"])
+def test_fr3_scan_root_eio_stops_held_pass(tmp_path, monkeypatch, phase):
+    """A one-shot scan-root lstat EIO escapes before a later delivery is visited."""
+    import errno
+    import os
+
+    import sutradhara.archive_enqueue as enqueue
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    for identifier in ("a-first", "z-next"):
+        _c2_register_bag(engine, tmp_path / identifier, {"member.bin": b"payload"})
+    alias = tmp_path / "scan-alias"
+    alias.symlink_to(tmp_path / "a-first", target_is_directory=True)
+    with session_scope(engine) as session:
+        manifest_parent = alias if phase == "initial" else alias / "missing"
+        session.get(Intake, "a-first").manifest_path = str(manifest_parent / "manifest-sha256.txt")
+    failure = OSError(errno.EIO, "one-shot scan lstat EIO", str(alias))
+    actual_lstat, actual_enqueue = os.lstat, enqueue.enqueue_intake_batch
+    faults, visits, resolutions = [], [], []
+
+    def injected(path, *args, **kwargs):
+        if os.fspath(path) == str(alias):
+            resolutions.append(path)
+            if len(resolutions) == (1 if phase == "initial" else 2):
+                faults.append(path)
+                raise failure
+        return actual_lstat(path, *args, **kwargs)
+
+    def visit(session, **kwargs):
+        visits.append(kwargs["intake_id"])
+        # A real pending change proves rollback of the failed visit.
+        session.get(Intake, kwargs["intake_id"]).operator = "must-roll-back"
+        return actual_enqueue(session, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", injected)
+    monkeypatch.setattr(enqueue, "enqueue_intake_batch", visit)
+    caught = None
+    with session_scope(engine) as session:
+        try:
+            enqueue.enqueue_held_deliveries(session)
+        except Exception as exc:
+            caught = exc
+    assert caught is failure
+    assert len(faults) == 1
+    assert visits == ["a-first"]
+    with session_scope(engine) as session:
+        assert list(session.scalars(select(BundleMember))) == []
+        assert session.get(Intake, "a-first").operator == "C2"
+        assert session.get(Intake, "a-first").retention_state == "held"
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing", "parent-file", "root-file", "dangling", "dangling-parent"]
+)
+def test_fr3_scan_root_missing_display(tmp_path, monkeypatch, kind):
+    """Strict root failures keep the existing full resolved missing-root diagnostic."""
+    import sutradhara.archive_enqueue as enqueue
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    _c2_register_bag(engine, tmp_path / "missing-root", {"member": b"payload"})
+    target = tmp_path / "target"
+    target.mkdir()
+    alias = tmp_path / "alias"
+    alias_target = target / "gone" if kind.startswith("dangling") else target
+    alias.symlink_to(alias_target, target_is_directory=True)
+    manifest_parent = (
+        alias / ".." / "unavailable" if kind == "dangling-parent" else alias / "unavailable"
+    )
+    display_parent = target if kind == "dangling-parent" else alias_target
+    if kind == "parent-file":
+        (target / "unavailable").write_bytes(b"file")
+    elif kind == "root-file":
+        (target / "unavailable").mkdir()
+        (target / "unavailable" / "data").write_bytes(b"file")
+    with session_scope(engine) as session:
+        session.get(Intake, "missing-root").manifest_path = str(manifest_parent / "manifest")
+        with pytest.raises(ArchiveEnqueueError) as caught:
+            enqueue.enqueue_intake_batch(session, intake_id="missing-root")
+        assert str(caught.value) == (
+            f"intake 'missing-root' scan root is missing: {display_parent / 'unavailable' / 'data'}"
+        )
+        assert list(session.scalars(select(BundleMember))) == []
+    engine.dispose()
+
+
+def test_fr3_recorded_alias_with_target_source(tmp_path, monkeypatch):
+    """A source using the resolved target spelling keeps the earlier rule suffix."""
+    import sutradhara.archive_enqueue as enqueue
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    for identifier in ("a-first", "z-next"):
+        _c2_register_bag(engine, tmp_path / identifier, {"epub.css": b"styles"})
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "a-first" / "data", target_is_directory=True)
+    with session_scope(engine) as session:
+        item = session.scalars(select(IngestItem).where(IngestItem.intake_id == "a-first")).one()
+        source = item.item_metadata["source_path"]
+        item.item_metadata = {**item.item_metadata, "payload_root": str(alias)}
+    paths = []
+    original = enqueue._scan_rule_paths
+
+    def capture(*args, **kwargs):
+        result = original(*args, **kwargs)
+        paths.extend(result.values())
+        return result
+
+    monkeypatch.setattr(enqueue, "_scan_rule_paths", capture)
+    with session_scope(engine) as session:
+        assert enqueue.enqueue_held_deliveries(session) == ["a-first", "z-next"]
+    assert paths == ["epub.css", "epub.css"]
+    with session_scope(engine) as session:
+        rows = {row.member_path: row for row in session.scalars(select(BundleMember))}
+        assert set(rows) == {"a-first/epub.css", "z-next/epub.css"}
+        assert rows["a-first/epub.css"].source_path == source
+    engine.dispose()
+
+
+@pytest.mark.parametrize("traversal", [False, True])
+def test_fr3_relative_recorded_root_map(tmp_path, monkeypatch, traversal):
+    """Relative roots become absolute without collapsing a symlink followed by '..'."""
+    import sutradhara.archive_enqueue as enqueue
+    from sutradhara.archive_fanout import _member_inputs_for_flush, _render_flush_map
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    bag = tmp_path / "physical" / "relative"
+    _c2_register_bag(engine, bag, {"epub.css": b"styles"})
+    (tmp_path / "physical" / "branch").mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(
+        tmp_path / "physical" / "branch" if traversal else bag,
+        target_is_directory=True,
+    )
+    raw_root = "alias/../relative/data" if traversal else "alias/data"
+    monkeypatch.chdir(tmp_path)
+    with session_scope(engine) as session:
+        item = session.scalars(select(IngestItem)).one()
+        item.item_metadata = {
+            **item.item_metadata,
+            "payload_root": raw_root,
+            "source_path": "epub.css",
+        }
+        enqueue.enqueue_intake_batch(session, intake_id="relative")
+    with session_scope(engine) as session:
+        row = session.scalars(select(BundleMember)).one()
+        assert Path(row.source_path).is_absolute()
+        assert row.source_path == str(tmp_path / raw_root / "epub.css")
+        assert Path(row.source_path).resolve(strict=True) == bag / "data" / "epub.css"
+        rendered = _render_flush_map(session, _member_inputs_for_flush(session, [row]))
+        columns = rendered.splitlines()[1].split("\t")
+        assert columns[0] == "relative/epub.css"
+        assert Path(columns[1]).is_absolute()
+        assert columns[1] == row.source_path
+        assert Path(columns[1]).read_bytes() == b"styles"
+    engine.dispose()
+
+
+def test_fr3_absolute_source_field_rejects_cwd_control(tmp_path, monkeypatch):
+    """Absolutizing relative fields must not introduce an unvalidated REM control."""
+    import sutradhara.archive_enqueue as enqueue
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch)
+    bag = tmp_path / "relative"
+    _c2_register_bag(engine, bag, {"epub.css": b"styles"})
+    cwd = tmp_path / "bad\ncwd"
+    cwd.mkdir()
+    (cwd / "alias").symlink_to(bag, target_is_directory=True)
+    monkeypatch.chdir(cwd)
+    with session_scope(engine) as session:
+        item = session.scalars(select(IngestItem)).one()
+        item.item_metadata = {
+            **item.item_metadata,
+            "payload_root": "alias/data",
+            "source_path": "epub.css",
+        }
+    with (
+        session_scope(engine) as session,
+        pytest.raises(ArchiveEnqueueError, match="REM-unrepresentable"),
+    ):
+        enqueue.enqueue_held_deliveries(session)
+    with session_scope(engine) as session:
+        assert list(session.scalars(select(BundleMember))) == []
+    engine.dispose()
+
+
 @pytest.mark.parametrize("source_form", ["absolute", "relative"])
 def test_fr2_recorded_alias_held_rule_path(tmp_path, monkeypatch, source_form):
     """A held original keeps its recorded lexical spelling through a symlink root."""

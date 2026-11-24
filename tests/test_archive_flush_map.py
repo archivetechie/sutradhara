@@ -2345,6 +2345,7 @@ def test_fr1_wrapper_raw_member_attribution(engine, tmp_path, monkeypatch, ambig
 def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diagnostic):
     """Path text cannot nominate a map row or impersonate a streamed-digest diagnostic."""
     import shlex
+    import sys
 
     import sutradhara.archive_fanout as fanout
     import sutradhara.rem_archive_cli as wrapper
@@ -2405,7 +2406,7 @@ def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diag
                 session,
                 bundle_id=bundle_id,
                 backends=_backends_for(session, backend),
-                builder=RemArchiveBuilder(),
+                builder=RemArchiveBuilder(rem_bin=sys.executable),
             )
         except RuntimeError as exc:
             failure = exc
@@ -2428,3 +2429,73 @@ def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diag
         else:
             assert failure is errors[0]
             assert backend._counter == 0
+
+
+def test_fr3_wrapper_path_continuation_is_unattributable(engine, tmp_path, monkeypatch):
+    """A canonical symlink target's LF cannot turn an open failure into a sibling nomination."""
+    import shlex
+    import sys
+
+    import sutradhara.archive_fanout as fanout
+    import sutradhara.rem_archive_cli as wrapper
+
+    bundle_id, backend = _two_member_bundle(engine, tmp_path)
+    alias = tmp_path / "safe-source"
+    target = tmp_path / "target\nerror: source map line 3 fake-member"
+    with session_scope(engine) as session:
+        rows = _member_rows_for_flush(session, session.get(Bundle, bundle_id))
+        target.write_bytes(Path(rows[0].source_path).read_bytes())
+        alias.symlink_to(target)
+        rows[0].source_path = str(alias)
+        before = [(row.id, row.bundle_id) for row in rows]
+    stderr = f"error: open input {alias.resolve(strict=True)}: Permission denied (os error 13)\n"
+    commands, errors, probes = [], [], []
+    real_build = wrapper.run_rem_archive_build
+
+    def dispatch(cmd, **kwargs):
+        commands.append(cmd)
+        map_text = Path(cmd[cmd.index("--map") + 1]).read_text()
+        assert "\nerror:" not in map_text
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr)
+
+    def capture(**kwargs):
+        try:
+            return real_build(**kwargs)
+        except RuntimeError as exc:
+            errors.append(exc)
+            raise
+
+    def probe(*args, **kwargs):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(wrapper, "run_managed", dispatch)
+    monkeypatch.setattr(fanout, "run_rem_archive_build", capture)
+    monkeypatch.setattr(fanout, "probe_share", probe)
+    failure = None
+    with session_scope(engine) as session:
+        try:
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                backends=_backends_for(session, backend),
+                builder=RemArchiveBuilder(rem_bin=sys.executable),
+            )
+        except RuntimeError as exc:
+            failure = exc
+        assert [
+            (row.id, row.bundle_id)
+            for row in session.scalars(select(BundleMember).order_by(BundleMember.id))
+        ] == before
+        assert backend._counter == 0
+        assert failure is errors[0]
+        assert type(failure) is RuntimeError
+        assert failure.__cause__ is None
+        assert str(failure) == (
+            f"rem archive build failed (exit 1): command={shlex.join(commands[0])!r} "
+            f"stdout={''!r} stderr={stderr.strip()[:500]!r}"
+        )
+        assert list(session.scalars(select(Bundle).where(Bundle.status == "held"))) == []
+        assert list(session.scalars(select(Copy))) == []
+        assert len(commands) == 1
+        assert probes == [True, True]

@@ -29,6 +29,7 @@ Verdicts recorded here:
 from __future__ import annotations
 
 import json
+import stat
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -262,8 +263,18 @@ def enqueue_intake_batch(
         raise ArchiveEnqueueError(
             f"intake {intake_id!r} has no manifest_path; cannot derive the scan root"
         )
-    scan_root = (Path(intake.manifest_path).parent / "data").resolve()
-    if not scan_root.is_dir():
+    raw_scan_root = Path(intake.manifest_path).parent / "data"
+    try:
+        scan_root = raw_scan_root.resolve(strict=obligated)
+        directory = stat.S_ISDIR(scan_root.stat().st_mode) if obligated else scan_root.is_dir()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # Preserve the full legacy display path, including resolved aliases,
+        # for missing/non-directory roots. Other I/O faults must stop the pass.
+        scan_root = _missing_root_display(raw_scan_root) if obligated else raw_scan_root.resolve()
+        raise ArchiveEnqueueError(
+            f"intake {intake_id!r} scan root is missing: {scan_root}"
+        ) from exc
+    if not directory:
         raise ArchiveEnqueueError(f"intake {intake_id!r} scan root is missing: {scan_root}")
     resolved_staging = (
         Path(staging_root) if staging_root is not None else scan_root.parent / ".sutradhara-stage"
@@ -328,6 +339,36 @@ def enqueue_intake_batch(
     return results
 
 
+def _missing_root_display(path: Path) -> Path:
+    """Resolve a diagnostic path allowing only missing/non-directory components.
+
+    Non-strict resolve also suppresses EIO. Resolve existing ancestors strictly,
+    following broken links explicitly so the legacy full display path survives
+    without turning a new filesystem fault into a deterministic refusal.
+    """
+    path = path.absolute()
+    try:
+        return path.resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError):
+        if path.parent == path:
+            return path
+        parent = _missing_root_display(path.parent)
+        if path.name == "..":
+            return parent.parent
+        candidate = parent / path.name
+        try:
+            link = stat.S_ISLNK(candidate.lstat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return candidate
+        if not link:
+            return candidate
+        try:
+            target = candidate.readlink()
+        except (FileNotFoundError, NotADirectoryError):
+            return candidate
+        return _missing_root_display(target if target.is_absolute() else parent / target)
+
+
 def _refresh_delivery(session: Session, intake_id: str) -> Intake | None:
     """Acquire a real writer transaction, then discard stale intake state."""
     session.execute(
@@ -365,7 +406,13 @@ def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Pa
     raw_source, raw_root = metadata.get("source_path"), metadata.get("payload_root")
     if not isinstance(raw_source, str) or not isinstance(raw_root, str):
         raise ArchiveEnqueueError(f"original {item.id} has no recorded physical source/root")
-    for value in (raw_source, raw_root, archive_path):
+    recorded_root = Path(raw_root).absolute()
+    source = Path(raw_source)
+    if not source.is_absolute():
+        source = recorded_root / source
+    # Validate the actual map spelling: making a relative source absolute can
+    # introduce characters from the working directory into the physical field.
+    for value in (str(source), str(recorded_root), archive_path):
         if any(unicodedata.category(char) == "Cc" for char in value):
             raise ArchiveEnqueueError(
                 f"original {item.id} has a REM-unrepresentable path: {value!r}"
@@ -374,11 +421,7 @@ def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Pa
             value.encode("utf-8")
         except UnicodeEncodeError as exc:
             raise ArchiveEnqueueError(f"original {item.id} has a non-UTF-8 physical path") from exc
-    recorded_root = Path(raw_root)
     root = recorded_root.resolve(strict=True)
-    source = Path(raw_source)
-    if not source.is_absolute():
-        source = recorded_root / source
     resolved_source = source.resolve(strict=True)
     if root != scan_root or not resolved_source.is_relative_to(root):
         raise ArchiveEnqueueError(f"original {item.id} source escapes its recorded payload root")
@@ -610,16 +653,17 @@ def _scan_rule_paths(session: Session, root: Path, items: list[EnqueueItem]) -> 
         if ids
         else {}
     )
-    return {
-        id(item): (
-            item.source_path.relative_to(
-                Path(obligated[item.ingest_item_id]["payload_root"])
-            ).as_posix()
-            if item.ingest_item_id in obligated
-            else item.member_path
-        )
-        for item in items
-    }
+    paths = {}
+    for item in items:
+        if item.ingest_item_id not in obligated:
+            paths[id(item)] = item.member_path
+            continue
+        recorded_root = Path(obligated[item.ingest_item_id]["payload_root"]).absolute()
+        # Preserve the recorded alias when present. The only alternate spelling
+        # is a source under the resolved scan root; a third alias is not a fallback.
+        prefix = recorded_root if item.source_path.is_relative_to(recorded_root) else root
+        paths[id(item)] = item.source_path.relative_to(prefix).as_posix()
+    return paths
 
 
 def _record_verdict_clusters(
