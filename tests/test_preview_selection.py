@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
+from sutradhara import retention
 from sutradhara.catalog import facts
 from sutradhara.catalog.facts import PREVIEW_INDEX_KIND, preview_fact, record_index
 from sutradhara.catalog.models import (
@@ -35,7 +36,7 @@ from sutradhara.catalog.types import (
 )
 from sutradhara.intake import prepare_intake
 from sutradhara.jobs.config import override_derivation_cache_root
-from sutradhara.jobs.models import Job
+from sutradhara.jobs.models import Job, ReconciliationCondition
 from sutradhara.jobs.reconcilers import derivation, profiles
 from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
 from sutradhara.jobs.reconcilers.derivation import (
@@ -48,8 +49,8 @@ from sutradhara.jobs.reconcilers.derivation import (
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec, validate_profiles
 from sutradhara.jobs.reconcilers.spine import discover
 from sutradhara.receive_novelty import work_suppression_safe
-from tests.test_handover_gate import _cover
-from tests.test_retention import _add_pool
+from tests.test_handover_gate import _cover, _witnesses
+from tests.test_retention import _add_condition, _add_pool
 
 SEG_KEY = ("seg-original", "seg-preview")
 DIGEST = "ab" * 32
@@ -635,6 +636,24 @@ def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch
         )
         # The same under the real profile, where rows below the size floor are not read.
         real, real_items = _t3_delivery(session, pool, "real")
+        # Names whose suffix is not simply the text after the last dot of the path.
+        odd_names = (
+            ".mov",
+            "clip.",
+            "noext",
+            "a.b/c",
+            "dir/.hidden.mov",
+            "UPPER.MOV",
+            "two.dots.mp4",
+            "sub/._x.mxf",
+        )
+        odd_kept = {"dir/.hidden.mov", "UPPER.MOV", "two.dots.mp4"}
+        for odd in odd_names:
+            for delivery in (intake, real):
+                odd_item = _add_item(session, delivery, odd, 2_000_000)
+                _cover(session, odd_item, pool, at=T0)
+                if delivery is real:
+                    real_items[odd] = odd_item
         # An uncovered delivery: no clock.
         bare, _bare_items = _t3_delivery(session, None, "bare", profile="n1-mixed")
         session.flush()
@@ -670,15 +689,16 @@ def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch
         assert [item_id for item_id, _entry in open_pairs] == sorted(
             item_id for item_id, _entry in open_pairs
         )
+        kept_names = {name for name, _size, kept in T3_ITEMS if kept} | odd_kept
         assert derivation_entries_for_intake(session, real, now=T0) == [
-            (real_items[name].id, profiles.PROFILES[SEG_KEY][0])
-            for name, _size, kept in T3_ITEMS
-            if kept
+            (item.id, profiles.PROFILES[SEG_KEY][0])
+            for name, item in real_items.items()
+            if name in kept_names
         ]
 
         # The clock left out: nothing else of the window is.
         before = derivation_entries_for_intake(session, real, now=DEADLINE - SECOND)
-        assert len(before) == 2
+        assert len(before) == len(kept_names)
         assert derivation_entries_for_intake(session, real, now=DEADLINE + SECOND) == []
         with _Statements(engine) as default:
             derivation_entries_for_intake(session, real, now=DEADLINE - SECOND)
@@ -890,3 +910,70 @@ def test_t9_discovery_reads_preview_only_profiles_while_held_or_released(
         assert make_target_key(gone_items["a.mov"].id, "transcode") not in targets
         assert make_target_key(mixed_items["a.mov"].id, "index") in targets
         assert make_target_key(mixed_items["a.mov"].id, "transcode") not in targets
+
+
+# --- T8 -----------------------------------------------------------------------------------
+
+
+def test_t8_release_check_reads_the_clock_only_when_it_can_matter(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _witnesses(monkeypatch)
+    monkeypatch.setattr(retention, "_utcnow", lambda: T0 + dt.timedelta(hours=1))
+    # The release check brings its own time: the selector's clock must not decide.
+    _clock(monkeypatch, DEADLINE + dt.timedelta(days=365))
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        intake, items = _t3_delivery(session, pool)
+        keys = [
+            make_target_key(items[name].id, "transcode") for name, _size, kept in T3_ITEMS if kept
+        ]
+
+        def holds() -> list[str]:
+            return [
+                hold
+                for hold in retention.retention_status(session, intake).holds
+                if hold.startswith("derivation:")
+            ]
+
+        def clock_reads() -> int:
+            with _Statements(engine) as statements:
+                retention._obligated_profile_holds(session, intake)
+            assert statements.seen
+            return statements.clock_reads
+
+        def set_conditions(*values: str) -> None:
+            rows = session.scalars(
+                select(ReconciliationCondition).order_by(ReconciliationCondition.id)
+            ).all()
+            for row, value in zip(rows, values, strict=True):
+                row.condition = value
+            session.flush()
+
+        assert holds() == [f"derivation:transcode:missing-condition:{len(keys)}"]
+        for key in keys:
+            _add_condition(session, key, "satisfied")
+        assert clock_reads() == 0, "every preview satisfied"
+        assert holds() == []
+        set_conditions("blocked", "blocked")
+        assert clock_reads() == 0, "every preview blocked"
+        assert holds() == []
+        set_conditions("open", "satisfied")
+        assert clock_reads() == 1, "one preview open"
+        assert holds() == ["derivation:transcode:open:1"]
+        set_conditions("open", "open")
+        assert clock_reads() == 1, "the clock is read once however many are open"
+        assert holds() == ["derivation:transcode:open:2"]
+        set_conditions("backoff", "blocked")
+        assert holds() == ["derivation:transcode:backoff:1"]
+
+        # At and after the deadline a preview holds nothing; a second before, it does.
+        monkeypatch.setattr(retention, "_utcnow", lambda: DEADLINE)
+        assert holds() == []
+        monkeypatch.setattr(retention, "_utcnow", lambda: DEADLINE - SECOND)
+        assert holds() == ["derivation:transcode:backoff:1"]
+
+        # A hand-over attempt: the previews are no longer wanted, so nothing holds.
+        _handover_attempted(session, intake)
+        assert holds() == []
+        assert clock_reads() == 0

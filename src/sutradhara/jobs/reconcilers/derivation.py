@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, joinedload, lazyload
 
 from sutradhara.catalog.facts import PREVIEW_INDEX_KIND, _preview_value, preview_fact
 from sutradhara.catalog.models import AssetDerivation, IngestItem, Intake, RetentionEvent
-from sutradhara.catalog.types import IngestDisposition, IntakeStatus, RetentionState
+from sutradhara.catalog.types import IngestDisposition, IntakeStatus, MediaKind, RetentionState
 from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
 from sutradhara.jobs.engine import submit
@@ -249,7 +249,7 @@ def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[Der
         return ()
     return _select_entries(
         session,
-        intake.requested_profile,
+        _ProfileEntries(intake.requested_profile),
         _Occurrence(
             as_received_path=item.as_received_path,
             size_bytes=item.size_bytes,
@@ -324,11 +324,12 @@ def derivation_entries_for_intake(
     window_open = _once(
         lambda: _window_open(session, intake, now=moment, with_deadline=with_deadline)
     )
+    profile_entries = _ProfileEntries(profile_name)
     pairs: list[tuple[int, DerivationEntry]] = []
     for item_id, as_received_path, size_bytes, artifactclass, disposition, asset_hash in rows:
         entries = _select_entries(
             session,
-            profile_name,
+            profile_entries,
             _Occurrence(as_received_path, size_bytes, artifactclass, asset_hash),
             suppression_safe=partial(_row_suppression_safe, session, item_id, disposition),
             window_open=window_open,
@@ -339,7 +340,7 @@ def derivation_entries_for_intake(
 
 def _select_entries(
     session: Session,
-    profile_name: str | None,
+    profile_entries: _ProfileEntries,
     occurrence: _Occurrence,
     *,
     suppression_safe: Callable[[], bool],
@@ -354,11 +355,7 @@ def _select_entries(
     recorded preview. The two callables are asked last, and at most once.
     """
 
-    candidates = entries_for(
-        occurrence.artifactclass,
-        profile_name,
-        media_kind_for_path(occurrence.as_received_path),
-    )
+    candidates = profile_entries.of(occurrence)
     if not candidates:
         return ()
     safe = _once(suppression_safe)
@@ -379,6 +376,45 @@ def _select_entries(
             continue
         kept.append(entry)
     return tuple(kept)
+
+
+class _ProfileEntries:
+    """``entries_for`` under one profile name, asked once per class and media kind.
+
+    The grouped reader shares one of these across an intake's rows; the
+    per-item reader makes one for its item. Either way the entries are
+    ``entries_for(class, profile, media_kind_for_path(path))``.
+    """
+
+    def __init__(self, profile_name: str | None) -> None:
+        self._profile_name = profile_name
+        self._kind_by_suffix: dict[str, MediaKind] = {}
+        self._entries: dict[tuple[str, MediaKind], tuple[DerivationEntry, ...]] = {}
+
+    def of(self, occurrence: _Occurrence) -> tuple[DerivationEntry, ...]:
+        kind = self._media_kind(occurrence.as_received_path)
+        key = (occurrence.artifactclass, kind)
+        entries = self._entries.get(key)
+        if entries is None:
+            entries = self._entries[key] = entries_for(
+                occurrence.artifactclass, self._profile_name, kind
+            )
+        return entries
+
+    def _media_kind(self, path: str) -> MediaKind:
+        # ``media_kind_for_path`` reads only the suffix. For an ordinary file
+        # name (a dot neither first nor last in the last component) that suffix
+        # is the text from the last dot, so one answer serves every such path;
+        # any other path is asked directly.
+        name = path.rpartition("/")[2]
+        dot = name.rfind(".")
+        if dot <= 0 or dot == len(name) - 1:
+            return media_kind_for_path(path)
+        suffix = name[dot:]
+        kind = self._kind_by_suffix.get(suffix)
+        if kind is None:
+            kind = self._kind_by_suffix[suffix] = media_kind_for_path(path)
+        return kind
 
 
 def _once(read: Callable[[], bool]) -> Callable[[], bool]:
