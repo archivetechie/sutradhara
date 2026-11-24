@@ -542,8 +542,9 @@ def _read_receipts(intake_dir: Path) -> dict[str, tuple[str, int]]:
     records: dict[str, tuple[str, int]] = {}
     if not path.exists():
         return records
-    text = path.read_text(encoding="utf-8")
-    for line in text[: text.rfind("\n") + 1].splitlines():
+    data = path.read_bytes()
+    text = data[: data.rfind(b"\n") + 1].decode("utf-8")
+    for line in text.splitlines():
         if not line:
             continue
         payload = json.loads(line)
@@ -568,43 +569,54 @@ def _append_receipt(intake_dir: Path, *, relpath: str, digest: str, size: int) -
 
     path = intake_dir / "receive-receipts.jsonl"
     payload = {"relpath": relpath, "server_sha256": digest, "bytes": size}
-    with path.open("a+b") as ledger:
-        size_bytes = ledger.tell()
-        if size_bytes:
-            ledger.seek(-1, os.SEEK_END)
-            if ledger.read(1) != b"\n":
-                end = size_bytes
-                prefix_length = 0
-                while end:
-                    start = max(0, end - 65536)
-                    ledger.seek(start)
-                    block = ledger.read(end - start)
-                    newline = block.rfind(b"\n")
-                    if newline >= 0:
-                        prefix_length = start + newline + 1
-                        break
-                    end = start
-                temp_path: Path | None = None
-                try:
-                    with tempfile.NamedTemporaryFile(dir=intake_dir, delete=False) as repaired:
+    temp_path: Path | None = None
+    try:
+        with path.open("a+b") as ledger:
+            size_bytes = ledger.tell()
+            if size_bytes:
+                ledger.seek(-1, os.SEEK_END)
+                if ledger.read(1) != b"\n":
+                    end = size_bytes
+                    prefix_length = 0
+                    while end:
+                        start = max(0, end - 65536)
+                        ledger.seek(start)
+                        block = ledger.read(end - start)
+                        newline = block.rfind(b"\n")
+                        if newline >= 0:
+                            prefix_length = start + newline + 1
+                            break
+                        end = start
+                    with tempfile.NamedTemporaryFile(
+                        dir=intake_dir,
+                        prefix=".receive-receipts.jsonl.",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as repaired:
                         temp_path = Path(repaired.name)
                         ledger.seek(0)
                         remaining = prefix_length
                         while remaining:
                             block = ledger.read(min(65536, remaining))
+                            if not block:
+                                raise OSError(
+                                    f"receipt ledger {path} read short during tail repair"
+                                )
                             repaired.write(block)
                             remaining -= len(block)
                         repaired.flush()
                         os.fsync(repaired.fileno())
-                    os.replace(temp_path, path)
-                    directory_fd = os.open(intake_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-                finally:
-                    if temp_path is not None:
-                        temp_path.unlink(missing_ok=True)
+        # The ledger handle is closed here, so no descriptor of ours holds the old inode at replace.
+        if temp_path is not None:
+            os.replace(temp_path, path)
+            directory_fd = os.open(intake_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
         handle.flush()

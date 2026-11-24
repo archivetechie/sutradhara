@@ -1059,6 +1059,85 @@ def test_c1_complete_corrupt_receipt_stays_strict(c1_receive):
         )
 
 
+def _c1f1_observed_repair(c1_receive, monkeypatch):
+    """Re-upload over a torn ledger, observing the process at the ledger's replace."""
+    service, context, request = c1_receive
+    path, complete, _ = _c1_torn_ledger(c1_receive)
+    real_replace = os.replace
+    observed = []
+
+    def replace(src, dst, *args, **kwargs):
+        if Path(dst) == path:
+            old = os.stat(path)
+            holders = []
+            for name in os.listdir("/proc/self/fd"):
+                try:
+                    held = os.fstat(int(name))
+                except OSError:
+                    continue
+                if (held.st_dev, held.st_ino) == (old.st_dev, old.st_ino):
+                    holders.append(int(name))
+            observed.append((Path(src).name, holders))
+        return real_replace(src, dst, *args, **kwargs)
+
+    retry = intake_pb2.CommitIntakeRequest(intake_id=request.intake_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", replace)
+        _c1_upload(service, context, retry, "b.mov", b"second")
+    assert path.read_bytes() == complete
+    assert len(observed) == 1
+    return observed[0]
+
+
+def test_c1f1_repair_releases_old_ledger_before_replace(c1_receive, monkeypatch):
+    """No descriptor of the process refers to the old ledger when the repair replaces it."""
+    _, holders = _c1f1_observed_repair(c1_receive, monkeypatch)
+    assert holders == []
+
+
+def test_c1f1_repair_temp_is_named_for_the_ledger(c1_receive, monkeypatch):
+    """The repair's temp is a hidden sibling named for the ledger it replaces."""
+    temp_name, _ = _c1f1_observed_repair(c1_receive, monkeypatch)
+    assert temp_name.startswith(".receive-receipts.jsonl.")
+    assert temp_name.endswith(".tmp")
+
+
+def test_c1f1_repair_short_read_raises(c1_receive, monkeypatch):
+    """A ledger that shrinks under the repair fails it loudly and leaves no temp."""
+    service, context, request = c1_receive
+    path, _, _ = _c1_torn_ledger(c1_receive)
+    real_temp = servicer_module.tempfile.NamedTemporaryFile
+    truncated = []
+
+    def shrinking_temp(*args, **kwargs):
+        with path.open("r+b") as ledger:
+            ledger.truncate(10)
+        truncated.append(path.read_bytes())
+        return real_temp(*args, **kwargs)
+
+    retry = intake_pb2.CommitIntakeRequest(intake_id=request.intake_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(servicer_module.tempfile, "NamedTemporaryFile", shrinking_temp)
+        with pytest.raises(OSError, match="read short"):
+            _c1_upload(service, context, retry, "b.mov", b"second")
+    assert len(truncated) == 1
+    assert path.read_bytes() == truncated[0]
+    assert list(path.parent.glob(".receive-receipts.jsonl.*.tmp")) == []
+
+
+def test_c1f1_list_ignores_non_utf8_torn_tail(c1_receive):
+    """A non-UTF-8 byte in the torn tail cannot fail the listing of complete receipts."""
+    service, context, request = c1_receive
+    _c1_upload(service, context, request, "a.mov", b"first")
+    path = service.config.landing_root / request.intake_id / "receive-receipts.jsonl"
+    with path.open("ab") as ledger:
+        ledger.write(b'{"relpath":"x\xff')
+    listed = service.ListIntakeFiles(
+        intake_pb2.ListIntakeFilesRequest(intake_id=request.intake_id), context
+    )
+    assert [(item.relpath, item.bytes) for item in listed.files] == [("a.mov", 5)]
+
+
 def test_c1_activity_touch_survives_sweep(c1_receive):
     """Successful activity refresh protects the receive; missing markers stay missing."""
     service, context, request = c1_receive

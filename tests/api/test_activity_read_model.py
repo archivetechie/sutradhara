@@ -40,6 +40,20 @@ def test_c1_activity_torn_tail(api_engine: Engine, tmp_path: Path, tail: str) ->
     assert row["bytesTotal"] == expected
 
 
+def test_c1f1_activity_non_utf8_torn_tail(api_engine: Engine, tmp_path: Path) -> None:
+    """A non-UTF-8 byte in the torn tail cannot hide the complete receipts' bytes."""
+    now = dt.datetime(2026, 7, 2, 12, 0, tzinfo=BERLIN_SUMMER)
+    _insert_intake(api_engine, tmp_path, intake_id="c1f1-tail", created_at=now)
+    _write_receipts(tmp_path, "c1f1-tail", [7])
+    ledger = tmp_path / "c1f1-tail" / "receive-receipts.jsonl"
+    with ledger.open("ab") as handle:
+        handle.write(b'{"relpath":"x\xff')
+    payload = read_activity(api_engine, days=7, now=now)
+    row = payload["intakes"][0]
+    assert row["bytesReceived"] == 7
+    assert row["bytesTotal"] == 7
+
+
 def test_activity_read_model_materializes_contract_fields_and_aggregates(
     api_engine: Engine,
     tmp_path: Path,

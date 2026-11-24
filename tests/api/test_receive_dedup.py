@@ -284,17 +284,17 @@ def test_terminal_history_receipts_are_memoized_for_device_polls(
         encoding="utf-8",
     )
     registry = _online_registry(api_engine, enroll=False)
-    original_read_text = Path.read_text
+    original_read_bytes = Path.read_bytes
     reads = 0
 
-    def counted_read_text(path: Path, *args, **kwargs):
+    def counted_read_bytes(path: Path, *args, **kwargs):
         nonlocal reads
         if path == ledger:
             reads += 1
-        return original_read_text(path, *args, **kwargs)
+        return original_read_bytes(path, *args, **kwargs)
 
     grpc_status._cached_terminal_receipt_summary.cache_clear()
-    monkeypatch.setattr(Path, "read_text", counted_read_text)
+    monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
 
     first = _device_payloads_with_history(api_engine, "ada", registry.devices_for("ada"))
     second = _device_payloads_with_history(api_engine, "ada", registry.devices_for("ada"))

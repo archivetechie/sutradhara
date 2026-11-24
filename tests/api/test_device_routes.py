@@ -1386,3 +1386,42 @@ def test_c1_live_torn_summary(api_engine: Engine, tmp_path: Path) -> None:
     assert status.json()["bytesReceived"] == 5
     assert devices.status_code == 200
     assert [item["bytesReceived"] for item in devices.json()["receives"]] == [5]
+
+
+def test_c1f1_live_non_utf8_torn_summary(api_engine: Engine, tmp_path: Path) -> None:
+    """A non-UTF-8 byte in the torn tail cannot hide the complete receipts' summary."""
+
+    from sutradhara.grpc.status import IntakeReceiptSummary, intake_receipt_summary
+
+    with session_scope(api_engine) as session:
+        grpc_store.insert_intake(
+            session,
+            intake_id="c1f1-torn",
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-c1f1-torn",
+            source_plan_digest="a" * 64,
+            artifactclass="s-masters",
+            source_kind="card",
+            source_ref="card-1",
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+    _write_receipts(tmp_path, "c1f1-torn", [5])
+    with (tmp_path / "c1f1-torn" / "receive-receipts.jsonl").open("ab") as ledger:
+        ledger.write(b'{"relpath":"x\xff')
+    client = TestClient(make_api_app(api_engine))
+
+    status = client.get("/api/intake/c1f1-torn/status", headers=post_headers("operator"))
+    devices = client.get("/api/devices", headers=post_headers("operator"))
+    with session_scope(api_engine) as session:
+        row = grpc_store.get_intake(session, "c1f1-torn")
+        assert row is not None
+        summary = intake_receipt_summary(row)
+
+    assert status.status_code == 200
+    assert status.json()["status"] == "streaming"
+    assert status.json()["bytesReceived"] == 5
+    assert devices.status_code == 200
+    assert [item["bytesReceived"] for item in devices.json()["receives"]] == [5]
+    assert summary == IntakeReceiptSummary(bytes_total=5, file_count=1)
