@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import getpass
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 import click
 from sqlalchemy import select
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from sutradhara.catalog.session import make_engine, session_scope
@@ -16,15 +18,13 @@ from sutradhara.jobs.config import override_derivation_cache_root
 from sutradhara.jobs.models import ConditionComponent, ReconciliationCondition
 from sutradhara.jobs.reconcilers import bundle_copy as _bundle_copy_reconciler  # noqa: F401
 from sutradhara.jobs.reconcilers import copy as _copy_reconciler  # noqa: F401 -- register copy
-from sutradhara.jobs.reconcilers import (
-    derivation as _derivation_reconciler,  # noqa: F401 -- register derivation
-)
+from sutradhara.jobs.reconcilers import derivation as _derivation_reconciler
 from sutradhara.jobs.reconcilers import hdcache as _hdcache_reconciler  # noqa: F401
 from sutradhara.jobs.reconcilers import log_pipeline as _log_pipeline_reconciler  # noqa: F401
 from sutradhara.jobs.reconcilers import restore_open as _restore_open_reconciler  # noqa: F401
 from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED, reopen_condition
 from sutradhara.jobs.reconcilers.registry import ReconcilerNotRegistered
-from sutradhara.jobs.reconcilers.spine import reconcile
+from sutradhara.jobs.reconcilers.spine import discover, process, reconcile, reopen_version_bumped
 
 
 @click.command("reconcile")
@@ -85,7 +85,25 @@ def reconcile_cmd(
         raise click.ClickException("--reason may only be used with --reopen-blocked")
 
     engine = make_engine()
-    with override_derivation_cache_root(cache_root), session_scope(engine) as session:
+    derivation = domain == _derivation_reconciler.DOMAIN
+    if derivation and cursor is None and not list_blocked and not reopen_blocked:
+        # Discovery runs to the end, a page to a transaction; each intake's
+        # preview window is evaluated once for the whole run.
+        with (
+            override_derivation_cache_root(cache_root),
+            _derivation_reconciler.intake_window_memo(),
+        ):
+            discovered, processed = _reconcile_derivation_to_the_end(
+                engine, batch=batch, limit=limit
+            )
+        _echo_complete(domain, discovered, processed)
+        return
+
+    with (
+        override_derivation_cache_root(cache_root),
+        _derivation_reconciler.intake_window_memo() if derivation else nullcontext(),
+        session_scope(engine) as session,
+    ):
         if list_blocked:
             _list_blocked(session, domain)
             return
@@ -105,10 +123,38 @@ def reconcile_cmd(
             click.echo(f"error: {exc}", err=True)
             sys.exit(2)
 
+    _echo_complete(domain, discovered, processed)
+
+
+def _echo_complete(domain: str, discovered: int, processed: int) -> None:
     click.echo(
         f"reconcile domain={domain!r} complete: "
         f"observed {discovered} target(s), processed {processed} condition(s)"
     )
+
+
+def _reconcile_derivation_to_the_end(engine: Engine, *, batch: int, limit: int) -> tuple[int, int]:
+    """Discover every page of the derivation domain, then process one bounded worklist.
+
+    Each page commits in its own transaction, so a failure in a later page
+    keeps what the earlier pages observed.
+    """
+
+    domain = _derivation_reconciler.DOMAIN
+    with session_scope(engine) as session:
+        reopen_version_bumped(session, domain)
+    discovered = 0
+    cursor: int | None = None
+    while True:
+        with session_scope(engine) as session:
+            page_end = _derivation_reconciler.discovery_page_end(session, cursor, batch)
+            if page_end is None:
+                break
+            discovered += discover(session, domain, batch=batch, cursor=cursor)
+        cursor = page_end
+    with session_scope(engine) as session:
+        processed = process(session, domain, limit=limit)
+    return discovered, processed
 
 
 def _blocked_query(domain: str) -> Any:

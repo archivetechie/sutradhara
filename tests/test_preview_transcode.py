@@ -819,6 +819,25 @@ def test_t15e_deadline_passing_while_it_runs_still_records(
     assert delivery.files() == [final]
 
 
+def test_t15_source_path_is_compared_as_it_is_stored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stored path that pathlib would rewrite (a doubled slash) still gets its fact."""
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    stored = str(delivery.sources["clip.mov"]).replace("/held/", "/held//./")
+    assert str(Path(stored)) != stored
+    with session_scope(delivery.engine) as session:
+        item = session.get(IngestItem, delivery.items["clip.mov"])
+        assert item is not None
+        item.item_metadata = {**item.item_metadata, "source_path": stored}
+    delivery.reconcile()
+    outcomes = delivery.drain()
+    assert delivery.fact("clip.mov") is not None, "the finished preview is recorded"
+    assert [o.result.detail for o in outcomes] == ["preview recorded"]
+    assert delivery.condition("clip.mov").attempt_count == 0
+
+
 def test_t15f_fact_already_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
     delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)

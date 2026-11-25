@@ -5,11 +5,13 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 from sqlalchemy import Engine, event, func, select
 from sqlalchemy.orm import Session
 
@@ -26,7 +28,7 @@ from sutradhara.catalog.models import (
     Pool,
     RetentionEvent,
 )
-from sutradhara.catalog.session import create_all, make_engine
+from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.catalog.types import (
     IngestDisposition,
     IntakeSourceKind,
@@ -34,9 +36,11 @@ from sutradhara.catalog.types import (
     MediaKind,
     RetentionState,
 )
+from sutradhara.cli import reconcile as reconcile_cli
+from sutradhara.cli.main import cli
 from sutradhara.intake import prepare_intake
-from sutradhara.jobs.config import override_derivation_cache_root
-from sutradhara.jobs.models import Job, ReconciliationCondition
+from sutradhara.jobs.config import WorkerConfig, override_derivation_cache_root
+from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers import derivation, profiles
 from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
 from sutradhara.jobs.reconcilers.derivation import (
@@ -48,6 +52,7 @@ from sutradhara.jobs.reconcilers.derivation import (
 )
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec, validate_profiles
 from sutradhara.jobs.reconcilers.spine import discover
+from sutradhara.jobs.worker import JobWorker
 from sutradhara.receive_novelty import work_suppression_safe
 from tests.test_handover_gate import _cover, _witnesses
 from tests.test_retention import _add_condition, _add_pool
@@ -977,3 +982,194 @@ def test_t8_release_check_reads_the_clock_only_when_it_can_matter(
         _handover_attempted(session, intake)
         assert holds() == []
         assert clock_reads() == 0
+
+
+# --- T11 ----------------------------------------------------------------------------------
+
+_ELIGIBLE_SLOTS = {0, 2, 4, 7, 9}
+
+
+def _t11_file(index: int) -> tuple[str, int]:
+    """Twelve kinds of file in turn; five of them are videos a preview is wanted for."""
+    slot = index % 12
+    if slot in _ELIGIBLE_SLOTS:
+        return (f"reel/clip-{index}.mov" if slot else f"clip-{index}.MXF"), 2_000_000
+    return {
+        1: (f"small-{index}.mov", 999_999),
+        3: (f"._clip-{index}.mov", 2_000_000),
+        5: (f"notes-{index}.txt", 2_000_000),
+        6: (f"sub/._x-{index}.mxf", 2_000_000),
+        8: (f"still-{index}.jpg", 2_000_000),
+        10: (f"log-{index}.txt", 50),
+        11: (f"tiny-{index}.mp4", 10),
+    }[slot]
+
+
+def _t11_intake(
+    session: Session, held: Path, intake_id: str, count: int, **kwargs: Any
+) -> list[IngestItem]:
+    intake = _add_intake(session, intake_id, **kwargs)
+    items = []
+    for index in range(count):
+        name, size = _t11_file(index)
+        source = held / intake_id / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(f"{intake_id}/{name}".encode())
+        items.append(_add_item(session, intake, name, size, metadata={"source_path": str(source)}))
+    return items
+
+
+def test_t11_discovery_pages_to_the_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scale = os.environ.get("SUTRA_N1_SCALE") == "1"
+    per_intake, batch, limit = (3000, 1000, 100) if scale else (300, 50, 20)
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    monkeypatch.setenv("SUTRADHARA_RESOURCE_CONTROL", "off")
+    db_url = f"sqlite:///{tmp_path / 'n1.db'}"
+    monkeypatch.setenv("SUTRADHARA_DB_URL", db_url)
+    engine = make_engine(db_url)
+    create_all(engine)
+    cache = tmp_path / "previews"
+    held = tmp_path / "held"
+    with session_scope(engine) as session:
+        first = _t11_intake(session, held, "delivery-a", per_intake)
+        gone = _t11_intake(session, held, "gone", 24, state=RetentionState.HANDED_OVER)
+        masters = _t11_intake(
+            session,
+            held,
+            "masters",
+            4,
+            artifactclass="s-masters",
+            profile="proxy-review",
+            obligated=False,
+        )
+        second = _t11_intake(session, held, "delivery-b", per_intake)
+        wanted = [
+            item.id
+            for item in (*first, *second)
+            if item.size_bytes == 2_000_000 and item.as_received_path.rsplit(".", 1)[-1] != "txt"
+            if "._" not in item.as_received_path and not item.as_received_path.endswith(".jpg")
+        ]
+        # The masters' own profile keeps today's rule: each of its four videos is a target.
+        master_videos = [item.id for item in masters]
+        gone_ids = {item.id for item in gone}
+        readable = sorted(item.id for item in (*first, *masters, *second))
+    assert len(wanted) == per_intake * 2 * 5 // 12 == (2500 if scale else 250)
+    assert len(readable) == 2 * per_intake + 4
+    targets = {*wanted, *master_videos}
+
+    def invoke(*extra: str) -> Any:
+        return CliRunner().invoke(
+            cli,
+            [
+                "reconcile",
+                "derivation",
+                *("--batch", str(batch), "--limit", str(limit)),
+                *("--cache-root", str(cache)),
+                *extra,
+            ],
+        )
+
+    def observed_ids() -> set[int]:
+        with Session(engine) as session:
+            keys = session.scalars(select(ReconciliationCondition.target_key)).all()
+        return {derivation.parse_target_key(key)[0] for key in keys}
+
+    def pending_previews() -> int:
+        with Session(engine) as session:
+            jobs = session.scalars(select(Job).where(Job.status == JobStatus.PENDING)).all()
+            return sum(job.params.get("mode") == "preview" for job in jobs)
+
+    def due_rows() -> int:
+        with Session(engine) as session:
+            return (
+                session.scalar(
+                    select(func.count())
+                    .select_from(ReconciliationCondition)
+                    .where(
+                        ReconciliationCondition.condition.in_(("open", "backoff")),
+                        ReconciliationCondition.next_eligible_at <= dt.datetime.now(dt.UTC),
+                    )
+                )
+                or 0
+            )
+
+    def targets_among(ids: list[int]) -> set[int]:
+        return targets & set(ids)
+
+    # With a cursor, one page is read, as before this order.
+    one_page = invoke("--cursor", "0", "--limit", "0")
+    assert one_page.exit_code == 0, one_page.output
+    assert observed_ids() == targets_among(readable[:batch])
+    assert f"observed {len(targets_among(readable[:batch]))} target(s)" in one_page.output
+
+    # A failure in the fourth page keeps what the first three pages observed.
+    pages = []
+    real_discover = reconcile_cli.discover
+
+    def failing_discover(*args: Any, **kwargs: Any) -> int:
+        pages.append(kwargs["cursor"])
+        if len(pages) == 4:
+            raise RuntimeError("injected failure in the fourth page")
+        return real_discover(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reconcile_cli, "discover", failing_discover)
+        failed = invoke()
+    assert observed_ids() == targets_among(readable[: 3 * batch]), "three pages are committed"
+    assert isinstance(failed.exception, RuntimeError)
+    assert pages == [None, readable[batch - 1], readable[2 * batch - 1], readable[3 * batch - 1]]
+    assert pending_previews() == 0, "the failed run processed nothing"
+
+    # One invocation observes every wanted target of the readable intakes and no other.
+    complete = invoke()
+    assert complete.exit_code == 0, complete.output
+    assert f"observed {len(targets)} target(s), processed {limit} condition(s)" in complete.output
+    assert observed_ids() == targets
+    assert not observed_ids() & gone_ids
+    most_pending = pending_previews()
+    assert 0 < most_pending <= limit
+
+    # The same command and the worker, until nothing is due.
+    config = WorkerConfig(
+        capacities={"cpu": 16, "io": 2, "tape_drive": 0, "gpu": 0}, executor_workers=2
+    )
+    rounds = 0
+    while True:
+        outcomes = JobWorker(engine, config=config).drain()
+        assert all(outcome.result.ok for outcome in outcomes), outcomes
+        if not due_rows():
+            break
+        rounds += 1
+        assert rounds <= len(targets) // limit + 3, "the worklist does not drain"
+        again = invoke()
+        assert again.exit_code == 0, again.output
+        most_pending = max(most_pending, pending_previews())
+    assert most_pending <= limit, "no more preview jobs pending at once than --limit"
+    with Session(engine) as session:
+        made = {
+            item.id: preview_fact(item)
+            for item in session.scalars(select(IngestItem).where(IngestItem.id.in_(wanted)))
+        }
+        assert len(made) == len(wanted)
+        assert all(fact is not None for fact in made.values())
+        for fact in list(made.values())[:: max(1, len(made) // 25)]:
+            assert fact is not None
+            assert (cache / str(fact["path"])).stat().st_size == fact["size"]
+        conditions = dict(
+            session.execute(
+                select(ReconciliationCondition.target_key, ReconciliationCondition.condition)
+            ).all()
+        )
+        assert set(conditions.values()) == {"satisfied"}
+        assert {derivation.parse_target_key(key)[0] for key in conditions} == targets
+        with_fact = session.scalar(
+            select(func.count())
+            .select_from(IngestItem)
+            .where(func.json_type(IngestItem.item_metadata, "$.preview_v1") == "object")
+        )
+        assert with_fact == len(wanted)
+        preview_jobs = [
+            job for job in session.scalars(select(Job)) if job.params.get("mode") == "preview"
+        ]
+        assert len(preview_jobs) == len(wanted)
+        assert {job.priority for job in preview_jobs} == {10}

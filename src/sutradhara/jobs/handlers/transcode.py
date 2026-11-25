@@ -467,7 +467,13 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
         return JobResult(ok=True, detail="preview already recorded")
     # The inputs the result is published against, read before the selector so
     # that the selector's answer is the attempt's last read.
-    inputs = (item.intake_id, item.logical_asset_hash, str(source_path), recorded)
+    # The source path is kept as it is stored, the form step 7 reads again.
+    inputs = (
+        item.intake_id,
+        item.logical_asset_hash,
+        (item.item_metadata or {}).get("source_path"),
+        recorded,
+    )
     relative = f"{item.intake_id}/{item.as_received_path}.preview.mp4"
     # The check before the work: the one selection rule decides the start too.
     if not any(
