@@ -12,7 +12,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -93,7 +93,7 @@ def handle_transcode(ctx: JobContext) -> JobResult:
     if not isinstance(output_class, str) or not output_class:
         raise ValueError("transcode job requires params.output_class (non-empty str)")
 
-    cache_root = Path(str(params.get("cache_root") or ".sutradhara-cache")).resolve()
+    cache_root = _job_cache_root(params)
     output_dir = cache_root / "intakes" / item.intake_id / "derivatives" / str(item.id)
     output_dir.mkdir(parents=True, exist_ok=True)
     mezz_path = output_dir / "mezz.mp4"
@@ -239,6 +239,11 @@ def _transcode_inputs(session: Session, item_id: int) -> tuple[Any, ...] | None:
         row.validity_note,
         targets,
     )
+
+
+def _job_cache_root(params: Mapping[str, Any]) -> Path:
+    """The cache root the job carries (``SUTRADHARA_CACHE_ROOT`` as the reconciler read it)."""
+    return Path(str(params.get("cache_root") or ".sutradhara-cache")).resolve()
 
 
 def _source_path(item: IngestItem) -> Path:
@@ -482,7 +487,7 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     ):
         return JobResult(ok=False, superseded=True, detail="superseded: preview no longer wanted")
 
-    cache_root = Path(str(params.get("cache_root") or ".sutradhara-cache")).resolve()
+    cache_root = _job_cache_root(params)
     if "\0" in relative or any(part in ("", ".", "..") for part in relative.split("/")):
         raise ValueError(
             f"preview name of ingest_item id={item_id} is not below its delivery's folder: "

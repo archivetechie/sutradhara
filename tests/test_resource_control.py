@@ -515,7 +515,12 @@ def test_t19_a_real_low_role_child_runs_on_the_listed_cpu(monkeypatch: pytest.Mo
     monkeypatch.setenv("SUTRADHARA_RESOURCE_CONTROL", "off")
     rc.clear_capability_cache()
     show = [sys.executable, "-c", "import os; print(sorted(os.sched_getaffinity(0)))"]
-    pinned = rc.run_managed(show, role="low", capture_output=True, text=True, check=True)
-    assert pinned.stdout.strip() == f"[{cpu}]"
-    free = rc.run_managed(show, role="medium", capture_output=True, text=True, check=True)
-    assert free.stdout.strip() == str(sorted(os.sched_getaffinity(0)))
+    try:
+        pinned = rc.run_managed(show, role="low", capture_output=True, text=True, check=True)
+        assert pinned.stdout.strip() == f"[{cpu}]"
+        free = rc.run_managed(show, role="medium", capture_output=True, text=True, check=True)
+        assert free.stdout.strip() == str(sorted(os.sched_getaffinity(0)))
+    finally:
+        # The probe result is cached for the process: leave none behind for later tests.
+        rc.clear_capability_cache()
+    assert rc._CAPABILITY_CACHE is None
