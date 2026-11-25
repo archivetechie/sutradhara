@@ -38,6 +38,7 @@ from sutradhara.archive_fanout import (
     flush_bundle,
 )
 from sutradhara.archive_predicate import build_archive_predicate_audit
+from sutradhara.archive_report import render_report
 from sutradhara.archive_restore import (
     ArchiveRestoreError,
     RemArchiveExtractor,
@@ -539,8 +540,19 @@ def window_group(ctx: click.Context, until: dt.time | None) -> None:
 
 @window_group.command("report")
 def window_report() -> None:
-    """Print the morning report (read-only)."""
-    raise click.ClickException("the morning report is not in this build")
+    """Print the morning report: last night's window, what to do, what is waiting.
+
+    Read-only: it opens the catalogue read-only and writes nothing anywhere.
+    """
+    log_path = Path(_site_setting(_WINDOW_LOG_SETTING))
+    zone = ZoneInfo(_site_setting(_WINDOW_TIMEZONE_SETTING))
+    engine = make_read_only_engine()
+    try:
+        with Session(engine) as session:
+            text = render_report(session, log_path, zone=zone)
+    finally:
+        engine.dispose()
+    click.echo(text)
 
 
 @bundle_group.command("flush")
