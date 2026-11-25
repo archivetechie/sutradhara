@@ -178,3 +178,24 @@ def test_server_inodes_come_from_the_longest_mount_point(
     sibling = tmp_path / "mnt" / "team share2"
     sibling.mkdir()
     assert handover_fs.share_identity(sibling).server_inodes is False
+
+
+def test_the_super_options_run_to_the_end_of_the_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T4: a raw space in the super options does not end them."""
+    with_inodes, without = tmp_path / "with", tmp_path / "without"
+    with_inodes.mkdir()
+    without.mkdir()
+    first, second = (str(path).replace(" ", "\\040") for path in (with_inodes, without))
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        "24 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw,errors=remount-ro\n"
+        f"90 24 0:55 / {first} rw,relatime shared:60 - cifs //server/share "
+        "rw,vers=3.1.1,username=team user,cache=strict,serverino,rsize=4194304\n"
+        f"91 24 0:56 / {second} rw,relatime shared:61 - cifs //server/other "
+        "rw,vers=3.1.1,username=team user,cache=strict,noserverino\n"
+    )
+    monkeypatch.setattr(handover_fs, "_MOUNTINFO", str(mountinfo))
+    assert handover_fs.share_identity(with_inodes).server_inodes is True, "a space before serverino"
+    assert handover_fs.share_identity(without).server_inodes is False

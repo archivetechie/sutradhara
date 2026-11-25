@@ -554,12 +554,6 @@ def test_path_errors_are_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -> N
             row.handover_team_root = str(root)
         session.commit()
     (site.held / "no-folder").rename(site.held.parent / "taken-away")
-    # One of two sentinels is missing and the other is on the share. The real
-    # probe reads every sentinel, so here alone it is replaced by one that passes.
-    monkeypatch.setenv(
-        "SUTRA_SHARE_SENTINELS", json.dumps([str(site.held / "absent"), str(site.sentinel)])
-    )
-    monkeypatch.setattr(retention.share_probe, "probe_share", lambda paths, timeout: True)
     result = _run_cli(site, monkeypatch, "handover", "run")
     assert result.exit_code == 0, result.output
     assert sorted(result.output.splitlines()) == sorted(
@@ -578,6 +572,30 @@ def test_path_errors_are_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -> N
     again = _run_cli(site, monkeypatch, "handover", "run")
     assert again.exit_code == 0, again.output
     assert _event_count(site) == count
+
+
+def test_a_sentinel_that_cannot_be_read_does_not_count(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T6: the search for a sentinel on the device goes on past a missing one.
+
+    The probe refuses a missing sentinel, so each pass is told the share was probed
+    (``_share_probed=True``, as the batch tells it); nothing is replaced.
+    """
+    _deliver(site)
+    _deliver(site, "second")
+    missing = str(site.held / "absent")
+    # The missing one first: the search returns at the first sentinel on the device.
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([missing, str(site.sentinel)]))
+    result = _handover(site, _share_probed=True)
+    assert result.handed_over, "hands the delivery over"
+    assert (site.team / "delivery" / "clip.mov").exists()
+    monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([missing]))
+    held = _handover(site, "second", _share_probed=True)
+    assert held.reasons == ("handover-share:no-sentinel-on-this-share",)
+    assert _actions(site, "second") == ["staging_purge_held"], "records no attempt"
+    assert (site.held / "second" / "data" / "clip.mov").exists()
+    assert _state(site, "second") == RetentionState.RELEASED
 
 
 def test_names(site: Site) -> None:
@@ -1346,6 +1364,62 @@ def test_resolve_refuses_other_states_and_a_missing_attempt(
     assert _event_count(site) == count
     assert _state(site, "no-attempt") == RetentionState.HANDOVER_UNRESOLVED
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
+
+
+def _bad_storage_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "smb")
+
+
+def _failing_prepass(monkeypatch: pytest.MonkeyPatch) -> None:
+    def failing(session: Session, items: Any, answers: Any) -> Any:
+        raise RuntimeError("simulated failure in the pre-pass")
+
+    monkeypatch.setattr(retention, "_fresh_witness_answers", failing)
+
+
+def _nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    return None
+
+
+def _staging(session: Session) -> Any:
+    return retention.handover_staging(session, "delivery", actor="ops")
+
+
+def _batch(session: Session) -> Any:
+    return retention.handover_staging_batch(session, actor="ops")
+
+
+def _resolving(session: Session) -> Any:
+    return retention.resolve_handover(session, "delivery", actor="ops", reason="moved by hand")
+
+
+_RAISING: list[tuple[str, Callable[..., None], Callable[[Session], Any], type[Exception], str]] = [
+    ("handover_staging, a bad storage kind", _bad_storage_kind, _staging, ValueError, "SUTRA_"),
+    ("handover_staging_batch, a bad storage kind", _bad_storage_kind, _batch, ValueError, "SUTRA_"),
+    ("handover_staging_batch, its pre-pass fails", _failing_prepass, _batch, RuntimeError, "simul"),
+    ("resolve_handover, a released delivery", _nothing, _resolving, retention.RetentionError, "="),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "arrange", "call", "error", "match"), _RAISING, ids=[c[0] for c in _RAISING]
+)
+def test_no_exception_leaves_a_transaction_open(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    arrange: Callable[..., None],
+    call: Callable[[Session], Any],
+    error: type[Exception],
+    match: str,
+) -> None:
+    """FR1 T5: a batch shares one session, so each function rolls back before it raises."""
+    _deliver(site)
+    arrange(monkeypatch)
+    with Session(site.engine) as session:
+        with pytest.raises(error, match=match):
+            call(session)
+        assert not session.in_transaction(), case
 
 
 def test_a_share_fault_ends_the_pass(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -152,7 +152,7 @@ def _mount_options(name: str) -> frozenset[str]:
             if len(mount_point) < best_length:
                 continue
             best_length = len(mount_point)
-            super_options = after.split(" ")[2] if len(after.split(" ")) > 2 else ""
+            super_options = after.split(" ", 2)[2] if len(after.split(" ", 2)) > 2 else ""
             best = frozenset(fields[5].split(",")) | frozenset(super_options.split(","))
     return best
 

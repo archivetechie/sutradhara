@@ -971,17 +971,22 @@ def handover_staging(
     """Move one verified delivery's data to the team's folder, or say what holds it."""
     if not actor:
         raise ValueError("actor must be non-empty")
-    row = _get_intake(session, intake)
-    intake_id = row.intake_id
-    if row.handover_team_root is None:
-        return HandoverResult(intake_id, False, None, "not-obligated")
-    if row.retention_state != RetentionState.RELEASED or row.released_at is None:
-        return HandoverResult(intake_id, False, None, f"state={row.retention_state}")
-    share = _share if _share is not None else _share_setting()
-    if not share.sentinels or not (
-        _share_probed or share_probe.probe_share(share.sentinels, share.probe_timeout)
-    ):
-        return HandoverResult(intake_id, False, None, "share-unavailable")
+    try:
+        row = _get_intake(session, intake)
+        intake_id = row.intake_id
+        if row.handover_team_root is None:
+            return HandoverResult(intake_id, False, None, "not-obligated")
+        if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+            return HandoverResult(intake_id, False, None, f"state={row.retention_state}")
+        share = _share if _share is not None else _share_setting()
+        if not share.sentinels or not (
+            _share_probed or share_probe.probe_share(share.sentinels, share.probe_timeout)
+        ):
+            return HandoverResult(intake_id, False, None, "share-unavailable")
+    except BaseException:
+        # A batch shares one session: no exception leaves with a transaction open.
+        session.rollback()
+        raise
     move = _HandoverMove(intake_id, actor=actor, share=share)
     try:
         move.look(session, row)
@@ -1017,76 +1022,83 @@ def handover_staging_batch(
     limit = HANDOVER_BATCH_LIMIT if batch_limit is None else batch_limit
     if limit <= 0:
         raise ValueError("batch_limit must be greater than zero")
-    rows = [
-        row
-        for row in _candidate_intakes(session, None, (RetentionState.RELEASED,))
-        if row.handover_team_root is not None and row.released_at is not None
-    ]
-    if not rows:
-        return HandoverBatchResult(limit, 0, False, True, None, ())
-    share = _share_setting()
-    if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
-        return HandoverBatchResult(limit, 0, False, False, None, ())
+    try:
+        rows = [
+            row
+            for row in _candidate_intakes(session, None, (RetentionState.RELEASED,))
+            if row.handover_team_root is not None and row.released_at is not None
+        ]
+        if not rows:
+            return HandoverBatchResult(limit, 0, False, True, None, ())
+        share = _share_setting()
+        if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+            return HandoverBatchResult(limit, 0, False, False, None, ())
 
-    # Step 1 of the hand-over for every row, without its writes.
-    looked: list[tuple[Intake, _HandoverMove, WitnessAnswers | None, list[str]]] = []
-    for row in rows:
-        move = _HandoverMove(row.intake_id, actor=actor, share=share)
-        try:
-            move.look(session, row)
-            if move.plan == _PLAN_UNRESOLVED:
-                looked.append((row, move, None, []))
-                continue
-            witnesses, holds = _move_prepass(session, row, move, None)
-        except _ShareFault:
-            session.rollback()
-            return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
-        except OSError as exc:
-            session.rollback()
-            if share_probe.is_transient_share_error(exc):
+        # Step 1 of the hand-over for every row, without its writes.
+        looked: list[tuple[Intake, _HandoverMove, WitnessAnswers | None, list[str]]] = []
+        for row in rows:
+            move = _HandoverMove(row.intake_id, actor=actor, share=share)
+            try:
+                move.look(session, row)
+                if move.plan == _PLAN_UNRESOLVED:
+                    looked.append((row, move, None, []))
+                    continue
+                witnesses, holds = _move_prepass(session, row, move, None)
+            except _ShareFault:
+                session.rollback()
                 return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
-            raise RetentionError(
-                f"hand-over of {row.intake_id!r} met a file-system error: {exc}"
-            ) from exc
-        looked.append((row, move, witnesses, holds))
+            except OSError as exc:
+                session.rollback()
+                if share_probe.is_transient_share_error(exc):
+                    return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
+                raise RetentionError(
+                    f"hand-over of {row.intake_id!r} met a file-system error: {exc}"
+                ) from exc
+            looked.append((row, move, witnesses, holds))
 
-    results: list[HandoverResult] = []
-    candidates: list[tuple[str, WitnessAnswers | None]] = []
-    for row, move, answers, holds in looked:
-        if move.would_act(holds):
-            candidates.append((row.intake_id, answers))
-        else:
-            results.append(move.held(session, row, holds))
-    refused = len(candidates) > limit
-    if candidates:
-        _record_batch_invocation(
-            session,
-            operation_id=f"batch:handover:{uuid.uuid4()}",
-            actor=actor,
-            action="handover",
-            limit=limit,
-            candidate_count=len(candidates),
-            dry_run=False,
-            refused=refused,
-        )
-        session.commit()
-    share_fault: str | None = None
-    if not refused:
-        for intake_id, answers in candidates:
-            result = handover_staging(
+        results: list[HandoverResult] = []
+        candidates: list[tuple[str, WitnessAnswers | None]] = []
+        for row, move, answers, holds in looked:
+            if move.would_act(holds):
+                candidates.append((row.intake_id, answers))
+            else:
+                results.append(move.held(session, row, holds))
+        refused = len(candidates) > limit
+        if candidates:
+            _record_batch_invocation(
                 session,
-                intake_id,
+                operation_id=f"batch:handover:{uuid.uuid4()}",
                 actor=actor,
-                _witness_answers=answers,
-                _share_probed=True,
-                _share=share,
+                action="handover",
+                limit=limit,
+                candidate_count=len(candidates),
+                dry_run=False,
+                refused=refused,
             )
-            if result.reason == "share-transient":
-                # Never a verdict: the pass ends here and the next one recovers.
-                share_fault = intake_id
-                break
-            results.append(result)
-    return HandoverBatchResult(limit, len(candidates), refused, True, share_fault, tuple(results))
+            session.commit()
+        share_fault: str | None = None
+        if not refused:
+            for intake_id, answers in candidates:
+                result = handover_staging(
+                    session,
+                    intake_id,
+                    actor=actor,
+                    _witness_answers=answers,
+                    _share_probed=True,
+                    _share=share,
+                )
+                if result.reason == "share-transient":
+                    # Never a verdict: the pass ends here and the next one recovers.
+                    share_fault = intake_id
+                    break
+                results.append(result)
+        return HandoverBatchResult(
+            limit, len(candidates), refused, True, share_fault, tuple(results)
+        )
+    except BaseException:
+        # The pass shares one session: no exception leaves with a transaction open.
+        session.rollback()
+        raise
 
 
 class _HandoverMove(_Move[HandoverResult]):
@@ -1327,19 +1339,24 @@ def resolve_handover(
     """Complete an unresolved hand-over the team finished by hand; rename nothing."""
     if not actor.strip() or not reason.strip():
         raise ValueError("actor and reason must be non-blank")
-    row = _get_intake(session, intake)
-    intake_id = row.intake_id
-    if row.retention_state != RetentionState.HANDOVER_UNRESOLVED:
-        raise RetentionError(f"cannot resolve a hand-over in state={row.retention_state}")
-    if row.handover_team_root is None:
-        raise RetentionError("intake has no handover obligation")
-    attempt = _handover_attempt(session, intake_id)
-    if attempt is None:
-        raise RetentionError(f"intake {intake_id!r} has no recorded hand-over attempt")
-    share = _share_setting()
-    refusal = f"cannot resolve the hand-over of {intake_id!r}"
-    if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
-        raise RetentionError(f"{refusal}: share-unavailable")
+    try:
+        row = _get_intake(session, intake)
+        intake_id = row.intake_id
+        if row.retention_state != RetentionState.HANDOVER_UNRESOLVED:
+            raise RetentionError(f"cannot resolve a hand-over in state={row.retention_state}")
+        if row.handover_team_root is None:
+            raise RetentionError("intake has no handover obligation")
+        attempt = _handover_attempt(session, intake_id)
+        if attempt is None:
+            raise RetentionError(f"intake {intake_id!r} has no recorded hand-over attempt")
+        share = _share_setting()
+        refusal = f"cannot resolve the hand-over of {intake_id!r}"
+        if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+            raise RetentionError(f"{refusal}: share-unavailable")
+    except BaseException:
+        # Every refusal leaves with no transaction open, as the move's own do.
+        session.rollback()
+        raise
     move = _ResolveMove(intake_id, actor=actor, reason=reason, share=share, attempt=attempt)
     try:
         return _commit_move(session, row, move, witness_answers=None)
