@@ -11,9 +11,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -514,6 +516,7 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     with ctx.outside_transaction():
         result = _make_preview(
             source_path,
+            cache_root,
             final_path,
             partial_path,
             threads=threads,
@@ -625,8 +628,17 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     )
 
 
+@dataclass
+class _PartialName:
+    """What this attempt has done at the partial name; only its own file is ever removed."""
+
+    created: bool = False
+    renamed: bool = False
+
+
 def _make_preview(
     source: Path,
+    root: Path,
     final: Path,
     partial: Path,
     *,
@@ -637,35 +649,39 @@ def _make_preview(
 ) -> dict[str, Any]:
     """Do the preview's work with no database use, and settle any failure into a result.
 
-    On any failure the partial name is removed first. Two errors then leave as
-    exceptions (resource control unavailable; a wrong setting). Every other
-    failure is first tested for a share fault and only then given its own kind.
+    On any failure the partial name is removed first, when this attempt
+    created it and has not renamed it. Two errors then leave as exceptions
+    (resource control unavailable; a wrong setting). Every other failure is
+    first tested for a share fault and only then given its own kind.
     """
 
+    made = _PartialName()
     try:
         return _preview_steps(
             source,
+            root,
             final,
             partial,
+            made,
             threads=threads,
             role=role,
             timeout_seconds=timeout_seconds,
             fake=fake,
         )
     except _PreviewAbort as abort:
-        _remove_partial(partial)
+        _remove_partial(partial, made)
         raise abort.error from None
     except _PreviewFailure as failure:
-        _remove_partial(partial)
+        _remove_partial(partial, made)
         return _settle_preview_failure(failure)
     except Exception as exc:
-        _remove_partial(partial)
+        _remove_partial(partial, made)
         error = exc
         return _settle_preview_failure(
             _PreviewFailure(lambda: _preview_io_error("make the preview", final, error), cause=exc)
         )
     except BaseException:
-        _remove_partial(partial)
+        _remove_partial(partial, made)
         raise
 
 
@@ -685,8 +701,10 @@ def _settle_preview_failure(failure: _PreviewFailure) -> dict[str, Any]:
 
 def _preview_steps(
     source: Path,
+    root: Path,
     final: Path,
     partial: Path,
+    made: _PartialName,
     *,
     threads: int,
     role: str,
@@ -701,11 +719,12 @@ def _preview_steps(
         )
     with _io_step("open the source", source):
         source.open("rb").close()
-    with _io_step("make the preview folder", final.parent):
-        final.parent.mkdir(parents=True, exist_ok=True)
+    _walk_to_preview_folder(root, final)
 
     result: dict[str, Any] = {"kind": "ok", "detail": "preview made"}
+    completed: subprocess.CompletedProcess[Any] | None = None
     if fake:
+        _create_partial(source, final, partial, made)
         with _io_step("write the fake preview", partial):
             marked = _fake_preview(source, partial)
         if marked is not None:
@@ -715,23 +734,113 @@ def _preview_steps(
         command = _preview_command(
             source, partial, threads=threads, field_order=field_order, audio_channels=audio_channels
         )
+        _create_partial(source, final, partial, made)
         completed = _run_preview_tool(
             "ffmpeg", command, role=role, cpu_lease=threads, timeout=timeout_seconds
         )
-        with _io_step("find the finished preview", partial):
-            made = partial.exists()
-        if completed.returncode != 0 or not made:
+        if completed.returncode != 0:
             raise _tool_exit_failure("ffmpeg", completed)
         result["exit_status"] = completed.returncode
 
-    with _io_step("flush the preview", partial), partial.open("rb") as handle:
-        os.fsync(handle.fileno())
+    _flush_finished_partial(partial, completed)
     with _io_step("rename the preview", final):
         os.replace(partial, final)
+    made.renamed = True
     with _io_step("hash the preview", final):
         result["preview_sha256"] = sha256_file(final).hex()
         result["preview_size"] = final.stat().st_size
     return result
+
+
+def _walk_to_preview_folder(root: Path, final: Path) -> None:
+    """Make the final name's folder below the cache root, one level at a time.
+
+    The root was resolved before the work and is made with its parents when it
+    is missing. Each level below it is made when nothing is at its name and
+    must then be a directory that is not a symbolic link.
+    """
+
+    with _io_step("make the preview root", root):
+        root.mkdir(parents=True, exist_ok=True)
+    level = root
+    for name in final.relative_to(root).parts[:-1]:
+        level = level / name
+        with _io_step("make the preview folder", level):
+            mode = _mode_without_following(level)
+            if mode is None:
+                with suppress(FileExistsError):  # a concurrent maker: look again
+                    os.mkdir(level)
+                mode = _mode_without_following(level)
+        if mode is None or not stat.S_ISDIR(mode):
+            raise _refusal(
+                "make the preview folder", level, "a level of the preview folder is not a directory"
+            )
+
+
+def _create_partial(source: Path, final: Path, partial: Path, made: _PartialName) -> None:
+    """Make the partial name a new file of this attempt, and refuse to write over the source.
+
+    Whatever is at the partial name is removed, never followed. The source and
+    either name being one file is told by device and inode as the client
+    reports them.
+    """
+
+    with _io_step("remove the stale partial", partial):
+        if _mode_without_following(partial) is not None:
+            with suppress(FileNotFoundError):
+                os.unlink(partial)
+    with _io_step("create the partial", partial):
+        descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+        made.created = True
+        try:
+            created = os.fstat(descriptor)
+        finally:
+            _close_quietly(descriptor)
+    with _io_step("check the source", source):
+        original = os.stat(source)
+    one_file = (original.st_dev, original.st_ino)
+    if (created.st_dev, created.st_ino) == one_file:
+        raise _refusal("create the partial", partial, "the partial name is the source file")
+    with _io_step("check the final name", final):
+        try:
+            existing = os.stat(final)
+        except FileNotFoundError:  # nothing there, or a link to nothing
+            existing = None
+    if existing is not None and (existing.st_dev, existing.st_ino) == one_file:
+        raise _refusal("check the final name", final, "the final name is the source file")
+
+
+def _flush_finished_partial(
+    partial: Path, completed: subprocess.CompletedProcess[Any] | None
+) -> None:
+    """The one look at the finished partial, through one descriptor, and its fsync.
+
+    ``completed`` is ffmpeg's exit 0, or ``None`` under the fake. A FIFO left
+    at the name must not hold the open, hence ``O_NONBLOCK``.
+    """
+
+    with _io_step("look at the finished partial", partial):
+        try:
+            descriptor = os.open(partial, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            if completed is None:
+                raise
+            raise _tool_exit_failure("ffmpeg", completed) from None
+    try:
+        with _io_step("look at the finished partial", partial):
+            found = os.fstat(descriptor)
+        if not stat.S_ISREG(found.st_mode):
+            raise _refusal("look at the finished partial", partial, "not a regular file")
+        if found.st_nlink > 1:
+            raise _refusal(
+                "look at the finished partial", partial, f"the file has {found.st_nlink} names"
+            )
+        if completed is not None and found.st_size == 0:
+            raise _tool_exit_failure("ffmpeg", completed)
+        with _io_step("flush the preview", partial):
+            os.fsync(descriptor)
+    finally:
+        _close_quietly(descriptor)
 
 
 def _probe_streams(source: Path, *, role: str) -> tuple[str | None, list[int | None]]:
@@ -974,7 +1083,28 @@ def _preview_io_error(step: str, path: Path, error: object) -> dict[str, Any]:
     }
 
 
-def _remove_partial(partial: Path) -> None:
+def _refusal(step: str, path: Path, why: str) -> _PreviewFailure:
+    """A name on the preview share that the work will not use: a ``preview-io-error``."""
+    return _PreviewFailure(lambda: _preview_io_error(step, path, why))
+
+
+def _mode_without_following(path: Path) -> int | None:
+    """The file mode at a name, a link's own when it is a link; ``None`` when nothing is there."""
+    try:
+        return os.lstat(path).st_mode
+    except FileNotFoundError:
+        return None
+
+
+def _close_quietly(descriptor: int) -> None:
+    with suppress(OSError):
+        os.close(descriptor)
+
+
+def _remove_partial(partial: Path, made: _PartialName) -> None:
+    """Remove the partial name after a failure, only while it is this attempt's own file."""
+    if not made.created or made.renamed:
+        return
     try:
         partial.unlink(missing_ok=True)
     except OSError:

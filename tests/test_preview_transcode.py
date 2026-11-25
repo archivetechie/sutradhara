@@ -7,6 +7,7 @@ import errno
 import hashlib
 import itertools
 import json
+import os
 import shutil
 import sqlite3
 import struct
@@ -884,3 +885,229 @@ def test_t15_modes_and_names_are_checked_before_any_work(
             transcode.handle_transcode(JobContext(session=session, job=job))
         session.rollback()
     assert delivery.files() == []
+
+
+# --- order N1-FR1 ---------------------------------------------------------------------------
+# T21: files on the preview share (H1).
+
+ORIGINAL = b"x" * 2048
+
+
+def _fake_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "clip.mov"
+) -> _Delivery:
+    """One eligible video of an open window, made under the fake."""
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    return _deliver(tmp_path, {name: ORIGINAL}, size=1_200_000)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _tree(root: Path) -> list[tuple[str, int, int, int, int, bytes]]:
+    """Every name below a directory with its inode, kind, link count, change time and bytes."""
+    seen = []
+    for path in sorted(root.rglob("*")):
+        info = path.lstat()
+        content = path.read_bytes() if path.is_file() and not path.is_symlink() else b""
+        seen.append(
+            (
+                str(path.relative_to(root)),
+                info.st_ino,
+                info.st_mode,
+                info.st_nlink,
+                info.st_mtime_ns,
+                content,
+            )
+        )
+    return seen
+
+
+def _io_refusal(outcomes: list[WorkerJobOutcome]) -> str:
+    """The detail of the one outcome, which must be a `preview-io-error`."""
+    assert [(o.result.ok, o.result.superseded) for o in outcomes] == [(False, False)], outcomes
+    state = outcomes[0].result.step_state["transcode"]
+    assert (state["kind"], state["reason"]) == ("no_proxy", "preview-io-error"), state
+    return str(state["detail"])
+
+
+def _counted_once(delivery: _Delivery, name: str) -> None:
+    condition = delivery.condition(name)
+    assert (condition.condition, condition.reason, condition.attempt_count) == (
+        CONDITION_BACKOFF,
+        "unclassified",
+        1,
+    )
+
+
+def test_t21a_a_link_at_the_partial_name_is_removed_and_never_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    original = delivery.sources["clip.mov"]
+    partial, final = delivery.partial("clip.mov"), delivery.final("clip.mov")
+    partial.parent.mkdir(parents=True)
+    partial.symlink_to(original)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert original.read_bytes() == ORIGINAL, "the held original was written through the link"
+    assert final.is_file()
+    assert not final.is_symlink()
+    assert final.stat().st_nlink == 1
+    assert not os.path.lexists(partial)
+    assert [o.result.detail for o in outcomes] == ["preview recorded"]
+    assert delivery.fact("clip.mov") == {
+        "path": "delivery/clip.mov.preview.mp4",
+        "sha256": _sha256(final),
+        "size": final.stat().st_size,
+    }
+
+
+def _linked_folder_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, linked: str
+) -> None:
+    """The level `linked` below the cache root is a link to a directory holding the partial's name."""
+    delivery = _fake_delivery(tmp_path, monkeypatch, name)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / delivery.partial(name).name).write_bytes(b"another party's file")
+    (elsewhere / "kept").mkdir()
+    link = delivery.cache / linked
+    link.parent.mkdir(parents=True)
+    link.symlink_to(elsewhere, target_is_directory=True)
+    before = _tree(elsewhere)
+    assert len(before) == 2
+    probes = _probe_spy(monkeypatch)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert _tree(elsewhere) == before, "the link's target was created in, changed or emptied"
+    detail = _io_refusal(outcomes)
+    assert str(link) in detail, detail
+    assert str(elsewhere) not in detail
+    assert link.is_symlink(), "the link itself is left as it was found"
+    assert delivery.fact(name) is None
+    assert delivery.files() == []
+    assert len(probes) == 1, "a refusal takes the share test like any other failure"
+    _counted_once(delivery, name)
+
+
+def test_t21b_a_linked_delivery_folder_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _linked_folder_is_refused(tmp_path, monkeypatch, "clip.mov", "delivery")
+
+
+def test_t21c_a_linked_folder_at_a_deeper_level_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _linked_folder_is_refused(tmp_path, monkeypatch, "sub/clip.mov", "delivery/sub")
+
+
+def test_t21d_a_final_name_that_is_the_original_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    original, final = delivery.sources["clip.mov"], delivery.final("clip.mov")
+    final.parent.mkdir(parents=True)
+    os.link(original, final)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert delivery.fact("clip.mov") is None, "a preview was recorded over the original's own name"
+    detail = _io_refusal(outcomes)
+    assert str(final) in detail, detail
+    assert original.read_bytes() == ORIGINAL
+    assert original.stat().st_nlink == 2
+    assert os.path.samefile(original, final), "the original keeps both its names"
+    assert not os.path.lexists(delivery.partial("clip.mov")), "the partial this attempt made"
+    _counted_once(delivery, "clip.mov")
+
+
+def test_t21e_a_partial_with_a_second_name_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    partial, final = delivery.partial("clip.mov"), delivery.final("clip.mov")
+    second = tmp_path / "second-name"
+    real = transcode._fake_preview
+
+    def fake(source: Path, written: Path) -> Any:
+        marked = real(source, written)
+        os.link(written, second)
+        return marked
+
+    monkeypatch.setattr(transcode, "_fake_preview", fake)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert delivery.fact("clip.mov") is None, "a file with two names was recorded"
+    assert not os.path.lexists(final), "a file with two names was renamed"
+    detail = _io_refusal(outcomes)
+    assert str(partial) in detail, detail
+    assert not os.path.lexists(partial), "the partial name this attempt created is removed"
+    assert second.stat().st_nlink == 1, "the other name is not this attempt's to remove"
+    _counted_once(delivery, "clip.mov")
+
+
+@needs_tools
+def test_t21f_real_ffmpeg_never_writes_through_a_link_at_the_partial_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _lavfi(
+        tmp_path / "real.mov",
+        *("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=3"),
+        *("-c:v", "libx264", "-preset", "ultrafast"),
+    )
+    digest = _sha256(source)
+    delivery = _deliver(tmp_path, {"clip.mov": source}, size=1_200_000)
+    partial, final = delivery.partial("clip.mov"), delivery.final("clip.mov")
+    partial.parent.mkdir(parents=True)
+    partial.symlink_to(source)
+    tools = _Tools(monkeypatch)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert _sha256(source) == digest, "ffmpeg wrote over its own input through the link"
+    assert len(tools.of("ffmpeg")) == 1
+    assert final.is_file()
+    assert not final.is_symlink()
+    assert final.stat().st_nlink == 1
+    assert not os.path.lexists(partial)
+    assert [o.result.detail for o in outcomes] == ["preview recorded"]
+    assert delivery.fact("clip.mov") == {
+        "path": "delivery/clip.mov.preview.mp4",
+        "sha256": _sha256(final),
+        "size": final.stat().st_size,
+    }
+    assert [s["codec_type"] for s in _streams(final)] == ["video"]
+
+
+@needs_tools
+def test_t21g_ffmpeg_exit_0_with_nothing_written_is_the_tools_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcode, "current_tool_version", lambda tool: "test")
+    delivery = _deliver(tmp_path, {"clip.mov": ORIGINAL}, size=1_200_000)
+
+    def writes_nothing(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if Path(argv[0]).name == "ffprobe":
+            listing = {"streams": [{"codec_type": "video", "field_order": "progressive"}]}
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(listing), stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    tools = _Tools(monkeypatch, writes_nothing)
+    _probe_spy(monkeypatch)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert delivery.fact("clip.mov") is None, "an empty file was recorded as a preview"
+    assert delivery.files() == [], "neither a final file nor a partial is left"
+    assert not os.path.lexists(delivery.partial("clip.mov"))
+    assert len(tools.of("ffmpeg")) == 1
+    state = outcomes[0].result.step_state["transcode"]
+    assert (state["kind"], state["reason"]) == ("no_proxy", "ffmpeg-operational-failure"), state
+    assert state["exit_status"] == 0
+    _counted_once(delivery, "clip.mov")
