@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
@@ -32,6 +33,7 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.catalog.types import RetentionState
+from sutradhara.cli.main import cli
 from sutradhara.jobs.config import WorkerConfig, override_derivation_cache_root
 from sutradhara.jobs.handlers import transcode
 from sutradhara.jobs.models import Job, JobAttempt, JobStatus, ReconciliationCondition
@@ -873,6 +875,14 @@ def test_t15_modes_and_names_are_checked_before_any_work(
         job = session.scalars(select(Job)).one()
         item = session.get(IngestItem, delivery.items["clip.mov"])
         assert item is not None
+        # T27 (order N1-FR1): a `mode` key that holds no mode is refused, never read as absent.
+        submitted = dict(job.params)
+        job.params = {**submitted, "mode": None, "output_class": "proxy"}
+        with pytest.raises(ValueError, match="mode"):
+            transcode.handle_transcode(JobContext(session=session, job=job))
+        assert session.scalar(select(func.count()).select_from(IngestItem)) == 1
+        assert delivery.files() == []
+        job.params = submitted
         job.params = {**job.params, "mode": "poster"}
         with pytest.raises(ValueError, match="mode"):
             transcode.handle_transcode(JobContext(session=session, job=job))
@@ -1111,3 +1121,126 @@ def test_t21g_ffmpeg_exit_0_with_nothing_written_is_the_tools_failure(
     assert (state["kind"], state["reason"]) == ("no_proxy", "ffmpeg-operational-failure"), state
     assert state["exit_status"] == 0
     _counted_once(delivery, "clip.mov")
+
+
+# T22: only the reconciler's job for that very item (H2a).
+
+REFUSED_DETAIL = (
+    "preview-not-reconciler-job: a preview is made only by the job that "
+    "sutra reconcile derivation submits for the item"
+)
+REFUSED_STATE = {"transcode": {"kind": "refused", "reason": "preview-not-reconciler-job"}}
+
+
+def _refused(outcomes: list[WorkerJobOutcome]) -> None:
+    assert [(o.result.ok, o.result.superseded) for o in outcomes] == [(False, False)], outcomes
+    assert outcomes[0].result.detail == REFUSED_DETAIL
+    assert outcomes[0].result.step_state == REFUSED_STATE
+    assert outcomes[0].result.condition is None
+
+
+def test_t22a_a_preview_job_submitted_by_hand_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    monkeypatch.setenv("SUTRADHARA_DB_URL", f"sqlite:///{delivery.db}")
+    tools = _Tools(monkeypatch)
+    submitted = CliRunner().invoke(
+        cli,
+        [
+            *("jobs", "submit", "transcode"),
+            *("--param", f"ingest_item_id={delivery.items['clip.mov']}"),
+            *("--param", "mode=preview"),
+            *("--param", f"cache_root={delivery.cache}"),
+        ],
+    )
+    assert submitted.exit_code == 0, submitted.output
+    outcomes = delivery.drain()
+
+    assert delivery.files() == [], "a preview job submitted by hand made a file"
+    assert not delivery.cache.exists()
+    assert tools.calls == [], "no child started"
+    assert delivery.fact("clip.mov") is None
+    _refused(outcomes)
+    with Session(delivery.engine) as session:
+        job = session.scalars(select(Job)).one()
+        assert (job.recon_domain, job.recon_target_key) == (None, None)
+        assert job.status == JobStatus.FAILED
+        assert job.last_error is not None
+        assert job.last_error.startswith("preview-not-reconciler-job")
+        assert job.step_state == REFUSED_STATE
+        assert session.scalars(select(ReconciliationCondition)).all() == []
+    assert len(delivery.attempts()) == 1
+
+
+def test_t22b_a_reconciler_job_whose_parameters_name_another_item_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"a.mov": ORIGINAL, "c.mov": ORIGINAL}, size=1_200_000)
+    # Both targets are observed; one job is submitted, for a.mov.
+    with override_derivation_cache_root(delivery.cache), session_scope(delivery.engine) as session:
+        reconcile(session, "derivation", limit=1)
+    with session_scope(delivery.engine) as session:
+        job = session.scalars(select(Job)).one()
+        assert job.recon_target_key == make_target_key(delivery.items["a.mov"], "transcode")
+        assert job.params["ingest_item_id"] == delivery.items["a.mov"]
+        job.params = {**job.params, "ingest_item_id": delivery.items["c.mov"]}
+
+    def row(name: str) -> tuple[Any, ...]:
+        condition = delivery.condition(name)
+        return (
+            condition.condition,
+            condition.reason,
+            condition.attempt_count,
+            condition.last_attempt_id,
+            condition.next_eligible_at,
+        )
+
+    untouched = row("c.mov")
+    assert untouched[:3] == (CONDITION_OPEN, None, 0)
+    outcomes = delivery.drain()
+
+    assert delivery.fact("c.mov") is None, "the job for a.mov recorded c.mov's preview"
+    assert delivery.files() == []
+    assert delivery.fact("a.mov") is None
+    _refused(outcomes)
+    # The engine files the failed job against the job's own target, as it files any failed job.
+    assert row("a.mov")[:3] == (CONDITION_BACKOFF, "unclassified", 1)
+    assert row("c.mov") == untouched
+    assert len(delivery.attempts()) == 1
+
+
+# T26: `sutra jobs run` starts no preview (H3).
+
+
+def test_t26_sutra_jobs_run_starts_no_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    monkeypatch.setenv("SUTRADHARA_DB_URL", f"sqlite:///{delivery.db}")
+    tools = _Tools(monkeypatch)
+    delivery.reconcile()
+    with Session(delivery.engine) as session:
+        job_id = session.scalars(select(Job.id)).one()
+    ran = CliRunner().invoke(cli, ["jobs", "run", "--id", str(job_id)])
+
+    assert delivery.files() == [], "the preview was made inside the command's transaction"
+    assert not delivery.cache.exists()
+    assert tools.calls == [], "no child started"
+    assert ran.exit_code == 0, ran.output
+    assert (
+        "superseded: a preview is made only under the worker (sutra worker); nothing was started"
+        in ran.output
+    )
+    assert delivery.fact("clip.mov") is None
+    condition = delivery.condition("clip.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BACKOFF, "superseded")
+    with Session(delivery.engine) as session:
+        assert session.scalars(select(Job.status)).all() == [JobStatus.FAILED]
+
+    # The backoff made due: the reconciler submits the target again and the worker makes it.
+    outcomes = delivery.attempt()
+    assert [o.result.detail for o in outcomes] == ["preview recorded"]
+    assert delivery.fact("clip.mov") is not None
+    assert delivery.files() == [delivery.final("clip.mov")]

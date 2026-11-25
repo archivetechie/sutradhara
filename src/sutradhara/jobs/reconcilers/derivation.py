@@ -257,6 +257,7 @@ def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[Der
             logical_asset_hash=item.logical_asset_hash,
         ),
         suppression_safe=lambda: work_suppression_safe(session, item),
+        is_original=lambda: _is_original(session, item.id),
         window_open=lambda: _window_open(session, intake, now=_utcnow(), with_deadline=True),
     )
 
@@ -332,6 +333,8 @@ def derivation_entries_for_intake(
             profile_entries,
             _Occurrence(as_received_path, size_bytes, artifactclass, asset_hash),
             suppression_safe=partial(_row_suppression_safe, session, item_id, disposition),
+            # The statement above reads originals only.
+            is_original=lambda: True,
             window_open=window_open,
         )
         pairs.extend((item_id, entry) for entry in entries)
@@ -344,21 +347,24 @@ def _select_entries(
     occurrence: _Occurrence,
     *,
     suppression_safe: Callable[[], bool],
+    is_original: Callable[[], bool],
     window_open: Callable[[], bool],
 ) -> tuple[DerivationEntry, ...]:
     """The selection rule, one body for the per-item and the grouped reader.
 
     An entry that is not preview-mode is kept unless work is safely suppressed
-    for the item. A preview-mode entry is kept for a file of at least
-    1,000,000 bytes whose name does not start with ``._``, while the intake's
-    window is open, unless the content is safely durable and already has a
-    recorded preview. The two callables are asked last, and at most once.
+    for the item. A preview-mode entry is kept for an original (an item no
+    derivation edge names as its output) of at least 1,000,000 bytes whose
+    name does not start with ``._``, while the intake's window is open, unless
+    the content is safely durable and already has a recorded preview. The
+    three callables are asked after the name and the size, each at most once.
     """
 
     candidates = profile_entries.of(occurrence)
     if not candidates:
         return ()
     safe = _once(suppression_safe)
+    original = _once(is_original)
     window = _once(window_open)
     kept: list[DerivationEntry] = []
     for entry in candidates:
@@ -369,6 +375,8 @@ def _select_entries(
         if occurrence.as_received_path.rsplit("/", 1)[-1].startswith("._"):
             continue
         if occurrence.size_bytes < _PREVIEW_MIN_BYTES:
+            continue
+        if not original():
             continue
         if not window():
             continue
@@ -444,6 +452,21 @@ def _row_suppression_safe(session: Session, item_id: int, disposition: str) -> b
         ),
     )
     return item is not None and work_suppression_safe(session, item)
+
+
+def _is_original(session: Session, item_id: int) -> bool:
+    """Whether no derivation edge names the item as its output, asked of the catalogue.
+
+    The item's own edge collection is not read: once loaded it does not see an
+    edge added by its column in the same session.
+    """
+
+    derived = session.scalar(
+        select(
+            select(AssetDerivation.id).where(AssetDerivation.derived_item_id == item_id).exists()
+        )
+    )
+    return not derived
 
 
 def _content_has_preview(session: Session, asset_hash: bytes) -> bool:

@@ -662,7 +662,7 @@ def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch
         # An uncovered delivery: no clock.
         bare, _bare_items = _t3_delivery(session, None, "bare", profile="n1-mixed")
         session.flush()
-        assert derivation_entries_for_item(session, derived) == (MIXED_PREVIEW, MIXED_PLAIN)
+        assert derivation_entries_for_item(session, derived) == (MIXED_PLAIN,)
 
         moments = (T0, DEADLINE - SECOND, DEADLINE, DEADLINE + dt.timedelta(days=2))
         states = (RetentionState.HELD, RetentionState.RELEASED, *CLOSED_STATES)

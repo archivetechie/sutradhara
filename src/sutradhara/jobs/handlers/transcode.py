@@ -38,7 +38,8 @@ from sutradhara.jobs.reconcilers.conditions import (
     CONDITION_BLOCKED,
     REASON_SHARE_TRANSIENT,
 )
-from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_item
+from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
+from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_item, make_target_key
 from sutradhara.jobs.registry import ConditionProjection, JobContext, JobResult, register_handler
 from sutradhara.jobs.tool_versions import current_tool_version
 from sutradhara.rem_archive_cli import sha256_file
@@ -54,17 +55,34 @@ _PREVIEW_MODE = "preview"
 _PREVIEW_DEFAULT_TIMEOUT_SECONDS = 14400
 _PREVIEW_PROBE_TIMEOUT_SECONDS = 120
 _INTERLACED_FIELD_ORDERS = frozenset({"tt", "bb", "tb", "bt"})
+_NOT_RECONCILER_JOB = "preview-not-reconciler-job"
 
 
 @register_handler("transcode")
 def handle_transcode(ctx: JobContext) -> JobResult:
     params = ctx.job.params
+    # Only an absent key selects the existing mode; a key that holds anything
+    # but the one known mode, ``None`` included, is refused.
     mode = params.get("mode")
-    if mode is not None and mode != _PREVIEW_MODE:
+    if "mode" in params and mode != _PREVIEW_MODE:
         raise ValueError(f"transcode job has unknown params.mode {mode!r}")
     item_id = params.get("ingest_item_id")
     if not isinstance(item_id, int):
         raise ValueError("transcode job requires params.ingest_item_id (int)")
+    if mode == _PREVIEW_MODE and (
+        ctx.job.recon_domain != DERIVATION_DOMAIN
+        or ctx.job.recon_target_key != make_target_key(item_id, ctx.job.kind)
+    ):
+        # Before any row is read: the hand-over sees a preview only through
+        # the reconciler's job for that very item.
+        return JobResult(
+            ok=False,
+            detail=(
+                f"{_NOT_RECONCILER_JOB}: a preview is made only by the job that "
+                "sutra reconcile derivation submits for the item"
+            ),
+            step_state={"transcode": {"kind": "refused", "reason": _NOT_RECONCILER_JOB}},
+        )
     item = ctx.session.get(IngestItem, item_id)
     if item is None:
         raise ValueError(f"no IngestItem with id={item_id}")
@@ -511,18 +529,33 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     ):
         raise ValueError("transcode preview requires params.timeout_seconds (int above zero)")
 
+    # Under ``sutra jobs run`` the boundary does not leave the caller's
+    # transaction, and the work would hold SQLite's write lock for the whole
+    # encode. The dialect is read from the bind, with no statement.
+    sqlite = ctx.session.get_bind().dialect.name == "sqlite"
     # Nothing above writes: the boundary refuses to open after a write. Inside
     # it there is no statement and no session use.
-    with ctx.outside_transaction():
-        result = _make_preview(
-            source_path,
-            cache_root,
-            final_path,
-            partial_path,
-            threads=threads,
-            role=role,
-            timeout_seconds=timeout_seconds,
-            fake=fake,
+    result = None
+    with ctx.outside_transaction() as outside:
+        if outside or not sqlite:
+            result = _make_preview(
+                source_path,
+                cache_root,
+                final_path,
+                partial_path,
+                threads=threads,
+                role=role,
+                timeout_seconds=timeout_seconds,
+                fake=fake,
+            )
+    if result is None:
+        return JobResult(
+            ok=False,
+            superseded=True,
+            detail=(
+                "superseded: a preview is made only under the worker (sutra worker); "
+                "nothing was started"
+            ),
         )
     _observe_transcode_result(ctx, result, tool_version=tool_version)
 
