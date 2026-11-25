@@ -1606,3 +1606,159 @@ def test_a_derived_item_of_another_class_does_not_hold(site: Site) -> None:
     assert result.handed_over, "handed over"
     assert "policy-changed" not in result.reasons
     assert [entry["as_received_path"] for entry in _receipt(site)["files"]] == ["clip.mov"]
+
+
+def _offsite_gate_on(site: Site) -> None:
+    """Another writer turns the offsite gate of pool ``a`` on, and commits."""
+    with Session(site.engine) as other:
+        pool = other.get(Pool, "a")
+        assert pool is not None
+        pool.offsite_gate = True
+        other.commit()
+
+
+def test_the_renaming_lock_reads_the_catalogue_not_the_session(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T7: a hold another writer committed is seen although the session holds the pool.
+
+    The calling session loads pool ``a`` first and keeps it referenced for the whole
+    call; the other writer commits immediately before the second lock of the pass.
+    """
+    _deliver(site)
+    calls = _before_lock(monkeypatch, {2: lambda: _offsite_gate_on(site)})
+    with session_scope(site.engine) as session:
+        kept = session.get(Pool, "a")
+        assert kept is not None
+        assert kept.offsite_gate is False
+        result = retention.handover_staging(session, "delivery", actor="ops")
+        assert not result.handed_over, "not handed over"
+        assert kept.offsite_gate is True, "the kept instance was read again under the lock"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists(), "S in place"
+    assert not (site.team / "delivery").exists(), "D absent"
+    assert result.reasons == ("offsite-unconfirmed", "policy-changed")
+    assert _state(site) == RetentionState.RELEASED
+    assert calls == [1, 2]
+
+
+def test_the_second_lock_of_the_release_reads_the_catalogue_not_the_session(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T7b: the same under the release's second lock, for an intake still held."""
+    _deliver(site, released=False)
+    calls = _before_lock(monkeypatch, {2: lambda: _offsite_gate_on(site)})
+    with session_scope(site.engine) as session:
+        kept = session.get(Pool, "a")
+        assert kept is not None
+        assert kept.offsite_gate is False
+        result = retention.run_retention(session, "delivery", actor="ops")
+        assert not result.released, "not released"
+    assert _state(site) == RetentionState.HELD
+    assert result.reason == "offsite-unconfirmed"
+    assert calls == [1, 2]
+
+
+def test_the_funnel_refuses_an_unflushed_change(site: Site) -> None:
+    """FR2 T13: no deciding lock is opened over a change the session has not flushed.
+
+    No production route reaches the funnel with one, so this calls it itself: with
+    a changed instance, with a new one and with a deleted one. Nothing is committed.
+    """
+    _deliver(site)
+    with Session(site.engine) as session:
+        row = session.get(Intake, "delivery")
+        assert row is not None
+        row.label = "set and not flushed"
+        with pytest.raises(RuntimeError, match="unflushed change"):
+            retention._begin_immediate(session)
+        with Session(site.engine) as other:
+            seen = other.get(Intake, "delivery")
+            assert seen is not None
+            assert seen.label is None, "the old label"
+    digest = hashlib.sha256(b"added and not flushed").digest()
+    with Session(site.engine) as session:
+        session.add(LogicalAsset(content_sha256=digest, size_bytes=1))
+        with pytest.raises(RuntimeError, match="unflushed change"):
+            retention._begin_immediate(session)
+        with Session(site.engine) as other:
+            assert other.get(LogicalAsset, digest) is None
+    with Session(site.engine) as session:
+        item = session.scalars(select(IngestItem)).one()
+        session.delete(item)
+        with pytest.raises(RuntimeError, match="unflushed change"):
+            retention._begin_immediate(session)
+        with Session(site.engine) as other:
+            assert len(other.scalars(select(IngestItem)).all()) == 1
+
+
+def _share_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fault a share call maps: the look's share check turns it into a share fault."""
+
+    def down(path: Path | str) -> handover_fs.ShareIdentity:
+        raise OSError(errno.ETIMEDOUT, "simulated")
+
+    monkeypatch.setattr(handover_fs, "share_identity", down)
+
+
+def _prepass_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A fault no share call maps: the pre-pass's own handler finds it transient."""
+
+    def failing(session: Session, items: Any, answers: Any) -> Any:
+        raise OSError(errno.ETIMEDOUT, "simulated")
+
+    monkeypatch.setattr(retention, "_fresh_witness_answers", failing)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [_share_times_out, _prepass_times_out],
+    ids=["mapped by a share call", "mapped by the pre-pass"],
+)
+def test_a_share_fault_of_the_batch_pre_pass_leaves_no_transaction_open(
+    site: Site, monkeypatch: pytest.MonkeyPatch, fault: Callable[[pytest.MonkeyPatch], None]
+) -> None:
+    """FR2 T12 (i), (ii): the batch's result names the delivery from a read before the rollback."""
+    _deliver(site)
+    fault(monkeypatch)
+    with Session(site.engine) as session:
+        result = retention.handover_staging_batch(session, actor="ops")
+        assert not session.in_transaction(), "no transaction is left open"
+    assert result.share_fault == "delivery"
+    assert result.results == ()
+    assert _actions(site) == []
+
+
+def _set_state(site: Site, state: RetentionState) -> None:
+    """Another writer changes the delivery's state, and commits."""
+    with Session(site.engine) as other:
+        row = other.get(Intake, "delivery")
+        assert row is not None
+        row.retention_state = state
+        other.commit()
+
+
+@pytest.mark.parametrize(
+    "attempted", [False, True], ids=["at the reservation", "at the locked confirmation"]
+)
+def test_a_state_another_writer_set_leaves_no_transaction_open(
+    site: Site, monkeypatch: pytest.MonkeyPatch, attempted: bool
+) -> None:
+    """FR2 T12 (iii), (iv): ``state=<state>`` is read before the rollback that follows it.
+
+    The other writer commits immediately before the first lock of the pass: the
+    reservation's for a first move, and the locked confirmation's for a recorded
+    attempt whose source was replaced.
+    """
+    _deliver(site)
+    if attempted:
+        _attempted(site, monkeypatch)
+        _replace_source(site)
+    before = _actions(site)
+    calls = _before_lock(monkeypatch, {1: lambda: _set_state(site, RetentionState.HELD)})
+    with Session(site.engine) as session:
+        result = retention.handover_staging(session, "delivery", actor="ops")
+        assert not session.in_transaction(), "no transaction is left open"
+    assert result == HandoverResult("delivery", False, None, "state=held")
+    assert calls == [1]
+    assert _actions(site) == before
+    assert _state(site) == RetentionState.HELD

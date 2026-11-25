@@ -1037,7 +1037,9 @@ def handover_staging_batch(
         # Step 1 of the hand-over for every row, without its writes.
         looked: list[tuple[Intake, _HandoverMove, WitnessAnswers | None, list[str]]] = []
         for row in rows:
-            move = _HandoverMove(row.intake_id, actor=actor, share=share)
+            # A rollback expires the row: what a result names is read before it.
+            intake_id = row.intake_id
+            move = _HandoverMove(intake_id, actor=actor, share=share)
             try:
                 move.look(session, row)
                 if move.plan == _PLAN_UNRESOLVED:
@@ -1046,13 +1048,13 @@ def handover_staging_batch(
                 witnesses, holds = _move_prepass(session, row, move, None)
             except _ShareFault:
                 session.rollback()
-                return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
+                return HandoverBatchResult(limit, 0, False, True, intake_id, ())
             except OSError as exc:
                 session.rollback()
                 if share_probe.is_transient_share_error(exc):
-                    return HandoverBatchResult(limit, 0, False, True, row.intake_id, ())
+                    return HandoverBatchResult(limit, 0, False, True, intake_id, ())
                 raise RetentionError(
-                    f"hand-over of {row.intake_id!r} met a file-system error: {exc}"
+                    f"hand-over of {intake_id!r} met a file-system error: {exc}"
                 ) from exc
             looked.append((row, move, witnesses, holds))
 
@@ -1141,8 +1143,9 @@ class _HandoverMove(_Move[HandoverResult]):
         _begin_immediate(session)
         row = _require_intake(session, self.intake_id)
         if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+            reason = f"state={row.retention_state}"
             session.rollback()
-            return HandoverResult(self.intake_id, False, None, f"state={row.retention_state}")
+            return HandoverResult(self.intake_id, False, None, reason)
         self.look(session, row)
         if self.plan != _PLAN_UNRESOLVED:
             session.rollback()
@@ -1205,8 +1208,9 @@ class _HandoverMove(_Move[HandoverResult]):
     def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
         if row.retention_state != self.admitted_state or row.released_at is None:
             # Another writer took the intake: nothing is written for it here.
+            reason = f"state={row.retention_state}"
             session.rollback()
-            return HandoverResult(self.intake_id, False, None, f"state={row.retention_state}")
+            return HandoverResult(self.intake_id, False, None, reason)
         _record_handover_hold(session, row, actor=self.actor, reasons=reasons)
         session.commit()
         return HandoverResult(self.intake_id, False, None, reasons[0], tuple(reasons))
@@ -3309,11 +3313,20 @@ def _require_intake(session: Session, intake_id: str) -> Intake:
 
 
 def _begin_immediate(session: Session) -> None:
+    """Open a deciding lock: every read under it comes from the committed catalogue.
+
+    The commit below would flush an unflushed change and hide it, so the refusal
+    stands before it. What the session loaded earlier is expired once the lock is
+    held, so that no hold another writer committed is read from a kept instance.
+    """
+    if session.new or session.dirty or session.deleted:
+        raise RuntimeError("a deciding lock was asked for with an unflushed change in the session")
     if session.in_transaction():
         session.commit()
     connection = session.connection()
     if connection.dialect.name == "sqlite":
         connection.exec_driver_sql("BEGIN IMMEDIATE")
+    session.expire_all()
 
 
 def _begin_immediate_after_read(session: Session) -> None:
