@@ -374,7 +374,7 @@ def _site_setting(name: str) -> str:
             # An unknown name is ZoneInfoNotFoundError (a KeyError), a malformed
             # one ValueError, a directory's name OSError.
             raise click.ClickException(
-                f"{name} must be an IANA time zone name such as Asia/Kolkata; got {value!r}"
+                f"{name} must be an IANA time zone name; got {value!r}"
             ) from exc
     elif not os.path.isabs(value):
         raise click.ClickException(f"{name} must be an absolute path; got {value!r}")
@@ -419,7 +419,7 @@ def _parse_until(ctx: click.Context, param: click.Parameter, value: str | None) 
         return None
     match = _UNTIL_PATTERN.fullmatch(value)
     if match is None:
-        raise click.BadParameter("expected a 24-hour wall time HH:MM, for example 07:30")
+        raise click.BadParameter("expected a 24-hour wall time as HH:MM")
     return dt.time(int(match.group(1)), int(match.group(2)))
 
 

@@ -801,3 +801,104 @@ def test_m4_deliveries_held_with_every_hold(world: _World) -> None:
     note = "skipped entries are symbolic links and special files; the receive app skips no regular file"
     assert section.count(note) == 1
     assert section[-1] == note
+
+
+# --- M5: previews -------------------------------------------------------------------
+
+
+def test_m5_previews(world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # With the base's profiles nothing produces the preview fact.
+    assert world.section("6. Previews") == ["previews: not in this build"]
+    monkeypatch.setitem(
+        profiles.PROFILES,
+        ("original", "report-test"),
+        (DerivationEntry("transcode", MediaKind.VIDEO, (FactSpec("preview-v1", "index"),), None),),
+    )
+    store = tmp_path / "previews"
+    store.mkdir()
+    monkeypatch.setenv("SUTRADHARA_CACHE_ROOT", str(store))
+    section = world.section("6. Previews")
+    assert section[:6] == [
+        "previews waiting, by state:",
+        "blocked: 1 file(s), 1,400 bytes (0.00 GB), oldest change "
+        f"{world.local(world.now - dt.timedelta(hours=5))}",
+        "missing-condition: 4 file(s), 400 bytes (0.00 GB)",
+        "satisfied: 1 file(s), 100 bytes (0.00 GB)",
+        f"blocked: item {world.ids['held_items'][1]} of Monday shoot (d-held)",
+        "ffmpeg: moov atom not found",
+    ]
+    assert re.fullmatch(r"free space of the preview store: [\d,]+ bytes \([\d,.]+ GB\)", section[6])
+    assert len(section) == 7
+    # A delivery handed over in the period with an unsatisfied preview condition.
+    assert "Thursday (d-done): moved; handed over without every preview" in world.section(
+        "4. Hand-over"
+    )
+    monkeypatch.setenv("SUTRADHARA_CACHE_ROOT", str(tmp_path / "no-such-store"))
+    assert world.section("6. Previews")[-1] == "free space of the preview store: unknown"
+
+
+# --- M6: integrity, untaped, rate, tape room, receives --------------------------------
+
+
+def test_m6_untaped_and_the_rate(world: _World) -> None:
+    from sutradhara.occurrence import occurrence_coverage
+
+    engine = make_read_only_engine(world.url)
+    with Session(engine) as session:
+        gaps = [
+            (
+                coverage.total.files - coverage.verified.files,
+                coverage.total.bytes - coverage.verified.bytes,
+            )
+            for coverage in (
+                occurrence_coverage(session, session.get(Intake, name))
+                for name in ("d-held", "d-unknown-skip", "d-accepted")
+            )
+        ]
+    engine.dispose()
+    assert (sum(files for files, _ in gaps), sum(size for _, size in gaps)) == (1, 1400)
+    section = world.section("8. Untaped and the rate")
+    # Nights to clear: 3,500 bytes over the five dates that have a line, not over seven.
+    assert section[2] == "nights to clear: 2"
+    assert section[:2] == [
+        "not yet on tape: 1 file(s), 1,400 bytes (0.00 GB)",
+        "the week's rate: 700 bytes (0.00 GB) a night over 5 night(s)",
+    ]
+    world.log_path.write_text(json.dumps(world.line(1)) + "\n")  # a night that wrote nothing
+    assert world.section("8. Untaped and the rate") == [
+        "not yet on tape: 1 file(s), 1,400 bytes (0.00 GB)",
+        "nights to clear: unknown (nothing was written in the last seven nights)",
+    ]
+
+
+def test_m6_integrity_tape_room_and_receives(world: _World) -> None:
+    text = world.render()
+    # One copy made suspect in the period; the one made suspect before it is not listed.
+    assert world.section("7. Integrity", text) == [
+        "copies made suspect in the period: 1",
+        f"batch batch-suspec, pool tape-pool, tape VOL002L9 ({TAPE_TWO}), since "
+        f"{world.local(world.now - dt.timedelta(hours=1))}",
+        "files marked suspect: 1 (the catalogue records no time for this)",
+    ]
+    room = "room left: unknown (this Remanence build reports no capacity or remaining room)"
+    assert world.section("9. Tape room", text) == [
+        "tapes holding these deliveries' batches: 2",
+        f"VOL001L9 ({TAPE_ONE}): written 262,144,000 bytes (0.26 GB)",
+        f"VOL002L9 ({TAPE_TWO}): written unavailable",  # its written extent is not known
+        room,
+    ]
+    assert world.section("10. Receives that ended without registering", text) == [
+        "aborted: 1",
+        "rx-aborted-0 (rx-aborted-0000001)",
+        "failed: 0",  # one ended before the period, one at an unrecorded time
+        "quarantined: 1",
+        "rx-quarantin (rx-quarantined-0002)",
+        "ended at an unrecorded time: 1",
+    ]
+    world.daemon.down = True
+    assert world.section("9. Tape room") == [
+        "tapes holding these deliveries' batches: 2",
+        f"barcode unavailable ({TAPE_ONE}): written unavailable",
+        f"barcode unavailable ({TAPE_TWO}): written unavailable",
+        room,
+    ]
