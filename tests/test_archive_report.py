@@ -82,8 +82,8 @@ SECTIONS = [
 ]
 # The site kit's pack filter drops a line holding one of these (design, G9).
 KIT_DROPS = re.compile(
-    r"key|token|secret|password|passwd|credential|authorization|bearer|basic(?= )"
-    r"|[A-Za-z0-9+/]{40,}",
+    r"key|token|secret|password|passwd|credential|authorization|bearer|basic\s"
+    r"|enroll_ca_pem|\$2[aby]\$|-----(BEGIN|END)\b|[A-Za-z0-9+/]{40,}",
     re.IGNORECASE,
 )
 SENTENCES = {

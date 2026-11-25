@@ -432,10 +432,17 @@ class _Window:
         stop = self._wait_for_idle_bay()
         if stop is not None:
             return stop
+        # The deadline, before a new repair is chosen: the bay's answer may
+        # itself have taken the time past it.
+        if self._past_deadline():
+            return _Stop(STOP_DEADLINE)
         repair_job = self._due_repair()
         if repair_job is not None:
             return self._follow_and_judge(repair_job, _LANE_REPAIR, expected=None)
-        # 5. Else one flush.
+        # 5. Else one flush; the deadline again first, so that a night that ran
+        #    out in the repair step's catalogue work ends as `deadline`.
+        if self._past_deadline():
+            return _Stop(STOP_DEADLINE)
         chosen = self._submit_flush()
         if isinstance(chosen, _Stop):
             return chosen
@@ -495,6 +502,10 @@ class _Window:
     def _wait_for_idle_bay(self) -> _Stop | None:
         busy_since: dt.datetime | None = None
         while True:
+            # The deadline, before the bay is asked: neither `idle` nor an
+            # unreadable bay found at or after it is acted on.
+            if self._past_deadline():
+                return _Stop(STOP_DEADLINE)
             state = self._bay_state()
             if state == "idle":
                 return None

@@ -1444,3 +1444,114 @@ def test_x5_the_real_enqueue_pass_runs_inside_the_window(engine, tmp_path, monke
     assert len(passes) >= 3
     assert all(visited == [] for visited in passes)
     assert night.enqueue_calls == 0  # the stub never ran
+
+
+# --- fix round FR2: Y1 to Y5, the deadline before any new work -------------------
+
+
+class _SlowBay(_TapeBackend):
+    """A bay whose answer takes time: ``before_answer`` runs inside each question."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.before_answer: Callable[[], None] = lambda: None
+
+    def bay_state(self, library_serial: str, bay: int) -> str:
+        self.before_answer()
+        return super().bay_state(library_serial, bay)
+
+
+def _clock_moves_on(night: _Night, seconds: float = 200) -> Callable[[], None]:
+    """A hook that moves the night's clock on, as slow work would."""
+
+    def move() -> None:
+        night.slept += seconds
+
+    return move
+
+
+def _a_due_repair(engine: Engine, tmp_path: Path, night: _Night) -> str:
+    """One batch sealed without a copy and its repair due now; one ended sweep is left."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    _seal_without_copy(night, "pool-w0")
+    _set_condition(engine, first)
+    return first
+
+
+def _kinds(night: _Night) -> list[str]:
+    return [job.kind for job in night.jobs()]
+
+
+def test_y1_a_bay_idle_only_at_the_deadline_starts_no_repair(engine, tmp_path, monkeypatch):
+    night = _Night(engine, tmp_path, monkeypatch)
+    _a_due_repair(engine, tmp_path, night)
+    night.backend.bay = ["busy", "busy", "idle"]
+    result = night.run(seconds=120)
+    # No `bundle-repair` job is submitted: only the sweep that sealed the batch.
+    assert _kinds(night) == ["bundle-sweep"]
+    assert (result.stop_reason, result.exit_code, result.stop_detail) == ("deadline", 0, None)
+    assert result.line["stop_detail"] is None
+    # Asked at the start and a minute on, and not once more at the deadline.
+    assert len(night.backend.bay_calls) == 2
+
+
+def test_y2_an_unknown_bay_at_the_deadline_is_the_deadline(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.bay = ["busy", "busy", "unknown"]
+    result = night.run(seconds=120)
+    # Ends `deadline`, not `bay-unknown`: the night ran out and nobody need act.
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert night.jobs() == []
+    assert len(night.backend.bay_calls) == 2
+
+
+def test_y3_an_answer_that_outlasts_the_deadline_starts_no_repair(engine, tmp_path, monkeypatch):
+    bay = _SlowBay()
+    night = _Night(engine, tmp_path, monkeypatch, backend=bay)
+    _a_due_repair(engine, tmp_path, night)
+    bay.before_answer = _clock_moves_on(night)  # then it answers `idle`
+    result = night.run(seconds=120)
+    # No `bundle-repair` job is submitted on an answer that came after the deadline.
+    assert _kinds(night) == ["bundle-sweep"]
+    assert (result.stop_reason, result.exit_code, result.stop_detail) == ("deadline", 0, None)
+    assert result.line["stop_detail"] is None
+    assert len(bay.bay_calls) == 1
+
+
+def test_y4_a_deadline_passed_in_the_repair_step_is_not_insufficient_time(
+    engine, tmp_path, monkeypatch
+):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _seal_without_copy(night, "pool-w0")
+    _set_condition(engine, first, blocked=True)
+    real_discover = spine.discover
+
+    def discover(session, domain, *, batch=1000, cursor=None):
+        count = real_discover(session, domain, batch=batch, cursor=cursor)
+        _clock_moves_on(night)()  # the catalogue work outlasts the deadline
+        return count
+
+    monkeypatch.setattr(spine, "discover", discover)
+    result = night.run(seconds=120)
+    # Ends `deadline`, not `insufficient-time`: the flush step is not reached.
+    assert (result.stop_reason, result.exit_code, result.stop_detail) == ("deadline", 0, None)
+    assert result.line["stop_detail"] is None
+    assert _kinds(night) == ["bundle-sweep"]
+    assert night.status(second) == "open"
+    assert result.line["selected"] == []
+
+
+def test_y5_a_deadline_passed_before_the_bay_is_asked_leaves_it_unasked(
+    engine, tmp_path, monkeypatch
+):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.bay = "unknown"
+    night.on_enqueue = _clock_moves_on(night)
+    result = night.run(seconds=120)
+    # Ends `deadline`, not `bay-unknown`: the deadline is tested before the question.
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert night.backend.bay_calls == []
+    assert night.jobs() == []
