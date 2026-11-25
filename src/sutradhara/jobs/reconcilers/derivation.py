@@ -393,8 +393,9 @@ def _select_entries(
     for the item. A preview-mode entry is kept for an original (an item no
     derivation edge names as its output) of at least 1,000,000 bytes whose
     name does not start with ``._``, while the intake's window is open, unless
-    the content is safely durable and already has a recorded preview. The
-    three callables are asked after the name and the size, each at most once.
+    the content is safely durable and already has a recorded preview. Each of
+    the three callables is asked at most once, and for a preview-mode entry
+    only after the name and the size.
     """
 
     candidates = profile_entries.of(occurrence)
