@@ -49,7 +49,12 @@ from sutradhara.resource_control import (
     resource_role_for_job,
     run_managed,
 )
-from sutradhara.share_probe import is_transient_share_error, probe_configuration, probe_share
+from sutradhara.share_probe import (
+    TRANSIENT_SHARE_ERRNOS,
+    is_transient_share_error,
+    probe_configuration,
+    probe_share,
+)
 
 _PREVIEW_MODE = "preview"
 _PREVIEW_DEFAULT_TIMEOUT_SECONDS = 14400
@@ -467,11 +472,14 @@ class _PreviewFailure(Exception):
         *,
         cause: BaseException | None = None,
         facts: dict[str, Any] | None = None,
+        tool_exit: tuple[str, str] | None = None,
     ) -> None:
         super().__init__("preview step failed")
         self.settle = settle
         self.cause = cause
         self.facts = facts or {}
+        # The tool and its stderr, when the failure is a tool's exit.
+        self.tool_exit = tool_exit
 
 
 class _PreviewAbort(Exception):
@@ -706,30 +714,54 @@ def _make_preview(
         raise abort.error from None
     except _PreviewFailure as failure:
         _remove_partial(partial, made)
-        return _settle_preview_failure(failure)
+        return _settle_preview_failure(failure, source)
     except Exception as exc:
         _remove_partial(partial, made)
         error = exc
         return _settle_preview_failure(
-            _PreviewFailure(lambda: _preview_io_error("make the preview", final, error), cause=exc)
+            _PreviewFailure(lambda: _preview_io_error("make the preview", final, error), cause=exc),
+            source,
         )
     except BaseException:
         _remove_partial(partial, made)
         raise
 
 
-def _settle_preview_failure(failure: _PreviewFailure) -> dict[str, Any]:
-    """The share test, once and only after a failure, then the failure's own kind."""
+def _settle_preview_failure(failure: _PreviewFailure, source: Path) -> dict[str, Any]:
+    """The share test, once and only after a failure, then the failure's own kind.
 
-    transient = failure.cause is not None and is_transient_share_error(failure.cause)
-    if transient or not probe_share(*probe_configuration()):
-        reason = f": {failure.cause}" if failure.cause is not None else ""
-        return {
-            **failure.facts,
-            "kind": "share_fault",
-            "detail": f"share fault while making the preview{reason}",
-        }
-    return failure.settle()
+    A share fault is told by the exception; else by a tool whose stderr holds
+    the system's text for a transient share errno, asked before the probe and
+    before the damage patterns; else by the probe.
+    """
+
+    said: str | None = None
+    if failure.cause is not None and is_transient_share_error(failure.cause):
+        said = str(failure.cause)
+    elif (printed := _transient_text_printed(failure)) is not None:
+        said = printed
+    elif not probe_share(*probe_configuration()):
+        said = "the share probe failed"
+    if said is None:
+        return failure.settle()
+    return {
+        **failure.facts,
+        "kind": "share_fault",
+        "detail": f"share fault while making the preview of {source}: {said}",
+    }
+
+
+def _transient_text_printed(failure: _PreviewFailure) -> str | None:
+    """Name the tool and the transient share errno's text its stderr holds, for a tool's exit."""
+
+    if failure.tool_exit is None:
+        return None
+    tool, stderr = failure.tool_exit
+    for number in sorted(TRANSIENT_SHARE_ERRNOS):
+        text = os.strerror(number)
+        if text in stderr:
+            return f"{tool} printed '{text}'"
+    return None
 
 
 def _preview_steps(
@@ -900,10 +932,16 @@ def _probe_streams(source: Path, *, role: str) -> tuple[str | None, list[int | N
     )
     if completed.returncode != 0:
         raise _tool_exit_failure("ffprobe", completed)
+    # A stream listing is a JSON object whose `streams` is a list of mappings
+    # that each hold `codec_type`; an empty list is a listing with no video.
     try:
-        streams = json.loads(completed.stdout or "")["streams"]
-        kinds = [stream["codec_type"] for stream in streams]
-    except (ValueError, KeyError, TypeError, AttributeError):
+        listing = json.loads(completed.stdout or "")
+    except ValueError:
+        listing = None
+    streams = listing.get("streams") if isinstance(listing, dict) else None
+    if not isinstance(streams, list) or not all(
+        isinstance(stream, dict) and "codec_type" in stream for stream in streams
+    ):
         facts = {"exit_status": completed.returncode, "stderr_excerpt": completed.stderr or ""}
         raise _PreviewFailure(
             lambda: {
@@ -913,7 +951,8 @@ def _probe_streams(source: Path, *, role: str) -> tuple[str | None, list[int | N
                 **facts,
             },
             facts=facts,
-        ) from None
+        )
+    kinds = [stream["codec_type"] for stream in streams]
     video = [stream for stream in streams if stream["codec_type"] == "video"]
     if not video:
         raise _PreviewFailure(
@@ -1082,7 +1121,7 @@ def _tool_exit_failure(tool: str, completed: subprocess.CompletedProcess[Any]) -
             **facts,
         }
 
-    return _PreviewFailure(settle, facts=facts)
+    return _PreviewFailure(settle, facts=facts, tool_exit=(tool, stderr))
 
 
 def _fake_preview(source: Path, partial: Path) -> dict[str, Any] | None:

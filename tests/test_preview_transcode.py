@@ -22,7 +22,7 @@ from click.testing import CliRunner
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara import resource_control, retention
+from sutradhara import resource_control, retention, share_probe
 from sutradhara.catalog.facts import preview_fact, record_index
 from sutradhara.catalog.models import (
     AssetDerivation,
@@ -655,13 +655,18 @@ def test_t14a_share_fault_is_a_backoff_that_is_not_counted(
     assert delivery.files() == []
     assert len(tools.of("ffmpeg")) == 5
 
-    # The share is back: the same decode failure now blocks, as T13's does.
+    # The share is back, and so are the real tools: the source's bytes are no video, so
+    # ffprobe refuses the file and the preview blocks, as T13's does.
     monkeypatch.setattr(transcode, "probe_share", lambda *args: True)
+    monkeypatch.setattr(transcode, "run_managed", tools._real)
+    real_tools = _Tools(monkeypatch)
     delivery.attempt()
     condition = delivery.condition("clip.mov")
     assert (condition.condition, condition.reason) == (CONDITION_BLOCKED, "stderr-pattern:damage")
     observed = delivery.attempts()[-1].detail["observations"]
-    assert [o["origin"] for o in observed if "origin" in o] == ["ffmpeg-stderr"]
+    assert [o["origin"] for o in observed if "origin" in o] == ["ffprobe-stderr"]
+    assert len(real_tools.of("ffprobe")) == 1
+    assert real_tools.of("ffmpeg") == []
     assert delivery.snapshot() == before
     assert delivery.fact("clip.mov") is None
 
@@ -1244,3 +1249,143 @@ def test_t26_sutra_jobs_run_starts_no_preview(
     assert [o.result.detail for o in outcomes] == ["preview recorded"]
     assert delivery.fact("clip.mov") is not None
     assert delivery.files() == [delivery.final("clip.mov")]
+
+
+# T25: a tool prints the system's I/O text (H6).
+
+VIDEO_LISTING = json.dumps({"streams": [{"codec_type": "video", "field_order": "progressive"}]})
+
+
+def _stand_in_delivery(
+    folder: Path, monkeypatch: pytest.MonkeyPatch, stand_in: Any, *, probe: bool = True
+) -> tuple[_Delivery, _Tools, list[Any]]:
+    """One eligible video in a catalogue of its own, with a stand-in for both tools."""
+    folder.mkdir()
+    delivery = _deliver(folder, {"clip.mov": ORIGINAL}, size=1_200_000)
+    tools = _Tools(monkeypatch, stand_in)
+    probes = _probe_spy(monkeypatch, answer=probe)
+    delivery.reconcile()
+    return delivery, tools, probes
+
+
+def _exits_with(failing: str, stderr: str) -> Any:
+    """`failing` exits 1 with this stderr; ffprobe otherwise lists one video stream."""
+
+    def stand_in(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        if Path(argv[0]).name == failing:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr=stderr)
+        return subprocess.CompletedProcess(argv, 0, stdout=VIDEO_LISTING, stderr="")
+
+    return stand_in
+
+
+def _row(delivery: _Delivery) -> tuple[str, str | None, int]:
+    condition = delivery.condition("clip.mov")
+    return condition.condition, condition.reason, condition.attempt_count
+
+
+@needs_tools
+def test_t25_a_tool_that_prints_the_systems_io_text_met_a_share_fault(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcode, "current_tool_version", lambda tool: "test")
+    eio = os.strerror(errno.EIO)
+    for failing in ("ffprobe", "ffmpeg"):
+        stderr = f"clip.mov: {eio}\n{DAMAGE_STDERR}"
+        delivery, tools, probes = _stand_in_delivery(
+            tmp_path / failing, monkeypatch, _exits_with(failing, stderr)
+        )
+        source = delivery.sources["clip.mov"]
+        for number in range(1, 4):
+            outcomes = delivery.attempt()
+            assert delivery.condition("clip.mov").reason == REASON_SHARE_TRANSIENT, (
+                f"{failing}'s I/O error was taken for a damaged file"
+            )
+            assert _row(delivery) == (CONDITION_BACKOFF, REASON_SHARE_TRANSIENT, 0), number
+            assert [o.result.detail for o in outcomes] == [
+                f"share fault while making the preview of {source}: {failing} printed '{eio}'"
+            ]
+            observed = delivery.attempts()[-1].detail["observations"]
+            assert {"tool_version": "test", "exit_status": 1, "stderr_excerpt": stderr} in observed
+            assert not any("matched_pattern" in o for o in observed)
+        assert probes == [], "the probe is not asked"
+        assert len(delivery.attempts()) == 3
+        assert len(tools.of(failing)) == 3
+        assert delivery.files() == []
+        assert delivery.fact("clip.mov") is None
+
+    # Each errno of the one transient set, its text alone.
+    for number in sorted(share_probe.TRANSIENT_SHARE_ERRNOS):
+        text = os.strerror(number)
+        delivery, _tools, probes = _stand_in_delivery(
+            tmp_path / f"errno-{number}", monkeypatch, _exits_with("ffprobe", f"clip.mov: {text}\n")
+        )
+        outcomes = delivery.drain()
+        assert _row(delivery) == (CONDITION_BACKOFF, REASON_SHARE_TRANSIENT, 0), (number, text)
+        assert outcomes[0].result.detail.endswith(f": ffprobe printed '{text}'"), number
+        assert probes == []
+
+    # Control: another errno's text decides nothing, and the damage pattern blocks as before.
+    enoent = f"clip.mov: {os.strerror(errno.ENOENT)}\n{DAMAGE_STDERR}"
+    delivery, _tools, probes = _stand_in_delivery(
+        tmp_path / "enoent", monkeypatch, _exits_with("ffprobe", enoent)
+    )
+    delivery.drain()
+    assert _row(delivery) == (CONDITION_BLOCKED, "stderr-pattern:damage", 0)
+    assert len(probes) == 1
+
+    # The two other share faults name the file and what said so.
+    delivery, _tools, probes = _stand_in_delivery(
+        tmp_path / "probe", monkeypatch, _exits_with("ffprobe", DAMAGE_STDERR), probe=False
+    )
+    outcomes = delivery.drain()
+    source = delivery.sources["clip.mov"]
+    assert [o.result.detail for o in outcomes] == [
+        f"share fault while making the preview of {source}: the share probe failed"
+    ]
+    assert len(probes) == 1
+
+    def raises(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        raise OSError(errno.EIO, eio, "ffprobe")
+
+    delivery, _tools, probes = _stand_in_delivery(tmp_path / "raised", monkeypatch, raises)
+    outcomes = delivery.drain()
+    source = delivery.sources["clip.mov"]
+    assert [o.result.detail for o in outcomes] == [
+        f"share fault while making the preview of {source}: [Errno 5] {eio}: 'ffprobe'"
+    ]
+    assert probes == []
+    assert _row(delivery) == (CONDITION_BACKOFF, REASON_SHARE_TRANSIENT, 0)
+
+
+# T28: ffprobe's output is read strictly (H7).
+
+
+@needs_tools
+def test_t28_ffprobe_output_that_is_no_stream_listing_is_an_operational_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcode, "current_tool_version", lambda tool: "test")
+
+    def outcome(label: str, streams: Any) -> tuple[tuple[str, str | None, int], str]:
+        def stand_in(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            listing = json.dumps({"streams": streams})
+            return subprocess.CompletedProcess(argv, 0, stdout=listing, stderr="")
+
+        delivery, tools, _probes = _stand_in_delivery(tmp_path / label, monkeypatch, stand_in)
+        outcomes = delivery.drain()
+        assert tools.of("ffmpeg") == [], label
+        assert len(tools.of("ffprobe")) == 1, label
+        state = outcomes[0].result.step_state["transcode"]
+        return _row(delivery), str(state.get("reason", state["kind"]))
+
+    counted = ((CONDITION_BACKOFF, "unclassified", 1), "ffprobe-operational-failure")
+    assert outcome("a-mapping", {}) == counted, "`streams` that is no list was read as no video"
+    assert outcome("a-string", "") == counted
+    # Controls: these are today's answers.
+    assert outcome("a-number-in-the-list", [1]) == counted
+    assert outcome("a-mapping-without-the-key", [{}]) == counted
+    assert outcome("an-empty-list", []) == (
+        (CONDITION_BLOCKED, "no-video-stream", 0),
+        "no_video_stream",
+    )
