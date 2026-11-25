@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import fcntl
 import json
+import math
 import os
+import re
+import time
 from pathlib import Path
-from typing import cast
+from typing import IO, cast
+from zoneinfo import ZoneInfo
 
 import click
 from sqlalchemy import select
@@ -41,6 +46,7 @@ from sutradhara.archive_restore import (
 )
 from sutradhara.archive_submission import ArchiveSubmissionError, archive_submission
 from sutradhara.archive_sweeper import sweep_bundles
+from sutradhara.archive_window import OPERATOR_SENTENCES, WindowConfig, next_deadline, run_window
 from sutradhara.artifactclass_policy import (
     apply_artifactclass_policy_file,
     get_artifactclass_policy,
@@ -60,7 +66,25 @@ from sutradhara.hdcache.manager import (
 )
 from sutradhara.jobs.handlers.bundle_sweep import sweep_backends
 from sutradhara.replication import WritableStorageBackend
+from sutradhara.share_probe import probe_configuration
 from sutradhara.staging import StagingHeld
+
+# Site settings (what can differ between sites is configuration): each is an
+# environment variable with the default the site kit relies on, read through
+# ``_site_setting`` by the window, ``enqueue-held`` and the report alike.
+_ENQUEUE_LOCK_SETTING = "SUTRA_ENQUEUE_LOCK_PATH"
+_WINDOW_LOG_SETTING = "SUTRA_WINDOW_LOG_PATH"
+_WINDOW_TIMEZONE_SETTING = "SUTRA_WINDOW_TIMEZONE"
+_SITE_SETTING_DEFAULTS = {
+    _ENQUEUE_LOCK_SETTING: "/run/sutradhara/enqueue-held.lock",
+    _WINDOW_LOG_SETTING: "/var/lib/sutradhara/window.jsonl",
+    _WINDOW_TIMEZONE_SETTING: "Asia/Kolkata",
+}
+
+# The window tries the enqueue lock every 5 s for up to 1,800 s (contract W4).
+_WINDOW_LOCK_POLL_SECONDS = 5
+_WINDOW_LOCK_WAIT_SECONDS = 1800
+_UNTIL_PATTERN = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])")
 
 
 @click.group("archive")
@@ -335,18 +359,40 @@ def _enqueue_error_text(exc: Exception) -> str:
     return str(exc)
 
 
+def _site_setting(name: str) -> str:
+    """Read one site setting, or its default; an invalid value is a configuration error."""
+    value = os.environ.get(name)
+    if value is None:
+        value = _SITE_SETTING_DEFAULTS[name]
+    if name == _WINDOW_TIMEZONE_SETTING:
+        try:
+            if not value:
+                raise ValueError("empty")
+            ZoneInfo(value)
+        except (KeyError, ValueError, OSError) as exc:
+            # An unknown name is ZoneInfoNotFoundError (a KeyError), a malformed
+            # one ValueError, a directory's name OSError.
+            raise click.ClickException(
+                f"{name} must be an IANA time zone name such as Asia/Kolkata; got {value!r}"
+            ) from exc
+    elif not os.path.isabs(value):
+        raise click.ClickException(f"{name} must be an absolute path; got {value!r}")
+    return value
+
+
 @archive_group.command("enqueue-held")
 def enqueue_held() -> None:
     """Enqueue held deliveries under the shared, whole-pass nonblocking lock."""
-    lockfile = Path("/run/sutradhara/enqueue-held.lock")
+    lockfile = Path(_site_setting(_ENQUEUE_LOCK_SETTING))
     lockfile.parent.mkdir(parents=True, exist_ok=True)
     with lockfile.open("a+") as lock:
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise click.ClickException(
-                "another enqueue-held pass or window holds the lock"
-            ) from exc
+        except BlockingIOError:
+            # The holder runs the same pass, so a skipped pass is not a failure
+            # (a failed unit every 15 minutes of every night would bury real ones).
+            click.echo("skipped: a window or another enqueue-held pass holds the lock")
+            return
         try:
             with session_scope(make_engine()) as session:
                 try:
@@ -357,6 +403,144 @@ def enqueue_held() -> None:
                 click.echo(intake_id)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _window_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _window_sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+def _parse_until(ctx: click.Context, param: click.Parameter, value: str | None) -> dt.time | None:
+    if value is None:
+        return None
+    match = _UNTIL_PATTERN.fullmatch(value)
+    if match is None:
+        raise click.BadParameter("expected a 24-hour wall time HH:MM, for example 07:30")
+    return dt.time(int(match.group(1)), int(match.group(2)))
+
+
+def _window_configuration() -> tuple[WindowConfig, str, str]:
+    """Read the window's settings; each failure names its variable (exit 1)."""
+    serial = os.environ.get("SUTRA_WINDOW_LIBRARY_SERIAL", "")
+    if not serial.strip():
+        raise click.ClickException(
+            "SUTRA_WINDOW_LIBRARY_SERIAL must be set to the library's serial"
+        )
+    bay = os.environ.get("SUTRA_WINDOW_BAY", "")
+    if not (bay.isascii() and bay.isdigit()):
+        raise click.ClickException(
+            f"SUTRA_WINDOW_BAY must be the drive bay as digits only; got {bay!r}"
+        )
+    raw_rate = os.environ.get("SUTRA_WINDOW_RATE_BYTES_PER_S", "")
+    try:
+        rate = float(raw_rate)
+    except ValueError:
+        rate = math.nan
+    if not math.isfinite(rate) or rate <= 0:
+        raise click.ClickException(
+            "SUTRA_WINDOW_RATE_BYTES_PER_S must be a finite number greater than zero; "
+            f"got {raw_rate!r}"
+        )
+    try:
+        probe_paths, probe_timeout = probe_configuration()
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    lock_path = _site_setting(_ENQUEUE_LOCK_SETTING)
+    log_path = _site_setting(_WINDOW_LOG_SETTING)
+    zone = ZoneInfo(_site_setting(_WINDOW_TIMEZONE_SETTING))
+    config = WindowConfig(
+        library_serial=serial,
+        bay=int(bay),
+        rate_bytes_per_s=rate,
+        probe_paths=probe_paths,
+        probe_timeout_s=probe_timeout,
+        timezone=zone,
+    )
+    return config, lock_path, log_path
+
+
+def _take_window_lock(lock: IO[str]) -> None:
+    """Take the enqueue lock, waiting for a pass that started at the same second."""
+
+    def attempt() -> bool:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    if attempt():
+        return
+    started = _window_now()
+    click.echo(
+        "waiting for the enqueue lock (an enqueue-held pass or another window holds it), "
+        f"up to {_WINDOW_LOCK_WAIT_SECONDS} s"
+    )
+    while True:
+        _window_sleep(_WINDOW_LOCK_POLL_SECONDS)
+        waited = int((_window_now() - started).total_seconds())
+        if attempt():
+            click.echo(f"enqueue lock taken after {waited} s")
+            return
+        if waited >= _WINDOW_LOCK_WAIT_SECONDS:
+            raise click.ClickException("another window or enqueue-held pass holds the lock")
+
+
+@archive_group.group("window", invoke_without_command=True)
+@click.option(
+    "--until",
+    callback=_parse_until,
+    default=None,
+    metavar="HH:MM",
+    help="Wall time in the site's zone at which the window ends (its next occurrence).",
+)
+@click.pass_context
+def window_group(ctx: click.Context, until: dt.time | None) -> None:
+    """Write waiting batches to tape until HH:MM; `report` prints the morning report.
+
+    The window holds the enqueue lock from start to end and runs the held
+    enqueue pass itself each cycle. It exits 0 at its deadline (or when the
+    next batch cannot finish in the time left), 2 when someone must act, and 1
+    on a configuration error, a lock it could not take or an exception.
+    """
+    if ctx.invoked_subcommand is not None:
+        if until is not None:
+            raise click.UsageError("--until belongs to the window itself, not to a subcommand")
+        return
+    if until is None:
+        raise click.UsageError("--until HH:MM is required")
+    started = _window_now()
+    config, lock_path, log_path = _window_configuration()
+    # The deadline is fixed at the start and still governs after a wait for the lock.
+    deadline = next_deadline(started, until, config.timezone)
+    lockfile = Path(lock_path)
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    with lockfile.open("a+") as lock:
+        _take_window_lock(lock)
+        try:
+            result = run_window(
+                make_engine(),
+                until=deadline,
+                config=config,
+                log_path=Path(log_path),
+                now=_window_now,
+                sleep=_window_sleep,
+            )
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    click.echo(result.stop_reason)
+    if result.exit_code != 0:
+        click.echo(OPERATOR_SENTENCES[result.stop_reason])
+    ctx.exit(result.exit_code)
+
+
+@window_group.command("report")
+def window_report() -> None:
+    """Print the morning report (read-only)."""
+    raise click.ClickException("the morning report is not in this build")
 
 
 @bundle_group.command("flush")

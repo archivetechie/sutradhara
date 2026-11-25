@@ -1,0 +1,850 @@
+"""The night window (order C3b): ``sutra archive window`` and its runner.
+
+Every test runs the real job engine and worker: the window's injected ``sleep``
+drains a ``JobWorker`` and advances the injected clock, so one process carries
+a job from ``submit`` through the sweep or repair handler, the fan-out and the
+backend seam to the observation the window reads. Only the backend is a double.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+from click.testing import CliRunner
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+import sutradhara.cli.archive as archive_cli
+from sutradhara import archive_window
+from sutradhara.archive_bundle import enqueue_artifact
+from sutradhara.archive_enqueue import ArchiveEnqueueError
+from sutradhara.archive_fanout import LocalArchiveBuilder
+from sutradhara.archive_window import WindowConfig, WindowResult, next_deadline, run_window
+from sutradhara.artifactclass_policy import (
+    ArtifactClassPolicy,
+    BundlingPolicy,
+    DurabilityPolicy,
+    PlacementPolicy,
+    apply_artifactclass_policy,
+    get_artifactclass_policy,
+)
+from sutradhara.backend.port import (
+    BackendLocator,
+    BackendUnavailableError,
+    ByteRange,
+    CopyRecord,
+    VerifyObserver,
+    VerifyResult,
+)
+from sutradhara.catalog.models import Backend, Bundle, LogicalAsset, Pool
+from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.catalog.types import BackendKind, BackendTier, content_hash
+from sutradhara.cli.main import cli
+from sutradhara.durability import bundle_replication_status
+from sutradhara.jobs.config import WorkerConfig
+from sutradhara.jobs.engine import submit
+from sutradhara.jobs.models import Job, JobStatus
+from sutradhara.jobs.worker import JobWorker
+from sutradhara.sealing.port import Representation
+
+SITE = ZoneInfo("Asia/Kolkata")
+LINE_KEYS = {
+    "date",
+    "started_at",
+    "ended_at",
+    "until",
+    "stop_reason",
+    "stop_detail",
+    "selected",
+    "flushed",
+    "repaired",
+    "rolled",
+    "blocked_repairs",
+    "failed",
+    "enqueue_errors",
+    "last_tape",
+}
+
+
+@pytest.fixture
+def engine(tmp_path: Path) -> Iterator[Engine]:
+    eng = make_engine(f"sqlite:///{tmp_path / 'window.db'}")
+    create_all(eng)
+    yield eng
+    eng.dispose()
+
+
+class _TapeBackend:
+    """In-memory writable backend with a bay, scripted refusals and tape identity.
+
+    ``refuse[pool]`` is a list of texts: each write to that pool raises the next
+    one until the list is empty, as a daemon refusal reaches the fan-out.
+    ``lookup_pool_object`` answers ``None`` and ``reissue_after_absent`` is true,
+    which is the real backend's answer for an object that never landed.
+    """
+
+    reissue_after_absent = True
+    holds_names = False
+
+    def __init__(self) -> None:
+        self.name = "rem"
+        self.bay: list[str] | str = "idle"
+        self.bay_calls: list[tuple[str, int]] = []
+        self.refuse: dict[str, list[str]] = {}
+        self.unmeasured_pools: set[str] = set()
+        self.tape_uuid: str | None = None
+        self.objects: dict[str, bytes] = {}
+        self.writes: list[str] = []
+
+    def bay_state(self, library_serial: str, bay: int) -> str:
+        self.bay_calls.append((library_serial, bay))
+        if isinstance(self.bay, str):
+            return self.bay
+        return self.bay.pop(0) if len(self.bay) > 1 else self.bay[0]
+
+    def lookup_pool_object(self, pool, object_name, *, candidate_digests):
+        return None
+
+    def write_object_to_pool(
+        self,
+        source: Path | str,
+        pool: str,
+        *,
+        caller_object_id: str | None = None,
+        content_sha256: bytes | None = None,
+    ) -> CopyRecord:
+        self.writes.append(pool)
+        if self.refuse.get(pool):
+            raise BackendUnavailableError(self.refuse[pool].pop(0))
+        data = Path(source).read_bytes()
+        digest = content_hash(hashlib.sha256(data).digest())
+        object_id = f"object-{len(self.objects) + 1}"
+        self.objects[object_id] = data
+        locator = {"pool_id": pool, "object_id": object_id, "content_sha256": digest.hex()}
+        if self.tape_uuid is not None:
+            locator["tape_uuid"] = self.tape_uuid
+        return CopyRecord(
+            logical_id=digest, native_locator=locator, integrity_hash=digest, size_bytes=len(data)
+        )
+
+    def enumerate(self) -> Iterator[CopyRecord]:
+        return iter(())
+
+    def read_range(self, locator: BackendLocator, byte_range: ByteRange) -> bytes:
+        data = self.objects[str(locator["object_id"])]
+        return data if byte_range.is_whole_object else data[byte_range.start : byte_range.end]
+
+    @contextmanager
+    def open_range_chunks(
+        self, locator: BackendLocator, byte_range: ByteRange, *, chunk_bytes: int
+    ) -> Iterator[Iterator[bytes]]:
+        data = self.read_range(locator, byte_range)
+        yield (data[cursor : cursor + chunk_bytes] for cursor in range(0, len(data), chunk_bytes))
+
+    def verify(
+        self, locator: BackendLocator, *, observe: VerifyObserver | None = None
+    ) -> VerifyResult:
+        if str(locator["pool_id"]) in self.unmeasured_pools:
+            return VerifyResult(ok=True, measured=False, detail="read-back not measured")
+        data = self.read_range(locator, ByteRange(0, 0))
+        if observe is not None:
+            observe(0, data)
+        actual = content_hash(hashlib.sha256(data).digest())
+        expected = content_hash(bytes.fromhex(str(locator["content_sha256"])))
+        return VerifyResult(ok=actual == expected, measured=True, actual_hash=actual)
+
+
+def _install_class(session: Session, artifactclass: str, *, pools: tuple[str, ...]) -> None:
+    for pool_id in pools:
+        if session.get(Pool, pool_id) is not None:
+            continue
+        backend = Backend(
+            name=pool_id, kind=BackendKind.MEMORY, tier=BackendTier.CATALOG_AUTHORITATIVE
+        )
+        session.add(backend)
+        session.flush()
+        session.add(
+            Pool(id=pool_id, backend_id=backend.id, representation=Representation.RAW_BYTES.value)
+        )
+    session.flush()
+    apply_artifactclass_policy(
+        session,
+        artifactclass,
+        ArtifactClassPolicy(
+            ruleset=f"{artifactclass}.rules",
+            placements=tuple(PlacementPolicy(pool_id) for pool_id in pools),
+            bundling=BundlingPolicy(target_gb=100 / 1_000_000_000, max_age_seconds=3600),
+            restore_preference=pools,
+            expect="messy",
+            durability=DurabilityPolicy(min_copies=1, min_impl_families=1),
+        ),
+    )
+
+
+def _enqueue(session: Session, *, artifactclass: str, source: Path, member_path: str) -> Bundle:
+    data = source.read_bytes()
+    asset_hash = hashlib.sha256(data).digest()
+    if session.get(LogicalAsset, asset_hash) is None:
+        session.add(LogicalAsset(content_sha256=asset_hash, size_bytes=len(data)))
+        session.flush()
+    bundle, _, _ = enqueue_artifact(
+        session,
+        artifactclass=artifactclass,
+        policy=get_artifactclass_policy(session, artifactclass),
+        logical_asset_hash=asset_hash,
+        source_path=source,
+        member_path=member_path,
+    )
+    return bundle
+
+
+def _source(tmp_path: Path, name: str, size: int = 60) -> Path:
+    path = tmp_path / "sources" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(name.encode().ljust(size, b"."))
+    return path
+
+
+def _due_bundles(engine: Engine, tmp_path: Path, count: int, *, prefix: str = "w") -> list[str]:
+    """Due bundles (120 bytes each) of separate classes and pools, oldest first."""
+    now = dt.datetime.now(dt.UTC)
+    identifiers = []
+    with session_scope(engine) as session:
+        for index in range(count):
+            name = f"{prefix}{index}"
+            _install_class(session, name, pools=(f"pool-{name}",))
+            for suffix in ("a", "b"):
+                bundle = _enqueue(
+                    session,
+                    artifactclass=name,
+                    source=_source(tmp_path, f"{name}-{suffix}"),
+                    member_path=f"{name}-{suffix}",
+                )
+            bundle.opened_at = now - dt.timedelta(seconds=1000 - index)
+            identifiers.append(bundle.id)
+    return identifiers
+
+
+class _Night:
+    """Drives one window: an injected clock, a draining sleep and the CLI's seams."""
+
+    def __init__(
+        self, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: Any = None
+    ) -> None:
+        self.engine = engine
+        self.monkeypatch = monkeypatch
+        self.backend = backend or _TapeBackend()
+        self.lock_path = tmp_path / "run" / "enqueue-held.lock"
+        self.log_path = tmp_path / "state" / "window.jsonl"
+        self.slept = 0.0
+        self.sleeps: list[float] = []
+        self.drain: Callable[[], bool] = lambda: True
+        self.before_sleep: list[Callable[[], None]] = []
+        self.enqueue_calls = 0
+        self.rate = 1_000_000.0
+        monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: self.backend)
+        for handler in ("bundle_sweep", "bundle_repair"):
+            monkeypatch.setattr(
+                f"sutradhara.jobs.handlers.{handler}.make_archive_builder",
+                lambda **kw: self.builder(),
+            )
+        self.builder: Callable[[], Any] = LocalArchiveBuilder
+        monkeypatch.setattr(archive_window, "enqueue_held_deliveries", self._enqueue_pass)
+        self.on_enqueue: Callable[[], None] = lambda: None
+
+    def _enqueue_pass(self, session: Session) -> list[str]:
+        self.enqueue_calls += 1
+        self.on_enqueue()
+        return []
+
+    def now(self) -> dt.datetime:
+        # Never a time frozen at the test's start: conditions and jobs are
+        # stamped with the real clock, and a simulated wait must carry a
+        # condition past its backoff as a real one would.
+        return dt.datetime.now(dt.UTC) + dt.timedelta(seconds=self.slept)
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        for hook in list(self.before_sleep):
+            hook()
+        if self.drain():
+            JobWorker(self.engine, config=WorkerConfig(executor_workers=1)).drain()
+        self.slept += seconds
+
+    def run(self, seconds: float = 3600) -> WindowResult:
+        """Run the runner function itself for ``seconds`` of simulated time."""
+        config = WindowConfig(
+            library_serial="LL01-SERIAL",
+            bay=0,
+            rate_bytes_per_s=self.rate,
+            probe_paths=(),
+            probe_timeout_s=20.0,
+            timezone=SITE,
+        )
+        return run_window(
+            self.engine,
+            until=self.now() + dt.timedelta(seconds=seconds),
+            config=config,
+            log_path=self.log_path,
+            now=self.now,
+            sleep=self.sleep,
+        )
+
+    def cli_environment(self) -> None:
+        self.monkeypatch.setenv("SUTRA_WINDOW_LIBRARY_SERIAL", "LL01-SERIAL")
+        self.monkeypatch.setenv("SUTRA_WINDOW_BAY", "0")
+        self.monkeypatch.setenv("SUTRA_WINDOW_RATE_BYTES_PER_S", str(self.rate))
+        self.monkeypatch.setenv("SUTRA_ENQUEUE_LOCK_PATH", str(self.lock_path))
+        self.monkeypatch.setenv("SUTRA_WINDOW_LOG_PATH", str(self.log_path))
+        self.monkeypatch.delenv("SUTRA_WINDOW_TIMEZONE", raising=False)
+        self.monkeypatch.delenv("SUTRA_SHARE_SENTINELS", raising=False)
+        self.monkeypatch.setattr(archive_cli, "make_engine", lambda: self.engine)
+        self.monkeypatch.setattr(archive_cli, "_window_now", self.now)
+        self.monkeypatch.setattr(archive_cli, "_window_sleep", self.sleep)
+
+    def cli(self, minutes: int = 12):
+        """Run ``sutra archive window --until`` a wall time ``minutes`` ahead (to the minute)."""
+        self.cli_environment()
+        until = (self.now() + dt.timedelta(minutes=minutes)).astimezone(SITE).strftime("%H:%M")
+        return CliRunner().invoke(cli, ["archive", "window", "--until", until])
+
+    def lines(self) -> list[dict[str, Any]]:
+        if not self.log_path.exists():
+            return []
+        return [json.loads(line) for line in self.log_path.read_text().splitlines()]
+
+    def jobs(self) -> list[Job]:
+        with Session(self.engine) as session:
+            return list(session.scalars(select(Job).order_by(Job.id)))
+
+    def status(self, bundle_id: str) -> str:
+        with Session(self.engine) as session:
+            bundle = session.get(Bundle, bundle_id)
+            assert bundle is not None
+            return bundle.status
+
+    def verified(self, bundle_id: str) -> bool:
+        with Session(self.engine) as session:
+            status = bundle_replication_status(session, bundle_id)
+            return bool(status["want"]) and bool(status["complete"])
+
+
+def _lock_is_held(path: Path) -> bool:
+    with path.open("a+") as probe:
+        try:
+            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+# --- W5: a good night ---------------------------------------------------------
+
+
+def test_w5_good_night_flushes_due_batches_one_job_at_a_time(engine, tmp_path, monkeypatch):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.tape_uuid = "0f" * 16
+    held_under_lock: list[bool] = []
+    night.on_enqueue = lambda: held_under_lock.append(_lock_is_held(night.lock_path))
+
+    result = night.cli()
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.output.splitlines() == ["deadline"]
+    (line,) = night.lines()
+    assert set(line) == LINE_KEYS
+    assert line["stop_reason"] == "deadline"
+    assert line["stop_detail"] is None
+    assert line["selected"] == [first, second]
+    assert line["flushed"] == [first, second]
+    assert (line["repaired"], line["rolled"], line["blocked_repairs"]) == ([], [], [])
+    assert (line["failed"], line["enqueue_errors"]) == ([], [])
+    assert line["last_tape"] == "0f" * 16
+    assert line["date"] == night.now().astimezone(SITE).strftime("%Y-%m-%d")
+    for key in ("started_at", "ended_at", "until"):
+        assert dt.datetime.fromisoformat(line[key]).utcoffset() == dt.timedelta(0)
+    assert line["ended_at"] >= line["until"] > line["started_at"]
+    jobs = night.jobs()
+    assert [(job.kind, job.priority, job.required_resources) for job in jobs] == [
+        ("bundle-sweep", -10, []),
+        ("bundle-sweep", -10, []),
+    ]
+    assert [job.params for job in jobs] == [{"max_flushes": 1, "exclude": []}] * 2
+    assert all(job.status == JobStatus.SUCCEEDED for job in jobs)
+    assert jobs[0].finished_at <= jobs[1].created_at  # one write attempt at a time
+    assert night.verified(first)
+    assert night.verified(second)
+    # The enqueue pass ran each cycle, under the lock the window holds.
+    assert night.enqueue_calls >= 3
+    assert held_under_lock == [True] * night.enqueue_calls
+    assert not _lock_is_held(night.lock_path)
+
+
+def test_w5_a_flushed_batch_without_a_read_back_is_recorded_as_failed(
+    engine, tmp_path, monkeypatch
+):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.unmeasured_pools = {"pool-w0"}
+
+    result = night.run(seconds=600)
+
+    # Recorded as failed: a succeeded job and a sealed bundle prove nothing alone.
+    assert result.line["failed"] == [
+        {
+            "id": first,
+            "lane": "flush",
+            "kind": "unverified-copy",
+            "text": "sealed; the copy is not verified by read-back",
+        }
+    ]
+    assert result.line["flushed"] == []
+    assert night.status(first) == "sealed"
+    assert not night.verified(first)
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    # Excluded from both lanes: one sweep, and no repair started for it in this
+    # window (the fan-out's own pending `verify` job is not a write attempt).
+    kinds = [job.kind for job in night.jobs()]
+    assert kinds.count("bundle-sweep") == 1
+    assert "bundle-repair" not in kinds
+
+
+# --- W10: share and claim -----------------------------------------------------
+
+
+def test_w10_share_faults_and_lost_claims_are_not_failures(engine, tmp_path, monkeypatch):
+    from sutradhara import archive_sweeper
+    from sutradhara.archive_bundle import BundleClaimLost
+
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+
+    window_probe = [False]  # the window's own first probe fails: a share fault
+    monkeypatch.setattr(
+        archive_window, "probe_share", lambda paths, timeout_s: (window_probe or [True]).pop(0)
+    )
+    flush_probe = [False, False]  # two flushes find the share faulty themselves
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.probe_share",
+        lambda paths, timeout_s: (flush_probe or [True]).pop(0),
+    )
+    real_flush = archive_sweeper.flush_bundle
+    lost = [True]
+
+    def flush(session, **kwargs):
+        if not flush_probe and lost:
+            lost.pop()
+            raise BundleClaimLost(f"bundle {kwargs['bundle_id']!r} lost its claim")
+        return real_flush(session, **kwargs)
+
+    monkeypatch.setattr(archive_sweeper, "flush_bundle", flush)
+    real_selection = archive_sweeper.due_selection
+    empty = [True]
+
+    def selection(session, max_flushes, **kwargs):
+        if not lost and empty:
+            empty.pop()
+            return []
+        return real_selection(session, max_flushes, **kwargs)
+
+    monkeypatch.setattr(archive_sweeper, "due_selection", selection)
+
+    result = night.run(seconds=3600)
+
+    # The window goes on: neither share fault was counted or excluded a bundle.
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert result.line["flushed"] == [first, second]
+    assert result.line["failed"] == []
+    assert (window_probe, flush_probe, lost, empty) == ([], [], [], [])
+    # A false probe waits 300 s and writes nothing; each share failure and the
+    # empty selection wait 300 s too; the lost claim selects again at once.
+    assert night.sleeps[0] == 300
+    assert night.backend.writes == ["pool-w0", "pool-w1"]
+    jobs = night.jobs()
+    assert [job.kind for job in jobs] == ["bundle-sweep"] * 6
+    assert all(job.params["exclude"] == [] for job in jobs)
+    waits = [index for index, seconds in enumerate(night.sleeps) if seconds == 300]
+    assert len(waits) >= 4
+
+
+# --- W11: bay and time ----------------------------------------------------------
+
+
+def test_w11_unknown_bay_ends_before_any_submit(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.bay = "unknown"
+    result = night.run()
+    assert (result.stop_reason, result.exit_code) == ("bay-unknown", 2)
+    assert night.jobs() == []
+    assert night.backend.bay_calls[0] == ("LL01-SERIAL", 0)
+    assert night.sleeps == []
+
+
+def test_w11_busy_bay_is_asked_every_minute_for_half_an_hour(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.bay = "busy"
+    result = night.run(seconds=7200)
+    assert (result.stop_reason, result.exit_code) == ("bay-busy", 2)
+    assert night.sleeps == [60] * 30
+    assert 1800 <= night.slept < 1860
+    assert night.jobs() == []
+    assert night.lines()[0]["stop_detail"] is None
+
+
+def test_w11_busy_then_idle_goes_on(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.bay = ["busy", "busy", "idle"]
+    result = night.run(seconds=900)
+    assert night.sleeps[:2] == [60, 60]
+    assert result.line["flushed"] == [first]
+    assert result.stop_reason == "deadline"
+
+
+def test_w11_a_batch_too_large_for_the_time_left_is_not_started(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.rate = 0.1  # 120 bytes need 1,200 s; the window has 600
+    result = night.run(seconds=600)
+    # Submits nothing: the rate check comes before the job.
+    assert night.jobs() == []
+    assert (result.stop_reason, result.exit_code) == ("insufficient-time", 0)
+    assert result.line["stop_detail"] is None
+    assert result.line["selected"] == []
+    assert night.status(first) == "open"
+    night.rate = 0.25  # 480 s: it fits
+    assert night.run(seconds=600).line["flushed"] == [first]
+
+
+def test_w11_a_job_unfinished_at_the_deadline_is_left_to_the_worker(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False
+    result = night.run(seconds=600)  # less than the 900 s an unclaimed job is given
+    (job,) = night.jobs()
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert result.stop_detail == f"job {job.id} (bundle-sweep) was still pending at the deadline"
+    assert job.status == JobStatus.PENDING
+    assert result.line["selected"] == [first]
+    assert result.line["flushed"] == []
+    assert night.status(first) == "open"
+
+
+# --- W12: the lock --------------------------------------------------------------
+
+
+def test_w12_waits_for_the_lock_and_then_runs(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.lock_path.parent.mkdir(parents=True)
+    with night.lock_path.open("a+") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def release() -> None:
+            if night.slept >= 5:  # this sleep carries the clock to 10 s
+                fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        night.before_sleep.append(release)
+        result = night.cli()
+    lines = result.output.splitlines()
+    # Waits and then runs.
+    assert lines == [
+        "waiting for the enqueue lock (an enqueue-held pass or another window holds it), "
+        "up to 1800 s",
+        "enqueue lock taken after 10 s",
+        "deadline",
+    ]
+    assert result.exit_code == 0
+    assert night.sleeps[:2] == [5, 5]
+    assert night.lines()[0]["flushed"] == [first]
+
+
+def test_w12_gives_up_after_1800_seconds_and_writes_no_line(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False
+    night.lock_path.parent.mkdir(parents=True)
+    with night.lock_path.open("a+") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = night.cli(minutes=120)
+    assert result.exit_code == 1
+    assert result.output.splitlines() == [
+        "waiting for the enqueue lock (an enqueue-held pass or another window holds it), "
+        "up to 1800 s",
+        "Error: another window or enqueue-held pass holds the lock",
+    ]
+    assert night.sleeps == [5] * 360
+    assert night.lines() == []
+    assert not night.log_path.exists()
+    assert night.jobs() == []
+    assert night.enqueue_calls == 0
+
+
+def test_w12_enqueue_held_and_a_second_window_stand_aside(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    helper_calls: list[bool] = []
+    monkeypatch.setattr(
+        archive_cli, "enqueue_held_deliveries", lambda session: helper_calls.append(True) or []
+    )
+    inner: dict[str, Any] = {}
+
+    def during_the_window() -> None:
+        if inner:
+            return
+        inner["enqueue"] = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+        night.drain = lambda: False
+        inner["window"] = CliRunner().invoke(cli, ["archive", "window", "--until", "07:30"])
+        night.drain = lambda: True
+
+    night.on_enqueue = during_the_window
+    result = night.cli(minutes=45)
+
+    assert inner["enqueue"].exit_code == 0
+    assert inner["enqueue"].output.splitlines() == [
+        "skipped: a window or another enqueue-held pass holds the lock"
+    ]
+    assert helper_calls == []
+    # Two windows never run together: the second waited its 1,800 s and left.
+    assert inner["window"].exit_code == 1
+    assert "another window or enqueue-held pass holds the lock" in inner["window"].output
+    assert result.exit_code == 0
+    assert result.output.splitlines() == ["deadline"]  # free at the first try: no lock line
+    (line,) = night.lines()
+    assert line["flushed"] == [first]
+    # With the lock free again, enqueue-held runs its pass.
+    after = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+    assert after.exit_code == 0
+    assert helper_calls == [True]
+
+
+# --- W13: configuration and verbs -----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        ("SUTRA_WINDOW_LIBRARY_SERIAL", None),
+        ("SUTRA_WINDOW_LIBRARY_SERIAL", ""),
+        ("SUTRA_WINDOW_BAY", None),
+        ("SUTRA_WINDOW_BAY", "bay-1"),
+        ("SUTRA_WINDOW_BAY", "-1"),
+        ("SUTRA_WINDOW_RATE_BYTES_PER_S", None),
+        ("SUTRA_WINDOW_RATE_BYTES_PER_S", "0"),
+        ("SUTRA_WINDOW_RATE_BYTES_PER_S", "nan"),
+        ("SUTRA_WINDOW_RATE_BYTES_PER_S", "fast"),
+        ("SUTRA_SHARE_SENTINELS", ""),
+        ("SUTRA_ENQUEUE_LOCK_PATH", "run/enqueue-held.lock"),
+        ("SUTRA_WINDOW_LOG_PATH", "window.jsonl"),
+        ("SUTRA_WINDOW_TIMEZONE", "Mars/Olympus_Mons"),
+        ("SUTRA_WINDOW_TIMEZONE", ""),
+        ("SUTRA_WINDOW_TIMEZONE", "../etc"),
+    ],
+)
+def test_w13_a_bad_setting_exits_1_naming_it_before_the_lock(
+    engine, tmp_path, monkeypatch, variable, value
+):
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.cli_environment()
+    if value is None:
+        monkeypatch.delenv(variable)
+    else:
+        monkeypatch.setenv(variable, value)
+    result = CliRunner().invoke(cli, ["archive", "window", "--until", "07:30"])
+    assert result.exit_code == 1, result.output
+    assert variable in result.output
+    assert not night.lock_path.exists()  # before the lock
+    assert night.lines() == []
+    assert night.sleeps == []
+
+
+def test_w13_a_bad_site_setting_stops_enqueue_held_too(engine, tmp_path, monkeypatch):
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.cli_environment()
+    monkeypatch.setenv("SUTRA_ENQUEUE_LOCK_PATH", "relative.lock")
+    result = CliRunner().invoke(cli, ["archive", "enqueue-held"])
+    assert result.exit_code == 1
+    assert "SUTRA_ENQUEUE_LOCK_PATH" in result.output
+
+
+def test_w13_until_is_the_next_occurrence_in_the_site_zone(engine, tmp_path, monkeypatch):
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.cli_environment()
+    start = dt.datetime(2026, 11, 27, 14, 0, tzinfo=dt.UTC)  # 19:30 in Asia/Kolkata
+    monkeypatch.setattr(archive_cli, "_window_now", lambda: start)
+    seen: list[tuple[dt.datetime, WindowConfig, Path]] = []
+
+    def capture(engine, *, until, config, log_path, now, sleep):
+        seen.append((until, config, log_path))
+        return WindowResult("deadline", None, {})
+
+    monkeypatch.setattr(archive_cli, "run_window", capture)
+    assert CliRunner().invoke(cli, ["archive", "window", "--until", "07:30"]).exit_code == 0
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "UTC")
+    assert CliRunner().invoke(cli, ["archive", "window", "--until", "07:30"]).exit_code == 0
+    # The next morning in the site's zone, and another instant in another zone.
+    assert seen[0][0] == dt.datetime(2026, 11, 28, 2, 0, tzinfo=dt.UTC)
+    assert seen[1][0] == dt.datetime(2026, 11, 28, 7, 30, tzinfo=dt.UTC)
+    assert (seen[0][1].timezone, seen[1][1].timezone) == (SITE, ZoneInfo("UTC"))
+    assert seen[0][1] == WindowConfig("LL01-SERIAL", 0, night.rate, (), 20.0, SITE)
+    assert seen[0][2] == night.log_path
+    # A wall time later the same day is today's; one already passed is tomorrow's.
+    assert next_deadline(start, dt.time(19, 31), SITE) == start + dt.timedelta(minutes=1)
+    assert next_deadline(start, dt.time(19, 30), SITE) == start + dt.timedelta(days=1)
+
+
+def test_w13_site_settings_move_the_lock_and_the_log(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.lock_path = tmp_path / "elsewhere" / "the.lock"
+    night.log_path = tmp_path / "elsewhere" / "log" / "nights.jsonl"
+    result = night.cli()
+    assert result.exit_code == 0, result.output
+    assert night.lock_path.exists()
+    assert night.lines()[0]["flushed"] == [first]
+    moved = tmp_path / "third" / "enqueue.lock"
+    monkeypatch.setenv("SUTRA_ENQUEUE_LOCK_PATH", str(moved))
+    monkeypatch.setattr(archive_cli, "enqueue_held_deliveries", lambda session: [])
+    assert CliRunner().invoke(cli, ["archive", "enqueue-held"]).exit_code == 0
+    assert moved.exists()
+
+
+def test_w13_verbs_and_usage_errors():
+    runner = CliRunner()
+    assert runner.invoke(cli, ["archive", "window", "--help"]).exit_code == 0
+    assert runner.invoke(cli, ["archive", "window", "report", "--help"]).exit_code == 0
+    assert runner.invoke(cli, ["archive", "window"]).exit_code == 2
+    assert runner.invoke(cli, ["archive", "window", "--until", "7:30"]).exit_code == 2
+    assert runner.invoke(cli, ["archive", "window", "--until", "24:00"]).exit_code == 2
+    assert runner.invoke(cli, ["archive", "window", "--until", "07:30", "report"]).exit_code == 2
+
+
+def test_w13_an_enqueue_refusal_is_listed_and_the_due_batch_still_written(
+    engine, tmp_path, monkeypatch
+):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    refusal = "held enqueue refused: a-held: member name collides; z-held: transform renames"
+
+    def refuse() -> None:
+        raise ArchiveEnqueueError(refusal)
+
+    night.on_enqueue = refuse
+    result = night.cli()
+    # Still written: a delivery that cannot be enqueued does not stop a due batch.
+    assert night.status(first) == "sealed"
+    assert result.exit_code == 0, (result.output, result.exception)
+    (line,) = night.lines()
+    assert line["flushed"] == [first]
+    assert line["enqueue_errors"] == [refusal]  # once, however many cycles saw it
+    assert night.enqueue_calls >= 3
+    assert line["stop_reason"] == "deadline"
+
+
+# --- W14: a job no worker claims ------------------------------------------------
+
+
+def test_w14_nothing_running_ends_with_worker_not_claiming(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False
+    result = night.cli(minutes=120)
+    (job,) = night.jobs()
+    (line,) = night.lines()
+    # Ends with `worker not claiming`, 900 s after the submit.
+    assert line["stop_reason"] == "worker not claiming"
+    assert result.exit_code == 2
+    assert line["stop_detail"] == f"job {job.id} (bundle-sweep) was still pending after 900 s"
+    assert night.sleeps == [5] * 180
+    assert job.status == JobStatus.PENDING
+    assert result.output.splitlines() == [
+        "worker not claiming",
+        "The window's job was not claimed by a worker within 15 minutes, so nothing was "
+        "written after that. Check that the Sutradhara worker is running.",
+    ]
+    assert line["selected"] == [first]
+
+
+def test_w14_a_worker_that_claims_within_900_seconds_is_followed(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: night.slept >= 890
+    result = night.run(seconds=7200)
+    assert result.line["flushed"] == [first]
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+
+
+def test_w14_an_unclaimed_repair_job_ends_the_window_too(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False
+    with session_scope(engine) as session:
+        job_id = submit(session, "bundle-repair", {"bundle_id": "bundle-by-hand"}).id
+    result = night.run(seconds=7200)
+    assert (result.stop_reason, result.exit_code) == ("worker not claiming", 2)
+    assert result.stop_detail == f"job {job_id} (bundle-repair) was still pending after 900 s"
+    assert [job.id for job in night.jobs()] == [job_id]  # nothing new beside a live repair
+
+
+def _stand_in(engine: Engine) -> int:
+    """A job of another kind that is `running` and that nothing submits or runs."""
+    with session_scope(engine) as session:
+        job = submit(session, "verify")
+        job.status = JobStatus.RUNNING
+        job.started_at = dt.datetime.now(dt.UTC)
+        return job.id
+
+
+def test_w14_a_busy_worker_is_not_a_dead_one(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False  # a drain would reset the stand-in to pending
+    busy = _stand_in(engine)
+    result = night.run(seconds=3600)
+    # Does not end at 900 s: while any job runs the window keeps following.
+    assert result.stop_reason == "deadline"
+    assert night.slept >= 3590
+    sweep = night.jobs()[-1]
+    assert result.exit_code == 0
+    assert result.stop_detail == (
+        f"job {sweep.id} (bundle-sweep) was still pending at the deadline; "
+        f"job {busy} (verify) was running"
+    )
+    assert sweep.status == JobStatus.PENDING
+    assert night.status(first) == "open"
+
+
+def test_w14_the_count_starts_again_after_the_last_running_job(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False
+    busy = _stand_in(engine)
+
+    def finish() -> None:
+        if night.slept >= 1200:
+            with session_scope(engine) as session:
+                job = session.get(Job, busy)
+                job.status = JobStatus.SUCCEEDED
+                job.finished_at = dt.datetime.now(dt.UTC)
+            night.before_sleep.remove(finish)
+
+    night.before_sleep.append(finish)
+    result = night.run(seconds=7200)
+    # Not at the first poll after 1,200 s: 900 s after the last poll that found it running.
+    assert 2095 <= night.slept <= 2110
+    assert (result.stop_reason, result.exit_code) == ("worker not claiming", 2)
+    sweep = night.jobs()[-1]
+    assert result.stop_detail == f"job {sweep.id} (bundle-sweep) was still pending after 900 s"
