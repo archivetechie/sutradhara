@@ -68,6 +68,19 @@ _WINDOW_MEMO: ContextVar[dict[str, _Window] | None] = ContextVar(
 )
 
 
+@dataclass
+class _DiscoveryRecord:
+    """Where the latest page of one discovery run ended."""
+
+    last_item_id: int | None = None
+
+
+# The item id a run reads up to, and the record its pages write.
+_DISCOVERY_RUN: ContextVar[tuple[int, _DiscoveryRecord] | None] = ContextVar(
+    "derivation_discovery_run", default=None
+)
+
+
 def make_target_key(source_item_id: int, job_kind: str) -> str:
     """Return the opaque derivation target key for one source item/job kind."""
 
@@ -159,13 +172,30 @@ def reconcile_target(session: Session, target_key: str) -> None:
     )
 
 
-def discovery_page_end(session: Session, cursor: int | None, batch: int) -> int | None:
-    """Return the last item id the next discovery page would read, or None for no page."""
+def discovery_upper_bound(session: Session) -> int | None:
+    """Return the highest ingest-item id in the catalogue now, or None when there is no item."""
 
-    page = _live_prepared_statement(cursor=cursor, batch=batch)
-    ids = page.with_only_columns(IngestItem.id).subquery()
-    last: int | None = session.scalar(select(func.max(ids.c.id)))
-    return last
+    upper: int | None = session.scalar(select(func.max(IngestItem.id)))
+    return upper
+
+
+@contextmanager
+def discovery_run(upper: int) -> Iterator[_DiscoveryRecord]:
+    """Bound every discovery page read inside the block and record where each one ended.
+
+    A page reads no item whose id is above ``upper``, and sets the record's
+    ``last_item_id`` to the id of the last item it read, or to ``None`` when
+    it read none: a page's end is never computed apart from the read of the
+    page. The run belongs to the calling context, may span several sessions,
+    and holds nothing once the block exits.
+    """
+
+    record = _DiscoveryRecord()
+    token = _DISCOVERY_RUN.set((upper, record))
+    try:
+        yield record
+    finally:
+        _DISCOVERY_RUN.reset(token)
 
 
 def _live_prepared_statement(*, cursor: int | None, batch: int) -> Select[tuple[IngestItem]]:
@@ -192,6 +222,9 @@ def _live_prepared_statement(*, cursor: int | None, batch: int) -> Select[tuple[
         )
     if cursor is not None:
         query = query.where(IngestItem.id > cursor)
+    run = _DISCOVERY_RUN.get()
+    if run is not None:
+        query = query.where(IngestItem.id <= run[0])
     return query
 
 
@@ -206,7 +239,11 @@ def _live_prepared_items(
         lazyload(IngestItem.derived_from_edges),
         lazyload(IngestItem.source_for_edges),
     )
-    return list(session.scalars(query))
+    items = list(session.scalars(query))
+    run = _DISCOVERY_RUN.get()
+    if run is not None:
+        run[1].last_item_id = items[-1].id if items else None
+    return items
 
 
 def _preview_only_profile_names() -> list[str]:

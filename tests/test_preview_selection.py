@@ -6,6 +6,7 @@ import dataclasses
 import datetime as dt
 import hashlib
 import os
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,6 @@ from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PR
 from sutradhara.jobs.reconcilers.derivation import (
     derivation_entries_for_intake,
     derivation_entries_for_item,
-    discovery_page_end,
     intake_window_memo,
     make_target_key,
 )
@@ -892,18 +892,40 @@ def test_t9_discovery_reads_preview_only_profiles_while_held_or_released(
         assert "source_for_edges" not in page.__dict__
         assert page.__dict__["intake"] is held
 
-        # The page end is the last id the same page reads, to the end and not beyond.
+        # Inside a run the record follows what each page read, to the end and not beyond.
+        assert derivation.discovery_upper_bound(session) == max(ids(unprepared_items))
         cursor: int | None = None
         pages = []
-        while (end := discovery_page_end(session, cursor, 5)) is not None:
-            rows = derivation._live_prepared_items(session, cursor=cursor, batch=5)
-            assert rows[-1].id == end
-            pages.append([row.id for row in rows])
-            cursor = end
+        with derivation.discovery_run(readable[-1]) as run:
+            assert run.last_item_id is None
+            while True:
+                rows = derivation._live_prepared_items(session, cursor=cursor, batch=5)
+                if not rows:
+                    break
+                assert run.last_item_id == rows[-1].id
+                pages.append([row.id for row in rows])
+                cursor = run.last_item_id
+            assert run.last_item_id is None, "the page that reads nothing"
         assert [row_id for rows in pages for row_id in rows] == readable
         assert all(len(rows) == 5 for rows in pages[:-1])
-        assert discovery_page_end(session, readable[-1], 5) is None
-        assert discovery_page_end(session, None, 1000) == readable[-1]
+        # With the bound in the middle, no page reads past it.
+        middle = readable[len(readable) // 2]
+        below = [row_id for row_id in readable if row_id <= middle]
+        assert 0 < len(below) < len(readable)
+        with derivation.discovery_run(middle) as bounded:
+            beyond = derivation._live_prepared_items(session, cursor=middle, batch=1000)
+            assert beyond == []
+            assert bounded.last_item_id is None
+            targets = derivation.enumerate_targets(session, None, 1000)
+            assert {derivation.parse_target_key(row.target_key)[0] for row in targets} <= set(below)
+            rows = derivation._live_prepared_items(session, cursor=None, batch=1000)
+            assert [row.id for row in rows] == below
+            assert bounded.last_item_id == middle
+        # Outside a run the same call is unbounded and leaves a finished record as it was.
+        rows = derivation._live_prepared_items(session, cursor=None, batch=1000)
+        assert [row.id for row in rows] == readable
+        assert derivation._live_prepared_items(session, cursor=readable[-1], batch=5) == []
+        assert (run.last_item_id, bounded.last_item_id) == (None, middle)
 
         # Discovery observes the kept targets of the readable intakes and nothing of the rest.
         observed = discover(session, "derivation", batch=1000)
@@ -1225,3 +1247,140 @@ def test_t23_a_delivery_with_no_handover_is_held_only_by_wanted_previews(
         assert derivation_entries_for_item(session, durable) == (MIXED_PREVIEW,), "no twin preview"
         assert hold(durable, "index") in holds(mixed), "the plain entry's hold"
         assert holds(mixed) == [hold(durable, "transcode"), hold(durable, "index")]
+
+
+# T6b: "an original" is asked of the catalogue, never of the item's loaded collection (H2b).
+
+
+def test_t6b_an_edge_added_after_the_collection_was_loaded_is_still_seen(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    with Session(engine) as session:
+        intake = _add_intake(session, "delivery", profile="n1-mixed", obligated=False)
+        source = _add_item(session, intake, "a.mov", 2_000_000)
+        derived = _add_item(session, intake, "derived/1/preview.mp4", 2_000_000)
+        loaded = list(derived.derived_from_edges)
+        # The edge is added by its column, as `record_derivation` adds one.
+        session.add(
+            AssetDerivation(derived_item_id=derived.id, source_item_id=source.id, kind="preview")
+        )
+        session.flush()
+        assert derivation_entries_for_item(session, derived) == (MIXED_PLAIN,), (
+            "a derived file was given a preview"
+        )
+        assert loaded == []
+        assert derived.derived_from_edges == [], "the loaded collection does not see the edge"
+        assert derivation_entries_for_item(session, source) == (MIXED_PREVIEW, MIXED_PLAIN)
+
+
+# T24: the page cursor follows what was read (H5).
+
+
+def _t24_catalogue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Engine:
+    db_url = f"sqlite:///{tmp_path / 'n1.db'}"
+    monkeypatch.setenv("SUTRADHARA_DB_URL", db_url)
+    engine = make_engine(db_url)
+    create_all(engine)
+    return engine
+
+
+def _t24_videos(session: Session, intake: Intake, prefix: str, count: int) -> list[int]:
+    return [
+        _add_item(session, intake, f"{prefix}-{index}.mov", 2_000_000).id for index in range(count)
+    ]
+
+
+def _t24_invoke() -> Any:
+    return CliRunner().invoke(cli, ["reconcile", "derivation", "--batch", "10", "--limit", "0"])
+
+
+def _t24_observed(engine: Engine) -> set[int]:
+    with Session(engine) as session:
+        keys = session.scalars(select(ReconciliationCondition.target_key)).all()
+    return {derivation.parse_target_key(key)[0] for key in keys}
+
+
+def _act_in_the_first_discover(monkeypatch: pytest.MonkeyPatch, act: Any) -> list[int | None]:
+    """Replace the command's `discover` by one that acts once, then calls the real one."""
+    real = reconcile_cli.discover
+    cursors: list[int | None] = []
+
+    def discover_after_acting(*args: Any, **kwargs: Any) -> int:
+        if not cursors:
+            act()
+        cursors.append(kwargs["cursor"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile_cli, "discover", discover_after_acting)
+    return cursors
+
+
+def test_t24_upper_bound_is_the_highest_item_id(engine: Engine) -> None:
+    with Session(engine) as session:
+        assert derivation.discovery_upper_bound(session) is None
+        readable = _add_intake(session, "readable")
+        _t24_videos(session, readable, "clip", 3)
+        unprepared = _add_intake(session, "unprepared", profile=None)
+        last = _t24_videos(session, unprepared, "clip", 2)[-1]
+        assert derivation.discovery_upper_bound(session) == last, "whether or not it is readable"
+
+
+def test_t24a_the_cursor_moves_only_as_far_as_the_page_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _t24_catalogue(tmp_path, monkeypatch)
+    with session_scope(engine) as session:
+        late = _t24_videos(session, _add_intake(session, "late", profile=None), "late", 12)
+        notes = _add_intake(session, "notes")
+        for index in range(25):
+            _add_item(session, notes, f"note-{index}.txt", 2_000_000)
+        videos = _t24_videos(session, _add_intake(session, "delivery-a"), "clip", 40)
+        every = sorted(session.scalars(select(IngestItem.id)))
+    assert len(every) == 77
+
+    def make_late_readable() -> None:
+        with sqlite3.connect(tmp_path / "n1.db", timeout=5) as other:
+            changed = other.execute(
+                "UPDATE intake SET requested_profile = 'seg-preview' WHERE intake_id = 'late'"
+            )
+            assert changed.rowcount == 1
+
+    cursors = _act_in_the_first_discover(monkeypatch, make_late_readable)
+    result = _t24_invoke()
+
+    assert _t24_observed(engine) == {*late, *videos}, (
+        "a page moved the cursor past items it never read"
+    )
+    assert result.exit_code == 0, result.output
+    assert "observed 52 target(s), processed 0 condition(s)" in result.output
+    # Each page moves the cursor to its own last item, the page with no target included
+    # (items 21 to 30 are notes), and the run ends at the page that reads nothing.
+    assert cursors == [None, *every[9::10], every[-1]]
+
+
+def test_t24b_a_run_ends_at_the_items_that_existed_when_it_began(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = _t24_catalogue(tmp_path, monkeypatch)
+    with session_scope(engine) as session:
+        videos = _t24_videos(session, _add_intake(session, "delivery-a"), "clip", 25)
+    added: list[int] = []
+
+    def add_five() -> None:
+        with session_scope(engine) as other:
+            intake = other.get(Intake, "delivery-a")
+            assert intake is not None
+            added.extend(_t24_videos(other, intake, "added", 5))
+
+    cursors = _act_in_the_first_discover(monkeypatch, add_five)
+    first = _t24_invoke()
+
+    assert not _t24_observed(engine) & set(added), "the run read items added after it began"
+    assert len(added) == 5
+    assert first.exit_code == 0, first.output
+    assert _t24_observed(engine) == set(videos)
+    assert cursors == [None, videos[9], videos[19], videos[24]]
+    second = _t24_invoke()
+    assert second.exit_code == 0, second.output
+    assert _t24_observed(engine) == {*videos, *added}

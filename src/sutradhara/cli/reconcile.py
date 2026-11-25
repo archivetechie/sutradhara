@@ -137,21 +137,26 @@ def _reconcile_derivation_to_the_end(engine: Engine, *, batch: int, limit: int) 
     """Discover every page of the derivation domain, then process one bounded worklist.
 
     Each page commits in its own transaction, so a failure in a later page
-    keeps what the earlier pages observed.
+    keeps what the earlier pages observed. The cursor moves to the last item
+    a page itself read, and the run ends at the items that existed when it
+    began: later ones are the next run's.
     """
 
     domain = _derivation_reconciler.DOMAIN
     with session_scope(engine) as session:
         reopen_version_bumped(session, domain)
+        upper = _derivation_reconciler.discovery_upper_bound(session)
     discovered = 0
-    cursor: int | None = None
-    while True:
-        with session_scope(engine) as session:
-            page_end = _derivation_reconciler.discovery_page_end(session, cursor, batch)
-            if page_end is None:
-                break
-            discovered += discover(session, domain, batch=batch, cursor=cursor)
-        cursor = page_end
+    if upper is not None:
+        cursor: int | None = None
+        with _derivation_reconciler.discovery_run(upper) as run:
+            while True:
+                with session_scope(engine) as session:
+                    discovered += discover(session, domain, batch=batch, cursor=cursor)
+                # The page has committed; it read nothing, or the cursor follows it.
+                if run.last_item_id is None:
+                    break
+                cursor = run.last_item_id
     with session_scope(engine) as session:
         processed = process(session, domain, limit=limit)
     return discovered, processed
