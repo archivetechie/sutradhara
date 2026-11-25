@@ -989,3 +989,273 @@ def test_w6_a_live_write_job_is_followed_and_nothing_new_is_submitted(
         assert result.line["repaired"] == [first]
     assert result.line["flushed"] == ([second] if left == "repair" else [first, second])
     assert result.line["failed"] == []
+
+
+# --- W7: what a failed write means ----------------------------------------------
+
+OPEN = "Remanence OpenWriteSession at 'unix:///run/rem.sock' failed: "
+SESSION = "Remanence write session at 'unix:///run/rem.sock' failed: "
+NO_WRITABLE = (
+    OPEN + "FAILED_PRECONDITION: pool pool-w0 has no writable tapes (1 rejection(s)): "
+    "tape VOL001L9: "
+)
+MAINTENANCE = "is sealed, seal-due or finalizing; maintenance must complete before Object admission"
+ROLL = SESSION + (
+    "FAILED_PRECONDITION: terminal finalization is decided, "
+    "reopen against the pool to roll placement"
+)
+TORN = OPEN + "UNAVAILABLE: append suffix at LBA 4096 could not be proven empty"
+
+ENDING = [
+    (NO_WRITABLE + 'tape is not ready for writing: state="sealed"', "load a blank tape"),
+    (OPEN + "NOT_FOUND: pool pool-w0 has no eligible tapes", "load a blank tape"),
+    (
+        SESSION + "RESOURCE_EXHAUSTED: selected tape has insufficient capacity: "
+        "object_size=240, raw_capacity=100, used=90",
+        "load a blank tape",
+    ),
+    (NO_WRITABLE + MAINTENANCE, "tape needs its closing step"),
+    (
+        SESSION + "OUT_OF_RANGE: object too large for an empty tape: object_size=240",
+        "file too large for one tape",
+    ),
+    (
+        SESSION + "FAILED_PRECONDITION: pool pool-w0 rejected the Object on a fresh tape; "
+        "no Object was written",
+        "file too large for one tape",
+    ),
+    (f"{TORN} {archive_window.TORN_TAIL_MARK}", "tape end unreadable"),
+]
+
+
+@pytest.mark.parametrize(("text", "stop_reason"), ENDING)
+def test_w7_a_media_refusal_ends_the_window_at_once(
+    engine, tmp_path, monkeypatch, text, stop_reason
+):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [text]
+    result = night.run()
+    assert (result.stop_reason, result.exit_code) == (stop_reason, 2)
+    assert result.stop_detail == (
+        f"sealed with no copy: transient-backend-failure: pool pool-w0: "
+        f"transient-backend-failure: {text}"
+    )
+    assert night.backend.writes == ["pool-w0"]  # no second write attempt
+    assert [job.kind for job in night.jobs()] == ["bundle-sweep"]
+    assert result.line["selected"] == [first]
+    assert (result.line["flushed"], result.line["failed"]) == ([], [])
+    assert night.status(second) == "open"
+    assert stop_reason in archive_window.OPERATOR_SENTENCES
+
+
+@pytest.mark.parametrize(
+    "detail", ["active tape-I/O fence", 'tape is not ready for writing: state="degraded"']
+)
+def test_w7_no_writable_tapes_with_another_fault_is_not_a_blank_tape(
+    engine, tmp_path, monkeypatch, detail
+):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [NO_WRITABLE + detail]
+    result = night.run(seconds=600)
+    # `other`: recorded and skipped; the substring alone is not a missing blank.
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert [(entry["id"], entry["lane"], entry["kind"]) for entry in result.line["failed"]] == [
+        (first, "flush", "sealed-without-copy")
+    ]
+    assert result.line["failed"][0]["text"].endswith(NO_WRITABLE + detail)
+    assert result.line["flushed"] == [second]
+
+
+def test_w7_a_full_tape_is_a_roll_and_the_repair_lane_writes_the_batch(
+    engine, tmp_path, monkeypatch
+):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [ROLL]
+    result = night.run(seconds=900)
+    assert result.line["rolled"] == [first]
+    # Once the condition's backoff has passed on the window's clock, it is repaired.
+    assert result.line["repaired"] == [first]
+    assert (result.line["failed"], result.line["flushed"]) == ([], [])
+    assert [job.kind for job in night.jobs()] == ["bundle-sweep", "bundle-repair"]
+    assert night.verified(first)
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+
+
+def test_w7_the_class_table_in_order():
+    probes: list[bool] = []
+
+    def classify(kind: str, text: str, *, share_ok: bool = True) -> str:
+        def probe() -> bool:
+            probes.append(share_ok)
+            return share_ok
+
+        return archive_window.classify_failure(kind, text, probe=probe)
+
+    marked = f"{TORN} {archive_window.TORN_TAIL_MARK}"
+    assert classify("BundleClaimLost", marked) == "claim-lost"
+    assert classify("ShareTransientError", marked) == "share"
+    assert classify("sealed-without-copy", f"{marked}; {ROLL}") == "torn-end"
+    assert classify("sealed-without-copy", f"{ROLL}; {ENDING[4][0]}") == "rolled"
+    assert classify("sealed-without-copy", f"{ENDING[4][0]}; {ENDING[2][0]}") == "too-large"
+    # Insufficient capacity and "no eligible tapes" are a blank tape whatever else is said.
+    assert classify("x", ENDING[2][0] + "; active tape-I/O fence") == "blank"
+    assert classify("x", ENDING[1][0]) == "blank"
+    assert classify("x", NO_WRITABLE + "no room") == "blank"
+    assert classify("x", NO_WRITABLE + MAINTENANCE) == "closing"
+    for fragment in (
+        "ContradictedTapeAdmission",
+        "tape is missing write geometry",
+        "does not match pool configured block size",
+        "parity tape already has committed contents",
+        "active tape-I/O fence",
+        "tape is not ready for writing: state=Degraded",
+    ):
+        assert classify("x", f"{NO_WRITABLE}{fragment}") == "other"
+        assert classify("x", f"{NO_WRITABLE}{MAINTENANCE}; {fragment}") == "other"
+    assert probes == []  # the daemon's own words never need the probe
+    # A failure nothing explains is the share's when its text says so or the probe fails.
+    assert classify("RuntimeError", "read member: Input/output error (os error 5)") == "share"
+    assert probes == []
+    assert classify("RuntimeError", "builder refused", share_ok=False) == "share"
+    assert classify("RuntimeError", "builder refused") == "other"
+    assert probes == [False, True]  # run once each time, and only then
+    assert classify("sealed-without-copy", "copy failed (os error 5)", share_ok=False) == "other"
+    assert classify("x", "Remanence write failed (os error 5)", share_ok=False) == "other"
+    assert classify("failed", "") == "other"
+    assert probes == [False, True, True]
+
+
+# --- W8: the torn end -----------------------------------------------------------
+
+
+def _next_batch_of(engine: Engine, tmp_path: Path, artifactclass: str, tag: str) -> str:
+    """Another due bundle of a class whose earlier bundle is sealed: the same pool."""
+    with session_scope(engine) as session:
+        for suffix in ("a", "b"):
+            bundle = _enqueue(
+                session,
+                artifactclass=artifactclass,
+                source=_source(tmp_path, f"{artifactclass}-{tag}-{suffix}"),
+                member_path=f"{artifactclass}-{tag}-{suffix}",
+            )
+        return bundle.id
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_w8_a_refused_open_with_the_mark_ends_the_window(engine, tmp_path, monkeypatch, marked):
+    _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    for tape in ("aa" * 16, "bb" * 16):  # two batches already on two tapes of the pool
+        night.backend.tape_uuid = tape
+        assert len(night.run(seconds=60).line["flushed"]) == 1
+        cut = _next_batch_of(engine, tmp_path, "w0", tape[:2])
+    text = f"{TORN} {archive_window.TORN_TAIL_MARK}" if marked else TORN
+    night.backend.refuse["pool-w0"] = [text]
+    writes = len(night.backend.writes)
+    result = night.run(seconds=600)
+    if marked:
+        assert (result.stop_reason, result.exit_code) == ("tape end unreadable", 2)
+        assert len(night.backend.writes) == writes + 1  # one attempt
+        assert result.line["failed"] == []
+        assert result.stop_detail.endswith(text)
+    else:
+        # The same daemon text without the mark is an unrecognised failure.
+        assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+        assert [(entry["id"], entry["kind"]) for entry in result.line["failed"]] == [
+            (cut, "sealed-without-copy")
+        ]
+    # The tape last written, from the catalogue's newest copy in that pool.
+    assert result.line["last_tape"] == "bb" * 16
+    assert result.line["selected"] == [cut]
+
+
+# --- W9: one bad bundle does not end the night ----------------------------------
+
+
+class _RefusingBuilder(LocalArchiveBuilder):
+    """Fail the build of chosen bundles with an error nothing recognises."""
+
+    def __init__(self, bad: set[str]) -> None:
+        self.bad = bad
+
+    def build(self, *, bundle, **kwargs):
+        if bundle.id in self.bad:
+            raise RuntimeError("builder refused this bundle")
+        return super().build(bundle=bundle, **kwargs)
+
+
+def test_w9a_a_bundle_that_fails_before_sealing_is_skipped(engine, tmp_path, monkeypatch):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.builder = lambda: _RefusingBuilder({first})
+    result = night.run(seconds=120)
+    # The next is flushed: the first is excluded for the rest of this window.
+    assert result.line["flushed"] == [second]
+    assert result.line["failed"] == [
+        {
+            "id": first,
+            "lane": "flush",
+            "kind": "RuntimeError",
+            "text": "builder refused this bundle",
+        }
+    ]
+    assert night.status(first) == "open"
+    assert [job.params["exclude"] for job in night.jobs()] == [[], [first]]
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+
+
+def test_w9b_a_bundle_sealed_without_a_copy_is_left_to_the_next_window(
+    engine, tmp_path, monkeypatch
+):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [REFUSAL]
+    result = night.run(seconds=900)
+    # The repair lane does not take it, though its condition came due meanwhile.
+    assert [job.kind for job in night.jobs()] == ["bundle-sweep"]
+    condition = _condition(engine, first)
+    assert condition.condition == "backoff"
+    assert condition.next_eligible_at.replace(tzinfo=dt.UTC) < night.now()
+    assert night.sleeps.count(300) >= 2
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert [(entry["id"], entry["kind"]) for entry in result.line["failed"]] == [
+        (first, "sealed-without-copy")
+    ]
+    assert len(result.line["failed"][0]["text"]) <= 500
+    # The next window tries it again.
+    again = night.run(seconds=600)
+    assert again.line["repaired"] == [first]
+
+
+@pytest.mark.parametrize("lane", ["flush", "repair"])
+def test_w9c_two_unrecognised_failures_in_a_row_end_the_window(engine, tmp_path, monkeypatch, lane):
+    first, second, third = _due_bundles(engine, tmp_path, 3)
+    night = _Night(engine, tmp_path, monkeypatch)
+    if lane == "repair":
+        for bundle_id, pool in ((first, "pool-w0"), (second, "pool-w1")):
+            _seal_without_copy(night, pool)
+            _set_condition(engine, bundle_id)
+    night.backend.refuse = {"pool-w0": [REFUSAL], "pool-w1": [REFUSAL + " again"]}
+    result = night.run(seconds=900)
+    assert (result.stop_reason, result.exit_code) == (f"{lane} failed", 2)
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [
+        (first, lane),
+        (second, lane),
+    ]
+    assert result.stop_detail.endswith(REFUSAL + " again")
+    assert night.status(third) == "open"  # nothing more was built
+    assert (result.line["flushed"], result.line["repaired"]) == ([], [])
+
+
+def test_w9d_a_success_between_two_failures_resets_the_count(engine, tmp_path, monkeypatch):
+    first, second, third = _due_bundles(engine, tmp_path, 3)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse = {"pool-w0": [REFUSAL], "pool-w2": [REFUSAL]}
+    result = night.run(seconds=900)
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+    assert result.line["flushed"] == [second]
+    assert [entry["id"] for entry in result.line["failed"]] == [first, third]
+    assert "bundle-repair" not in [job.kind for job in night.jobs()]
