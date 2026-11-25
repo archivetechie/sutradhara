@@ -1083,6 +1083,186 @@ def test_a_move_that_becomes_unresolved_inside_the_lock(
     assert _actions(site) == ["handover_attempted", "handover_unresolved"]
 
 
+_NO_SERVER_INODES = ("handover-share:no-server-inodes",)
+
+
+def _flipping_mount(
+    monkeypatch: pytest.MonkeyPatch, site: Site, *, failing: tuple[str, int] | None = None
+) -> Callable[[], None]:
+    """Kind ``cifs`` on a mount that stops giving the server's inode numbers.
+
+    Returns ``arm``. A share check reads the identity of the held folder and then
+    of the team root. Once armed, the mount flips as that read of the team root
+    returns: the share check of that look or reservation still passes, and every
+    read after it reports ``server_inodes=False``, as a mount does until the share
+    is mounted again. With ``failing=(folder, errno)`` a read of that folder
+    (``"held"`` or ``"team"``) after the flip raises that error instead.
+    """
+    _cifs(monkeypatch)
+    serving = handover_fs.share_identity
+    armed: list[bool] = []
+    flipped: list[bool] = []
+
+    def identity(path: Path | str) -> handover_fs.ShareIdentity:
+        found = serving(path)
+        if flipped:
+            folder = "team" if Path(path) == site.team else "held"
+            if failing is not None and failing[0] == folder:
+                raise OSError(failing[1], "simulated", str(path))
+            return handover_fs.ShareIdentity(found.magic, found.device, False)
+        if armed and Path(path) == site.team:
+            flipped.append(True)
+        return found
+
+    monkeypatch.setattr(handover_fs, "share_identity", identity)
+    return lambda: armed.append(True)
+
+
+def test_a_flip_under_the_locked_confirmation_records_no_unresolved_move(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T1: a mismatch seen after the mount flipped proves nothing.
+
+    The look with no lock classifies ``unresolved`` while the mount still gives
+    the server's numbers. The flip is armed before the first lock of the pass, the
+    one ``confirm_unresolved`` takes, so it comes in that lock's own look: after
+    its share check has passed and before the re-read behind its two ``lstat``s.
+    """
+    arm = _flipping_mount(monkeypatch, site)
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    _replace_source(site)
+    source, original = site.held / "delivery" / "data", site.held.parent / "the-original-data"
+    inodes = (source.stat().st_ino, original.stat().st_ino)
+    calls = _before_lock(monkeypatch, {1: arm})
+    result = _handover(site)
+    assert "handover_unresolved" not in _actions(site), "no handover_unresolved"
+    assert _state(site) == RetentionState.RELEASED
+    assert result.reasons == _NO_SERVER_INODES
+    assert calls == [1], "the confirmation's lock, then the hold at the pre-pass"
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert (source.stat().st_ino, original.stat().st_ino) == inodes, "both untouched"
+    assert os.listdir(source) == ["other.mov"]
+    assert (source / "other.mov").read_bytes() == b"another directory"
+    assert (original / "clip.mov").read_bytes() == b"delivery"
+    assert os.listdir(site.team) == []
+
+
+def test_a_flip_in_the_lock_that_renames_renames_nothing(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T2 (i): an apparent match seen after the mount flipped is no match.
+
+    The source has its recorded inode and the destination is absent: a retry. The
+    flip is armed before the second lock of the pass, the one that renames, so it
+    comes in ``validate``: after its share check has passed and before the re-read
+    behind the classification's two ``lstat``s.
+    """
+    arm = _flipping_mount(monkeypatch, site)
+    _deliver(site)
+    inode = _attempted(site, monkeypatch)
+    source = site.held / "delivery" / "data"
+    renames = _renames(monkeypatch)
+    calls = _before_lock(monkeypatch, {2: arm})
+    result = _handover(site)
+    assert renames == [], "nothing is renamed"
+    assert source.stat().st_ino == inode, "S in place"
+    assert os.listdir(site.team) == []
+    assert "staging_handed_over" not in _actions(site)
+    assert _state(site) == RetentionState.RELEASED
+    assert result.reasons == _NO_SERVER_INODES
+    assert calls == [1, 2]
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+
+
+def test_a_flip_in_the_lock_that_renames_completes_nothing(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T2 (ii): a move made by hand is not completed on a flipped mount.
+
+    The source was renamed to the recorded destination: a completion. The flip is
+    placed as in (i), in ``validate`` under the second lock of the pass.
+    """
+    arm = _flipping_mount(monkeypatch, site)
+    _deliver(site)
+    inode = _attempted(site, monkeypatch)
+    source, destination = site.held / "delivery" / "data", site.team / "delivery"
+    os.rename(source, destination)
+    renames = _renames(monkeypatch)
+    calls = _before_lock(monkeypatch, {2: arm})
+    result = _handover(site)
+    assert "staging_handed_over" not in _actions(site), "no staging_handed_over"
+    assert _state(site) == RetentionState.RELEASED
+    assert result.reasons == _NO_SERVER_INODES
+    assert calls == [1, 2]
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert renames == []
+    assert destination.stat().st_ino == inode
+    assert not source.exists()
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+
+
+def test_a_flip_inside_the_reservation_records_no_attempt(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR1 T3: a first move records no inode number read from a flipped mount.
+
+    The flip is armed before the first lock of the pass, the reservation's, so it
+    comes inside ``reserve``: after its own share check has passed and before the
+    re-read that precedes the ``handover_attempted`` event.
+    """
+    arm = _flipping_mount(monkeypatch, site)
+    _deliver(site)
+    calls = _before_lock(monkeypatch, {1: arm})
+    result = _handover(site)
+    assert _actions(site) == ["staging_purge_held"], "no handover_attempted"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists(), "S in place"
+    assert os.listdir(site.team) == []
+    assert _state(site) == RetentionState.RELEASED
+    assert result.reasons == _NO_SERVER_INODES
+    assert calls == [1]
+    # The share check holds every later pass, and the change rule keeps it quiet.
+    assert _handover(site).reasons == _NO_SERVER_INODES
+    assert _actions(site) == ["staging_purge_held"]
+
+
+@pytest.mark.parametrize("folder", ["held", "team"])
+def test_a_transient_error_of_the_re_read_is_no_verdict(
+    site: Site, monkeypatch: pytest.MonkeyPatch, folder: str
+) -> None:
+    """FR1: the re-read maps its own errors as the share check maps its identity reads.
+
+    The flip is placed as in T3, inside ``reserve`` after its own share check; from
+    then on a read of the named folder's identity times out.
+    """
+    arm = _flipping_mount(monkeypatch, site, failing=(folder, errno.ETIMEDOUT))
+    _deliver(site)
+    _before_lock(monkeypatch, {1: arm})
+    result = _handover(site)
+    assert _actions(site) == [], "writes no hold and no attempt"
+    assert result == HandoverResult("delivery", False, None, "share-transient")
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+
+
+@pytest.mark.parametrize(
+    ("folder", "hold"),
+    [("held", "staging-path:EACCES"), ("team", "handover-destination:team-root")],
+)
+def test_an_error_of_the_re_read_is_the_hold_of_its_folder(
+    site: Site, monkeypatch: pytest.MonkeyPatch, folder: str, hold: str
+) -> None:
+    """FR1: an error that is not transient holds as the share check's own read does."""
+    arm = _flipping_mount(monkeypatch, site, failing=(folder, errno.EACCES))
+    _deliver(site)
+    _before_lock(monkeypatch, {1: arm})
+    result = _handover(site)
+    assert result.reasons == (hold,)
+    assert _actions(site) == ["staging_purge_held"], "no handover_attempted"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+
+
 def _resolve(site: Site, identifier: str = "delivery", reason: str = "moved by hand") -> Any:
     with session_scope(site.engine) as session:
         return retention.resolve_handover(session, identifier, actor="ops", reason=reason)

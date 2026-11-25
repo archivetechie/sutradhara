@@ -1116,7 +1116,9 @@ class _HandoverMove(_Move[HandoverResult]):
         if self.attempt is not None and not self.share_holds:
             self.share_holds = _attempt_mismatch_holds(row, self.staging_root, self.attempt)
         if self.attempt is not None and not self.share_holds:
-            self.plan, self.plan_hold = _classify_handover(self.attempt)
+            self.plan, self.plan_hold = _classify_handover(
+                self.attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+            )
 
     def would_act(self, holds: list[str]) -> bool:
         """Whether a pass would move, retry, complete or record an unresolved move."""
@@ -1210,11 +1212,14 @@ class _HandoverMove(_Move[HandoverResult]):
         found, source_hold = _lstat_source(source)
         if found is None:
             return [source_hold or "handover-source:not-a-directory"]
-        destination, destination_hold = _handover_destination(
-            row, Path(str(row.handover_team_root))
-        )
+        team_root = Path(str(row.handover_team_root))
+        destination, destination_hold = _handover_destination(row, team_root)
         if destination is None:
             return [destination_hold or "handover-destination:taken"]
+        # The number recorded below is the server's only if the mount still gives them.
+        inode_hold = _server_inode_hold(self.share, self._held_folder(), team_root)
+        if inode_hold is not None:
+            return [inode_hold]
         _add_once_event(
             session,
             intake_id=self.intake_id,
@@ -1245,7 +1250,9 @@ class _HandoverMove(_Move[HandoverResult]):
         holds = holds or _attempt_mismatch_holds(row, self.staging_root, attempt)
         if holds:
             return holds
-        self.plan, plan_hold = _classify_handover(attempt)
+        self.plan, plan_hold = _classify_handover(
+            attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+        )
         if plan_hold is not None:
             return [plan_hold]
         if self.plan == _PLAN_UNRESOLVED:
@@ -1534,6 +1541,32 @@ def _sentinel_on_device(sentinels: tuple[str, ...], device: int) -> bool:
     return False
 
 
+def _server_inode_hold(share: _ShareSetting, staging_root: Path, team_root: Path) -> str | None:
+    """Read the mount's inode-number source again, after the look-ups it vouches for.
+
+    The Linux CIFS client can stop giving the server's inode numbers while a share
+    is mounted, and gives its own from then until the share is mounted again. The
+    flag only goes off: a mount that still has it after an ``lstat`` had it while
+    the ``lstat`` ran. So this is called after the last look-up and before the
+    number it returned is recorded or compared. A local file system's inode
+    numbers are its own.
+    """
+    if share.kind != "cifs":
+        return None
+    try:
+        held = handover_fs.share_identity(staging_root)
+    except OSError as exc:
+        return _share_hold(exc, "staging-path")
+    try:
+        team = handover_fs.share_identity(team_root)
+    except OSError as exc:
+        _raise_if_transient(exc)
+        return "handover-destination:team-root"
+    if not (held.server_inodes and team.server_inodes):
+        return "handover-share:no-server-inodes"
+    return None
+
+
 def _handover_attempt(session: Session, intake_id: str) -> _HandoverAttempt | None:
     event = session.scalars(
         select(RetentionEvent).where(
@@ -1607,12 +1640,18 @@ def _handover_destination(row: Intake, team_root: Path) -> tuple[Path | None, st
     return None, "handover-destination:taken"
 
 
-def _classify_handover(attempt: _HandoverAttempt) -> tuple[str | None, str | None]:
+def _classify_handover(
+    attempt: _HandoverAttempt, share: _ShareSetting, staging_root: Path, team_root: Path
+) -> tuple[str | None, str | None]:
     """G6's table from fresh ``lstat``s; existence alone never proves identity."""
     source, hold = _lstat_or_absent(attempt.source, "staging-path:")
     if hold is not None:
         return None, hold
     destination, hold = _lstat_or_absent(attempt.destination, "handover-destination:team-root")
+    if hold is not None:
+        return None, hold
+    # The numbers compared below are the server's only if the mount still gives them.
+    hold = _server_inode_hold(share, staging_root, team_root)
     if hold is not None:
         return None, hold
     if source is not None and stat.S_ISDIR(source.st_mode) and source.st_ino == attempt.inode:
