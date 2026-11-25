@@ -175,6 +175,17 @@ _OTHER_FAULT_FRAGMENTS = (
 )
 _NOT_READY_FRAGMENT = "tape is not ready for writing: state="
 _NOT_READY_SEALED = '"sealed"'
+# A write-open whose proof of the tape's end failed on a READ, in the daemon's
+# two wordings: the failed READ's own error, and the evidence clause of a
+# refusal that names the probe's READ (opcode 0x08) with a medium error (sense
+# key 03) or with no answer (no sense, host status 0x0003). Either is a torn
+# end, with or without our backend's mark. The words such a refusal opens with
+# are not tested: any reset says them.
+_TORN_SUFFIX_FRAGMENT = "append suffix at LBA "
+_TORN_PROBE_READ = re.compile(
+    r"; admission evidence: phase=probe; kind=io; step_target_lba=[^;]*; opcode=0x08; "
+    r"sense=(?:03/|unavailable; sense_timing=unavailable; host_status=0x0003;)"
+)
 # Our backend puts this word on every refusal it passes on from the daemon, so
 # a drive's input/output error is never read as the share's.
 _DAEMON_WORD = "Remanence "
@@ -286,7 +297,11 @@ def classify_failure(kind: str, text: str, *, probe: Callable[[], bool]) -> str:
         return CLASS_CLAIM_LOST
     if kind == _KIND_SHARE:
         return CLASS_SHARE
-    if TORN_TAIL_MARK in text:
+    if (
+        TORN_TAIL_MARK in text
+        or _TORN_SUFFIX_FRAGMENT in text
+        or _TORN_PROBE_READ.search(text) is not None
+    ):
         return CLASS_TORN_END
     if _ROLL_FRAGMENT in text:
         return CLASS_ROLLED

@@ -81,8 +81,8 @@ _DRIVE_ASSIGNMENT_IDLE = layer5_pb2.DriveAssignment.State.Value("DRIVE_ASSIGNMEN
 DriveQueueKey = tuple[str, int]
 
 # Appended to a refused write-open's message when the daemon labels the refusal
-# with its torn-tail trailer: callers recognise the refusal by this constant,
-# never by the daemon's English.
+# with its torn-tail trailer. The window tests for this constant first and also
+# knows the refusal by the daemon's own words: the trailer is often absent.
 TORN_TAIL_MARK = "[remanence-torn-tail]"
 _TORN_TAIL_METADATA_KEY = "remanence-torn-tail"
 

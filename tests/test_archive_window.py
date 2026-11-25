@@ -1005,6 +1005,58 @@ ROLL = SESSION + (
     "reopen against the pool to roll placement"
 )
 TORN = OPEN + "UNAVAILABLE: append suffix at LBA 4096 could not be proven empty"
+_INVALIDATED = (
+    "tape identity invalidated: proved generation 0, current generation {}; "
+    "re-establish media proof before writing"
+)
+# A torn end refused without the mark, in the daemon's two wordings. The suffix
+# READ with no bytes moved, with part of a block moved and with no answer; then a
+# named tail's READ with part of a block moved, with no answer and with no bytes moved.
+UNMARKED_TORN = [
+    OPEN + "UNAVAILABLE: append suffix at LBA 6: drive rejected the command: "
+    "SCSI check condition (bytes_transferred=0): "
+    "sense=[f0, 00, 03, 00, 04, 00, 00, 18, 00, 00, 00, 00, 11, 00, 00, 00, "
+    "00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]",
+    OPEN + "UNAVAILABLE: append suffix at LBA 21782: drive rejected the command: "
+    "SCSI check condition (bytes_transferred=91484): "
+    "sense=[f0, 00, 03, 00, 02, 9a, a4, 18, 00, 00, 00, 00, 11, 00, 00, 00, "
+    "00, 00, 00, 00, 00, 00, 50, 84, 00, 00, 00, 00, 00, 00, 00, 00]",
+    OPEN + "UNAVAILABLE: append suffix at LBA 21782: transport error (completion unknown): "
+    "SG_IO transport error: status=0x00 host_status=0x0003 driver_status=0x0000 info=0x00000000",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: phase=probe; "
+    "kind=io; step_target_lba=21782; opcode=0x08; sense=03/11/00; sense_timing=current; "
+    "host_status=unavailable; host_bytes_transferred=91484; bytes_transferred=91484; "
+    "proof_elapsed_ms=371404 (probe start to returned error)",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(3) + "; admission evidence: phase=probe; "
+    "kind=io; step_target_lba=34850; opcode=0x08; sense=unavailable; sense_timing=unavailable; "
+    "host_status=0x0003; host_bytes_transferred=unavailable; bytes_transferred=unavailable; "
+    "proof_elapsed_ms=912192 (probe start to returned error)",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: phase=probe; "
+    "kind=io; step_target_lba=6; opcode=0x08; sense=03/11/00; sense_timing=current; "
+    "host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; "
+    "proof_elapsed_ms=12 (probe start to returned error)",
+]
+# Refusals that only look like it. The words alone; the probe's LOCATE; the probe's
+# READ answered with a unit attention; a READ of the restoration step; no step
+# returned an error; the client's own time limit.
+NOT_TORN = [
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1),
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: phase=probe; "
+    "kind=io; step_target_lba=21781; opcode=0x92; sense=03/11/00; sense_timing=current; "
+    "host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; "
+    "proof_elapsed_ms=5 (probe start to returned error)",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: phase=probe; "
+    "kind=io; step_target_lba=21782; opcode=0x08; sense=06/29/00; sense_timing=current; "
+    "host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; "
+    "proof_elapsed_ms=5 (probe start to returned error)",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: phase=restoration; "
+    "kind=io; step_target_lba=21782; opcode=0x08; sense=03/11/00; sense_timing=current; "
+    "host_status=unavailable; host_bytes_transferred=0; bytes_transferred=0; "
+    "restoration_elapsed_ms=5 (restoration start to returned error)",
+    OPEN + "UNAVAILABLE: " + _INVALIDATED.format(1) + "; admission evidence: "
+    "no probe or restoration error was returned",
+    OPEN + "DEADLINE_EXCEEDED: Deadline Exceeded",
+]
 
 ENDING = [
     (NO_WRITABLE + 'tape is not ready for writing: state="sealed"', "load a blank tape"),
@@ -1098,6 +1150,21 @@ def test_w7_the_class_table_in_order():
     assert classify("BundleClaimLost", marked) == "claim-lost"
     assert classify("ShareTransientError", marked) == "share"
     assert classify("sealed-without-copy", f"{marked}; {ROLL}") == "torn-end"
+    # A torn end refused without the mark is known by the daemon's own words: in
+    # both lanes, after the kind and before the roll.
+    for index, text in enumerate(UNMARKED_TORN):
+        behind = f"sealed with no copy: x: pool p: x: {text}"
+        assert classify("sealed-without-copy", behind) == "torn-end", index
+        assert classify("transient-backend-failure", f"{text}; {ROLL}") == "torn-end", index
+        assert classify("BundleClaimLost", text) == "claim-lost", index
+        assert classify("ShareTransientError", text) == "share", index
+    # A refusal that only looks like it stays unrecognised.
+    for index, text in enumerate(NOT_TORN):
+        assert classify("sealed-without-copy", text) == "other", index
+    # The mark alone, on a text that holds none of the daemon's torn-end words.
+    mark_alone = f"{NOT_TORN[0]} {archive_window.TORN_TAIL_MARK}"
+    assert classify("sealed-without-copy", mark_alone) == "torn-end"
+    assert classify("sealed-without-copy", f"{mark_alone}; {ROLL}") == "torn-end"
     assert classify("sealed-without-copy", f"{ROLL}; {ENDING[4][0]}") == "rolled"
     assert classify("sealed-without-copy", f"{ENDING[4][0]}; {ENDING[2][0]}") == "too-large"
     # Insufficient capacity and "no eligible tapes" are a blank tape whatever else is said.
@@ -1144,25 +1211,43 @@ def _next_batch_of(engine: Engine, tmp_path: Path, artifactclass: str, tag: str)
         return bundle.id
 
 
-@pytest.mark.parametrize("marked", [True, False])
-def test_w8_a_refused_open_with_the_mark_ends_the_window(engine, tmp_path, monkeypatch, marked):
+@pytest.mark.parametrize(
+    "text",
+    [f"{TORN} {archive_window.TORN_TAIL_MARK}", *UNMARKED_TORN, NOT_TORN[0]],
+    ids=[
+        "marked",
+        "suffix-zero",
+        "suffix-part",
+        "suffix-timeout",
+        "named-part",
+        "named-timeout",
+        "named-zero",
+        "words-alone",
+    ],
+)
+def test_w8_a_refused_open_with_the_mark_ends_the_window(engine, tmp_path, monkeypatch, text):
     _due_bundles(engine, tmp_path, 1)
     night = _Night(engine, tmp_path, monkeypatch)
     for tape in ("aa" * 16, "bb" * 16):  # two batches already on two tapes of the pool
         night.backend.tape_uuid = tape
         assert len(night.run(seconds=60).line["flushed"]) == 1
         cut = _next_batch_of(engine, tmp_path, "w0", tape[:2])
-    text = f"{TORN} {archive_window.TORN_TAIL_MARK}" if marked else TORN
     night.backend.refuse["pool-w0"] = [text]
     writes = len(night.backend.writes)
     result = night.run(seconds=600)
-    if marked:
+    if text != NOT_TORN[0]:
         assert (result.stop_reason, result.exit_code) == ("tape end unreadable", 2)
         assert len(night.backend.writes) == writes + 1  # one attempt
         assert result.line["failed"] == []
-        assert result.stop_detail.endswith(text)
+        # Whole, as the line carries it: a long text is cut at 500 characters.
+        detail = (
+            f"sealed with no copy: transient-backend-failure: pool pool-w0: "
+            f"transient-backend-failure: {text}"
+        )
+        assert result.stop_detail == detail[:500]
     else:
-        # The same daemon text without the mark is an unrecognised failure.
+        # The refusal's opening words alone, with neither the mark nor the daemon's
+        # evidence of a failed READ, are an unrecognised failure.
         assert (result.stop_reason, result.exit_code) == ("deadline", 0)
         assert [(entry["id"], entry["kind"]) for entry in result.line["failed"]] == [
             (cut, "sealed-without-copy")
