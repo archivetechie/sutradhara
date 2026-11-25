@@ -2085,3 +2085,126 @@ def test_verify_wire_media_finding_marks_suspect_and_succeeds(engine, monkeypatc
     backend = RemanenceBackend("rem", endpoint="mock", read_session=Client())
     _verify_media_finding_job(engine, monkeypatch, backend, wire=True)
     assert events == ["cancel", "close"]
+
+
+# --- order N1, T18: the worker claims while work runs -------------------------------------------
+
+
+def _n1_claim_run(
+    tmp_path: Path,
+    *,
+    cpu: int,
+    aging: int,
+    first: list[tuple[str, int, float]],
+    late: tuple[str, int, float],
+    late_at: float,
+    late_priority: int = 0,
+) -> tuple[dict[str, tuple[float, float]], dict[str, float]]:
+    """Drain `first` and one job submitted from another thread `late_at` seconds in.
+
+    Jobs are (name, cpu count, seconds). Each handler sleeps outside its
+    transaction, as a transcode does, and records when it began and ended;
+    every time is in seconds from the start of `drain`.
+    """
+    times: dict[str, tuple[float, float]] = {}
+    marks: dict[str, float] = {}
+    origin = 0.0
+
+    @register_handler("_test_n1_claim")
+    def _claim(ctx: JobContext) -> JobResult:
+        name, seconds = str(ctx.job.params["name"]), float(ctx.job.params["sleep"])
+        with ctx.outside_transaction():
+            began = time.monotonic() - origin
+            time.sleep(seconds)
+            times[name] = (began, time.monotonic() - origin)
+        return JobResult(ok=True)
+
+    def add(session: object, job: tuple[str, int, float], priority: int = 0) -> None:
+        name, count, seconds = job
+        submit(
+            session,  # type: ignore[arg-type]
+            "_test_n1_claim",
+            {"name": name, "sleep": seconds},
+            required_resources=[{"pool": "cpu", "count": count}] if count else [],
+            priority=priority,
+        )
+
+    try:
+        eng = _worker_engine(tmp_path)
+        with session_scope(eng) as s:
+            for job in first:
+                add(s, job)
+        config = WorkerConfig(
+            capacities={"cpu": cpu, "io": 2, "tape_drive": 0, "gpu": 0},
+            aging_threshold_scans=aging,
+            executor_workers=4,
+        )
+
+        def submit_late() -> None:
+            time.sleep(late_at)
+            with session_scope(eng) as s:
+                add(s, late, late_priority)
+            marks["committed"] = time.monotonic() - origin
+
+        thread = threading.Thread(target=submit_late)
+        origin = time.monotonic()
+        thread.start()
+        JobWorker(eng, config=config).drain()
+        marks["drained"] = time.monotonic() - origin
+        thread.join(timeout=10)
+        with session_scope(eng) as s:
+            jobs = list(s.scalars(select(Job)))
+            assert {job.status for job in jobs} == {JobStatus.SUCCEEDED}, times
+            late_row = next(job for job in jobs if job.params["name"] == late[0])
+            assert late_row.priority == late_priority
+            assert late_row.required_resources == (
+                [{"pool": "cpu", "count": late[1]}] if late[1] else []
+            )
+        eng.dispose()
+        return times, marks
+    finally:
+        from sutradhara.jobs import registry as _r
+
+        _r._HANDLERS.pop("_test_n1_claim", None)
+
+
+def test_t18a_a_job_that_needs_nothing_starts_while_the_pool_is_full(tmp_path: Path) -> None:
+    """Also the night window's test: its jobs need no pool and have priority -10."""
+    times, marks = _n1_claim_run(
+        tmp_path,
+        cpu=16,
+        aging=3,
+        first=[("hold-1", 8, 4.0), ("hold-2", 8, 4.0)],
+        late=("window", 0, 0.01),
+        late_at=0.5,
+        late_priority=-10,
+    )
+    began, ended = times["window"]
+    assert began - marks["committed"] < 2.5, (times, marks)
+    assert ended < min(times["hold-1"][1], times["hold-2"][1]), (times, marks)
+    assert marks["drained"] < 6, (times, marks)
+
+
+def test_t18b_a_timed_pass_does_not_age_a_blocked_job(tmp_path: Path) -> None:
+    times, marks = _n1_claim_run(
+        tmp_path,
+        cpu=8,
+        aging=3,
+        first=[("holder", 4, 4.0), ("big", 8, 0.05)],
+        late=("small", 1, 0.01),
+        late_at=1.5,
+    )
+    assert times["small"][0] < times["big"][0], (times, marks)
+    assert times["small"][0] < times["holder"][1], (times, marks)
+
+
+def test_t18c_a_timed_pass_still_stops_at_an_aged_job(tmp_path: Path) -> None:
+    times, marks = _n1_claim_run(
+        tmp_path,
+        cpu=8,
+        aging=1,
+        first=[("holder", 4, 3.0), ("big", 8, 0.05)],
+        late=("small", 1, 0.01),
+        late_at=0.5,
+    )
+    assert times["big"][0] < times["small"][0], (times, marks)
