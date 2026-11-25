@@ -12,10 +12,12 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import uuid
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar
@@ -88,7 +90,6 @@ POLICY_FINGERPRINT_VERSION = "v1"
 TOMBSTONE_BASENAME_VERSION = "v1"
 TERMINAL_DERIVATION_CONDITIONS = {CONDITION_SATISFIED}
 HANDOVER_RECEIPT_NAME = "handed-over.json"
-HANDOVER_RECEIPT_TEMPORARY_NAME = "handed-over.json.tmp"
 
 _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "released": frozenset({"copy_ids"}),
@@ -1015,6 +1016,8 @@ def handover_staging(
     except BaseException:
         session.rollback()
         raise
+    finally:
+        _remove_unpublished(move.temporaries)
 
 
 def handover_staging_batch(
@@ -1126,6 +1129,7 @@ class _HandoverMove(_Move[HandoverResult]):
         self.plan: str | None = None
         self.plan_hold: str | None = None
         self.receipt: _PreparedReceipt | None = None
+        self.temporaries: list[Path] = []
         self.reprepared = False
         self.outcome = "moved"
 
@@ -1261,7 +1265,11 @@ class _HandoverMove(_Move[HandoverResult]):
     def prepare_act(self, session: Session, row: Intake) -> list[str]:
         attempt = self._recorded_attempt()
         self.receipt, stopped = _prepare_receipt(
-            session, row, self._held_folder(), destination=attempt.destination
+            session,
+            row,
+            self._held_folder(),
+            destination=attempt.destination,
+            created=self.temporaries,
         )
         return [stopped] if stopped is not None else []
 
@@ -1380,6 +1388,8 @@ def resolve_handover(
     except BaseException:
         session.rollback()
         raise
+    finally:
+        _remove_unpublished(move.temporaries)
 
 
 class _ResolveMove(_Move[HandoverResult]):
@@ -1409,6 +1419,7 @@ class _ResolveMove(_Move[HandoverResult]):
         self.operation_id = f"handover:{intake_id}"
         self.staging_root: Path | None = None
         self.receipt: _PreparedReceipt | None = None
+        self.temporaries: list[Path] = []
         self.reprepared = False
 
     def _held_folder(self) -> Path:
@@ -1418,7 +1429,7 @@ class _ResolveMove(_Move[HandoverResult]):
 
     def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
         self.staging_root, share_holds = _handover_share_holds(row, self.share)
-        holds[:0] = share_holds
+        holds[:0] = share_holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
 
     def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
         session.rollback()
@@ -1432,7 +1443,11 @@ class _ResolveMove(_Move[HandoverResult]):
 
     def prepare_act(self, session: Session, row: Intake) -> list[str]:
         self.receipt, stopped = _prepare_receipt(
-            session, row, self._held_folder(), destination=self.attempt.destination
+            session,
+            row,
+            self._held_folder(),
+            destination=self.attempt.destination,
+            created=self.temporaries,
         )
         return [stopped] if stopped is not None else []
 
@@ -1440,6 +1455,7 @@ class _ResolveMove(_Move[HandoverResult]):
         self, session: Session, row: Intake, evidence: _GateEvidence
     ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
         self.staging_root, holds = _handover_share_holds(row, self.share)
+        holds = holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
         if holds:
             return holds
         if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
@@ -1694,10 +1710,39 @@ def _classify_handover(
     return _PLAN_UNRESOLVED, None
 
 
+def _receipt_token() -> str:
+    """Fresh randomness for one preparation's temporary name: 32 hexadecimal characters."""
+    return secrets.token_hex(16)
+
+
+def _remove_unpublished(temporaries: list[Path]) -> None:
+    """Remove the temporary receipts a call created and did not publish.
+
+    Exactly the paths that call's own exclusive opens returned: never a pattern,
+    never a listing of the folder, never another name. A published temporary is
+    gone already, since the replace moved its name. No error of a removal changes
+    the call's result or its exception.
+    """
+    for temporary in temporaries:
+        with suppress(OSError):
+            os.unlink(temporary)
+
+
 def _prepare_receipt(
-    session: Session, row: Intake, staging_root: Path, *, destination: Path
+    session: Session,
+    row: Intake,
+    staging_root: Path,
+    *,
+    destination: Path,
+    created: list[Path] | None = None,
 ) -> tuple[_PreparedReceipt | None, str | None]:
     """With no lock: the rows, the bytes and the temporary file, written and synced.
+
+    The temporary is this preparation's own, ``handed-over.json.<token>.tmp``, and
+    is created exclusively: a name that exists is never opened, so nothing is
+    truncated and no two preparations share a file. Its path joins ``created`` as
+    soon as the open returns, whatever the write after it does, so that the call
+    can remove what it does not publish.
 
     The rows and the figures that bind them are read from one snapshot of the
     catalogue. The driver opens no transaction for a read, so two reads of one
@@ -1745,11 +1790,11 @@ def _prepare_receipt(
             ],
         }
     ).encode("ascii")
-    temporary = staging_root / HANDOVER_RECEIPT_TEMPORARY_NAME
+    temporary = staging_root / f"{HANDOVER_RECEIPT_NAME}.{_receipt_token()}.tmp"
     try:
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644
-        )
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        if created is not None:
+            created.append(temporary)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(payload)
             handle.flush()

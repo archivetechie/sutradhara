@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -429,7 +430,7 @@ def test_the_renaming_lock_rederives_the_gate(site: Site, monkeypatch: pytest.Mo
     prepared: list[bool] = []
 
     def second_writer() -> None:
-        prepared.append((staging_root / "handed-over.json.tmp").exists())
+        prepared.append(len(list(staging_root.glob("handed-over.json.*.tmp"))) == 1)
         with Session(site.engine) as other:
             row = other.get(Intake, "delivery")
             assert row is not None
@@ -760,7 +761,8 @@ def test_receipt(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     assert receipt["version"] == 1
     assert receipt["intake_id"] == "delivery"
     assert receipt["destination_path"] == str(site.team / "delivery") == result.destination_path
-    assert not (staging_root / "handed-over.json.tmp").exists()
+    assert not list(staging_root.glob("handed-over.json.*.tmp"))
+    assert (staging_root / "handed-over.json.tmp").read_bytes() == b"{half a receipt"
     with Session(site.engine) as session:
         completion = session.scalars(
             select(RetentionEvent).where(RetentionEvent.action == "staging_handed_over")
@@ -1871,3 +1873,251 @@ def test_the_rows_and_the_figures_of_one_preparation_are_one_snapshot(
     assert _named_copies(site) == {"clip.mov": c2, "second.mov": c1}
     assert result.handed_over
     assert calls == [1, 2, 3], "prepared again once"
+
+
+def _temporaries(site: Site, identifier: str = "delivery") -> list[str]:
+    """The names of the temporary receipts in a delivery's held folder."""
+    return sorted(path.name for path in (site.held / identifier).glob("handed-over.json.*.tmp"))
+
+
+def _bytes_of(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def test_the_receipt_opens_nothing_that_already_exists(site: Site) -> None:
+    """FR2 T9a: a name planted where the temporary used to be is not written through."""
+    _deliver(site)
+    staging_root = site.held / "delivery"
+    kept, link = staging_root / "kept.bin", staging_root / "handed-over.json.tmp"
+    kept.write_bytes(b"the team's own bytes")
+    os.link(kept, link)
+    result = _handover(site)
+    assert _bytes_of(kept) == b"the team's own bytes", "F still holds its bytes"
+    assert result.handed_over
+    assert link.samefile(kept), "the link is still there"
+    assert _temporaries(site) == []
+
+
+def test_the_temporary_is_created_exclusively(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR2 T9b: a file at the preparation's own name is never opened, and never removed."""
+    _deliver(site)
+    monkeypatch.setattr(retention, "_receipt_token", lambda: "0" * 32)
+    planted = site.held / "delivery" / f"handed-over.json.{'0' * 32}.tmp"
+    planted.write_bytes(b"theirs")
+    renames = _renames(monkeypatch)
+    result = _handover(site)
+    assert _bytes_of(planted) == b"theirs", "the planted file still holds its bytes"
+    assert result.reasons == ("handover-receipt:EEXIST",)
+    assert renames == [], "nothing renamed"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+
+
+def test_the_publisher_publishes_its_own_bytes(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR2 T9c: another worker's preparation of the same delivery is not what is published.
+
+    Immediately before the second lock of the pass, a second preparation runs in a
+    session of its own, a moment after the publisher's.
+    """
+    _deliver(site)
+    theirs: list[Any] = []
+
+    def other_worker() -> None:
+        with Session(site.engine) as other:
+            row = other.get(Intake, "delivery")
+            assert row is not None
+            receipt, stopped = retention._prepare_receipt(
+                other, row, site.held / "delivery", destination=site.team / "delivery"
+            )
+            assert stopped is None
+            theirs.append(receipt)
+
+    calls = _before_lock(monkeypatch, {2: other_worker})
+    result = _handover(site)
+    with Session(site.engine) as session:
+        completion = session.scalars(
+            select(RetentionEvent).where(RetentionEvent.action == "staging_handed_over")
+        ).one()
+        at = completion.at if completion.at.tzinfo else completion.at.replace(tzinfo=dt.UTC)
+    published = dt.datetime.fromisoformat(_receipt(site)["handed_over_at"])
+    assert published == at, "the published receipt's handed_over_at equals the event's"
+    assert theirs[0].handed_over_at > published, "the other preparation is the later one"
+    assert result.handed_over
+    assert calls == [1, 2]
+    assert _temporaries(site) == [theirs[0].temporary.name], "theirs is left, untouched"
+    assert json.loads(theirs[0].temporary.read_text())["handed_over_at"] == (
+        theirs[0].handed_over_at.isoformat()
+    )
+
+
+def test_a_hold_after_preparation_leaves_no_temporary(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T9d (i): the call removes the temporary it created and did not publish."""
+    _deliver(site)
+    prepared: list[list[str]] = []
+
+    def second_writer() -> None:
+        prepared.append(_temporaries(site))
+        _hold(site)
+
+    _before_lock(monkeypatch, {2: second_writer})
+    result = _handover(site)
+    assert _temporaries(site) == [], "no name matching handed-over.json.*.tmp"
+    assert len(prepared[0]) == 1, "one was there when the hold was committed"
+    assert result.reasons == ("skipped-entries:7",)
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+
+
+def test_a_re_preparation_leaves_no_temporary(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR2 T9d (ii): the earlier temporary of a receipt prepared again is removed."""
+    ids = _three_copies(site)
+    calls = _before_lock(monkeypatch, {2: lambda: _suspect(site, ids[0])})
+    result = _handover(site)
+    assert _temporaries(site) == [], "no name matching handed-over.json.*.tmp"
+    assert result.handed_over
+    assert calls == [1, 2, 3], "prepared again once"
+    assert sorted(os.listdir(site.held / "delivery")) == [
+        "handed-over.json",
+        "intake.json",
+        "manifest-sha256.txt",
+    ]
+
+
+def _unresolved(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unresolved delivery with its recorded attempt: the team moved the data."""
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    _remove_source(site)
+    assert _handover(site).reason == "unresolved"
+
+
+def test_a_refused_resolve_leaves_no_temporary(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FR2 T9d (iii): a hold committed after ``resolve`` prepared its receipt."""
+    _unresolved(site, monkeypatch)
+    prepared: list[list[str]] = []
+
+    def second_writer() -> None:
+        prepared.append(_temporaries(site))
+        _hold(site)
+
+    _before_lock(monkeypatch, {2: second_writer})
+    with pytest.raises(retention.RetentionError, match="skipped-entries:7"):
+        _resolve(site)
+    assert _temporaries(site) == [], "no name matching handed-over.json.*.tmp"
+    assert len(prepared[0]) == 1, "one was there when the hold was committed"
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+
+
+def test_a_write_that_fails_after_the_create_leaves_no_temporary(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T9d (iv): the temporary of a preparation that failed is known to the call.
+
+    This test alone replaces an ``fsync``: one that fails for a regular file and
+    calls the real one for anything else, so that every directory still syncs.
+    """
+    _deliver(site)
+    real = os.fsync
+
+    def failing(descriptor: int) -> None:
+        if stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(errno.ENOSPC, "simulated")
+        real(descriptor)
+
+    monkeypatch.setattr(os, "fsync", failing)
+    result = _handover(site)
+    monkeypatch.setattr(os, "fsync", real)
+    assert _temporaries(site) == [], "no name matching handed-over.json.*.tmp"
+    assert result.reasons == ("handover-receipt:ENOSPC",)
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert _state(site) == RetentionState.RELEASED
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+
+
+def _move_team_root(site: Site) -> None:
+    """Another writer points the delivery at another existing directory, and commits."""
+    another = site.team.parent / "another-team"
+    another.mkdir(exist_ok=True)
+    with Session(site.engine) as other:
+        row = other.get(Intake, "delivery")
+        assert row is not None
+        row.handover_team_root = str(another)
+        other.commit()
+
+
+def _preparations(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Count the receipts prepared from here on: the held folder of each call."""
+    real = retention._prepare_receipt
+    seen: list[Path] = []
+
+    def counting(session: Session, row: Intake, staging_root: Path, **kwargs: Any) -> Any:
+        seen.append(staging_root)
+        return real(session, row, staging_root, **kwargs)
+
+    monkeypatch.setattr(retention, "_prepare_receipt", counting)
+    return seen
+
+
+def test_resolve_refuses_an_attempt_that_names_another_team_root(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T10 (i): the pre-pass compares the recorded attempt's folders and refuses."""
+    _unresolved(site, monkeypatch)
+    _move_team_root(site)
+    prepared = _preparations(monkeypatch)
+    count = _event_count(site)
+    with pytest.raises(retention.RetentionError, match="handover-destination:team-root"):
+        _resolve(site)
+    assert prepared == [], "no receipt was prepared"
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert "handover_resolved" not in _actions(site)
+    assert _event_count(site) == count
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+
+
+def test_resolve_refuses_a_team_root_changed_before_its_second_lock(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T10 (ii): the lock that publishes compares the folders again."""
+    _unresolved(site, monkeypatch)
+    count = _event_count(site)
+    calls = _before_lock(monkeypatch, {2: lambda: _move_team_root(site)})
+    with pytest.raises(retention.RetentionError, match="handover-destination:team-root"):
+        _resolve(site)
+    assert calls == [1, 2]
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert "handover_resolved" not in _actions(site)
+    assert _event_count(site) == count
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+    assert _temporaries(site) == []
+
+
+def test_a_wrong_storage_kind_is_an_error_before_the_release(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T11 (i): ``handover run`` reads the setting before it releases anything."""
+    _deliver(site, released=False)
+    count = _event_count(site)
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "smb")
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert _state(site) == RetentionState.HELD, "the state is still HELD"
+    assert result.exit_code == 1, result.output
+    assert "SUTRA_SHARE_KIND must be 'cifs' or 'local'" in result.output
+    assert _event_count(site) == count
+
+
+def test_a_wrong_storage_kind_is_an_error_on_an_empty_catalogue(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T11 (ii): the same on a pass with no delivery."""
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "smb")
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 1, result.output
+    assert "SUTRA_SHARE_KIND must be 'cifs' or 'local'" in result.output
+    assert _event_count(site) == 0

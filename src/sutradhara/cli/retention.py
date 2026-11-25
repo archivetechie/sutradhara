@@ -13,6 +13,7 @@ import click
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from sutradhara import handover_fs, share_probe
 from sutradhara.catalog.models import Copy, Intake
 from sutradhara.catalog.session import make_engine, session_scope
 from sutradhara.catalog.types import RetentionState
@@ -322,6 +323,9 @@ def handover_run_cmd(limit: int) -> None:
     """Release verified deliveries, then move each to the team's folder."""
     handover: HandoverBatchResult | None = None
     try:
+        # A wrong setting is an error before the release step writes anything.
+        handover_fs.storage_kind()
+        share_probe.probe_configuration()
         engine = make_engine()
         with session_scope(engine) as session:
             actor = _actor(None)

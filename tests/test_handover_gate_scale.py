@@ -475,6 +475,7 @@ def test_handover_lock_at_scale(
             conn.execute(update(Intake).values(handover_team_root=str(team)))
         begins: list[tuple[int, float]] = []
         commits: list[tuple[int, float]] = []
+        commit_ends: list[float] = []
         ages: list[float] = []
         preparations: list[float] = []
         rows_sql: list[str] = []
@@ -501,6 +502,9 @@ def test_handover_lock_at_scale(
                     statements: list[_Statement] = statements,
                 ) -> None:
                     commits.append((len(statements), time.perf_counter()))
+
+                def commit_returned(_session: Any, commit_ends: list[float] = commit_ends) -> None:
+                    commit_ends.append(time.perf_counter())
 
                 def stale(
                     answers: Any, ages: list[float] = ages, real_stale: Any = real_stale
@@ -538,6 +542,9 @@ def test_handover_lock_at_scale(
                 event.listen(engine, "commit", committed)
                 try:
                     with Session(engine) as session:
+                        # The engine's hook runs before the driver's commit and gives the
+                        # statement index; this one runs when that commit has returned.
+                        event.listen(session, "after_commit", commit_returned)
                         result = retention.handover_staging(session, "scale", actor="test")
                 finally:
                     event.remove(engine, "commit", committed)
@@ -549,7 +556,8 @@ def test_handover_lock_at_scale(
         assert (team / "scale").is_dir()
         # The loop pass that renames is the last lock taken; its commit is the next one.
         lock_index, lock_started = begins[-1]
-        commit_index, lock_ended = next(mark for mark in commits if mark[1] > lock_started)
+        commit_index, _ = next(mark for mark in commits if mark[1] > lock_started)
+        lock_ended = next(moment for moment in commit_ends if moment > lock_started)
         under_lock = [sql.statement for sql in statements[lock_index:commit_index]]
         metrics = {
             "files": size,
