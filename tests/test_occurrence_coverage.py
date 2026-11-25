@@ -531,3 +531,51 @@ def test_receipt_rows(session: Session) -> None:
     assert {r.as_received_path: r.copy_id for r in occurrence._receipt_rows(session, intake)}[
         "b-plain.mov"
     ] == high.id
+
+
+def test_covering_copy_figures(session: Session) -> None:
+    """FR2 T8b: each covering copy with three figures of the originals it covers."""
+    intake = _intake(session)
+    pool = _add_pool(session, artifactclass="original", pool_id="a")
+    x, y, z = (_item(session, intake, name) for name in ("x.mov", "y.mov", "z.mov"))
+    # Ids on both sides of the modulus, so that the remainders are not the ids.
+    x.id, y.id, z.id = 7, 46337 + 3, 2 * 46337 + 11
+    session.flush()
+    first = _member(session, x)
+    both = _copy(session, first, pool)
+    # The same copy covers y too: a member of its bundle and a locator on it.
+    name = f"{y.intake_id}/{y.as_received_path}"
+    session.add(
+        BundleMember(
+            bundle_id=first.bundle_id,
+            logical_asset_hash=y.logical_asset_hash,
+            artifactclass=y.artifactclass,
+            member_path=name,
+            size_bytes=y.size_bytes,
+            file_sha256=y.logical_asset_hash,
+        )
+    )
+    session.add(
+        AssetLocator(
+            logical_asset_hash=y.logical_asset_hash,
+            pool_id=pool.id,
+            copy_id=both.id,
+            bundle_id=first.bundle_id,
+            native_locator=both.native_locator,
+            member_path=name,
+            representation="raw-bytes",
+        )
+    )
+    one = _copy(session, _member(session, z), pool)
+    session.flush()
+    assert both.id < one.id
+
+    def figures(*ids: int) -> tuple[int, int, int]:
+        return len(ids), sum(ids), sum((number % 46337) ** 2 for number in ids)
+
+    assert occurrence._covering_copy_figures(session, intake) == (
+        (both.id, *figures(x.id, y.id)),
+        (one.id, *figures(z.id)),
+    ), "the figures"
+    assert figures(x.id, y.id) == (2, 46347, 49 + 9)
+    assert occurrence._covering_copy_ids(session, intake) == (both.id, one.id)

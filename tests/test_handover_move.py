@@ -28,6 +28,7 @@ from sutradhara.catalog.models import (
     ArtifactClassPolicyRecord,
     AssetDerivation,
     AssetLocator,
+    BundleMember,
     Copy,
     IngestItem,
     Intake,
@@ -1762,3 +1763,111 @@ def test_a_state_another_writer_set_leaves_no_transaction_open(
     assert calls == [1]
     assert _actions(site) == before
     assert _state(site) == RetentionState.HELD
+
+
+def _two_originals_on_one_copy(site: Site) -> tuple[int, int, int]:
+    """Originals x and y on copy c1, and x on a second copy c2 with a higher id.
+
+    No fixture makes one copy cover two originals: y joins c1 by the two rows
+    ``_cover`` writes for its own item, a member of c1's bundle and a locator on c1.
+    Returns the ids of c1, c2 and x.
+    """
+    with Session(site.engine) as session:
+        pool = _pool(session, "a")
+        intake, x = _seed(session, site.held, "delivery")
+        intake.handover_team_root = str(site.team)
+        y = _add_original(session, site, intake, "second.mov", {})
+        c1 = _cover(session, x, pool)
+        name = f"{y.intake_id}/{y.as_received_path}"
+        session.add(
+            BundleMember(
+                bundle_id=c1.bundle_id,
+                logical_asset_hash=y.logical_asset_hash,
+                artifactclass=y.artifactclass,
+                member_path=name,
+                size_bytes=y.size_bytes,
+                file_sha256=y.logical_asset_hash,
+            )
+        )
+        session.add(
+            AssetLocator(
+                logical_asset_hash=y.logical_asset_hash,
+                pool_id=pool.id,
+                copy_id=c1.id,
+                bundle_id=c1.bundle_id,
+                native_locator={"object": c1.bundle_id},
+                member_path=name,
+                representation="raw-bytes",
+            )
+        )
+        session.flush()
+        c2 = _extra_copy(session, x, c1)
+        _release(session, intake)
+        session.commit()
+        assert c1.id < c2.id
+        return c1.id, c2.id, x.id
+
+
+def _uncover(site: Site, copy_id: int, item_id: int) -> None:
+    """Another writer takes away one copy's coverage of one original, and commits."""
+    with Session(site.engine) as other:
+        item = other.get(IngestItem, item_id)
+        assert item is not None
+        locator = other.scalars(
+            select(AssetLocator).where(
+                AssetLocator.copy_id == copy_id,
+                AssetLocator.logical_asset_hash == item.logical_asset_hash,
+            )
+        ).one()
+        other.delete(locator)
+        other.commit()
+
+
+def _named_copies(site: Site) -> dict[str, int]:
+    return {entry["as_received_path"]: entry["copy_id"] for entry in _receipt(site)["files"]}
+
+
+def test_a_named_copy_that_stops_covering_one_of_its_files_is_not_published(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T8: the receipt is bound by which originals each named copy covers.
+
+    Immediately before the second lock of the pass, c1 stops covering x and still
+    covers y, so the gate still passes and c1 is still a covering copy.
+    """
+    c1, c2, x = _two_originals_on_one_copy(site)
+    calls = _before_lock(monkeypatch, {2: lambda: _uncover(site, c1, x)})
+    result = _handover(site)
+    assert _named_copies(site)["clip.mov"] == c2, "names c2 for x"
+    assert _named_copies(site) == {"clip.mov": c2, "second.mov": c1}
+    assert result.handed_over
+    assert calls == [1, 2, 3], "prepared again once"
+
+
+def test_the_rows_and_the_figures_of_one_preparation_are_one_snapshot(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR2 T8c: a commit between the preparation's two reads does not split them.
+
+    The first time the rows are read, c1 stops covering x before they are returned:
+    the change lands between the rows statement and the figures statement, and
+    nothing is done at any lock.
+    """
+    c1, c2, x = _two_originals_on_one_copy(site)
+    real = retention._receipt_rows
+    landed: list[bool] = []
+
+    def rows(session: Session, intake: Intake) -> Any:
+        found = real(session, intake)
+        if not landed:
+            landed.append(True)
+            _uncover(site, c1, x)
+        return found
+
+    monkeypatch.setattr(retention, "_receipt_rows", rows)
+    calls = _before_lock(monkeypatch, {})
+    result = _handover(site)
+    assert _named_copies(site)["clip.mov"] == c2, "names c2 for x"
+    assert _named_copies(site) == {"clip.mov": c2, "second.mov": c1}
+    assert result.handed_over
+    assert calls == [1, 2, 3], "prepared again once"

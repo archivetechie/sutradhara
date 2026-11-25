@@ -28,6 +28,10 @@ from sutradhara.catalog.models import (
 from sutradhara.durability import _copy_health_filter, _policy_targets
 from sutradhara.replication import ReplicationError
 
+# Each squared remainder stays under 2**31, so that a sum over a large delivery
+# does not overflow SQLite's 64-bit ``sum``.
+_FIGURE_MODULUS = 46337
+
 
 @dataclass(frozen=True)
 class CoverageCount:
@@ -222,18 +226,35 @@ def _coverage_holds(session: Session, intake: Intake) -> tuple[list[str], int]:
     return holds, coverage.total.files
 
 
-def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
-    """Return distinct covering copies, even when other pools remain uncovered."""
+def _covering_copy_figures(
+    session: Session, intake: Intake
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Each covering copy with three figures of the originals it covers, in one statement.
+
+    In copy-id order: the copy's id, the number of the statement's rows for it, the
+    sum of their item ids, and the sum of the squares of those ids' remainders
+    modulo ``_FIGURE_MODULUS``. The hand-over binds a prepared receipt by these.
+    """
     required = _required_pools(session, intake)
+    remainder = IngestItem.id % _FIGURE_MODULUS
     query = (
         _covering_query(required)
+        .add_columns(func.count(), func.sum(IngestItem.id), func.sum(remainder * remainder))
         .select_from(IngestItem)
         .join(required, required.c.artifactclass == IngestItem.artifactclass)
         .where(_original_predicate(intake))
-        .distinct()
+        .group_by(Copy.id)
         .order_by(Copy.id)
     )
-    return tuple(session.scalars(query))
+    return tuple(
+        (int(copy_id), int(count), int(id_sum), int(square_sum))
+        for copy_id, count, id_sum, square_sum in session.execute(query)
+    )
+
+
+def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
+    """Return distinct covering copies, even when other pools remain uncovered."""
+    return tuple(entry[0] for entry in _covering_copy_figures(session, intake))
 
 
 def _receipt_rows(session: Session, intake: Intake) -> Sequence[Row[Any]]:

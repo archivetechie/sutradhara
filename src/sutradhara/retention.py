@@ -64,7 +64,7 @@ from sutradhara.jobs.reconcilers.derivation import (
 from sutradhara.jobs.reconcilers.profiles import entries_for
 from sutradhara.occurrence import (
     _coverage_holds,
-    _covering_copy_ids,
+    _covering_copy_figures,
     _original_predicate,
     _receipt_rows,
     preview_deadline,
@@ -284,11 +284,16 @@ class _GateAssessment:
     witnesses: WitnessAnswers
 
 
+# One covering copy as a receipt is bound to it: the copy's id, its bundle's id and
+# the three figures of the originals it covers (``occurrence._covering_copy_figures``).
+_CoveringEntry = tuple[int, str | None, int, int, int]
+
+
 @dataclass
 class _GateEvidence:
     """What the obligated gate used under a lock, handed back to bind a receipt."""
 
-    covering: frozenset[tuple[int, str | None]] = frozenset()
+    covering: frozenset[_CoveringEntry] = frozenset()
     originals: int = 0
 
 
@@ -310,9 +315,11 @@ class _Move(Generic[_R]):
     """What one move of the shared commit loop supplies; ``_commit_move`` owns the rest.
 
     The loop decides the order: the pre-pass with no lock, the reservation, then
-    the lock that acts. A move never begins a transaction for the loop. It may
-    end one only where it ends the call: in ``held``, or by returning
-    ``_MoveFinished``.
+    the lock that acts. A move never begins a transaction for the loop, with one
+    exception: in ``prepare_act`` the hand-over's moves read what a receipt needs
+    inside a read transaction of their own, opened and ended there. A move may
+    end the loop's transaction only where it ends the call: in ``held``, or by
+    returning ``_MoveFinished``.
     """
 
     admitted_state: RetentionState = RetentionState.RELEASED
@@ -949,7 +956,7 @@ class _PreparedReceipt:
     temporary: Path
     final: Path
     handed_over_at: dt.datetime
-    pairs: frozenset[tuple[int, str | None]]
+    entries: frozenset[_CoveringEntry]
     rows: int
 
 
@@ -1690,9 +1697,30 @@ def _classify_handover(
 def _prepare_receipt(
     session: Session, row: Intake, staging_root: Path, *, destination: Path
 ) -> tuple[_PreparedReceipt | None, str | None]:
-    """With no lock: the rows, the bytes and the temporary file, written and synced."""
-    rows = _receipt_rows(session, row)
-    if any(entry.copy_id is None for entry in rows):
+    """With no lock: the rows, the bytes and the temporary file, written and synced.
+
+    The rows and the figures that bind them are read from one snapshot of the
+    catalogue. The driver opens no transaction for a read, so two reads of one
+    session each see the newest commit: a deferred transaction is opened here
+    before the first read. It takes no write lock and stops no writer. It is
+    ended before anything else is done, because a write that starts inside a read
+    transaction whose snapshot has aged is refused.
+    """
+    connection = session.connection()
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql("BEGIN")
+    try:
+        rows = _receipt_rows(session, row)
+        figures = {entry[0]: entry[1:] for entry in _covering_copy_figures(session, row)}
+        # Read here: a commit may expire the row, and a read after it would
+        # open a transaction before the file is written.
+        intake_id = row.intake_id
+    except BaseException:
+        session.rollback()
+        raise
+    session.commit()
+    named = {(entry.copy_id, entry.bundle_id) for entry in rows}
+    if any(copy_id is None or copy_id not in figures for copy_id, _ in named):
         # The catalogue moved after the reservation's gate passed; the next
         # pass's gate names what is missing.
         return None, "handover-receipt:stale"
@@ -1700,7 +1728,7 @@ def _prepare_receipt(
     payload = json.dumps(
         {
             "version": 1,
-            "intake_id": row.intake_id,
+            "intake_id": intake_id,
             "handed_over_at": handed_over_at.isoformat(),
             "destination_path": str(destination),
             "files": [
@@ -1733,7 +1761,9 @@ def _prepare_receipt(
             temporary=temporary,
             final=staging_root / HANDOVER_RECEIPT_NAME,
             handed_over_at=handed_over_at,
-            pairs=frozenset((entry.copy_id, entry.bundle_id) for entry in rows),
+            entries=frozenset(
+                (copy_id, bundle_id, *figures[copy_id]) for copy_id, bundle_id in named
+            ),
             rows=len(rows),
         ),
         None,
@@ -1743,11 +1773,16 @@ def _prepare_receipt(
 def _receipt_is_bound(
     receipt: _PreparedReceipt | None, evidence: _GateEvidence, staging_root: Path
 ) -> bool:
-    """Every copy the receipt names covered under this lock, for as many originals."""
+    """Every copy the receipt names covers the same originals under this lock.
+
+    An entry carries a copy's three figures of the originals it covers, so a copy
+    that covers one original fewer, one more or another one is not among the
+    lock's entries.
+    """
     return (
         receipt is not None
         and receipt.final.parent == staging_root
-        and receipt.pairs <= evidence.covering
+        and receipt.entries <= evidence.covering
         and receipt.rows == evidence.originals
     )
 
@@ -2163,9 +2198,20 @@ def _purge_holds(
     return holds
 
 
-def _covering_copies(session: Session, intake: Intake) -> tuple[Copy, ...]:
-    """Load exactly the covering copies and their gate inputs in one statement."""
-    ids = func.json_each(json.dumps(_covering_copy_ids(session, intake))).table_valued("value")
+def _covering_copies(
+    session: Session,
+    intake: Intake,
+    _figures: dict[int, tuple[int, int, int]] | None = None,
+) -> tuple[Copy, ...]:
+    """Load exactly the covering copies and their gate inputs in one statement.
+
+    ``_figures``, when given, receives each covering copy's three figures from the
+    one execution of the covering statement that names the copies.
+    """
+    covering = _covering_copy_figures(session, intake)
+    if _figures is not None:
+        _figures.update({entry[0]: entry[1:] for entry in covering})
+    ids = func.json_each(json.dumps([entry[0] for entry in covering])).table_valued("value")
     return tuple(
         session.scalars(
             select(Copy)
@@ -2188,10 +2234,13 @@ def _obligated_holds(
 ) -> list[str]:
     """Aggregate the obligated gate in the contract's evidence-first order."""
     holds, originals = _coverage_holds(session, intake)
-    copies = _covering_copies(session, intake)
+    figures: dict[int, tuple[int, int, int]] = {}
+    copies = _covering_copies(session, intake, figures)
     if _evidence is not None:
         _evidence.originals = originals
-        _evidence.covering = frozenset((copy.id, copy.bundle_id) for copy in copies)
+        _evidence.covering = frozenset(
+            (copy.id, copy.bundle_id, *figures[copy.id]) for copy in copies
+        )
     confirmed = (
         _confirmed_media_ids(session)
         if any(c.pool is not None and c.pool.offsite_gate for c in copies)
