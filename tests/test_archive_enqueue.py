@@ -1636,7 +1636,10 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
 
         monkeypatch.setattr(archive_cli, "enqueue_held_deliveries", held)
         collision = CliRunner().invoke(cli, ["archive", "enqueue-held"])
-        assert collision.exit_code != 0
+        assert collision.exit_code == 0
+        assert collision.output.splitlines() == [
+            "skipped: a window or another enqueue-held pass holds the lock"
+        ]
         assert calls == []
     finally:
         release.set()

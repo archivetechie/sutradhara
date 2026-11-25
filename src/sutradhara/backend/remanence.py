@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast
 
 import grpc
 from google.protobuf.empty_pb2 import Empty
@@ -79,6 +79,12 @@ _DRIVE_ASSIGNMENT_ACTIVE = layer5_pb2.DriveAssignment.State.Value("DRIVE_ASSIGNM
 _DRIVE_ASSIGNMENT_IDLE = layer5_pb2.DriveAssignment.State.Value("DRIVE_ASSIGNMENT_STATE_IDLE")
 
 DriveQueueKey = tuple[str, int]
+
+# Appended to a refused write-open's message when the daemon labels the refusal
+# with its torn-tail trailer. The window tests for this constant first and also
+# knows the refusal by the daemon's own words: the trailer is often absent.
+TORN_TAIL_MARK = "[remanence-torn-tail]"
+_TORN_TAIL_METADATA_KEY = "remanence-torn-tail"
 
 
 @dataclass(frozen=True)
@@ -965,6 +971,38 @@ class RemanenceBackend:
             written_extent_lba=_optional_u64(tape, "written_extent_lba"),
         )
 
+    def bay_state(self, library_serial: str, bay: int) -> Literal["idle", "busy", "unknown"]:
+        """Report one drive bay from live status; reserve nothing, take no lock.
+
+        Exactly one assignment with this serial and bay answers ``idle`` or
+        ``busy``. No library client, a failed call, no match, more than one
+        match and any other state are all ``unknown``: an unreadable bay is
+        never read as a free one (the restore queue's advisory reader, which
+        treats a failed call as "no assignments", is deliberately not used).
+        """
+
+        if self._library is None:
+            return "unknown"
+        try:
+            response = self._library.GetLiveStatus(
+                layer5_pb2.GetLiveStatusRequest(), timeout=_PLAN_METADATA_TIMEOUT_SECONDS
+            )
+        except grpc.RpcError:
+            return "unknown"
+        matches = [
+            assignment
+            for assignment in response.drive_assignments
+            if assignment.library_serial == library_serial and int(assignment.bay) == bay
+        ]
+        if len(matches) != 1:
+            return "unknown"
+        state = matches[0].state
+        if state == _DRIVE_ASSIGNMENT_IDLE:
+            return "idle"
+        if state == _DRIVE_ASSIGNMENT_ACTIVE:
+            return "busy"
+        return "unknown"
+
     def get_copy_read_span(self, locator: BackendLocator) -> tuple[int, int] | None:
         """Return this copy's volume-global `[start, end)` span, or None.
 
@@ -1094,9 +1132,12 @@ class RemanenceBackend:
                 if e.code() == grpc.StatusCode.DEADLINE_EXCEEDED
                 else BackendUnavailableError
             )
-            raise error_type(
+            message = (
                 f"Remanence OpenWriteSession at {self._endpoint!r} failed: {_rpc_error_text(e)}"
-            ) from e
+            )
+            if _has_torn_tail_label(e):
+                message = f"{message} {TORN_TAIL_MARK}"
+            raise error_type(message) from e
         report_session_open(
             session_id=session.session_id,
             drive_element_address=session.drive_element_address,
@@ -2178,6 +2219,22 @@ def _has_media_finding(error: grpc.RpcError) -> bool:
             ) and (
                 (isinstance(value, str) and value == "media-damage")
                 or (isinstance(value, bytes) and value == b"media-damage")
+            ):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _has_torn_tail_label(error: grpc.RpcError) -> bool:
+    """True when the refusal carries the daemon's torn-tail trailer, whatever its value."""
+    try:
+        trailers = getattr(error, "trailing_metadata", None)
+        if not callable(trailers):
+            return False
+        for key, _value in trailers() or ():
+            if (isinstance(key, str) and key == _TORN_TAIL_METADATA_KEY) or (
+                isinstance(key, bytes) and key == _TORN_TAIL_METADATA_KEY.encode()
             ):
                 return True
     except Exception:
