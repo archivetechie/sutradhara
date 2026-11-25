@@ -902,3 +902,66 @@ def test_m6_integrity_tape_room_and_receives(world: _World) -> None:
         f"barcode unavailable ({TAPE_TWO}): written unavailable",
         room,
     ]
+
+
+# --- fix round FR1: X3 ---------------------------------------------------------------
+
+
+def test_x3_an_unbuildable_backend_row_never_costs_the_report_a_section(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.backend.factory import BackendNotConfigured
+
+    engine = make_engine(world.url)
+    with session_scope(engine) as session:
+        session.add(
+            Backend(
+                name="broken",
+                kind=BackendKind.REM_TAPE,
+                tier=BackendTier.SELF_DESCRIBING,
+                config={},
+            )
+        )
+    engine.dispose()
+
+    def build(row: Backend) -> Any:
+        if row.name == "broken":
+            raise BackendNotConfigured("backend 'broken' has no daemon_endpoint")
+        return world.daemon
+
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", build)
+    text = world.render()
+    # Section 2 prints its sentence, the detail and the tape's barcode.
+    assert world.section("2. What to do", text) == [
+        "the last window stopped: load a blank tape",
+        SENTENCES["load a blank tape"],
+        "sealed with no copy: pool tape-pool has no writable tapes (1)",
+        f"tape last written: VOL001L9 ({TAPE_ONE})",
+    ]
+    assert f"tape VOL002L9 ({TAPE_TWO})" in world.section("7. Integrity", text)[1]
+    assert world.section("9. Tape room", text)[1:3] == [
+        f"VOL001L9 ({TAPE_ONE}): written 262,144,000 bytes (0.26 GB)",
+        f"VOL002L9 ({TAPE_TWO}): written unavailable",
+    ]
+    assert "unavailable: " not in text.replace("written unavailable", "")
+
+
+def test_x3_a_lookup_that_raises_anything_is_only_a_missing_barcode(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def raising(tape_uuid: bytes) -> Any:
+        raise RuntimeError("the adapter broke")
+
+    monkeypatch.setattr(world.daemon, "get_tape_facts", raising)
+    text = world.render()
+    assert world.section("2. What to do", text) == [
+        "the last window stopped: load a blank tape",
+        SENTENCES["load a blank tape"],
+        "sealed with no copy: pool tape-pool has no writable tapes (1)",
+        f"tape last written: barcode unavailable ({TAPE_ONE})",
+    ]
+    assert f"tape barcode unavailable ({TAPE_TWO})" in world.section("7. Integrity", text)[1]
+    assert world.section("9. Tape room", text)[1:3] == [
+        f"barcode unavailable ({TAPE_ONE}): written unavailable",
+        f"barcode unavailable ({TAPE_TWO}): written unavailable",
+    ]

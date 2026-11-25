@@ -43,7 +43,6 @@ from sutradhara.archive_window import (
     SWEEP_DEDUPE_KEY,
 )
 from sutradhara.backend import factory
-from sutradhara.backend.port import BackendError
 from sutradhara.catalog.models import (
     AssetDerivation,
     Backend,
@@ -669,7 +668,8 @@ class _Tapes:
             for row in self._session.scalars(select(Backend).order_by(Backend.id)):
                 try:
                     backend = factory.backend_from_row(row)
-                except (BackendError, ValueError):
+                except Exception:
+                    # A row that cannot be built has no facts for any tape.
                     continue
                 if isinstance(backend, _TapeFactsReader):
                     readers.append(backend)
@@ -681,8 +681,9 @@ class _Tapes:
             try:
                 # The locator holds hexadecimal text; the call takes 16 bytes.
                 return backend.get_tape_facts(bytes.fromhex(tape_uuid.replace("-", "")))
-            except (BackendError, ValueError):
-                # No live daemon, an unknown tape or a malformed uuid: no barcode.
+            except Exception:
+                # No live daemon, an unknown tape, a malformed uuid or any other
+                # failure of the lookup: no barcode. A lookup never fails a section.
                 continue
         return None
 

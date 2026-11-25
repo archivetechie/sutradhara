@@ -1,7 +1,8 @@
 """The night window: write waiting batches to tape unattended, one at a time.
 
 ``run_window`` is the loop behind ``sutra archive window --until HH:MM``. Each
-cycle it checks the share, runs the held-delivery enqueue pass, asks whether
+cycle it checks the share and runs the held-delivery enqueue pass. A write job
+of its own that is already live is followed at once; otherwise it asks whether
 the drive bay is free, repairs a sealed batch that has no verified copy before
 it starts a new flush, and follows the one job it started until that job ends.
 It stops at the deadline, or earlier when a person has to act, and appends one
@@ -331,11 +332,16 @@ def run_window(
     log_path: Path,
     now: Callable[[], dt.datetime] | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    notice: Callable[[str], None] | None = None,
 ) -> WindowResult:
-    """Run one window to its stop reason and append its line to the log."""
+    """Run one window to its stop reason and append its line to the log.
+
+    ``notice`` is told, once a window, of each backend row that could not be
+    built; ``None`` says nothing.
+    """
 
     until = _as_utc(until)
-    window = _Window(engine, until, config, now or _utcnow, sleep)
+    window = _Window(engine, until, config, now or _utcnow, sleep, notice)
     started = window.now()
     stop = window.run()
     ended = window.now()
@@ -370,12 +376,16 @@ class _Window:
         config: WindowConfig,
         now: Callable[[], dt.datetime],
         sleep: Callable[[float], None],
+        notice: Callable[[str], None] | None = None,
     ) -> None:
         self.engine = engine
         self.until = until
         self.config = config
         self._now = now
         self._sleep = sleep
+        self._notice = notice
+        # Backend rows already named as unbuildable in this window.
+        self._unbuildable: set[int] = set()
         self.night = _Night()
 
     def now(self) -> dt.datetime:
@@ -409,17 +419,19 @@ class _Window:
             text = str(exc) or type(exc).__name__
             if text not in self.night.enqueue_errors:
                 self.night.enqueue_errors.append(text)
-        # 3. The bay.
-        stop = self._wait_for_idle_bay()
-        if stop is not None:
-            return stop
-        # 4. A write job that is already live is this cycle's write attempt;
-        #    otherwise a repair that is due goes before any new flush.
+        # 3. A write job that is already live is this cycle's write attempt. It
+        #    is ours and already holds the drive, so it is followed at once: no
+        #    bay check could hold it back.
         live = self._live_write_job()
         if live is not None:
             job_id, kind = live
             lane = _LANE_REPAIR if kind == REPAIR_KIND else _LANE_FLUSH
             return self._follow_and_judge(job_id, lane, expected=None)
+        # 4. The bay, asked before any new work is chosen; then a repair that
+        #    is due goes before any new flush.
+        stop = self._wait_for_idle_bay()
+        if stop is not None:
+            return stop
         repair_job = self._due_repair()
         if repair_job is not None:
             return self._follow_and_judge(repair_job, _LANE_REPAIR, expected=None)
@@ -448,11 +460,15 @@ class _Window:
     # --- step 3: the bay -------------------------------------------------
 
     def _bay_state(self) -> str:
+        backends: list[Any] = []
         with Session(self.engine) as session:
-            backends = [
-                factory.backend_from_row(row)
-                for row in session.scalars(select(Backend).order_by(Backend.id))
-            ]
+            for row in session.scalars(select(Backend).order_by(Backend.id)):
+                try:
+                    backends.append(factory.backend_from_row(row))
+                except Exception as exc:
+                    # A row that cannot be built gives no answer, exactly as a
+                    # backend without the method gives none.
+                    self._name_unbuildable(row, exc)
         answers = {
             backend.bay_state(self.config.library_serial, self.config.bay)
             for backend in backends
@@ -463,6 +479,18 @@ class _Window:
         if "idle" in answers:
             return "idle"
         return "unknown"
+
+    def _name_unbuildable(self, row: Backend, exc: Exception) -> None:
+        """Say once a window that a backend row could not be built."""
+        if row.id in self._unbuildable:
+            return
+        self._unbuildable.add(row.id)
+        if self._notice is None:
+            return
+        lines = str(exc).splitlines()
+        first_line = lines[0] if lines and lines[0] else type(exc).__name__
+        kind = getattr(row.kind, "value", row.kind)
+        self._notice(f"backend {row.id} ({kind}) could not be built: {first_line}")
 
     def _wait_for_idle_bay(self) -> _Stop | None:
         busy_since: dt.datetime | None = None
@@ -596,17 +624,20 @@ class _Window:
                         last_error=job.last_error,
                         observation=_last_selection(session, job.id),
                     )
+            if ended is not None:
+                # An ended job is judged even when the deadline has passed at
+                # this poll: its batch is recorded, and a stop is heard of.
+                return ended
             moment = self.now()
             if moment >= self.until:
-                # The deadline is tested first; the job is left to the worker.
+                # Then the deadline, before the 900 s rule; the job is left to
+                # the worker.
                 if status not in _UNCLAIMED_STATUSES:
                     return _Stop(STOP_DEADLINE)
                 detail = f"job {job_id} ({kind}) was still {status} at the deadline"
                 if running is not None:
                     detail += f"; job {running[0]} ({running[1]}) was running"
                 return _Stop(STOP_DEADLINE, detail)
-            if ended is not None:
-                return ended
             if status in _UNCLAIMED_STATUSES and running is None:
                 # The job row has no heartbeat, so only a worker with nothing
                 # running reads as one that is not claiming.

@@ -529,6 +529,7 @@ def window_group(ctx: click.Context, until: dt.time | None) -> None:
                 log_path=Path(log_path),
                 now=_window_now,
                 sleep=_window_sleep,
+                notice=click.echo,
             )
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)

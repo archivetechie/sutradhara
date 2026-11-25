@@ -689,7 +689,7 @@ def test_w13_until_is_the_next_occurrence_in_the_site_zone(engine, tmp_path, mon
     monkeypatch.setattr(archive_cli, "_window_now", lambda: start)
     seen: list[tuple[dt.datetime, WindowConfig, Path]] = []
 
-    def capture(engine, *, until, config, log_path, now, sleep):
+    def capture(engine, *, until, config, log_path, now, sleep, notice=None):
         seen.append((until, config, log_path))
         return WindowResult("deadline", None, {})
 
@@ -1259,3 +1259,188 @@ def test_w9d_a_success_between_two_failures_resets_the_count(engine, tmp_path, m
     assert result.line["flushed"] == [second]
     assert [entry["id"] for entry in result.line["failed"]] == [first, third]
     assert "bundle-repair" not in [job.kind for job in night.jobs()]
+
+
+# --- fix round FR1: X1, X2, X4, X5 -----------------------------------------------
+
+
+class _FixNight(_Night):
+    """A night that hears the window's notices and can keep the real enqueue pass."""
+
+    def __init__(self, engine, tmp_path, monkeypatch, *, real_enqueue: bool = False) -> None:
+        real = archive_window.enqueue_held_deliveries
+        super().__init__(engine, tmp_path, monkeypatch)
+        self.notices: list[str] = []
+        if real_enqueue:
+            monkeypatch.setattr(archive_window, "enqueue_held_deliveries", real)
+
+    def run(self, seconds: float = 3600) -> WindowResult:
+        config = WindowConfig("LL01-SERIAL", 0, self.rate, (), 20.0, SITE)
+        return run_window(
+            self.engine,
+            until=self.now() + dt.timedelta(seconds=seconds),
+            config=config,
+            log_path=self.log_path,
+            now=self.now,
+            sleep=self.sleep,
+            notice=self.notices.append,
+        )
+
+    def cli_until(self, seconds: float) -> Any:
+        """Run the command with its deadline ``seconds`` after its start."""
+        self.cli_environment()
+        now = self.now()
+        self.slept += (60 - now.second - now.microsecond / 1_000_000 - seconds) % 60
+        until = (self.now() + dt.timedelta(seconds=seconds + 1)).astimezone(SITE)
+        return CliRunner().invoke(cli, ["archive", "window", "--until", until.strftime("%H:%M")])
+
+
+def test_x1_a_job_that_ends_as_the_deadline_passes_is_still_judged(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    result = night.run(seconds=4.5)  # the first poll's sleep drains the worker and passes it
+    # Is in `flushed`: the ended job is judged before the deadline is tested.
+    assert result.line["flushed"] == [first]
+    assert (result.stop_reason, result.exit_code, result.stop_detail) == ("deadline", 0, None)
+    assert len(night.sleeps) == 1
+    assert night.sleeps[0] < 5
+    assert result.line["ended_at"] >= result.line["until"]
+
+
+def test_x1_a_stop_judged_at_the_deadline_is_still_heard_of(engine, tmp_path, monkeypatch):
+    _due_bundles(engine, tmp_path, 1)
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    text = f"{TORN} {archive_window.TORN_TAIL_MARK}"
+    night.backend.refuse["pool-w0"] = [text]
+    result = night.cli_until(4.5)
+    (line,) = night.lines()
+    assert line["stop_reason"] == "tape end unreadable"
+    assert result.exit_code == 2
+    assert line["stop_detail"].endswith(text)
+    assert result.output.splitlines() == [
+        "tape end unreadable",
+        archive_window.OPERATOR_SENTENCES["tape end unreadable"],
+    ]
+    assert len(night.sleeps) == 1
+    assert line["ended_at"] >= line["until"]
+
+
+def _broken_backend(engine: Engine, monkeypatch: pytest.MonkeyPatch, night: _Night) -> str:
+    """Add a row whose backend cannot be built; return the notice it must cause."""
+    from sutradhara.backend.factory import BackendNotConfigured
+
+    with session_scope(engine) as session:
+        row = Backend(
+            name="broken", kind=BackendKind.REM_TAPE, tier=BackendTier.SELF_DESCRIBING, config={}
+        )
+        session.add(row)
+        session.flush()
+        row_id = row.id
+
+    def build(row: Backend) -> Any:
+        if row.name == "broken":
+            raise BackendNotConfigured("backend 'broken' has no daemon_endpoint\nsecond line")
+        return night.backend
+
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", build)
+    return (
+        f"backend {row_id} (rem_tape) could not be built: backend 'broken' has no daemon_endpoint"
+    )
+
+
+def test_x2_an_unbuildable_backend_row_gives_no_answer_and_is_named_once(
+    engine, tmp_path, monkeypatch
+):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    notice = _broken_backend(engine, monkeypatch, night)
+    try:
+        ran: Any = night.run(seconds=600)
+    except Exception as exc:
+        ran = exc
+    # The window runs: the row gives no answer; it does not end the night.
+    assert isinstance(ran, WindowResult), repr(ran)
+    assert ran.line["flushed"] == [first, second]
+    assert (ran.stop_reason, ran.exit_code) == ("deadline", 0)
+    assert len(night.backend.bay_calls) >= 3  # the bay was asked in more than one cycle
+    assert night.notices == [notice]  # and the row was named exactly once
+    assert set(ran.line) == LINE_KEYS  # no key is added to the line
+
+
+def test_x2_the_command_prints_the_notice_once(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    notice = _broken_backend(engine, monkeypatch, night)
+    result = night.cli()
+    assert result.output.splitlines() == [notice, "deadline"]
+    assert result.exit_code == 0
+    assert night.lines()[0]["flushed"] == [first]
+
+
+def test_x2_an_unbuildable_row_alone_leaves_the_bay_unknown(engine, tmp_path, monkeypatch):
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    notice = _broken_backend(engine, monkeypatch, night)
+    result = night.cli()
+    assert result.output.splitlines() == [
+        notice,
+        "bay-unknown",
+        archive_window.OPERATOR_SENTENCES["bay-unknown"],
+    ]
+    assert result.exit_code == 2
+    assert night.lines()[0]["stop_reason"] == "bay-unknown"
+    assert night.backend.bay_calls == []
+
+
+def test_x2_a_notice_without_a_text_names_the_error_class(engine, tmp_path, monkeypatch):
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    with session_scope(engine) as session:
+        session.add(Backend(name="odd", kind=BackendKind.MEMORY, tier=BackendTier.SELF_DESCRIBING))
+
+    def build(row: Backend) -> Any:
+        raise KeyError
+
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", build)
+    assert night.run(seconds=60).stop_reason == "bay-unknown"
+    assert night.notices == ["backend 1 (memory) could not be built: KeyError"]
+
+
+def test_x4_a_live_write_job_is_followed_before_the_bay_is_asked(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _FixNight(engine, tmp_path, monkeypatch)
+    night.drain = lambda: False  # a drain would reset the running row to pending
+    night.backend.bay = "busy"  # the drive is in use: by our own job
+    with session_scope(engine) as session:
+        job = submit(session, "bundle-repair", {"bundle_id": "bundle-in-flight"})
+        job.status = JobStatus.RUNNING
+        job.started_at = dt.datetime.now(dt.UTC)
+        job_id = job.id
+    result = night.run(seconds=3600)
+    # Does not end `bay-busy` at 1,800 s: the job is ours and is followed to the deadline.
+    assert result.stop_reason == "deadline"
+    assert (result.exit_code, result.stop_detail) == (0, None)
+    assert night.backend.bay_calls == []  # the bay was not asked once
+    assert night.slept >= 3590
+    assert set(night.sleeps[:-1]) == {5}
+    assert [(row.id, row.status) for row in night.jobs()] == [(job_id, JobStatus.RUNNING)]
+    assert night.status(first) == "open"
+
+
+def test_x5_the_real_enqueue_pass_runs_inside_the_window(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _FixNight(engine, tmp_path, monkeypatch, real_enqueue=True)
+    passes: list[list[str]] = []
+    real = archive_window.enqueue_held_deliveries
+
+    def counted(session: Session) -> list[str]:
+        visited = real(session)
+        passes.append(visited)
+        return visited
+
+    monkeypatch.setattr(archive_window, "enqueue_held_deliveries", counted)
+    result = night.run(seconds=600)
+    # No delivery is held: the production pass returns without work, each cycle.
+    assert result.line["enqueue_errors"] == []
+    assert result.line["flushed"] == [first]
+    assert len(passes) >= 3
+    assert all(visited == [] for visited in passes)
+    assert night.enqueue_calls == 0  # the stub never ran
