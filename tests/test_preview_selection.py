@@ -1173,3 +1173,55 @@ def test_t11_discovery_pages_to_the_end(tmp_path: Path, monkeypatch: pytest.Monk
         ]
         assert len(preview_jobs) == len(wanted)
         assert {job.priority for job in preview_jobs} == {10}
+
+
+# --- order N1-FR1 ---------------------------------------------------------------------------
+# T23: the release gate of a delivery with no hand-over (H4).
+
+
+def test_t23_a_delivery_with_no_handover_is_held_only_by_wanted_previews(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    _witnesses(monkeypatch)
+
+    def hold(item: IngestItem, job_kind: str) -> str:
+        return f"derivation:{make_target_key(item.id, job_kind)}:missing-condition"
+
+    with Session(engine) as session:
+
+        def holds(intake: Intake) -> list[str]:
+            return [
+                text
+                for text in retention.retention_status(session, intake).holds
+                if text.startswith("derivation:")
+            ]
+
+        legacy = _add_intake(session, "legacy", obligated=False)
+        tiny = _add_item(session, legacy, "tiny.mov", 12)
+        fork = _add_item(session, legacy, "._clip.mov", 2_000_000)
+        clip = _add_item(session, legacy, "clip.mov", 2_000_000)
+        assert not {hold(tiny, "transcode"), hold(fork, "transcode")} & set(holds(legacy)), (
+            "a preview that is never made holds the delivery for ever"
+        )
+        assert (
+            hold(clip, "transcode")
+            == f"derivation:derivation:{clip.id}:transcode:missing-condition"
+        )
+        assert holds(legacy) == [hold(clip, "transcode")]
+        _add_condition(session, make_target_key(clip.id, "transcode"), "satisfied")
+        assert holds(legacy) == []
+
+        # An entry that is not preview-mode is counted as before this order, whether or not
+        # the selector returns it: a safely known-durable item's plain entry still holds.
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        _policy(session)
+        mixed = _add_intake(session, "mixed", profile="n1-mixed", obligated=False)
+        durable = _add_item(
+            session, mixed, "durable.mov", 2_000_000, disposition=IngestDisposition.KNOWN_DURABLE
+        )
+        _cover(session, durable, pool, at=T0)
+        assert work_suppression_safe(session, durable)
+        assert derivation_entries_for_item(session, durable) == (MIXED_PREVIEW,), "no twin preview"
+        assert hold(durable, "index") in holds(mixed), "the plain entry's hold"
+        assert holds(mixed) == [hold(durable, "transcode"), hold(durable, "index")]

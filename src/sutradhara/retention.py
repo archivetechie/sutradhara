@@ -56,6 +56,7 @@ from sutradhara.jobs.reconcilers.conditions import CONDITION_SATISFIED
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import (
     derivation_entries_for_intake,
+    derivation_entries_for_item,
     make_target_key,
     parse_target_key,
 )
@@ -1260,7 +1261,17 @@ def _prepared_profile_holds(session: Session, intake: Intake) -> list[str]:
     holds: list[str] = []
     for item in _intake_items(session, intake):
         media_kind = media_kind_for_path(item.as_received_path)
-        for entry in entries_for(item.artifactclass, intake.requested_profile, media_kind):
+        entries = entries_for(item.artifactclass, intake.requested_profile, media_kind)
+        # A preview-mode entry is expected only when the one selection rule
+        # wants it for this item; every other entry is expected as before.
+        if any(entry.params.get("mode") == "preview" for entry in entries):
+            wanted = derivation_entries_for_item(session, item)
+            entries = tuple(
+                entry
+                for entry in entries
+                if entry.params.get("mode") != "preview" or entry in wanted
+            )
+        for entry in entries:
             target_key = make_target_key(item.id, entry.job_kind)
             condition = session.scalars(
                 select(ReconciliationCondition).where(
