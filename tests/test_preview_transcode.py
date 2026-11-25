@@ -3,23 +3,56 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
+import hashlib
+import itertools
+import json
+import shutil
+import sqlite3
+import struct
+import subprocess
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 import pytest
-from sqlalchemy import Engine
+from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara.catalog.session import create_all, make_engine
-from sutradhara.jobs.models import JobAttempt, JobStatus, ReconciliationCondition
+from sutradhara import resource_control, retention
+from sutradhara.catalog.facts import preview_fact, record_index
+from sutradhara.catalog.models import (
+    AssetDerivation,
+    Copy,
+    IngestItem,
+    Intake,
+    LogicalAsset,
+)
+from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.catalog.types import RetentionState
+from sutradhara.jobs.config import WorkerConfig, override_derivation_cache_root
+from sutradhara.jobs.handlers import transcode
+from sutradhara.jobs.models import Job, JobAttempt, JobStatus, ReconciliationCondition
+from sutradhara.jobs.reconcilers import derivation
 from sutradhara.jobs.reconcilers.conditions import (
     CONDITION_BACKOFF,
     CONDITION_BLOCKED,
+    CONDITION_OPEN,
+    CONDITION_SATISFIED,
     DEFAULT_BACKOFF_GIVE_UP_ATTEMPTS,
     OBSERVED_MISSING,
     REASON_SHARE_TRANSIENT,
     record_condition,
     record_observation,
 )
+from sutradhara.jobs.reconcilers.derivation import make_target_key
+from sutradhara.jobs.reconcilers.spine import reconcile
+from sutradhara.jobs.registry import JobContext
+from sutradhara.jobs.worker import JobWorker, WorkerJobOutcome
+from tests.test_handover_gate import _cover, _witnesses
+from tests.test_preview_selection import _add_intake, _add_item, _handover_attempted, _set_state
+from tests.test_retention import _add_pool
 
 
 @pytest.fixture
@@ -166,3 +199,669 @@ def test_t17_share_transient_is_linked_and_not_counted(engine: Engine) -> None:
                 copy.blocked_tool_version,
             ) == parked
             assert copy.last_attempt_id == attempt.id
+
+
+# --- fixtures of the handler tests (T12 to T16) -------------------------------------------------
+
+needs_tools = pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="the real proxy tests need ffmpeg and ffprobe on PATH",
+)
+DAMAGE_STDERR = "clip.mov: Invalid data found when processing input\n"
+
+
+@pytest.fixture(autouse=True)
+def _degraded_resource_control(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Children run under nice and ionice here, not in a systemd scope of the test host."""
+    monkeypatch.setenv("SUTRADHARA_RESOURCE_CONTROL", "off")
+    monkeypatch.delenv("SUTRADHARA_RESOURCE_CONTROL_REQUIRE", raising=False)
+    monkeypatch.delenv("SUTRADHARA_LOW_ROLE_CPUS", raising=False)
+    monkeypatch.delenv("SUTRADHARA_FAKE_TRANSCODE", raising=False)
+    monkeypatch.delenv("SUTRA_SHARE_SENTINELS", raising=False)
+    resource_control.clear_capability_cache()
+    yield
+    resource_control.clear_capability_cache()
+
+
+@dataclass
+class _Delivery:
+    engine: Engine
+    db: Path
+    cache: Path
+    items: dict[str, int]
+    sources: dict[str, Path]
+
+    def final(self, name: str) -> Path:
+        return self.cache / "delivery" / f"{name}.preview.mp4"
+
+    def partial(self, name: str) -> Path:
+        return self.cache / "delivery" / f"{name}.preview.mp4.partial"
+
+    def files(self) -> list[Path]:
+        return sorted(path for path in self.cache.rglob("*") if path.is_file())
+
+    def reconcile(self) -> None:
+        with override_derivation_cache_root(self.cache), session_scope(self.engine) as session:
+            reconcile(session, "derivation")
+
+    def drain(self) -> list[WorkerJobOutcome]:
+        config = WorkerConfig(
+            capacities={"cpu": 16, "io": 2, "tape_drive": 0, "gpu": 0}, executor_workers=2
+        )
+        return JobWorker(self.engine, config=config).drain()
+
+    def attempt(self) -> list[WorkerJobOutcome]:
+        """Make every backoff due, submit what is wanted, and run it."""
+        with session_scope(self.engine) as session:
+            for row in session.scalars(select(ReconciliationCondition)):
+                if row.next_eligible_at is not None:
+                    row.next_eligible_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+        self.reconcile()
+        return self.drain()
+
+    def condition(self, name: str) -> ReconciliationCondition:
+        with Session(self.engine) as session:
+            return session.scalars(
+                select(ReconciliationCondition).where(
+                    ReconciliationCondition.target_key
+                    == make_target_key(self.items[name], "transcode")
+                )
+            ).one()
+
+    def fact(self, name: str) -> dict[str, object] | None:
+        with Session(self.engine) as session:
+            item = session.get(IngestItem, self.items[name])
+            assert item is not None
+            return preview_fact(item)
+
+    def attempts(self) -> list[JobAttempt]:
+        with Session(self.engine) as session:
+            return list(session.scalars(select(JobAttempt).order_by(JobAttempt.id)))
+
+    def snapshot(self) -> tuple[Any, ...]:
+        """Row counts the preview must not change, and every asset's validity."""
+        with Session(self.engine) as session:
+            counts = tuple(
+                session.scalar(select(func.count()).select_from(model))
+                for model in (IngestItem, AssetDerivation, Copy, LogicalAsset)
+            )
+            validity = sorted(
+                (asset.content_sha256, asset.validity, asset.validity_note)
+                for asset in session.scalars(select(LogicalAsset))
+            )
+            return counts, validity
+
+
+def _deliver(
+    tmp_path: Path, files: dict[str, Path | bytes], *, size: int | None = None
+) -> _Delivery:
+    """One held, obligated seg-preview delivery whose originals are covered and verified now."""
+    db = tmp_path / "n1.db"
+    engine = make_engine(f"sqlite:///{db}")
+    create_all(engine)
+    held = tmp_path / "held" / "delivery"
+    items: dict[str, int] = {}
+    sources: dict[str, Path] = {}
+    with session_scope(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        intake = _add_intake(session, "delivery")
+        for name, content in files.items():
+            if isinstance(content, bytes):
+                source = held / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(content)
+            else:
+                source = content
+            item = _add_item(
+                session,
+                intake,
+                name,
+                size if size is not None else source.stat().st_size,
+                metadata={"source_path": str(source)},
+            )
+            _cover(session, item, pool, at=dt.datetime.now(dt.UTC))
+            items[name], sources[name] = item.id, source
+    return _Delivery(engine, db, tmp_path / "previews", items, sources)
+
+
+def _past_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(hours=25)
+    monkeypatch.setattr(derivation, "_utcnow", lambda: later)
+
+
+class _Tools:
+    """Records each child the handler starts, then runs it or a stand-in for it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, stand_in: Any = None) -> None:
+        self.calls: list[tuple[list[str], dict[str, Any]]] = []
+        self._real = transcode.run_managed
+        self._stand_in = stand_in
+        monkeypatch.setattr(transcode, "run_managed", self)
+
+    def __call__(self, cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        argv = [str(part) for part in cmd]
+        self.calls.append((argv, dict(kwargs)))
+        if self._stand_in is not None:
+            return self._stand_in(argv)  # type: ignore[no-any-return]
+        return self._real(cmd, **kwargs)
+
+    def of(self, tool: str) -> list[tuple[list[str], dict[str, Any]]]:
+        return [call for call in self.calls if Path(call[0][0]).name == tool]
+
+
+def _probe_spy(monkeypatch: pytest.MonkeyPatch, answer: bool = True) -> list[Any]:
+    calls: list[Any] = []
+
+    def probe(*args: Any) -> bool:
+        calls.append(args)
+        return answer
+
+    monkeypatch.setattr(transcode, "probe_share", probe)
+    return calls
+
+
+def _lavfi(out: Path, *args: str) -> Path:
+    subprocess.run(
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", *args, str(out)], check=True
+    )
+    return out
+
+
+def _streams(path: Path) -> list[dict[str, Any]]:
+    out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,channels,pix_fmt,height,sample_rate,field_order",
+            "-of",
+            "json",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return list(json.loads(out)["streams"])
+
+
+def _atoms(path: Path) -> list[str]:
+    order = []
+    with path.open("rb") as handle:
+        while len(header := handle.read(8)) == 8:
+            size, kind = struct.unpack(">I4s", header)
+            if size == 1:
+                size = struct.unpack(">Q", handle.read(8))[0]
+                handle.seek(size - 16, 1)
+            else:
+                handle.seek(size - 8, 1)
+            order.append(kind.decode())
+    return order
+
+
+def _keyframes(path: Path) -> list[float]:
+    out = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-skip_frame",
+            "nokey",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return [float(line.strip(",")) for line in out.split() if line.strip(",")]
+
+
+# --- T12 ----------------------------------------------------------------------------------
+
+
+@needs_tools
+def test_t12_the_proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lavfi = tmp_path / "lavfi"
+    lavfi.mkdir()
+    tone = ("-f", "lavfi", "-i", "sine=frequency=440:duration=3")
+    sources: dict[str, Path | bytes] = {
+        # (a) 3840x2160, 10-bit 4:2:2, two one-channel tracks, in MXF.
+        "day1/A.mxf": _lavfi(
+            lavfi / "A.mxf",
+            *("-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=25:duration=3"),
+            *tone,
+            *("-f", "lavfi", "-i", "sine=frequency=880:duration=3"),
+            *("-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264"),
+            *("-preset", "ultrafast", "-pix_fmt", "yuv422p10le"),
+            *("-c:a", "pcm_s24le", "-ar", "48000"),
+        ),
+        # (b) and (c) interlaced, with one two-channel track.
+        "B.mov": _lavfi(
+            lavfi / "B.mov",
+            *("-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=25:duration=3"),
+            *tone,
+            *("-map", "0:v", "-map", "1:a", "-vf", "interlace", "-flags", "+ildct+ilme"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-x264opts", "tff=1"),
+            *("-c:a", "pcm_s16le", "-ac", "2"),
+        ),
+        # (d) no audio.
+        "C.mp4": _lavfi(
+            lavfi / "C.mp4",
+            *("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=3"),
+            *("-c:v", "libx264", "-preset", "ultrafast", "-b:v", "8M", "-minrate", "8M"),
+        ),
+    }
+    for name, source in sources.items():
+        assert isinstance(source, Path)
+        assert source.stat().st_size >= 1_000_000, name
+    assert [s["codec_type"] for s in _streams(lavfi / "A.mxf")][:3] == ["video", "audio", "audio"]
+    assert _streams(lavfi / "B.mov")[0]["field_order"] in {"tt", "bb", "tb", "bt"}
+
+    delivery = _deliver(tmp_path, sources)
+    tools = _Tools(monkeypatch)
+    probes = _probe_spy(monkeypatch)
+    before = delivery.snapshot()
+    delivery.reconcile()
+    outcomes = delivery.drain()
+    assert [outcome.result.ok for outcome in outcomes] == [True, True, True], outcomes
+    assert probes == [], "the share is not probed on a successful run"
+    assert delivery.snapshot() == before
+
+    by_source = {call[0][call[0].index("-i") + 1]: call for call in tools.of("ffmpeg")}
+    assert len(by_source) == 3
+    for name, source in sources.items():
+        final, argv = delivery.final(name), by_source[str(source)][0]
+        kwargs = by_source[str(source)][1]
+        # The file is at the final name, alone, and the fact describes it.
+        assert final.is_file(), name
+        assert not delivery.partial(name).exists(), name
+        fact = delivery.fact(name)
+        assert fact == {
+            "path": f"delivery/{name}.preview.mp4",
+            "sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+            "size": final.stat().st_size,
+        }, name
+        condition = delivery.condition(name)
+        assert condition.last_attempt_id is not None
+        # (e) eight threads before the input and before the output, the low role, four hours.
+        assert argv.count("-threads") == 2, argv
+        assert argv[argv.index("-threads") + 1] == "8"
+        assert argv.index("-threads") < argv.index("-i")
+        assert argv[-5:] == ["-threads", "8", "-f", "mp4", str(delivery.partial(name))], argv
+        assert kwargs["role"] == "low"
+        assert kwargs["timeout"] == 14400
+        streams = _streams(final)
+        video = [s for s in streams if s["codec_type"] == "video"]
+        assert [(s["codec_name"], s["pix_fmt"]) for s in video] == [("h264", "yuv420p")], name
+        assert _atoms(final).index("moov") < _atoms(final).index("mdat"), name
+        keyframes = _keyframes(final)
+        assert keyframes[0] == 0.0
+        assert all(b - a <= 2.1 for a, b in itertools.pairwise(keyframes)), keyframes
+        assert 3.0 - keyframes[-1] <= 2.1, keyframes
+    assert all(Path(call[0][0]).name in {"ffprobe", "ffmpeg"} for call in tools.calls)
+    assert all(call[1]["role"] == "low" for call in tools.calls)
+    assert {call[1]["timeout"] for call in tools.of("ffprobe")} == {120}
+
+    def audio(name: str) -> list[tuple[Any, ...]]:
+        return [
+            (s["codec_name"], s["channels"], s["sample_rate"])
+            for s in _streams(delivery.final(name))
+            if s["codec_type"] == "audio"
+        ]
+
+    def video(name: str) -> dict[str, Any]:
+        return next(s for s in _streams(delivery.final(name)) if s["codec_type"] == "video")
+
+    # (a) two mono tracks merged to one stereo track, 2160 lines scaled to 1080.
+    a_argv = by_source[str(sources["day1/A.mxf"])][0]
+    assert "[0:a:0][0:a:1]amerge=inputs=2[a]" in a_argv
+    assert video("day1/A.mxf")["height"] == 1080
+    assert audio("day1/A.mxf") == [("aac", 2, "48000")]
+    assert "bwdif=mode=send_frame," not in " ".join(a_argv)
+    assert {s["codec_type"] for s in _streams(delivery.final("day1/A.mxf"))} <= {
+        "video",
+        "audio",
+        "data",
+    }
+    # (b) the interlaced source is deinterlaced; (c) its one stereo track is taken as it is.
+    b_argv = by_source[str(sources["B.mov"])][0]
+    assert b_argv[b_argv.index("-vf") + 1] == "bwdif=mode=send_frame,scale=-2:'min(1080,ih)'"
+    assert video("B.mov")["field_order"] == "progressive"
+    assert b_argv[b_argv.index("-map") : b_argv.index("-vf")] == ["-map", "0:v:0", "-map", "0:a:0"]
+    assert "-filter_complex" not in b_argv
+    assert audio("B.mov") == [("aac", 2, "48000")]
+    # (d) no audio in, none out; 720 lines are not scaled up.
+    c_argv = by_source[str(sources["C.mp4"])][0]
+    assert c_argv[c_argv.index("-map") : c_argv.index("-vf")] == ["-map", "0:v:0", "-an"]
+    assert "-c:a" not in c_argv
+    assert audio("C.mp4") == []
+    assert video("C.mp4")["height"] == 720
+
+
+# --- T13 ----------------------------------------------------------------------------------
+
+
+@needs_tools
+def test_t13_a_file_that_does_not_decode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    garbage = (b"DECODE garbage not a video " * 50_000)[:1_200_000]
+    delivery = _deliver(tmp_path, {"clip.mov": garbage})
+    tools = _Tools(monkeypatch)
+    before = delivery.snapshot()
+    delivery.reconcile()
+    delivery.drain()
+
+    assert delivery.snapshot() == before, "no validity verdict on the original, no new row"
+    condition = delivery.condition("clip.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BLOCKED, "stderr-pattern:damage")
+    assert tools.of("ffmpeg") == [], "ffprobe refuses the file and ffmpeg never runs"
+    (attempt,) = delivery.attempts()
+    observed = [o for o in attempt.detail["observations"] if "stderr_excerpt" in o]
+    assert len(observed) == 1
+    assert observed[0]["origin"] == "ffprobe-stderr"
+    assert "Invalid data found" in observed[0]["stderr_excerpt"]
+    assert observed[0]["exit_status"] == 1
+    assert delivery.fact("clip.mov") is None
+    assert delivery.files() == []
+
+
+@needs_tools
+def test_t13b_no_video_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    audio_only = _lavfi(
+        tmp_path / "audio.mov",
+        *("-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-c:a", "pcm_s16le"),
+    )
+    assert [s["codec_type"] for s in _streams(audio_only)] == ["audio"]
+    delivery = _deliver(tmp_path, {"voice.mov": audio_only}, size=1_200_000)
+    tools = _Tools(monkeypatch)
+    _witnesses(monkeypatch)
+    before = delivery.snapshot()
+    delivery.reconcile()
+
+    def derivation_holds() -> list[str]:
+        with Session(delivery.engine) as session:
+            holds = retention.retention_status(session, "delivery").holds
+            return [hold for hold in holds if hold.startswith("derivation:")]
+
+    assert derivation_holds() == ["derivation:transcode:open:1"]
+    outcomes = delivery.drain()
+
+    assert tools.of("ffmpeg") == [], "ffmpeg is never started on a file with no video"
+    assert len(tools.of("ffprobe")) == 1
+    condition = delivery.condition("voice.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BLOCKED, "no-video-stream")
+    assert condition.blocked_tool_name is None
+    assert len(delivery.attempts()) == 1
+    assert [outcome.result.step_state["transcode"]["kind"] for outcome in outcomes] == [
+        "no_video_stream"
+    ]
+    assert delivery.snapshot() == before
+    assert delivery.fact("voice.mov") is None
+    assert delivery.files() == []
+    assert derivation_holds() == [], "a blocked preview holds nothing"
+    # It is not retried: nothing is due and nothing is submitted.
+    assert delivery.attempt() == []
+
+
+# --- T14 ----------------------------------------------------------------------------------
+
+
+def _video_then_damage(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """ffprobe lists one video stream; ffmpeg exits 1 with a damage pattern."""
+    if Path(argv[0]).name == "ffprobe":
+        listing = {"streams": [{"codec_type": "video", "field_order": "progressive"}]}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(listing), stderr="")
+    return subprocess.CompletedProcess(argv, 1, stdout="", stderr=DAMAGE_STDERR)
+
+
+@needs_tools
+def test_t14a_share_fault_is_a_backoff_that_is_not_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(transcode, "current_tool_version", lambda tool: "test")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    tools = _Tools(monkeypatch, _video_then_damage)
+    probes = _probe_spy(monkeypatch, answer=False)
+    before = delivery.snapshot()
+    delivery.reconcile()
+    assert delivery.condition("clip.mov").attempt_count == 0
+
+    for number in range(1, 6):
+        outcomes = delivery.attempt()
+        condition = delivery.condition("clip.mov")
+        assert condition.reason == REASON_SHARE_TRANSIENT, number
+        assert condition.condition == CONDITION_BACKOFF, number
+        assert condition.attempt_count == 0, f"share fault {number} was counted"
+        assert condition.next_eligible_at is not None
+        attempts = delivery.attempts()
+        assert len(attempts) == number
+        assert condition.last_attempt_id == attempts[-1].id
+        assert attempts[-1].outcome == JobStatus.FAILED
+        assert len(probes) == number, "one probe for each failed attempt"
+        assert [outcome.result.ok for outcome in outcomes] == [False]
+        assert DAMAGE_STDERR in [
+            o.get("stderr_excerpt") for o in attempts[-1].detail["observations"]
+        ]
+        assert not any("matched_pattern" in o for o in attempts[-1].detail["observations"])
+    assert delivery.files() == []
+    assert len(tools.of("ffmpeg")) == 5
+
+    # The share is back: the same decode failure now blocks, as T13's does.
+    monkeypatch.setattr(transcode, "probe_share", lambda *args: True)
+    delivery.attempt()
+    condition = delivery.condition("clip.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BLOCKED, "stderr-pattern:damage")
+    observed = delivery.attempts()[-1].detail["observations"]
+    assert [o["origin"] for o in observed if "origin" in o] == ["ffmpeg-stderr"]
+    assert delivery.snapshot() == before
+    assert delivery.fact("clip.mov") is None
+
+
+def test_t14b_transient_error_needs_no_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    probes = _probe_spy(monkeypatch)
+    source = delivery.sources["clip.mov"]
+    real_open = Path.open
+
+    def failing_open(path: Path, *args: Any, **kwargs: Any) -> Any:
+        if path == source:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", failing_open)
+    delivery.reconcile()
+    delivery.drain()
+    condition = delivery.condition("clip.mov")
+    assert condition.reason == REASON_SHARE_TRANSIENT
+    assert (condition.condition, condition.attempt_count) == (CONDITION_BACKOFF, 0)
+    assert probes == [], "the error itself says the share failed"
+    assert delivery.files() == []
+    assert delivery.fact("clip.mov") is None
+
+    # (c) the share answers again: the preview is made and the probe is still never asked.
+    monkeypatch.setattr(Path, "open", real_open)
+    delivery.attempt()
+    assert delivery.fact("clip.mov") is not None
+    assert probes == []
+
+
+def test_t14_other_failures_are_counted_and_block_at_the_third(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    probes = _probe_spy(monkeypatch)
+    delivery.sources["clip.mov"].unlink()
+    delivery.reconcile()
+    for number in range(1, DEFAULT_BACKOFF_GIVE_UP_ATTEMPTS + 1):
+        outcomes = delivery.attempt()
+        assert len(probes) == number
+        state = outcomes[0].result.step_state["transcode"]
+        assert (state["kind"], state["reason"]) == ("no_proxy", "preview-io-error")
+        assert "check the source" in state["detail"]
+        assert str(delivery.sources["clip.mov"]) in state["detail"]
+        assert delivery.condition("clip.mov").attempt_count == number
+    assert delivery.condition("clip.mov").condition == CONDITION_BLOCKED
+
+
+# --- T15 ----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("closed_by", ["deadline", "handed_over", "handover_attempted"])
+def test_t15_nothing_starts_once_the_window_has_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closed_by: str
+) -> None:
+    """(a), (b), (c): a job queued in an open window is superseded before any work."""
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    tools = _Tools(monkeypatch)
+    delivery.reconcile()
+    with Session(delivery.engine) as session:
+        assert session.scalars(select(Job.status)).all() == [JobStatus.PENDING]
+    if closed_by == "deadline":
+        _past_deadline(monkeypatch)
+    else:
+        with session_scope(delivery.engine) as session:
+            intake = session.get(Intake, "delivery")
+            assert intake is not None
+            if closed_by == "handed_over":
+                _set_state(session, intake, RetentionState.HANDED_OVER)
+            else:
+                _set_state(session, intake, RetentionState.RELEASED)
+                _handover_attempted(session, intake)
+    outcomes = delivery.drain()
+
+    assert tools.calls == [], "no child started"
+    assert delivery.files() == [], "no file created below the preview folder"
+    assert not delivery.cache.exists()
+    assert [(o.result.ok, o.result.superseded) for o in outcomes] == [(False, True)]
+    assert outcomes[0].result.detail == "superseded: preview no longer wanted"
+    condition = delivery.condition("clip.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BACKOFF, "superseded")
+    due = condition.next_eligible_at
+    assert due is not None
+    assert due.replace(tzinfo=dt.UTC) > dt.datetime.now(dt.UTC)
+    assert delivery.fact("clip.mov") is None
+    # Once the backoff is due, the reconciler sees the target is no longer wanted.
+    assert delivery.attempt() == []
+    assert delivery.condition("clip.mov").condition == CONDITION_SATISFIED
+    assert len(delivery.attempts()) == 1
+
+
+def _during_the_fake(monkeypatch: pytest.MonkeyPatch, act: Any) -> list[int]:
+    """Run `act` while the fake preview is being written, outside the attempt's transaction."""
+    real, ran = transcode._fake_preview, []
+
+    def fake(source: Path, partial: Path) -> Any:
+        act()
+        ran.append(1)
+        return real(source, partial)
+
+    monkeypatch.setattr(transcode, "_fake_preview", fake)
+    return ran
+
+
+def test_t15d_state_changed_while_it_runs_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+
+    def hand_over() -> None:
+        with sqlite3.connect(delivery.db, timeout=5) as other:
+            other.execute("UPDATE intake SET retention_state = 'handed_over'")
+
+    ran = _during_the_fake(monkeypatch, hand_over)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+    assert delivery.fact("clip.mov") is None, "nothing is recorded for a delivery that has left"
+    assert ran == [1]
+    assert [(o.result.ok, o.result.superseded) for o in outcomes] == [(False, True)]
+    assert delivery.files() == [delivery.final("clip.mov")], "the finished file stays"
+    assert delivery.condition("clip.mov").reason == "superseded"
+
+
+def test_t15e_deadline_passing_while_it_runs_still_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    with session_scope(delivery.engine) as session:
+        intake = session.get(Intake, "delivery")
+        assert intake is not None
+        _set_state(session, intake, RetentionState.RELEASED)
+    ran = _during_the_fake(monkeypatch, lambda: _past_deadline(monkeypatch))
+    delivery.reconcile()
+    outcomes = delivery.drain()
+    assert ran == [1]
+    assert [o.result.detail for o in outcomes] == ["preview recorded"]
+    final = delivery.final("clip.mov")
+    assert delivery.fact("clip.mov") == {
+        "path": "delivery/clip.mov.preview.mp4",
+        "sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+        "size": final.stat().st_size,
+    }
+    state = outcomes[0].result.step_state["transcode"]
+    assert state == {"kind": "ok", "mode": "preview", "threads": 8, "preview_path": str(final)}
+    assert {
+        "preview_sha256": hashlib.sha256(final.read_bytes()).hexdigest(),
+        "preview_size": final.stat().st_size,
+    } in delivery.attempts()[-1].detail["observations"]
+    assert delivery.files() == [final]
+
+
+def test_t15f_fact_already_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    tools = _Tools(monkeypatch)
+    delivery.reconcile()
+    fact = {"path": "delivery/clip.mov.preview.mp4", "sha256": "ab" * 32, "size": 5}
+    with session_scope(delivery.engine) as session:
+        item = session.get(IngestItem, delivery.items["clip.mov"])
+        assert item is not None
+        record_index(
+            session, item=item, index_kind="preview-v1", metadata_key="preview_v1", value=fact
+        )
+    outcomes = delivery.drain()
+    assert [(o.result.ok, o.result.detail) for o in outcomes] == [
+        (True, "preview already recorded")
+    ]
+    assert tools.calls == []
+    assert delivery.files() == []
+    assert delivery.fact("clip.mov") == fact
+    assert delivery.condition("clip.mov").condition == CONDITION_OPEN
+    delivery.attempt()
+    assert delivery.condition("clip.mov").condition == CONDITION_SATISFIED
+
+
+def test_t15_modes_and_names_are_checked_before_any_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": b"x" * 2048}, size=1_200_000)
+    delivery.reconcile()
+    with Session(delivery.engine) as session:
+        job = session.scalars(select(Job)).one()
+        item = session.get(IngestItem, delivery.items["clip.mov"])
+        assert item is not None
+        job.params = {**job.params, "mode": "poster"}
+        with pytest.raises(ValueError, match="mode"):
+            transcode.handle_transcode(JobContext(session=session, job=job))
+        job.params = {**job.params, "mode": "preview", "timeout_seconds": 0}
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            transcode.handle_transcode(JobContext(session=session, job=job))
+        job.params = {**job.params, "timeout_seconds": 14400}
+        item.as_received_path = "../outside.mov"
+        with pytest.raises(ValueError, match="not below"):
+            transcode.handle_transcode(JobContext(session=session, job=job))
+        session.rollback()
+    assert delivery.files() == []

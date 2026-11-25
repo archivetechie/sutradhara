@@ -1,30 +1,65 @@
-"""`transcode` job: derive mezzanine and preview proxies for one video item."""
+"""`transcode` job: derive proxies for one video item.
+
+Two modes. With no ``mode`` parameter the job makes a mezzanine and a small
+preview and records both as derived items. With ``mode == "preview"`` it makes
+one viewing copy of a received original on the preview share and records it
+as a fact on the original: no derived item, no copy, no validity verdict.
+"""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from sutradhara.catalog.facts import record_derivation, record_validity
-from sutradhara.catalog.models import IngestItem, LogicalAsset
-from sutradhara.catalog.types import AssetValidity, MediaKind
+from sutradhara.catalog.facts import (
+    PREVIEW_INDEX_KIND,
+    _preview_value,
+    preview_fact,
+    record_derivation,
+    record_index,
+    record_validity,
+)
+from sutradhara.catalog.models import IngestItem, Intake, LogicalAsset
+from sutradhara.catalog.types import AssetValidity, MediaKind, RetentionState
 from sutradhara.jobs.components import touch_asset, touch_tool
-from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED
+from sutradhara.jobs.reconcilers.conditions import (
+    CONDITION_BACKOFF,
+    CONDITION_BLOCKED,
+    REASON_SHARE_TRANSIENT,
+)
+from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_item
 from sutradhara.jobs.registry import ConditionProjection, JobContext, JobResult, register_handler
 from sutradhara.jobs.tool_versions import current_tool_version
 from sutradhara.rem_archive_cli import sha256_file
-from sutradhara.resource_control import cpu_lease_from_job, resource_role_for_job, run_managed
+from sutradhara.resource_control import (
+    ResourceControlUnavailable,
+    cpu_lease_from_job,
+    resource_role_for_job,
+    run_managed,
+)
+from sutradhara.share_probe import is_transient_share_error, probe_configuration, probe_share
+
+_PREVIEW_MODE = "preview"
+_PREVIEW_DEFAULT_TIMEOUT_SECONDS = 14400
+_PREVIEW_PROBE_TIMEOUT_SECONDS = 120
+_INTERLACED_FIELD_ORDERS = frozenset({"tt", "bb", "tb", "bt"})
 
 
 @register_handler("transcode")
 def handle_transcode(ctx: JobContext) -> JobResult:
     params = ctx.job.params
+    mode = params.get("mode")
+    if mode is not None and mode != _PREVIEW_MODE:
+        raise ValueError(f"transcode job has unknown params.mode {mode!r}")
     item_id = params.get("ingest_item_id")
     if not isinstance(item_id, int):
         raise ValueError("transcode job requires params.ingest_item_id (int)")
@@ -37,6 +72,8 @@ def handle_transcode(ctx: JobContext) -> JobResult:
     if source_asset is None:
         raise ValueError(f"no LogicalAsset for ingest_item id={item_id}")
     touch_asset(ctx, source_asset.content_sha256)
+    if mode == _PREVIEW_MODE:
+        return _handle_preview(ctx, item, source_path)
     if not source_path.exists() or not source_path.is_file():
         return JobResult(
             ok=False,
@@ -391,3 +428,543 @@ def _observe_transcode_result(
 def _read_prefix(path: Path, size: int) -> bytes:
     with path.open("rb") as fh:
         return fh.read(size)
+
+
+# --- preview mode -----------------------------------------------------------------------------
+
+
+class _PreviewFailure(Exception):
+    """One failed step of the preview's work, settled into a result after the share test."""
+
+    def __init__(
+        self,
+        settle: Callable[[], dict[str, Any]],
+        *,
+        cause: BaseException | None = None,
+        facts: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__("preview step failed")
+        self.settle = settle
+        self.cause = cause
+        self.facts = facts or {}
+
+
+class _PreviewAbort(Exception):
+    """Carries an error that leaves the handler as an exception, once the partial is removed."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
+def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> JobResult:
+    """Make one viewing copy of an original and record it as the ``preview_v1`` fact."""
+
+    params = ctx.job.params
+    item_id = item.id
+    recorded = preview_fact(item)
+    if recorded is not None:
+        return JobResult(ok=True, detail="preview already recorded")
+    # The inputs the result is published against, read before the selector so
+    # that the selector's answer is the attempt's last read.
+    inputs = (item.intake_id, item.logical_asset_hash, str(source_path), recorded)
+    relative = f"{item.intake_id}/{item.as_received_path}.preview.mp4"
+    # The check before the work: the one selection rule decides the start too.
+    if not any(
+        entry.params.get("mode") == _PREVIEW_MODE
+        for entry in derivation_entries_for_item(ctx.session, item)
+    ):
+        return JobResult(ok=False, superseded=True, detail="superseded: preview no longer wanted")
+
+    cache_root = Path(str(params.get("cache_root") or ".sutradhara-cache")).resolve()
+    if "\0" in relative or any(part in ("", ".", "..") for part in relative.split("/")):
+        raise ValueError(
+            f"preview name of ingest_item id={item_id} is not below its delivery's folder: "
+            f"{relative!r}"
+        )
+    final_path = cache_root / relative
+    partial_path = final_path.with_name(final_path.name + ".partial")
+
+    fake = os.environ.get("SUTRADHARA_FAKE_TRANSCODE") == "1"
+    tool_version = "1" if fake else current_tool_version("ffmpeg")
+    touch_tool(ctx, "fake-transcode" if fake else "ffmpeg", tool_version)
+    threads = _granted_cpu_threads(ctx)
+    role = resource_role_for_job(ctx.job.kind, params)
+    timeout_seconds = params.get("timeout_seconds", _PREVIEW_DEFAULT_TIMEOUT_SECONDS)
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int)
+        or timeout_seconds <= 0
+    ):
+        raise ValueError("transcode preview requires params.timeout_seconds (int above zero)")
+
+    # Nothing above writes: the boundary refuses to open after a write. Inside
+    # it there is no statement and no session use.
+    with ctx.outside_transaction():
+        result = _make_preview(
+            source_path,
+            final_path,
+            partial_path,
+            threads=threads,
+            role=role,
+            timeout_seconds=timeout_seconds,
+            fake=fake,
+        )
+    _observe_transcode_result(ctx, result, tool_version=tool_version)
+
+    kind = result["kind"]
+    detail = str(result["detail"])
+    if kind == "share_fault":
+        return JobResult(
+            ok=False,
+            detail=detail,
+            condition=ConditionProjection(
+                condition=CONDITION_BACKOFF,
+                reason=REASON_SHARE_TRANSIENT,
+                message=detail,
+                auto_block=False,
+            ),
+        )
+    if kind == "stderr_pattern":
+        # Blocked with the stderr kept. No validity verdict: a preview that
+        # cannot be made says nothing recorded about the original.
+        blocked_tool = ("ffmpeg", tool_version) if result["bucket"] == "capability" else None
+        return JobResult(
+            ok=True,
+            detail=detail,
+            step_state={"transcode": result},
+            condition=ConditionProjection(
+                condition=CONDITION_BLOCKED,
+                reason=f"stderr-pattern:{result['bucket']}",
+                message=detail,
+                blocked_tool=blocked_tool,
+            ),
+        )
+    if kind == "no_video_stream":
+        # A property of the file: blocked at once, never retried.
+        return JobResult(
+            ok=True,
+            detail=detail,
+            step_state={"transcode": result},
+            condition=ConditionProjection(
+                condition=CONDITION_BLOCKED,
+                reason="no-video-stream",
+                message=detail,
+            ),
+        )
+    if kind != "ok":
+        return JobResult(ok=False, detail=detail, step_state={"transcode": result})
+
+    # The engine expired every loaded row at the boundary: read the inputs and
+    # the delivery's state again from the database.
+    current = ctx.session.execute(
+        select(
+            IngestItem.intake_id,
+            IngestItem.logical_asset_hash,
+            IngestItem.item_metadata,
+            Intake.retention_state,
+        )
+        .join(Intake, Intake.intake_id == IngestItem.intake_id)
+        .where(IngestItem.id == item_id)
+    ).one_or_none()
+    if current is not None:
+        metadata = current.item_metadata or {}
+        now_inputs = (
+            current.intake_id,
+            current.logical_asset_hash,
+            metadata.get("source_path"),
+            _preview_value(metadata.get("preview_v1")),
+        )
+    if (
+        current is None
+        or now_inputs != inputs
+        or current.retention_state not in (RetentionState.HELD, RetentionState.RELEASED)
+    ):
+        # The finished file stays on the share, unrecorded.
+        return JobResult(
+            ok=False,
+            superseded=True,
+            detail="superseded: preview inputs or the delivery's state changed; nothing recorded",
+        )
+    record_index(
+        ctx.session,
+        item=item,
+        index_kind=PREVIEW_INDEX_KIND,
+        metadata_key="preview_v1",
+        value={
+            "path": relative,
+            "sha256": result["preview_sha256"],
+            "size": result["preview_size"],
+        },
+    )
+    ctx.observe(
+        {"preview_sha256": result["preview_sha256"], "preview_size": result["preview_size"]}
+    )
+    return JobResult(
+        ok=True,
+        detail="preview recorded",
+        step_state={
+            "transcode": {
+                "kind": "ok",
+                "mode": _PREVIEW_MODE,
+                "threads": threads,
+                "preview_path": str(final_path),
+            }
+        },
+    )
+
+
+def _make_preview(
+    source: Path,
+    final: Path,
+    partial: Path,
+    *,
+    threads: int,
+    role: str,
+    timeout_seconds: int,
+    fake: bool,
+) -> dict[str, Any]:
+    """Do the preview's work with no database use, and settle any failure into a result.
+
+    On any failure the partial name is removed first. Two errors then leave as
+    exceptions (resource control unavailable; a wrong setting). Every other
+    failure is first tested for a share fault and only then given its own kind.
+    """
+
+    try:
+        return _preview_steps(
+            source,
+            final,
+            partial,
+            threads=threads,
+            role=role,
+            timeout_seconds=timeout_seconds,
+            fake=fake,
+        )
+    except _PreviewAbort as abort:
+        _remove_partial(partial)
+        raise abort.error from None
+    except _PreviewFailure as failure:
+        _remove_partial(partial)
+        return _settle_preview_failure(failure)
+    except Exception as exc:
+        _remove_partial(partial)
+        error = exc
+        return _settle_preview_failure(
+            _PreviewFailure(lambda: _preview_io_error("make the preview", final, error), cause=exc)
+        )
+    except BaseException:
+        _remove_partial(partial)
+        raise
+
+
+def _settle_preview_failure(failure: _PreviewFailure) -> dict[str, Any]:
+    """The share test, once and only after a failure, then the failure's own kind."""
+
+    transient = failure.cause is not None and is_transient_share_error(failure.cause)
+    if transient or not probe_share(*probe_configuration()):
+        reason = f": {failure.cause}" if failure.cause is not None else ""
+        return {
+            **failure.facts,
+            "kind": "share_fault",
+            "detail": f"share fault while making the preview{reason}",
+        }
+    return failure.settle()
+
+
+def _preview_steps(
+    source: Path,
+    final: Path,
+    partial: Path,
+    *,
+    threads: int,
+    role: str,
+    timeout_seconds: int,
+    fake: bool,
+) -> dict[str, Any]:
+    with _io_step("check the source", source):
+        regular = source.is_file()
+    if not regular:
+        raise _PreviewFailure(
+            lambda: _preview_io_error("check the source", source, "not an existing regular file")
+        )
+    with _io_step("open the source", source):
+        source.open("rb").close()
+    with _io_step("make the preview folder", final.parent):
+        final.parent.mkdir(parents=True, exist_ok=True)
+
+    result: dict[str, Any] = {"kind": "ok", "detail": "preview made"}
+    if fake:
+        with _io_step("write the fake preview", partial):
+            marked = _fake_preview(source, partial)
+        if marked is not None:
+            raise _PreviewFailure(lambda: marked)
+    else:
+        field_order, audio_channels = _probe_streams(source, role=role)
+        command = _preview_command(
+            source, partial, threads=threads, field_order=field_order, audio_channels=audio_channels
+        )
+        completed = _run_preview_tool(
+            "ffmpeg", command, role=role, cpu_lease=threads, timeout=timeout_seconds
+        )
+        with _io_step("find the finished preview", partial):
+            made = partial.exists()
+        if completed.returncode != 0 or not made:
+            raise _tool_exit_failure("ffmpeg", completed)
+        result["exit_status"] = completed.returncode
+
+    with _io_step("flush the preview", partial), partial.open("rb") as handle:
+        os.fsync(handle.fileno())
+    with _io_step("rename the preview", final):
+        os.replace(partial, final)
+    with _io_step("hash the preview", final):
+        result["preview_sha256"] = sha256_file(final).hex()
+        result["preview_size"] = final.stat().st_size
+    return result
+
+
+def _probe_streams(source: Path, *, role: str) -> tuple[str | None, list[int | None]]:
+    """Return the first video stream's field order and each audio stream's channel count."""
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        raise _tool_unavailable("ffprobe")
+    completed = _run_preview_tool(
+        "ffprobe",
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,field_order,channels",
+            "-of",
+            "json",
+            str(source),
+        ],
+        role=role,
+        cpu_lease=1,
+        timeout=_PREVIEW_PROBE_TIMEOUT_SECONDS,
+    )
+    if completed.returncode != 0:
+        raise _tool_exit_failure("ffprobe", completed)
+    try:
+        streams = json.loads(completed.stdout or "")["streams"]
+        kinds = [stream["codec_type"] for stream in streams]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        facts = {"exit_status": completed.returncode, "stderr_excerpt": completed.stderr or ""}
+        raise _PreviewFailure(
+            lambda: {
+                "kind": "no_proxy",
+                "reason": "ffprobe-operational-failure",
+                "detail": "ffprobe did not print the expected stream list; no preview produced",
+                **facts,
+            },
+            facts=facts,
+        ) from None
+    video = [stream for stream in streams if stream["codec_type"] == "video"]
+    if not video:
+        raise _PreviewFailure(
+            lambda: {
+                "kind": "no_video_stream",
+                "detail": f"no video stream in the source; ffprobe lists {kinds!r}",
+                "streams": kinds,
+            }
+        )
+    field_order = video[0].get("field_order")
+    audio_channels = [
+        stream.get("channels") for stream in streams if stream["codec_type"] == "audio"
+    ]
+    return (field_order if isinstance(field_order, str) else None), audio_channels
+
+
+def _preview_command(
+    source: Path,
+    partial: Path,
+    *,
+    threads: int,
+    field_order: str | None,
+    audio_channels: list[int | None],
+) -> list[str]:
+    """The proxy's ffmpeg arguments (contract line 129 and amendment V2)."""
+
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise _tool_unavailable("ffmpeg")
+    command = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        str(threads),
+        "-i",
+        str(source),
+    ]
+    if len(audio_channels) >= 2 and audio_channels[0] == 1 and audio_channels[1] == 1:
+        command += [
+            "-filter_complex",
+            "[0:a:0][0:a:1]amerge=inputs=2[a]",
+            "-map",
+            "0:v:0",
+            "-map",
+            "[a]",
+        ]
+    elif audio_channels:
+        command += ["-map", "0:v:0", "-map", "0:a:0"]
+    else:
+        command += ["-map", "0:v:0", "-an"]
+    video_filter = "scale=-2:'min(1080,ih)'"
+    if field_order in _INTERLACED_FIELD_ORDERS:
+        video_filter = "bwdif=mode=send_frame," + video_filter
+    command += [
+        "-vf",
+        video_filter,
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-maxrate",
+        "5M",
+        "-bufsize",
+        "10M",
+        "-pix_fmt",
+        "yuv420p",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+    ]
+    if audio_channels:
+        command += ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
+    command += [
+        "-sn",
+        "-dn",
+        "-movflags",
+        "+faststart",
+        "-threads",
+        str(threads),
+        "-f",
+        "mp4",
+        str(partial),
+    ]
+    return command
+
+
+def _run_preview_tool(
+    tool: str,
+    command: list[str],
+    *,
+    role: str,
+    cpu_lease: int,
+    timeout: int,
+) -> subprocess.CompletedProcess[Any]:
+    try:
+        return run_managed(
+            command,
+            role=role,
+            cpu_lease=cpu_lease,
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except (ResourceControlUnavailable, ValueError) as exc:
+        # Resource control is required and missing, or a setting is wrong.
+        raise _PreviewAbort(exc) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _PreviewFailure(
+            lambda: {
+                "kind": "no_proxy",
+                "reason": f"{tool}-timeout",
+                "detail": f"{tool} timed out; no preview produced",
+            },
+            cause=exc,
+        ) from exc
+    except OSError as exc:
+        error = exc
+        raise _PreviewFailure(
+            lambda: {
+                "kind": "no_proxy",
+                "reason": f"{tool}-exec-error",
+                "detail": f"{tool} could not be started: {error}",
+            },
+            cause=exc,
+        ) from exc
+
+
+def _tool_unavailable(tool: str) -> _PreviewFailure:
+    return _PreviewFailure(
+        lambda: {
+            "kind": "no_proxy",
+            "reason": f"{tool}-unavailable",
+            "detail": f"{tool} is unavailable; no preview produced",
+        }
+    )
+
+
+def _tool_exit_failure(tool: str, completed: subprocess.CompletedProcess[Any]) -> _PreviewFailure:
+    """A tool's non-zero exit, or ffmpeg's exit 0 with no file: classified after the share test."""
+
+    stderr = completed.stderr or ""
+    facts = {"exit_status": completed.returncode, "stderr_excerpt": stderr}
+
+    def settle() -> dict[str, Any]:
+        pattern = _stderr_pattern_result(stderr, origin=f"{tool}-stderr")
+        if pattern is not None:
+            pattern["exit_status"] = completed.returncode
+            return pattern
+        if completed.returncode in {137, -9} or "Cannot allocate memory" in stderr:
+            return {
+                "kind": "no_proxy",
+                "reason": f"{tool}-resource-failure",
+                "detail": f"{tool} resource failure; no preview produced",
+                **facts,
+            }
+        return {
+            "kind": "no_proxy",
+            "reason": f"{tool}-operational-failure",
+            "detail": f"{tool} failed without decode classification: {stderr.strip()}",
+            **facts,
+        }
+
+    return _PreviewFailure(settle, facts=facts)
+
+
+def _fake_preview(source: Path, partial: Path) -> dict[str, Any] | None:
+    """Preview mode's stand-in for ffmpeg: write the partial, or return the decode-failure mark."""
+
+    if _read_prefix(source, 64).startswith(b"DECODE_FAIL"):
+        return _stderr_pattern_result(
+            "invalid data found via fake transcode marker",
+            origin="fake-transcode-marker",
+        )
+    partial.write_bytes(f"fake preview for {sha256_file(source).hex()}\n".encode())
+    return None
+
+
+@contextmanager
+def _io_step(step: str, path: Path) -> Iterator[None]:
+    """Turn an ``OSError`` of one named step into that step's failure."""
+
+    try:
+        yield
+    except OSError as exc:
+        error = exc
+        raise _PreviewFailure(lambda: _preview_io_error(step, path, error), cause=exc) from exc
+
+
+def _preview_io_error(step: str, path: Path, error: object) -> dict[str, Any]:
+    return {
+        "kind": "no_proxy",
+        "reason": "preview-io-error",
+        "detail": f"preview-io-error: could not {step}: {path}: {error}",
+    }
+
+
+def _remove_partial(partial: Path) -> None:
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError:
+        return
