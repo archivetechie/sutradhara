@@ -52,9 +52,11 @@ from sutradhara.cli.main import cli
 from sutradhara.durability import bundle_replication_status
 from sutradhara.jobs.config import WorkerConfig
 from sutradhara.jobs.engine import submit
-from sutradhara.jobs.models import Job, JobStatus
+from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
+from sutradhara.jobs.reconcilers import bundle_copy, spine
 from sutradhara.jobs.worker import JobWorker
 from sutradhara.sealing.port import Representation
+from tests.bundle_group_helpers import bundle_kwargs
 
 SITE = ZoneInfo("Asia/Kolkata")
 LINE_KEYS = {
@@ -848,3 +850,142 @@ def test_w14_the_count_starts_again_after_the_last_running_job(engine, tmp_path,
     assert (result.stop_reason, result.exit_code) == ("worker not claiming", 2)
     sweep = night.jobs()[-1]
     assert result.stop_detail == f"job {sweep.id} (bundle-sweep) was still pending after 900 s"
+
+
+# --- W6: repair first -----------------------------------------------------------
+
+REFUSAL = "Remanence write session at 'unix:///run/rem.sock' failed: UNAVAILABLE: c3b refusal"
+
+
+def _seal_without_copy(night: _Night, pool: str, text: str = REFUSAL) -> None:
+    """Flush the oldest due bundle against a refusing pool: sealed, no copy, in backoff."""
+    night.backend.refuse[pool] = [text]
+    with session_scope(night.engine) as session:
+        submit(session, "bundle-sweep", {"max_flushes": 1})
+    JobWorker(night.engine, config=WorkerConfig(executor_workers=1)).drain()
+
+
+def _condition(engine: Engine, bundle_id: str) -> ReconciliationCondition:
+    with Session(engine) as session:
+        return session.scalars(
+            select(ReconciliationCondition).where(
+                ReconciliationCondition.domain == "bundle_copy",
+                ReconciliationCondition.target_key == bundle_id,
+            )
+        ).one()
+
+
+def _set_condition(engine: Engine, bundle_id: str, *, blocked: bool = False) -> None:
+    """Make a bundle's repair due now, or park it as blocked."""
+    with session_scope(engine) as session:
+        row = session.scalars(
+            select(ReconciliationCondition).where(ReconciliationCondition.target_key == bundle_id)
+        ).one()
+        if blocked:
+            row.condition, row.reason, row.attempt_count = "blocked", "give-up", 3
+            row.next_eligible_at = None
+        else:
+            row.next_eligible_at = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+
+
+def test_w6_a_due_repair_is_followed_before_any_sweep_is_submitted(engine, tmp_path, monkeypatch):
+    first, second, third = _due_bundles(engine, tmp_path, 3)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _seal_without_copy(night, "pool-w0")
+    _seal_without_copy(night, "pool-w1")
+    assert (night.status(first), night.status(second)) == ("sealed", "sealed")
+    _set_condition(engine, first)
+    _set_condition(engine, second, blocked=True)
+    live_at_each_sleep: list[list[str]] = []
+
+    def live() -> None:
+        live_at_each_sleep.append(
+            [job.kind for job in night.jobs() if job.status == JobStatus.PENDING]
+        )
+
+    night.before_sleep.append(live)
+    result = night.run(seconds=900)
+
+    kinds = [job.kind for job in night.jobs()]
+    # The repair job is followed before any sweep is submitted.
+    assert kinds == ["bundle-sweep", "bundle-sweep", "bundle-repair", "bundle-sweep"]
+    assert live_at_each_sleep[:2] == [["bundle-repair"], ["bundle-sweep"]]
+    repair, sweep = night.jobs()[2:]
+    assert (repair.priority, repair.required_resources) == (0, [])
+    assert repair.params == {"bundle_id": first}
+    assert repair.finished_at <= sweep.created_at
+    assert result.line["repaired"] == [first]
+    assert result.line["flushed"] == [third]
+    assert result.line["selected"] == [third]
+    assert night.verified(first)
+    # A blocked repair is listed and never reopened by the window.
+    assert result.line["blocked_repairs"] == [second]
+    blocked = _condition(engine, second)
+    assert (blocked.condition, blocked.attempt_count) == ("blocked", 3)
+    assert not night.verified(second)
+    assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+
+
+def test_w6_discovery_pages_by_raw_sealed_rows(engine, tmp_path, monkeypatch):
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _seal_without_copy(night, "pool-w0")
+    with session_scope(engine) as session:
+        # A row's condition is only created by discovery: remove it, and put
+        # 1,000 sealed rows that yield no observation on the page before it.
+        session.delete(
+            session.scalars(
+                select(ReconciliationCondition).where(ReconciliationCondition.target_key == first)
+            ).one()
+        )
+        for index in range(1000):
+            name = f"a-bare-{index:04d}"
+            session.add(Bundle(id=name, **bundle_kwargs(seed=name), status="sealed"))
+    pages: list[tuple[int | None, int]] = []
+    real_discover = spine.discover
+
+    def discover(session, domain, *, batch=1000, cursor=None):
+        count = real_discover(session, domain, batch=batch, cursor=cursor)
+        pages.append((cursor, count))
+        return count
+
+    monkeypatch.setattr(spine, "discover", discover)
+    result = night.run(seconds=600)
+    # Offset 1000 is asked although the first page yielded no observation.
+    assert pages[:2] == [(0, 0), (1000, 1)]
+    assert result.line["repaired"] == [first]
+    assert night.verified(first)
+
+
+@pytest.mark.parametrize("left", ["repair", "sweep"])
+def test_w6_a_live_write_job_is_followed_and_nothing_new_is_submitted(
+    engine, tmp_path, monkeypatch, left
+):
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    if left == "repair":
+        _seal_without_copy(night, "pool-w0")
+        with session_scope(engine) as session:
+            left_id = bundle_copy.reconcile_target(session, first).id
+    else:
+        with session_scope(engine) as session:
+            left_id = submit(
+                session,
+                "bundle-sweep",
+                {"max_flushes": 1, "exclude": []},
+                priority=-10,
+                dedupe_key="archive-window:bundle-sweep",
+            ).id
+    before = len(night.jobs())
+    seen: list[list[int]] = []
+    night.before_sleep.append(
+        lambda: seen.append([job.id for job in night.jobs() if job.status == JobStatus.PENDING])
+    )
+    result = night.run(seconds=900)
+    # Followed, with nothing new submitted beside it.
+    assert seen[0] == [left_id]
+    assert len(night.jobs()) == before + 1  # only the flush of the other batch, afterwards
+    if left == "repair":
+        assert result.line["repaired"] == [first]
+    assert result.line["flushed"] == ([second] if left == "repair" else [first, second])
+    assert result.line["failed"] == []
