@@ -13,17 +13,22 @@ import click
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from sutradhara import handover_fs, share_probe
 from sutradhara.catalog.models import Copy, Intake
 from sutradhara.catalog.session import make_engine, session_scope
 from sutradhara.catalog.types import RetentionState
 from sutradhara.replication import _copy_media_id
 from sutradhara.retention import (
     DEFAULT_STAGING_GRACE_DAYS,
+    HANDOVER_BATCH_LIMIT,
+    HandoverBatchResult,
     RetentionBatchResult,
     RetentionError,
     abandon_retention,
     accept_skipped_entries,
     confirm_offsite,
+    handover_staging_batch,
+    resolve_handover,
     retention_status,
     revoke_offsite,
     run_retention_batch,
@@ -288,7 +293,7 @@ def retention_abandon_cmd(
 
 @retention_group.group("handover")
 def handover_group() -> None:
-    """Record acceptance of skipped entries for obligated deliveries."""
+    """Hand verified deliveries over to the team's folder."""
 
 
 @handover_group.command("accept-skipped")
@@ -304,6 +309,88 @@ def handover_accept_skipped_cmd(intake_id: str, reason: str) -> None:
     except (RetentionError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"{intake_id}: {'accepted' if changed else 'already-accepted'}")
+
+
+@handover_group.command("run")
+@click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    default=HANDOVER_BATCH_LIMIT,
+    show_default=True,
+    help="Deliberately override the brake on deliveries acted on in one pass.",
+)
+def handover_run_cmd(limit: int) -> None:
+    """Release verified deliveries, then move each to the team's folder."""
+    handover: HandoverBatchResult | None = None
+    try:
+        # A wrong setting is an error before the release step writes anything.
+        handover_fs.storage_kind()
+        share_probe.probe_configuration()
+        engine = make_engine()
+        with session_scope(engine) as session:
+            actor = _actor(None)
+            release = run_retention_batch(
+                session, actor=actor, batch_limit=limit, handover_only=True
+            )
+            if not release.refused:
+                handover = handover_staging_batch(session, actor=actor, batch_limit=limit)
+        _export_after_mutation(engine)
+    except (RetentionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    retry = "to proceed run: sutra retention handover run --limit"
+    for released in release.results:
+        if getattr(released, "released", False):
+            click.echo(f"{released.intake_id}: released")
+        else:
+            click.echo(f"{released.intake_id}: release held: {released.reason}")
+    if release.refused:
+        click.echo(
+            f"release batch refused: {release.candidate_count} eligible deliveries exceed "
+            f"the limit {release.limit}; {retry} {release.candidate_count}"
+        )
+        raise click.exceptions.Exit(2)
+    if handover is None or not handover.share_available:
+        click.echo("share unavailable: no hand-over this pass")
+        return
+    for result in handover.results:
+        if result.handed_over:
+            verb = "recovered at" if result.reason == "recovered" else "handed over to"
+            click.echo(f"{result.intake_id}: {verb} {result.destination_path}")
+        elif result.reason == "unresolved":
+            click.echo(f"{result.intake_id}: unresolved")
+        else:
+            click.echo(f"{result.intake_id}: held: {', '.join(result.reasons or (result.reason,))}")
+    if handover.share_fault is not None:
+        click.echo(f"{handover.share_fault}: share fault, pass ended")
+    if handover.refused:
+        click.echo(
+            f"handover batch refused: {handover.candidate_count} eligible deliveries exceed "
+            f"the limit {handover.limit}; {retry} {handover.candidate_count}"
+        )
+        raise click.exceptions.Exit(2)
+
+
+@handover_group.command("resolve")
+@click.argument("intake_id")
+@click.option(
+    "--moved-by-team",
+    is_flag=True,
+    default=False,
+    help="State that the team itself moved the data out of the held folder.",
+)
+@click.option("--reason", required=True, help="What happened and who confirmed it.")
+def handover_resolve_cmd(intake_id: str, moved_by_team: bool, reason: str) -> None:
+    """Complete an unresolved hand-over that the team finished by hand."""
+    if not moved_by_team:
+        raise click.UsageError("Missing option '--moved-by-team'.")
+    try:
+        engine = make_engine()
+        with session_scope(engine) as session:
+            resolve_handover(session, intake_id, actor=_actor(None), reason=reason)
+        _export_after_mutation(engine)
+    except (RetentionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"{intake_id}: resolved (moved-by-team)")
 
 
 @retention_group.group("journal")

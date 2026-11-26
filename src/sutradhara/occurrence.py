@@ -8,11 +8,12 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import and_, case, func, literal, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Row, and_, case, func, literal, select
+from sqlalchemy.orm import Session, aliased
 
 from sutradhara.catalog.models import (
     AssetDerivation,
@@ -26,6 +27,10 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.durability import _copy_health_filter, _policy_targets
 from sutradhara.replication import ReplicationError
+
+# Each squared remainder stays under 2**31, so that a sum over a large delivery
+# does not overflow SQLite's 64-bit ``sum``.
+_FIGURE_MODULUS = 46337
 
 
 @dataclass(frozen=True)
@@ -125,7 +130,7 @@ def _covering_query(required: Any) -> Any:
             (Copy.pool_id + "") == required.c.pool_id,
             (Copy.backend_id + 0) == required.c.backend_id,
             Copy.bundle_id == AssetLocator.bundle_id,
-            Bundle.status.not_in(("void", "aborted", "held")),
+            Bundle.status == "sealed",
             member,
         )
         .correlate(IngestItem, required),
@@ -206,6 +211,11 @@ def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
 
 def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
     """Return the contract's coverage holds, with not-on-tape first."""
+    return _coverage_holds(session, intake)[0]
+
+
+def _coverage_holds(session: Session, intake: Intake) -> tuple[list[str], int]:
+    """The coverage holds and the count of originals, from the one statement."""
     coverage = occurrence_coverage(session, intake)
     holds: list[str] = []
     missing = coverage.total.files - coverage.verified.files
@@ -213,21 +223,72 @@ def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
         holds.append(f"occurrence-not-on-tape:{missing}")
     if coverage.quarantined.files:
         holds.append(f"occurrence-quarantined:{coverage.quarantined.files}")
-    return holds
+    return holds, coverage.total.files
+
+
+def _covering_copy_figures(
+    session: Session, intake: Intake
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Each covering copy with three figures of the originals it covers, in one statement.
+
+    In copy-id order: the copy's id, the number of the statement's rows for it, the
+    sum of their item ids, and the sum of the squares of those ids' remainders
+    modulo ``_FIGURE_MODULUS``. The hand-over binds a prepared receipt by these.
+    """
+    required = _required_pools(session, intake)
+    remainder = IngestItem.id % _FIGURE_MODULUS
+    query = (
+        _covering_query(required)
+        .add_columns(func.count(), func.sum(IngestItem.id), func.sum(remainder * remainder))
+        .select_from(IngestItem)
+        .join(required, required.c.artifactclass == IngestItem.artifactclass)
+        .where(_original_predicate(intake))
+        .group_by(Copy.id)
+        .order_by(Copy.id)
+    )
+    return tuple(
+        (int(copy_id), int(count), int(id_sum), int(square_sum))
+        for copy_id, count, id_sum, square_sum in session.execute(query)
+    )
 
 
 def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
     """Return distinct covering copies, even when other pools remain uncovered."""
+    return tuple(entry[0] for entry in _covering_copy_figures(session, intake))
+
+
+def _receipt_rows(session: Session, intake: Intake) -> Sequence[Row[Any]]:
+    """One row per original with its lowest covering copy, in one statement.
+
+    The columns are ``as_received_path``, ``member_name``, ``digest``,
+    ``size_bytes`` and the covering copy's ``copy_id``, ``bundle_id`` and
+    ``native_locator``; the three copy columns are NULL for an original that no
+    copy covers. This lists what covers each file and is not a gate: an original
+    covered in one required pool and not in another still gets its row.
+    """
     required = _required_pools(session, intake)
-    query = (
+    lowest = (
         _covering_query(required)
-        .select_from(IngestItem)
-        .join(required, required.c.artifactclass == IngestItem.artifactclass)
-        .where(_original_predicate(intake))
-        .distinct()
-        .order_by(Copy.id)
+        .with_only_columns(func.min(Copy.id))
+        .where(required.c.artifactclass == IngestItem.artifactclass)
+        .scalar_subquery()
     )
-    return tuple(session.scalars(query))
+    covering = aliased(Copy)
+    return session.execute(
+        select(
+            IngestItem.as_received_path.label("as_received_path"),
+            _stored_name().label("member_name"),
+            IngestItem.logical_asset_hash.label("digest"),
+            IngestItem.size_bytes.label("size_bytes"),
+            covering.id.label("copy_id"),
+            covering.bundle_id.label("bundle_id"),
+            covering.native_locator.label("native_locator"),
+        )
+        .select_from(IngestItem)
+        .outerjoin(covering, covering.id == lowest)
+        .where(_original_predicate(intake))
+        .order_by(IngestItem.as_received_path, IngestItem.id)
+    ).all()
 
 
 def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:

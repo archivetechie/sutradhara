@@ -8,20 +8,24 @@ write reservations and are reused only for the immediately following act pass.
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import uuid
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Generic, Literal, TypeVar
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session, joinedload, lazyload
 
+from sutradhara import handover_fs, share_probe
 from sutradhara.archive_predicate import submission_is_archived
 from sutradhara.backend import factory
 from sutradhara.backend.port import (
@@ -62,9 +66,10 @@ from sutradhara.jobs.reconcilers.derivation import (
 )
 from sutradhara.jobs.reconcilers.profiles import entries_for
 from sutradhara.occurrence import (
-    _covering_copy_ids,
+    _coverage_holds,
+    _covering_copy_figures,
     _original_predicate,
-    occurrence_coverage_holds,
+    _receipt_rows,
     preview_deadline,
 )
 from sutradhara.replication import (
@@ -78,12 +83,14 @@ from sutradhara.restore import _fsync_directory
 
 DEFAULT_STAGING_GRACE_DAYS = 30
 DEFAULT_BATCH_LIMIT = 25
+HANDOVER_BATCH_LIMIT = 50
 RECENT_FLIP_WINDOW = dt.timedelta(hours=24)
 WITNESS_MAX_AGE = dt.timedelta(seconds=5)
 CLOUD_BLOB_PREFIX = "cloud-blob:"
 POLICY_FINGERPRINT_VERSION = "v1"
 TOMBSTONE_BASENAME_VERSION = "v1"
 TERMINAL_DERIVATION_CONDITIONS = {CONDITION_SATISFIED}
+HANDOVER_RECEIPT_NAME = "handed-over.json"
 
 _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "released": frozenset({"copy_ids"}),
@@ -102,7 +109,13 @@ _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "correction_recorded": frozenset({"kind", "reason"}),
     "offsite_confirmed": frozenset({"shipment_id", "confirmed_by"}),
     "skipped_entries_accepted": frozenset({"skipped_count", "reason"}),
+    "handover_attempted": frozenset({"source_path", "destination_path", "source_inode"}),
+    "staging_handed_over": frozenset({"source_path", "destination_path", "outcome"}),
+    "handover_unresolved": frozenset({"source_path", "destination_path"}),
+    "handover_resolved": frozenset({"resolution", "reason"}),
 }
+_HANDOVER_OUTCOMES = frozenset({"moved", "recovered", "moved-by-team"})
+_HANDOVER_RESOLUTION = "moved-by-team"
 
 PurgeStatusValue = Literal[
     "not-applicable",
@@ -184,6 +197,29 @@ class StagingSweepResult:
 
 
 @dataclass(frozen=True)
+class HandoverResult:
+    """Result of one hand-over attempt for an intake."""
+
+    intake_id: str
+    handed_over: bool
+    destination_path: str | None
+    reason: str
+    reasons: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HandoverBatchResult:
+    """One pass of the hand-over stage over the released, obligated deliveries."""
+
+    limit: int
+    candidate_count: int
+    refused: bool
+    share_available: bool
+    share_fault: str | None
+    results: tuple[HandoverResult, ...]
+
+
+@dataclass(frozen=True)
 class BatchCandidate:
     """Read-only tripwire evidence for one intake."""
 
@@ -224,6 +260,11 @@ class RetentionBatchResult:
 
 @dataclass(frozen=True)
 class _WitnessEvidence:
+    """A witness observation and the copy coordinates it describes."""
+
+    backend_id: int
+    locator: BackendLocator
+    expected_hash: bytes
     eligible: bool
     result: WitnessResult | None
     observed_at: dt.datetime
@@ -234,6 +275,7 @@ class _WitnessRequest:
     """Detached witness input prepared without making a remote call."""
 
     copy_id: int
+    backend_id: int
     eligible: bool
     adapter: RetentionWitnessBackend | None
     locator: BackendLocator
@@ -244,10 +286,94 @@ class _WitnessRequest:
 WitnessAnswers = dict[int, _WitnessEvidence]
 
 
+def _witness_matches_copy(witness: _WitnessEvidence, copy: Copy) -> bool:
+    """Check the observed coordinates against the copy loaded by this gate."""
+    return (
+        witness.backend_id == copy.backend_id
+        and witness.locator == dict(copy.native_locator)
+        and witness.expected_hash == bytes(copy.integrity_hash)
+    )
+
+
 @dataclass(frozen=True)
 class _GateAssessment:
     status: IntakeGateStatus
     witnesses: WitnessAnswers
+
+
+# One covering copy as a receipt is bound to it: the copy's id, its bundle's id and
+# the three figures of the originals it covers (``occurrence._covering_copy_figures``).
+_CoveringEntry = tuple[int, str | None, int, int, int]
+
+
+@dataclass
+class _GateEvidence:
+    """What the obligated gate used under a lock, handed back to bind a receipt."""
+
+    covering: frozenset[_CoveringEntry] = frozenset()
+    originals: int = 0
+
+
+_R = TypeVar("_R")
+
+
+@dataclass(frozen=True)
+class _MoveFinished(Generic[_R]):
+    """A move ended the call itself; its own writes are committed or rolled back."""
+
+    result: _R
+
+
+class _Reprepare:
+    """A move's in-lock validation found its no-lock preparation out of date."""
+
+
+class _Move(Generic[_R]):
+    """What one move of the shared commit loop supplies; ``_commit_move`` owns the rest.
+
+    The loop decides the order: the pre-pass with no lock, the reservation, then
+    the lock that acts. A move never begins a transaction for the loop, with one
+    exception: in ``prepare_act`` the hand-over's moves read what a receipt needs
+    inside a read transaction of their own, opened and ended there. A move may
+    end the loop's transaction only where it ends the call: in ``held``, or by
+    returning ``_MoveFinished``.
+    """
+
+    admitted_state: RetentionState = RetentionState.RELEASED
+    grace_days: int
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        """With no lock, after the gate: prepare, and add the move's own holds."""
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> _R:
+        """Record a hold the move's way, end the transaction and give the result."""
+        raise NotImplementedError
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        """Under the reservation's lock: look the attempt event up, then write it."""
+        raise NotImplementedError
+
+    def prepare_act(self, session: Session, row: Intake) -> list[str]:
+        """With no lock, after the reservation: prepare what the act publishes."""
+        return []
+
+    def validate(
+        self, session: Session, row: Intake, evidence: _GateEvidence
+    ) -> list[str] | _MoveFinished[_R] | _Reprepare:
+        """Under the lock that acts, after the gate: the move's own checks."""
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[_R]:
+        """The act itself, the last step before the completion writes."""
+        raise NotImplementedError
+
+    def complete(self, session: Session, row: Intake) -> None:
+        """The state and event writes of a completed act; the loop commits them."""
+        raise NotImplementedError
+
+    def finish(self, session: Session, row: Intake) -> _R:
+        """After the commit: the result."""
+        raise NotImplementedError
 
 
 class _PolicyBackend(StorageBackend):
@@ -376,27 +502,40 @@ def abandon_retention(
     """Move HELD/RELEASED to terminal ABANDONED without deleting bytes."""
     if not actor or not reason:
         raise ValueError("actor and reason must be non-empty")
-    row = _get_intake(session, intake)
-    if row.retention_state == RetentionState.ABANDONED:
-        return False
-    if row.retention_state not in (RetentionState.HELD, RetentionState.RELEASED):
-        raise RetentionError(f"cannot abandon intake in state={row.retention_state}")
-    previous_state = str(row.retention_state)
-    now = _utcnow()
-    row.retention_state = RetentionState.ABANDONED
-    _add_event(
-        session,
-        intake_id=row.intake_id,
-        subject_type="intake",
-        subject_id=row.intake_id,
-        action="abandoned",
-        operation_id=f"abandon:{row.intake_id}:{uuid.uuid4()}",
-        actor=actor,
-        at=now,
-        detail={"reason": reason, "previous_state": previous_state},
-    )
-    session.flush()
-    return True
+    try:
+        if isinstance(intake, Intake):
+            identity = inspect(intake).identity
+            intake_id = identity[0] if identity is not None else intake.intake_id
+        else:
+            intake_id = intake
+        _begin_immediate(session)
+        row = _require_intake(session, intake_id)
+        if row.retention_state == RetentionState.ABANDONED:
+            session.rollback()
+            return False
+        if row.retention_state not in (RetentionState.HELD, RetentionState.RELEASED):
+            refusal = f"cannot abandon intake in state={row.retention_state}"
+            session.rollback()
+            raise RetentionError(refusal)
+        previous_state = str(row.retention_state)
+        now = _utcnow()
+        row.retention_state = RetentionState.ABANDONED
+        _add_event(
+            session,
+            intake_id=row.intake_id,
+            subject_type="intake",
+            subject_id=row.intake_id,
+            action="abandoned",
+            operation_id=f"abandon:{row.intake_id}:{uuid.uuid4()}",
+            actor=actor,
+            at=now,
+            detail={"reason": reason, "previous_state": previous_state},
+        )
+        session.commit()
+        return True
+    except BaseException:
+        session.rollback()
+        raise
 
 
 def releasable(session: Session, intake: Intake | str) -> bool:
@@ -521,21 +660,32 @@ def run_retention(
         else "deleted"
     )
 
+    # The gate passed before the deletions; a covering copy may have turned
+    # since. Witness answers are refreshed outside the lock, and the lock that
+    # writes the release evaluates the whole gate again, for every class.
+    row = _require_intake(session, intake_id)
+    witnesses = _fresh_witness_answers(session, row, witnesses)
     _begin_immediate(session)
     row = _require_intake(session, intake_id)
     if row.retention_state != RetentionState.HELD:
         session.rollback()
         return RetentionRunResult(intake_id, False, (), f"state={row.retention_state}")
+    second_gate = _local_gate_status(session, row, witnesses, require_held=True)
     now = _utcnow()
     copy_ids = tuple(copy.id for copy in cloud_copies)
     for copy_id in copy_ids:
         copy = session.get(Copy, copy_id)
         if copy is not None and copy.deleted_at is None:
             copy.deleted_at = now
-    row.retention_state = RetentionState.RELEASED
-    row.released_at = now
-    row.release_policy_fingerprint = fingerprint
-    _add_once_event(
+    if second_gate.releasable:
+        row.retention_state = RetentionState.RELEASED
+        row.released_at = now
+        row.release_policy_fingerprint = fingerprint
+    elif not copy_ids:
+        session.commit()
+        return RetentionRunResult(intake_id, False, copy_ids, _hold_reason(second_gate))
+    # A completed deletion is recorded even when the intake must stay held.
+    deleted = _add_once_event(
         session,
         intake_id=intake_id,
         action="cloud_blob_deleted",
@@ -549,6 +699,11 @@ def run_retention(
             "copy_outcomes": outcomes,
         },
     )
+    if not second_gate.releasable:
+        session.commit()
+        return RetentionRunResult(intake_id, False, copy_ids, _hold_reason(second_gate))
+    # A release that completes on a later pass still names the copies an
+    # earlier pass of this operation deleted.
     _add_once_event(
         session,
         intake_id=intake_id,
@@ -556,7 +711,7 @@ def run_retention(
         operation_id=operation_id,
         actor=actor,
         at=now,
-        detail={"copy_ids": list(copy_ids)},
+        detail={"copy_ids": list((deleted.detail or {}).get("copy_ids", copy_ids))},
     )
     session.commit()
     return RetentionRunResult(intake_id, True, copy_ids, "released")
@@ -594,27 +749,51 @@ def sweep_staging(
     if row.retention_state != RetentionState.RELEASED or row.released_at is None:
         return StagingSweepResult(intake_id, False, None, f"state={row.retention_state}")
 
-    witnesses = _fresh_witness_answers(session, row, _witness_answers)
-    precheck_holds = _purge_holds(
+    return _commit_move(
+        session,
+        row,
+        _PurgeMove(intake_id, actor=actor, grace_days=grace_days),
+        witness_answers=_witness_answers,
+    )
+
+
+def _move_prepass(
+    session: Session,
+    row: Intake,
+    move: _Move[Any],
+    witness_answers: WitnessAnswers | None,
+) -> tuple[WitnessAnswers, list[str]]:
+    """The pre-pass of one move: the gate's holds, then the move's, with no lock."""
+    witnesses = _fresh_witness_answers(session, row, witness_answers)
+    holds = _purge_holds(
         session,
         row,
         witnesses,
-        grace_days=grace_days,
+        grace_days=move.grace_days,
         now=_utcnow(),
+        _admitted_state=move.admitted_state,
     )
-    try:
-        staging_root, tombstone_path = _preflight_staging_paths(row)
-    except RetentionError as exc:
-        precheck_holds.append(f"staging-path:{exc}")
-        staging_root = tombstone_path = None
-    if precheck_holds:
-        _record_purge_hold(session, row, actor=actor, reasons=precheck_holds)
-        session.commit()
-        return StagingSweepResult(intake_id, False, None, precheck_holds[0])
-    if staging_root is None or tombstone_path is None:
-        raise RuntimeError("purge precheck passed without resolved staging and tombstone paths")
+    move.prepare(session, row, holds)
+    return witnesses, holds
 
-    operation_id = f"purge:{intake_id}"
+
+def _commit_move(
+    session: Session,
+    row: Intake,
+    move: _Move[_R],
+    *,
+    witness_answers: WitnessAnswers | None,
+) -> _R:
+    """The one commit loop of the purge and the hand-over (design 3.5).
+
+    Pre-pass with no lock; the reservation, which makes the attempt durable; then
+    the lock that acts, which re-derives the row and the whole gate before the act.
+    """
+    intake_id = row.intake_id
+    witnesses, precheck_holds = _move_prepass(session, row, move, witness_answers)
+    if precheck_holds:
+        return move.held(session, row, precheck_holds)
+
     session.commit()
     row = _require_intake(session, intake_id)
     witnesses = _fresh_witness_answers(session, row, witnesses)
@@ -624,43 +803,57 @@ def sweep_staging(
         session,
         row,
         witnesses,
-        grace_days=grace_days,
+        grace_days=move.grace_days,
         now=_utcnow(),
+        _admitted_state=move.admitted_state,
     )
+    if not reservation_holds:
+        reservation_holds = move.reserve(session, row)
     if reservation_holds:
-        _record_purge_hold(session, row, actor=actor, reasons=reservation_holds)
-        session.commit()
-        return StagingSweepResult(intake_id, False, None, reservation_holds[0])
-    _add_once_event(
-        session,
-        intake_id=intake_id,
-        action="purge_attempted",
-        operation_id=operation_id,
-        actor=actor,
-        detail={"path": str(staging_root), "grace_days": grace_days},
-    )
+        return move.held(session, row, reservation_holds)
     session.commit()
+    stopped = move.prepare_act(session, row)
+    if stopped:
+        return move.held(session, row, stopped)
 
     # Transaction B owns the point-of-no-return decision.  Check witness ages
-    # only after its local re-gate and path hashing, immediately before rename.
+    # only after its local re-gate and path hashing, immediately before the act.
     # A stale observation rolls B back; the one allowed remote refresh executes
     # with no transaction open, then a new B re-derives every local predicate.
     refreshed_after_stale = False
+    reprepared = False
     while True:
         _begin_immediate(session)
         row = _require_intake(session, intake_id)
+        evidence = _GateEvidence()
         commitment_holds = _purge_holds(
             session,
             row,
             witnesses,
-            grace_days=grace_days,
+            grace_days=move.grace_days,
             now=_utcnow(),
+            _admitted_state=move.admitted_state,
+            _evidence=evidence,
         )
         if commitment_holds:
-            _record_purge_hold(session, row, actor=actor, reasons=commitment_holds)
-            session.commit()
-            return StagingSweepResult(intake_id, False, None, commitment_holds[0])
-        staging_root, tombstone_path = _preflight_staging_paths(row)
+            return move.held(session, row, commitment_holds)
+        checked = move.validate(session, row, evidence)
+        if isinstance(checked, _MoveFinished):
+            return checked.result
+        if isinstance(checked, _Reprepare):
+            # What the move prepared with no lock no longer matches what this
+            # lock derived: prepare once more with no lock, then derive again.
+            session.rollback()
+            if reprepared:
+                raise RuntimeError("a move asked to prepare its act a third time")
+            row = _require_intake(session, intake_id)
+            stopped = move.prepare_act(session, row)
+            if stopped:
+                return move.held(session, row, stopped)
+            reprepared = True
+            continue
+        if checked:
+            return move.held(session, row, checked)
         if _witness_answers_stale(witnesses):
             requests = (
                 None
@@ -673,10 +866,7 @@ def sweep_staging(
             session.rollback()
             if refreshed_after_stale:
                 row = _require_intake(session, intake_id)
-                reasons = ["rem-unconfirmed"]
-                _record_purge_hold(session, row, actor=actor, reasons=reasons)
-                session.commit()
-                return StagingSweepResult(intake_id, False, None, reasons[0])
+                return move.held(session, row, ["rem-unconfirmed"])
             if requests is None:
                 raise RuntimeError("witness refresh was requested without prepared requests")
             if session.in_transaction():
@@ -685,22 +875,1046 @@ def sweep_staging(
             refreshed_after_stale = True
             continue
 
+        acted = move.act(session, row)
+        if isinstance(acted, _MoveFinished):
+            return acted.result
+        if acted:
+            return move.held(session, row, acted)
+        move.complete(session, row)
+        session.commit()
+        return move.finish(session, row)
+
+
+class _PurgeMove(_Move[StagingSweepResult]):
+    """The purge move: tombstone the staging root, then garbage-collect it."""
+
+    def __init__(self, intake_id: str, *, actor: str, grace_days: int) -> None:
+        self.intake_id = intake_id
+        self.actor = actor
+        self.grace_days = grace_days
+        self.operation_id = f"purge:{intake_id}"
+        self._paths: tuple[Path, Path] | None = None
+
+    def _resolved_paths(self) -> tuple[Path, Path]:
+        if self._paths is None:
+            raise RuntimeError("purge precheck passed without resolved staging and tombstone paths")
+        return self._paths
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        try:
+            self._paths = _preflight_staging_paths(row)
+        except RetentionError as exc:
+            holds.append(f"staging-path:{exc}")
+            self._paths = None
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> StagingSweepResult:
+        _record_purge_hold(session, row, actor=self.actor, reasons=reasons)
+        session.commit()
+        return StagingSweepResult(self.intake_id, False, None, reasons[0])
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        staging_root, _tombstone_path = self._resolved_paths()
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="purge_attempted",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={"path": str(staging_root), "grace_days": self.grace_days},
+        )
+        return []
+
+    def validate(
+        self, session: Session, row: Intake, evidence: _GateEvidence
+    ) -> list[str] | _MoveFinished[StagingSweepResult] | _Reprepare:
+        # Unguarded as it always was: a RetentionError here leaves the caller
+        # to roll the transaction back.
+        self._paths = _preflight_staging_paths(row)
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[StagingSweepResult]:
+        staging_root, tombstone_path = self._resolved_paths()
         _atomic_tombstone(staging_root, tombstone_path, row.intake_id)
+        return []
+
+    def complete(self, session: Session, row: Intake) -> None:
+        staging_root, tombstone_path = self._resolved_paths()
         now = _utcnow()
         row.retention_state = RetentionState.TOMBSTONED
         row.staging_tombstoned_at = now
         row.staging_tombstone_path = str(tombstone_path)
         _add_once_event(
             session,
-            intake_id=intake_id,
+            intake_id=self.intake_id,
             action="staging_tombstoned",
-            operation_id=operation_id,
-            actor=actor,
+            operation_id=self.operation_id,
+            actor=self.actor,
             at=now,
             detail={"source_path": str(staging_root), "tombstone_path": str(tombstone_path)},
         )
+
+    def finish(self, session: Session, row: Intake) -> StagingSweepResult:
+        return _resume_tombstone_gc(session, row, actor=self.actor)
+
+
+class _ShareFault(Exception):
+    """A transient share error inside the hand-over: never a verdict, never a hold."""
+
+
+@dataclass(frozen=True)
+class _ShareSetting:
+    """The site's storage kind and sentinels, read once per call."""
+
+    kind: str
+    sentinels: tuple[str, ...]
+    probe_timeout: float
+
+
+@dataclass(frozen=True)
+class _HandoverAttempt:
+    """The recorded attempt: the source, the destination and the source's inode."""
+
+    source: Path
+    destination: Path
+    inode: int
+
+
+@dataclass(frozen=True)
+class _PreparedReceipt:
+    """A receipt written to its temporary name with no lock, waiting to be bound."""
+
+    temporary: Path
+    final: Path
+    handed_over_at: dt.datetime
+    entries: frozenset[_CoveringEntry]
+    rows: int
+
+
+_PLAN_RETRY = "retry"
+_PLAN_RECOVERED = "recovered"
+_PLAN_TAKEN = "taken"
+_PLAN_UNRESOLVED = "unresolved"
+
+
+def handover_staging(
+    session: Session,
+    intake: Intake | str,
+    *,
+    actor: str,
+    _witness_answers: WitnessAnswers | None = None,
+    _share_probed: bool = False,
+    _share: _ShareSetting | None = None,
+) -> HandoverResult:
+    """Move one verified delivery's data to the team's folder, or say what holds it."""
+    if not actor:
+        raise ValueError("actor must be non-empty")
+    try:
+        row = _get_intake(session, intake)
+        intake_id = row.intake_id
+        if row.handover_team_root is None:
+            return HandoverResult(intake_id, False, None, "not-obligated")
+        if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+            return HandoverResult(intake_id, False, None, f"state={row.retention_state}")
+        share = _share if _share is not None else _share_setting()
+        if not share.sentinels or not (
+            _share_probed or share_probe.probe_share(share.sentinels, share.probe_timeout)
+        ):
+            return HandoverResult(intake_id, False, None, "share-unavailable")
+        move = _HandoverMove(intake_id, actor=actor, share=share)
+    except BaseException:
+        # A batch shares one session: no exception leaves with a transaction open.
+        session.rollback()
+        raise
+    try:
+        move.look(session, row)
+        if move.plan == _PLAN_UNRESOLVED:
+            unresolved = move.confirm_unresolved(session)
+            if unresolved is not None:
+                return unresolved
+        return _commit_move(session, row, move, witness_answers=_witness_answers)
+    except _ShareFault:
+        session.rollback()
+        return HandoverResult(intake_id, False, None, "share-transient")
+    except OSError as exc:
+        # Every share call maps its own errors; this keeps a stray one from
+        # leaving raw (the CLI reports only RetentionError and ValueError).
+        session.rollback()
+        if share_probe.is_transient_share_error(exc):
+            return HandoverResult(intake_id, False, None, "share-transient")
+        raise RetentionError(f"hand-over of {intake_id!r} met a file-system error: {exc}") from exc
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        _remove_unpublished(move.temporaries)
+
+
+def handover_staging_batch(
+    session: Session,
+    *,
+    actor: str,
+    batch_limit: int | None = None,
+) -> HandoverBatchResult:
+    """The hand-over stage of one pass: a pre-pass with no write, a brake, the moves."""
+    if not actor:
+        raise ValueError("actor must be non-empty")
+    limit = HANDOVER_BATCH_LIMIT if batch_limit is None else batch_limit
+    if limit <= 0:
+        raise ValueError("batch_limit must be greater than zero")
+    try:
+        rows = [
+            row
+            for row in _candidate_intakes(session, None, (RetentionState.RELEASED,))
+            if row.handover_team_root is not None and row.released_at is not None
+        ]
+        if not rows:
+            return HandoverBatchResult(limit, 0, False, True, None, ())
+        share = _share_setting()
+        if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+            return HandoverBatchResult(limit, 0, False, False, None, ())
+
+        # Step 1 of the hand-over for every row, without its writes.
+        looked: list[tuple[Intake, _HandoverMove, WitnessAnswers | None, list[str]]] = []
+        for row in rows:
+            # A rollback expires the row: what a result names is read before it.
+            intake_id = row.intake_id
+            move = _HandoverMove(intake_id, actor=actor, share=share)
+            try:
+                move.look(session, row)
+                if move.plan == _PLAN_UNRESOLVED:
+                    looked.append((row, move, None, []))
+                    continue
+                witnesses, holds = _move_prepass(session, row, move, None)
+            except _ShareFault:
+                session.rollback()
+                return HandoverBatchResult(limit, 0, False, True, intake_id, ())
+            except OSError as exc:
+                session.rollback()
+                if share_probe.is_transient_share_error(exc):
+                    return HandoverBatchResult(limit, 0, False, True, intake_id, ())
+                raise RetentionError(
+                    f"hand-over of {intake_id!r} met a file-system error: {exc}"
+                ) from exc
+            looked.append((row, move, witnesses, holds))
+
+        results: list[HandoverResult] = []
+        candidates: list[tuple[str, WitnessAnswers | None]] = []
+        for row, move, answers, holds in looked:
+            if move.would_act(holds):
+                candidates.append((row.intake_id, answers))
+            else:
+                results.append(move.held(session, row, holds))
+        refused = len(candidates) > limit
+        if candidates:
+            _record_batch_invocation(
+                session,
+                operation_id=f"batch:handover:{uuid.uuid4()}",
+                actor=actor,
+                action="handover",
+                limit=limit,
+                candidate_count=len(candidates),
+                dry_run=False,
+                refused=refused,
+            )
+            session.commit()
+        share_fault: str | None = None
+        if not refused:
+            for intake_id, answers in candidates:
+                result = handover_staging(
+                    session,
+                    intake_id,
+                    actor=actor,
+                    _witness_answers=answers,
+                    _share_probed=True,
+                    _share=share,
+                )
+                if result.reason == "share-transient":
+                    # Never a verdict: the pass ends here and the next one recovers.
+                    share_fault = intake_id
+                    break
+                results.append(result)
+        return HandoverBatchResult(
+            limit, len(candidates), refused, True, share_fault, tuple(results)
+        )
+    except BaseException:
+        # The pass shares one session: no exception leaves with a transaction open.
+        session.rollback()
+        raise
+
+
+class _HandoverMove(_Move[HandoverResult]):
+    """The hand-over move: rename ``data`` into the team's folder, never replacing."""
+
+    grace_days = 0
+
+    def __init__(self, intake_id: str, *, actor: str, share: _ShareSetting) -> None:
+        self.intake_id = intake_id
+        self.actor = actor
+        self.share = share
+        self.operation_id = f"handover:{intake_id}"
+        self.staging_root: Path | None = None
+        self.share_holds: list[str] = []
+        self.attempt: _HandoverAttempt | None = None
+        self.plan: str | None = None
+        self.plan_hold: str | None = None
+        self.receipt: _PreparedReceipt | None = None
+        self.temporaries: list[Path] = []
+        self.reprepared = False
+        self.outcome = "moved"
+
+    def look(self, session: Session, row: Intake) -> None:
+        """Step 1's reads before the gate: the share, the attempt and what it means."""
+        self.staging_root, self.share_holds = _handover_share_holds(row, self.share)
+        self.attempt = _handover_attempt(session, self.intake_id)
+        self.plan = self.plan_hold = None
+        if self.attempt is not None and not self.share_holds:
+            self.share_holds = _attempt_mismatch_holds(row, self.staging_root, self.attempt)
+        if self.attempt is not None and not self.share_holds:
+            self.plan, self.plan_hold = _classify_handover(
+                self.attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+            )
+
+    def would_act(self, holds: list[str]) -> bool:
+        """Whether a pass would move, retry, complete or record an unresolved move."""
+        return self.plan == _PLAN_UNRESOLVED or not holds
+
+    def confirm_unresolved(self, session: Session) -> HandoverResult | None:
+        """Record an unresolved move if the lock's own look still classifies it so."""
+        _begin_immediate(session)
+        row = _require_intake(session, self.intake_id)
+        if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+            reason = f"state={row.retention_state}"
+            session.rollback()
+            return HandoverResult(self.intake_id, False, None, reason)
+        self.look(session, row)
+        if self.plan != _PLAN_UNRESOLVED:
+            session.rollback()
+            return None
+        return self._record_unresolved(session, row)
+
+    def _record_unresolved(self, session: Session, row: Intake) -> HandoverResult:
+        attempt = self._recorded_attempt()
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="handover_unresolved",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={
+                "source_path": str(attempt.source),
+                "destination_path": str(attempt.destination),
+            },
+        )
+        row.retention_state = RetentionState.HANDOVER_UNRESOLVED
         session.commit()
-        return _resume_tombstone_gc(session, row, actor=actor)
+        return HandoverResult(self.intake_id, False, None, "unresolved")
+
+    def _recorded_attempt(self) -> _HandoverAttempt:
+        if self.attempt is None:
+            raise RuntimeError("the hand-over reached its act without a recorded attempt")
+        return self.attempt
+
+    def _held_folder(self) -> Path:
+        if self.staging_root is None:
+            raise RuntimeError("the hand-over reached its act without a validated held folder")
+        return self.staging_root
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        own: list[str] = []
+        if not self.share_holds:
+            staging_root = self._held_folder()
+            team_root = Path(str(row.handover_team_root))
+            if self.attempt is None:
+                _, source_hold = _lstat_source(staging_root / "data")
+                if source_hold is not None:
+                    own.append(source_hold)
+                _, destination_hold = _handover_destination(row, team_root)
+                if destination_hold is not None:
+                    own.append(destination_hold)
+            elif self.plan_hold is not None:
+                own.append(self.plan_hold)
+            elif self.plan == _PLAN_TAKEN:
+                own.append("handover-destination:taken")
+            # Nothing is moved on a share that cannot make a directory durable.
+            for directory in (team_root, staging_root):
+                try:
+                    _fsync_directory(directory)
+                except OSError as exc:
+                    own.append(_share_hold(exc, "handover-fsync"))
+                    break
+        holds[:0] = self.share_holds
+        holds.extend(own)
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
+        if row.retention_state != self.admitted_state or row.released_at is None:
+            # Another writer took the intake: nothing is written for it here.
+            reason = f"state={row.retention_state}"
+            session.rollback()
+            return HandoverResult(self.intake_id, False, None, reason)
+        _record_handover_hold(session, row, actor=self.actor, reasons=reasons)
+        session.commit()
+        return HandoverResult(self.intake_id, False, None, reasons[0], tuple(reasons))
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        attempt = _handover_attempt(session, self.intake_id)
+        if attempt is not None:
+            # After a crash the source may be gone: its recorded values stand.
+            self.attempt = attempt
+            return []
+        self.staging_root, share_holds = _handover_share_holds(row, self.share)
+        if share_holds:
+            return share_holds
+        source = self._held_folder() / "data"
+        found, source_hold = _lstat_source(source)
+        if found is None:
+            return [source_hold or "handover-source:not-a-directory"]
+        team_root = Path(str(row.handover_team_root))
+        destination, destination_hold = _handover_destination(row, team_root)
+        if destination is None:
+            return [destination_hold or "handover-destination:taken"]
+        # The number recorded below is the server's only if the mount still gives them.
+        inode_hold = _server_inode_hold(self.share, self._held_folder(), team_root)
+        if inode_hold is not None:
+            return [inode_hold]
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="handover_attempted",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={
+                "source_path": str(source),
+                "destination_path": str(destination),
+                "source_inode": found.st_ino,
+            },
+        )
+        self.attempt = _HandoverAttempt(source, destination, found.st_ino)
+        return []
+
+    def prepare_act(self, session: Session, row: Intake) -> list[str]:
+        attempt = self._recorded_attempt()
+        self.receipt, stopped = _prepare_receipt(
+            session,
+            row,
+            self._held_folder(),
+            destination=attempt.destination,
+            created=self.temporaries,
+        )
+        return [stopped] if stopped is not None else []
+
+    def validate(
+        self, session: Session, row: Intake, evidence: _GateEvidence
+    ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
+        attempt = self._recorded_attempt()
+        self.staging_root, holds = _handover_share_holds(row, self.share)
+        holds = holds or _attempt_mismatch_holds(row, self.staging_root, attempt)
+        if holds:
+            return holds
+        self.plan, plan_hold = _classify_handover(
+            attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+        )
+        if plan_hold is not None:
+            return [plan_hold]
+        if self.plan == _PLAN_UNRESOLVED:
+            return _MoveFinished(self._record_unresolved(session, row))
+        if self.plan == _PLAN_TAKEN:
+            return ["handover-destination:taken"]
+        if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
+            if self.reprepared:
+                return ["handover-receipt:stale"]
+            self.reprepared = True
+            return _Reprepare()
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
+        attempt = self._recorded_attempt()
+        staging_root = self._held_folder()
+        if self.plan == _PLAN_RETRY:
+            try:
+                handover_fs.rename_noreplace(attempt.source, attempt.destination)
+            except OSError as exc:
+                if exc.errno == errno.EEXIST:
+                    return ["handover-destination:taken"]
+                return [_share_hold(exc, "handover-rename")]
+            self.outcome = "moved"
+        else:
+            self.outcome = "recovered"
+        failed = _publish_handover(
+            attempt.destination.parent, staging_root, self.receipt, self.temporaries
+        )
+        if failed is None:
+            return []
+        # The bytes are in the team's folder and the attempt is recorded: leave
+        # the intake released, so that the next pass completes the move.
+        session.rollback()
+        _begin_immediate(session)
+        row = _require_intake(session, self.intake_id)
+        return _MoveFinished(self.held(session, row, [failed]))
+
+    def complete(self, session: Session, row: Intake) -> None:
+        attempt = self._recorded_attempt()
+        if self.receipt is None:
+            raise RuntimeError("the hand-over completed without a published receipt")
+        row.retention_state = RetentionState.HANDED_OVER
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="staging_handed_over",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            at=self.receipt.handed_over_at,
+            detail={
+                "source_path": str(attempt.source),
+                "destination_path": str(attempt.destination),
+                "outcome": self.outcome,
+            },
+        )
+
+    def finish(self, session: Session, row: Intake) -> HandoverResult:
+        return HandoverResult(
+            self.intake_id,
+            True,
+            str(self._recorded_attempt().destination),
+            "handed-over" if self.outcome == "moved" else "recovered",
+        )
+
+
+def resolve_handover(
+    session: Session,
+    intake: Intake | str,
+    *,
+    actor: str,
+    reason: str,
+) -> HandoverResult:
+    """Complete an unresolved hand-over the team finished by hand; rename nothing."""
+    if not actor.strip() or not reason.strip():
+        raise ValueError("actor and reason must be non-blank")
+    try:
+        row = _get_intake(session, intake)
+        intake_id = row.intake_id
+        if row.retention_state != RetentionState.HANDOVER_UNRESOLVED:
+            raise RetentionError(f"cannot resolve a hand-over in state={row.retention_state}")
+        if row.handover_team_root is None:
+            raise RetentionError("intake has no handover obligation")
+        attempt = _handover_attempt(session, intake_id)
+        if attempt is None:
+            raise RetentionError(f"intake {intake_id!r} has no recorded hand-over attempt")
+        share = _share_setting()
+        refusal = f"cannot resolve the hand-over of {intake_id!r}"
+        if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+            raise RetentionError(f"{refusal}: share-unavailable")
+        move = _ResolveMove(intake_id, actor=actor, reason=reason, share=share, attempt=attempt)
+    except BaseException:
+        # Every refusal leaves with no transaction open, as the move's own do.
+        session.rollback()
+        raise
+    try:
+        return _commit_move(session, row, move, witness_answers=None)
+    except _ShareFault as exc:
+        session.rollback()
+        raise RetentionError(f"{refusal}: share-transient") from exc
+    except OSError as exc:
+        session.rollback()
+        raise RetentionError(f"{refusal}: {exc}") from exc
+    except BaseException:
+        session.rollback()
+        raise
+    finally:
+        _remove_unpublished(move.temporaries)
+
+
+class _ResolveMove(_Move[HandoverResult]):
+    """The third move: the team moved the data; record it and write the receipt.
+
+    It checks no identity of the source or the destination and never renames,
+    creates or deletes a directory. Every hold refuses, and nothing is written.
+    """
+
+    admitted_state = RetentionState.HANDOVER_UNRESOLVED
+    grace_days = 0
+
+    def __init__(
+        self,
+        intake_id: str,
+        *,
+        actor: str,
+        reason: str,
+        share: _ShareSetting,
+        attempt: _HandoverAttempt,
+    ) -> None:
+        self.intake_id = intake_id
+        self.actor = actor
+        self.reason = reason
+        self.share = share
+        self.attempt = attempt
+        self.operation_id = f"handover:{intake_id}"
+        self.staging_root: Path | None = None
+        self.receipt: _PreparedReceipt | None = None
+        self.temporaries: list[Path] = []
+        self.reprepared = False
+
+    def _held_folder(self) -> Path:
+        if self.staging_root is None:
+            raise RuntimeError("resolve reached its act without a validated held folder")
+        return self.staging_root
+
+    def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
+        self.staging_root, share_holds = _handover_share_holds(row, self.share)
+        holds[:0] = share_holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
+
+    def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
+        session.rollback()
+        raise RetentionError(
+            f"cannot resolve the hand-over of {self.intake_id!r}: {', '.join(reasons)}"
+        )
+
+    def reserve(self, session: Session, row: Intake) -> list[str]:
+        # The attempt was recorded by the hand-over; resolve writes none.
+        return []
+
+    def prepare_act(self, session: Session, row: Intake) -> list[str]:
+        self.receipt, stopped = _prepare_receipt(
+            session,
+            row,
+            self._held_folder(),
+            destination=self.attempt.destination,
+            created=self.temporaries,
+        )
+        return [stopped] if stopped is not None else []
+
+    def validate(
+        self, session: Session, row: Intake, evidence: _GateEvidence
+    ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
+        self.staging_root, holds = _handover_share_holds(row, self.share)
+        holds = holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
+        if holds:
+            return holds
+        if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
+            if self.reprepared:
+                return ["handover-receipt:stale"]
+            self.reprepared = True
+            return _Reprepare()
+        return []
+
+    def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
+        failed = _publish_handover(None, self._held_folder(), self.receipt, self.temporaries)
+        return [failed] if failed is not None else []
+
+    def complete(self, session: Session, row: Intake) -> None:
+        if self.receipt is None:
+            raise RuntimeError("resolve completed without a published receipt")
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="handover_resolved",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            detail={"resolution": _HANDOVER_RESOLUTION, "reason": self.reason},
+        )
+        _add_once_event(
+            session,
+            intake_id=self.intake_id,
+            action="staging_handed_over",
+            operation_id=self.operation_id,
+            actor=self.actor,
+            at=self.receipt.handed_over_at,
+            detail={
+                "source_path": str(self.attempt.source),
+                "destination_path": str(self.attempt.destination),
+                "outcome": "moved-by-team",
+            },
+        )
+        row.retention_state = RetentionState.HANDED_OVER
+
+    def finish(self, session: Session, row: Intake) -> HandoverResult:
+        return HandoverResult(self.intake_id, True, str(self.attempt.destination), "handed-over")
+
+
+def _share_setting() -> _ShareSetting:
+    """Read the storage kind and the sentinels once for one call."""
+    kind = handover_fs.storage_kind()
+    sentinels, timeout = share_probe.probe_configuration()
+    return _ShareSetting(kind, sentinels, timeout)
+
+
+def _errno_name(exc: OSError) -> str:
+    if exc.errno is None:
+        return "UNKNOWN"
+    return errno.errorcode.get(exc.errno, f"E{exc.errno}")
+
+
+def _raise_if_transient(exc: BaseException) -> None:
+    """Classify before any verdict: the classifier walks the cause chain."""
+    if share_probe.is_transient_share_error(exc):
+        raise _ShareFault(str(exc)) from exc
+
+
+def _share_hold(exc: BaseException, prefix: str) -> str:
+    """The hold of the thing being touched, for an error that is not transient."""
+    _raise_if_transient(exc)
+    if isinstance(exc, OSError):
+        return f"{prefix}:{_errno_name(exc)}"
+    return f"{prefix}:{exc}"
+
+
+def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | None, list[str]]:
+    """G4's checks of the held folder and the team root, then G3's items 2-5."""
+    holds: list[str] = []
+    staging_root = _staging_root_for_intake(row)
+    if staging_root is None:
+        holds.append("staging-path:staging root is not recorded")
+    else:
+        try:
+            # The hand-over's own first touch, so that a missing folder is named
+            # by its errno; the validation then names everything else.
+            os.lstat(staging_root)
+            _validate_staging_root(staging_root, row)
+        except (RetentionError, OSError) as exc:
+            holds.append(_share_hold(exc, "staging-path"))
+    team_root = Path(str(row.handover_team_root))
+    try:
+        team_ok = team_root.is_absolute()
+        if team_ok:
+            _assert_no_symlink_components(team_root)
+            team_ok = stat.S_ISDIR(os.lstat(team_root).st_mode)
+    except (RetentionError, OSError) as exc:
+        _raise_if_transient(exc)
+        team_ok = False
+    if not team_ok:
+        holds.append("handover-destination:team-root")
+    if holds or staging_root is None:
+        return staging_root, holds
+    try:
+        held = handover_fs.share_identity(staging_root)
+    except OSError as exc:
+        return staging_root, [_share_hold(exc, "staging-path")]
+    try:
+        team = handover_fs.share_identity(team_root)
+    except OSError as exc:
+        _raise_if_transient(exc)
+        return staging_root, ["handover-destination:team-root"]
+    admitted = handover_fs.CIFS_MAGICS if share.kind == "cifs" else handover_fs.LOCAL_MAGICS
+    if held.magic not in admitted or team.magic not in admitted:
+        holds.append("handover-share:wrong-filesystem")
+    if held.device != team.device:
+        holds.append("handover-share:different-filesystems")
+    if share.kind == "cifs" and not (held.server_inodes and team.server_inodes):
+        holds.append("handover-share:no-server-inodes")
+    if held.device == team.device and not _sentinel_on_device(share.sentinels, held.device):
+        holds.append("handover-share:no-sentinel-on-this-share")
+    return staging_root, holds
+
+
+def _sentinel_on_device(sentinels: tuple[str, ...], device: int) -> bool:
+    for sentinel in sentinels:
+        try:
+            if os.stat(sentinel).st_dev == device:
+                return True
+        except OSError as exc:
+            # A sentinel that cannot be read for good does not count.
+            _raise_if_transient(exc)
+    return False
+
+
+def _server_inode_hold(share: _ShareSetting, staging_root: Path, team_root: Path) -> str | None:
+    """Read the mount's inode-number source again, after the look-ups it vouches for.
+
+    The Linux CIFS client can stop giving the server's inode numbers while a share
+    is mounted, and gives its own from then until the share is mounted again. The
+    flag only goes off: a mount that still has it after an ``lstat`` had it while
+    the ``lstat`` ran. So this is called after the last look-up and before the
+    number it returned is recorded or compared. A local file system's inode
+    numbers are its own.
+    """
+    if share.kind != "cifs":
+        return None
+    try:
+        held = handover_fs.share_identity(staging_root)
+    except OSError as exc:
+        return _share_hold(exc, "staging-path")
+    try:
+        team = handover_fs.share_identity(team_root)
+    except OSError as exc:
+        _raise_if_transient(exc)
+        return "handover-destination:team-root"
+    if not (held.server_inodes and team.server_inodes):
+        return "handover-share:no-server-inodes"
+    return None
+
+
+def _handover_attempt(session: Session, intake_id: str) -> _HandoverAttempt | None:
+    event = session.scalars(
+        select(RetentionEvent).where(
+            RetentionEvent.action == "handover_attempted",
+            RetentionEvent.operation_id == f"handover:{intake_id}",
+        )
+    ).one_or_none()
+    if event is None or event.detail is None:
+        return None
+    return _HandoverAttempt(
+        Path(str(event.detail["source_path"])),
+        Path(str(event.detail["destination_path"])),
+        int(event.detail["source_inode"]),
+    )
+
+
+def _attempt_mismatch_holds(
+    row: Intake, staging_root: Path | None, attempt: _HandoverAttempt
+) -> list[str]:
+    """A recorded attempt must point at the folders the share checks just covered."""
+    holds: list[str] = []
+    if staging_root is None or attempt.source != staging_root / "data":
+        holds.append("staging-path:the recorded attempt names another source")
+    if attempt.destination.parent != Path(str(row.handover_team_root)):
+        holds.append("handover-destination:team-root")
+    return holds
+
+
+def _lstat_or_absent(path: Path, hold: str) -> tuple[os.stat_result | None, str | None]:
+    """``lstat`` that tells an absent name from an error; the error is ``hold``."""
+    try:
+        return os.lstat(path), None
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        _raise_if_transient(exc)
+        return None, hold if not hold.endswith(":") else hold + _errno_name(exc)
+
+
+def _lstat_source(source: Path) -> tuple[os.stat_result | None, str | None]:
+    """The source of a first move: a directory by ``lstat``, never a link."""
+    found, hold = _lstat_or_absent(source, "staging-path:")
+    if hold is not None:
+        return None, hold
+    if found is None or not stat.S_ISDIR(found.st_mode):
+        return None, "handover-source:not-a-directory"
+    return found, None
+
+
+def _handover_destination(row: Intake, team_root: Path) -> tuple[Path | None, str | None]:
+    """Choose the destination of a first move: the label or the id, then one more."""
+    name = (
+        row.label
+        if row.label is not None and handover_fs.safe_component(row.label)
+        else row.intake_id
+    )
+    if not handover_fs.safe_component(name):
+        return None, "handover-destination:unsafe-name"
+    candidates = [name]
+    # The second name is one more component on the same server: it is tried
+    # only when it is safe there too (D-C3a2-2).
+    second = f"{name} ({row.intake_id})"
+    if handover_fs.safe_component(second):
+        candidates.append(second)
+    for candidate in (team_root / choice for choice in candidates):
+        found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
+        if hold is not None:
+            return None, hold
+        if found is None:
+            return candidate, None
+    return None, "handover-destination:taken"
+
+
+def _classify_handover(
+    attempt: _HandoverAttempt, share: _ShareSetting, staging_root: Path, team_root: Path
+) -> tuple[str | None, str | None]:
+    """G6's table from fresh ``lstat``s; existence alone never proves identity."""
+    source, hold = _lstat_or_absent(attempt.source, "staging-path:")
+    if hold is not None:
+        return None, hold
+    destination, hold = _lstat_or_absent(attempt.destination, "handover-destination:team-root")
+    if hold is not None:
+        return None, hold
+    # The numbers compared below are the server's only if the mount still gives them.
+    hold = _server_inode_hold(share, staging_root, team_root)
+    if hold is not None:
+        return None, hold
+    if source is not None and stat.S_ISDIR(source.st_mode) and source.st_ino == attempt.inode:
+        return (_PLAN_RETRY if destination is None else _PLAN_TAKEN), None
+    if (
+        source is None
+        and destination is not None
+        and stat.S_ISDIR(destination.st_mode)
+        and destination.st_ino == attempt.inode
+    ):
+        return _PLAN_RECOVERED, None
+    return _PLAN_UNRESOLVED, None
+
+
+def _receipt_token() -> str:
+    """Fresh randomness for one preparation's temporary name: 32 hexadecimal characters."""
+    return secrets.token_hex(16)
+
+
+def _remove_unpublished(temporaries: list[Path]) -> None:
+    """Remove the temporary receipts a call created and did not publish.
+
+    Exactly the paths that call's own exclusive opens returned: never a pattern,
+    never a listing of the folder, never another name. A published temporary is
+    gone already, since the replace moved its name. No error of a removal changes
+    the call's result or its exception.
+    """
+    for temporary in temporaries:
+        with suppress(OSError):
+            os.unlink(temporary)
+
+
+def _prepare_receipt(
+    session: Session,
+    row: Intake,
+    staging_root: Path,
+    *,
+    destination: Path,
+    created: list[Path] | None = None,
+) -> tuple[_PreparedReceipt | None, str | None]:
+    """With no lock: the rows, the bytes and the temporary file, written and synced.
+
+    The temporary is this preparation's own, ``handed-over.json.<token>.tmp``, and
+    is created exclusively: a name that exists is never opened, so nothing is
+    truncated and no two preparations share a file. Its path joins ``created`` as
+    soon as the open returns, whatever the write after it does, so that the call
+    can remove what it does not publish.
+
+    The rows and the figures that bind them are read from one snapshot of the
+    catalogue. The driver opens no transaction for a read, so two reads of one
+    session each see the newest commit: a deferred transaction is opened here
+    before the first read. It takes no write lock and stops no writer. It is
+    ended before anything else is done, because a write that starts inside a read
+    transaction whose snapshot has aged is refused.
+    """
+    connection = session.connection()
+    if connection.dialect.name == "sqlite":
+        connection.exec_driver_sql("BEGIN")
+    try:
+        rows = _receipt_rows(session, row)
+        figures = {entry[0]: entry[1:] for entry in _covering_copy_figures(session, row)}
+        # Read here: a commit may expire the row, and a read after it would
+        # open a transaction before the file is written.
+        intake_id = row.intake_id
+    except BaseException:
+        session.rollback()
+        raise
+    session.commit()
+    named = {(entry.copy_id, entry.bundle_id) for entry in rows}
+    if any(copy_id is None or copy_id not in figures for copy_id, _ in named):
+        # The catalogue moved after the reservation's gate passed; the next
+        # pass's gate names what is missing.
+        return None, "handover-receipt:stale"
+    handed_over_at = _utcnow()
+    payload = json.dumps(
+        {
+            "version": 1,
+            "intake_id": intake_id,
+            "handed_over_at": handed_over_at.isoformat(),
+            "destination_path": str(destination),
+            "files": [
+                {
+                    "as_received_path": entry.as_received_path,
+                    "member_name": entry.member_name,
+                    "sha256": bytes(entry.digest).hex(),
+                    "size_bytes": entry.size_bytes,
+                    "bundle_id": entry.bundle_id,
+                    "copy_id": entry.copy_id,
+                    "tape_uuid": (entry.native_locator or {}).get("tape_uuid"),
+                }
+                for entry in rows
+            ],
+        }
+    ).encode("ascii")
+    temporary = staging_root / f"{HANDOVER_RECEIPT_NAME}.{_receipt_token()}.tmp"
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        if created is not None:
+            created.append(temporary)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except OSError as exc:
+        return None, _share_hold(exc, "handover-receipt")
+    return (
+        _PreparedReceipt(
+            temporary=temporary,
+            final=staging_root / HANDOVER_RECEIPT_NAME,
+            handed_over_at=handed_over_at,
+            entries=frozenset(
+                (copy_id, bundle_id, *figures[copy_id]) for copy_id, bundle_id in named
+            ),
+            rows=len(rows),
+        ),
+        None,
+    )
+
+
+def _receipt_is_bound(
+    receipt: _PreparedReceipt | None, evidence: _GateEvidence, staging_root: Path
+) -> bool:
+    """Every copy the receipt names covers the same originals under this lock.
+
+    An entry carries a copy's three figures of the originals it covers, so a copy
+    that covers one original fewer, one more or another one is not among the
+    lock's entries.
+    """
+    return (
+        receipt is not None
+        and receipt.final.parent == staging_root
+        and receipt.entries <= evidence.covering
+        and receipt.rows == evidence.originals
+    )
+
+
+def _publish_handover(
+    team_root: Path | None,
+    staging_root: Path,
+    receipt: _PreparedReceipt | None,
+    temporaries: list[Path],
+) -> str | None:
+    """After a rename: both parents durable; then the receipt. A hold on failure.
+
+    ``resolve`` renamed nothing and passes no team root: it publishes the receipt only.
+    """
+    if receipt is None:
+        raise RuntimeError("the hand-over reached its act without a prepared receipt")
+    step = "handover-fsync"
+    try:
+        if team_root is not None:
+            _fsync_directory(team_root)
+            _fsync_directory(staging_root)
+        step = "handover-receipt"
+        os.replace(receipt.temporary, receipt.final)
+        temporaries[:] = [path for path in temporaries if path != receipt.temporary]
+        step = "handover-fsync"
+        _fsync_directory(staging_root)
+    except OSError as exc:
+        return _share_hold(exc, step)
+    return None
+
+
+def _record_handover_hold(session: Session, row: Intake, *, actor: str, reasons: list[str]) -> None:
+    """Write the hold only when its reasons differ from the last ones recorded."""
+    operation_id = f"handover:{row.intake_id}"
+    last = session.scalars(
+        select(RetentionEvent)
+        .where(
+            RetentionEvent.intake_id == row.intake_id,
+            RetentionEvent.action == "staging_purge_held",
+            RetentionEvent.operation_id == operation_id,
+        )
+        .order_by(RetentionEvent.event_id.desc())
+        .limit(1)
+    ).first()
+    if last is not None and list((last.detail or {}).get("reasons", ())) == list(reasons):
+        return
+    _add_event(
+        session,
+        intake_id=row.intake_id,
+        subject_type="intake",
+        subject_id=row.intake_id,
+        action="staging_purge_held",
+        operation_id=operation_id,
+        actor=actor,
+        detail={"reasons": list(reasons)},
+    )
 
 
 def run_retention_batch(
@@ -738,16 +1952,19 @@ def run_retention_batch(
     )
     operation_id = f"batch:release:{uuid.uuid4()}"
     refused = len(candidates) > limit
-    _record_batch_invocation(
-        session,
-        operation_id=operation_id,
-        actor=actor,
-        action="release",
-        limit=limit,
-        candidate_count=len(candidates),
-        dry_run=dry_run,
-        refused=refused,
-    )
+    # The hand-over's release step runs every few minutes: with nothing to
+    # release it stays quiet.
+    if candidates or not handover_only:
+        _record_batch_invocation(
+            session,
+            operation_id=operation_id,
+            actor=actor,
+            action="release",
+            limit=limit,
+            candidate_count=len(candidates),
+            dry_run=dry_run,
+            refused=refused,
+        )
     session.commit()
     results: list[RetentionRunResult] = []
     if not refused and not dry_run:
@@ -955,6 +2172,7 @@ def _local_gate_status(
     *,
     require_held: bool,
     grace_days: int = DEFAULT_STAGING_GRACE_DAYS,
+    _evidence: _GateEvidence | None = None,
 ) -> IntakeGateStatus:
     items: tuple[IngestItem, ...]
     assets: tuple[AssetGateStatus, ...]
@@ -962,7 +2180,7 @@ def _local_gate_status(
     if row.handover_team_root is not None:
         items = ()
         assets = ()
-        holds = tuple(_obligated_holds(session, row, witnesses))
+        holds = tuple(_obligated_holds(session, row, witnesses, _evidence))
         is_releasable = state_allows and not holds
     else:
         items = tuple(_intake_items(session, row))
@@ -1022,11 +2240,7 @@ def _purge_projection(
         return "grace-active"
     if row.release_policy_fingerprint is None:
         return "blocked:missing-policy-fingerprint"
-    if (
-        _intake_policy_fingerprint(session, row)
-        if row.handover_team_root is not None
-        else _policy_fingerprint(session, items)
-    ) != row.release_policy_fingerprint:
+    if _policy_fingerprint(session, items) != row.release_policy_fingerprint:
         return "blocked:policy-changed"
     if holds:
         return f"blocked:{holds[0]}"
@@ -1040,8 +2254,10 @@ def _purge_holds(
     *,
     grace_days: int,
     now: dt.datetime,
+    _admitted_state: RetentionState = RetentionState.RELEASED,
+    _evidence: _GateEvidence | None = None,
 ) -> list[str]:
-    if row.retention_state != RetentionState.RELEASED or row.released_at is None:
+    if row.retention_state != _admitted_state or row.released_at is None:
         return [f"state={row.retention_state}"]
     status = _local_gate_status(
         session,
@@ -1049,6 +2265,7 @@ def _purge_holds(
         witnesses,
         require_held=False,
         grace_days=grace_days,
+        _evidence=_evidence,
     )
     holds = list(status.holds)
     deadline = _as_utc(row.released_at) + dt.timedelta(days=grace_days)
@@ -1061,9 +2278,20 @@ def _purge_holds(
     return holds
 
 
-def _covering_copies(session: Session, intake: Intake) -> tuple[Copy, ...]:
-    """Load exactly the covering copies and their gate inputs in one statement."""
-    ids = func.json_each(json.dumps(_covering_copy_ids(session, intake))).table_valued("value")
+def _covering_copies(
+    session: Session,
+    intake: Intake,
+    _figures: dict[int, tuple[int, int, int]] | None = None,
+) -> tuple[Copy, ...]:
+    """Load exactly the covering copies and their gate inputs in one statement.
+
+    ``_figures``, when given, receives each covering copy's three figures from the
+    one execution of the covering statement that names the copies.
+    """
+    covering = _covering_copy_figures(session, intake)
+    if _figures is not None:
+        _figures.update({entry[0]: entry[1:] for entry in covering})
+    ids = func.json_each(json.dumps([entry[0] for entry in covering])).table_valued("value")
     return tuple(
         session.scalars(
             select(Copy)
@@ -1078,10 +2306,21 @@ def _covering_copies(session: Session, intake: Intake) -> tuple[Copy, ...]:
     )
 
 
-def _obligated_holds(session: Session, intake: Intake, witnesses: WitnessAnswers) -> list[str]:
+def _obligated_holds(
+    session: Session,
+    intake: Intake,
+    witnesses: WitnessAnswers,
+    _evidence: _GateEvidence | None = None,
+) -> list[str]:
     """Aggregate the obligated gate in the contract's evidence-first order."""
-    holds = occurrence_coverage_holds(session, intake)
-    copies = _covering_copies(session, intake)
+    holds, originals = _coverage_holds(session, intake)
+    figures: dict[int, tuple[int, int, int]] = {}
+    copies = _covering_copies(session, intake, figures)
+    if _evidence is not None:
+        _evidence.originals = originals
+        _evidence.covering = frozenset(
+            (copy.id, copy.bundle_id, *figures[copy.id]) for copy in copies
+        )
     confirmed = (
         _confirmed_media_ids(session)
         if any(c.pool is not None and c.pool.offsite_gate for c in copies)
@@ -1097,7 +2336,9 @@ def _obligated_holds(session: Session, intake: Intake, witnesses: WitnessAnswers
                 eligible = True
             if eligible:
                 pool_holds.append("rem-unconfirmed")
-        elif witness.eligible and (witness.result is None or not witness.result.confirmed):
+        elif not _witness_matches_copy(witness, copy) or (
+            witness.eligible and (witness.result is None or not witness.result.confirmed)
+        ):
             pool_holds.append("rem-unconfirmed")
         if copy.pool is not None and copy.pool.offsite_gate:
             media_id = _copy_media_id(copy)
@@ -1375,7 +2616,9 @@ def _pool_gate_status(
             if witness_eligible:
                 saw_witness_hold = True
                 continue
-        elif witness.eligible and (witness.result is None or not witness.result.confirmed):
+        elif not _witness_matches_copy(witness, copy) or (
+            witness.eligible and (witness.result is None or not witness.result.confirmed)
+        ):
             saw_witness_hold = True
             continue
         media_id = _copy_media_id(copy)
@@ -1473,6 +2716,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     except Exception as exc:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -1482,6 +2726,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     if not eligible:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=False,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -1492,6 +2737,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     except Exception as exc:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -1501,6 +2747,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     if not isinstance(adapter, RetentionWitnessBackend):
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -1509,6 +2756,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
         )
     return _WitnessRequest(
         copy_id=copy.id,
+        backend_id=copy.backend_id,
         eligible=True,
         adapter=adapter,
         locator=dict(copy.native_locator),
@@ -1528,6 +2776,9 @@ def _execute_witness_requests(
                 eligible=False,
                 result=None,
                 observed_at=_utcnow(),
+                backend_id=request.backend_id,
+                locator=request.locator,
+                expected_hash=request.expected_hash,
             )
             continue
         if request.error is not None:
@@ -1535,6 +2786,9 @@ def _execute_witness_requests(
                 eligible=True,
                 result=WitnessResult(False, request.error),
                 observed_at=_utcnow(),
+                backend_id=request.backend_id,
+                locator=request.locator,
+                expected_hash=request.expected_hash,
             )
             continue
         if request.adapter is None:
@@ -1550,6 +2804,9 @@ def _execute_witness_requests(
             eligible=True,
             result=result,
             observed_at=_utcnow(),
+            backend_id=request.backend_id,
+            locator=request.locator,
+            expected_hash=request.expected_hash,
         )
     return answers
 
@@ -1616,9 +2873,11 @@ def _policy_fingerprint(session: Session, items: tuple[IngestItem, ...]) -> str:
 def _intake_policy_fingerprint(session: Session, intake: Intake) -> str:
     if intake.handover_team_root is None:
         return _policy_fingerprint(session, tuple(_intake_items(session, intake)))
+    # Originals only, as the gate's policy loop reads them: a derived item of
+    # another class recorded after release must not change the fingerprint.
     classes = session.scalars(
         select(IngestItem.artifactclass)
-        .where(IngestItem.intake_id == intake.intake_id)
+        .where(_original_predicate(intake))
         .distinct()
         .order_by(IngestItem.artifactclass)
     )
@@ -2150,6 +3409,23 @@ def _validate_event_detail(action: str, detail: dict[str, object]) -> None:
         "already-absent",
     }:
         raise ValueError("cloud_blob_deleted outcome must be deleted or already-absent")
+    if action in {"handover_attempted", "staging_handed_over", "handover_unresolved"}:
+        for key in ("source_path", "destination_path"):
+            path = detail[key]
+            if not isinstance(path, str) or not path or not os.path.isabs(path):
+                raise ValueError(f"{key} must be a non-empty absolute path")
+    if action == "handover_attempted":
+        inode = detail["source_inode"]
+        if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
+            raise ValueError("source_inode must be a non-negative integer")
+    if action == "staging_handed_over" and detail["outcome"] not in _HANDOVER_OUTCOMES:
+        raise ValueError("staging_handed_over outcome must be moved, recovered or moved-by-team")
+    if action == "handover_resolved":
+        if detail["resolution"] != _HANDOVER_RESOLUTION:
+            raise ValueError("handover_resolved resolution must be moved-by-team")
+        resolved_reason = detail["reason"]
+        if not isinstance(resolved_reason, str) or not resolved_reason.strip():
+            raise ValueError("reason must be a non-blank string")
 
 
 def _batch_limit(value: int | None) -> int:
@@ -2196,11 +3472,20 @@ def _require_intake(session: Session, intake_id: str) -> Intake:
 
 
 def _begin_immediate(session: Session) -> None:
+    """Open a deciding lock: every read under it comes from the committed catalogue.
+
+    The commit below would flush an unflushed change and hide it, so the refusal
+    stands before it. What the session loaded earlier is expired once the lock is
+    held, so that no hold another writer committed is read from a kept instance.
+    """
+    if session.new or session.dirty or session.deleted:
+        raise RuntimeError("a deciding lock was asked for with an unflushed change in the session")
     if session.in_transaction():
         session.commit()
     connection = session.connection()
     if connection.dialect.name == "sqlite":
         connection.exec_driver_sql("BEGIN IMMEDIATE")
+    session.expire_all()
 
 
 def _begin_immediate_after_read(session: Session) -> None:

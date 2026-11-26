@@ -221,6 +221,11 @@ def test_buckets(session: Session) -> None:
             status
         )
         assert occurrence._covering_copy_ids(session, other) == (), status
+        if status == "void":
+            # X1: a member of a void bundle is not enqueued either.
+            assert occurrence.occurrence_coverage(session, other).not_enqueued == CoverageCount(
+                1, 10
+            )
 
 
 def test_another_deliverys_copy_never_verifies(session: Session) -> None:
@@ -439,3 +444,138 @@ def test_deadline_first_clean_receipt(session: Session) -> None:
         execution_id="promotion",
     )
     assert occurrence.preview_deadline(session, intake) is None
+
+
+def test_only_a_sealed_bundle_covers(session: Session) -> None:
+    """H16: a copy measured before its bundle seals covers nothing."""
+    pools = [_add_pool(session, artifactclass="original", pool_id=p) for p in ("a", "b")]
+    for status in ("open", "flushing", "sealed"):
+        intake = _intake(session, status)
+        member = _member(session, _item(session, intake, "clip.mov"), status=status)
+        copies = [_copy(session, member, pool) for pool in pools]
+        coverage = occurrence.occurrence_coverage(session, intake)
+        if status == "sealed":
+            assert coverage.verified == CoverageCount(1, 10)
+            assert occurrence._covering_copy_ids(session, intake) == tuple(c.id for c in copies)
+            continue
+        assert coverage.verified == CoverageCount(0, 0), status
+        assert occurrence._covering_copy_ids(session, intake) == (), status
+        assert coverage.enqueued == CoverageCount(1, 10), status
+
+
+def test_receipt_rows(session: Session) -> None:
+    """H11's query: one row per original, bound to its lowest covering copy."""
+    intake = _intake(session)
+    # Pool b is added first, so a file covered in both has its lower copy id there.
+    b = _add_pool(session, artifactclass="original", pool_id="b")
+    a = _add_pool(session, artifactclass="original", pool_id="a")
+    plain = _item(session, intake, "b-plain.mov", size=3)
+    stored = _item(
+        session, intake, "a-received.mov", size=4, metadata={"stored_member_path": "kept/s.mov"}
+    )
+    uncovered = _item(session, intake, "c-uncovered.mov", size=5)
+    derived = _item(session, intake, "d-derived.jpg", size=6)
+    session.add(
+        AssetDerivation(derived_item_id=derived.id, source_item_id=plain.id, kind="preview")
+    )
+    plain_member = _member(session, plain)
+    low = _copy(session, plain_member, b)
+    high = _copy(session, plain_member, a)
+    low.native_locator = {**low.native_locator, "tape_uuid": "tape-b"}
+    # Covered in one required pool only: still a row, for the rows are not a gate.
+    stored_member = _member(session, stored, name="delivery/kept/s.mov")
+    only = _copy(session, stored_member, a)
+    _copy(session, _member(session, derived), a)
+    session.flush()
+    assert low.id < high.id
+    rows = occurrence._receipt_rows(session, intake)
+    by_path = {row.as_received_path: row for row in rows}
+    assert by_path["b-plain.mov"].copy_id == low.id, "lowest covering copy id"
+    assert [row.as_received_path for row in rows] == [
+        "a-received.mov",
+        "b-plain.mov",
+        "c-uncovered.mov",
+    ]
+    assert [tuple(row) for row in rows] == [
+        (
+            "a-received.mov",
+            "delivery/kept/s.mov",
+            stored.logical_asset_hash,
+            4,
+            only.id,
+            stored_member.bundle_id,
+            only.native_locator,
+        ),
+        (
+            "b-plain.mov",
+            "delivery/b-plain.mov",
+            plain.logical_asset_hash,
+            3,
+            low.id,
+            plain_member.bundle_id,
+            {"object": f"{plain_member.bundle_id}-b", "tape_uuid": "tape-b"},
+        ),
+        (
+            "c-uncovered.mov",
+            "delivery/c-uncovered.mov",
+            uncovered.logical_asset_hash,
+            5,
+            None,
+            None,
+            None,
+        ),
+    ]
+    # A covering copy that stops qualifying leaves the other pool's copy.
+    low.health = CopyHealth.SUSPECT
+    session.flush()
+    assert {r.as_received_path: r.copy_id for r in occurrence._receipt_rows(session, intake)}[
+        "b-plain.mov"
+    ] == high.id
+
+
+def test_covering_copy_figures(session: Session) -> None:
+    """FR2 T8b: each covering copy with three figures of the originals it covers."""
+    intake = _intake(session)
+    pool = _add_pool(session, artifactclass="original", pool_id="a")
+    x, y, z = (_item(session, intake, name) for name in ("x.mov", "y.mov", "z.mov"))
+    # Ids on both sides of the modulus, so that the remainders are not the ids.
+    x.id, y.id, z.id = 7, 46337 + 3, 2 * 46337 + 11
+    session.flush()
+    first = _member(session, x)
+    both = _copy(session, first, pool)
+    # The same copy covers y too: a member of its bundle and a locator on it.
+    name = f"{y.intake_id}/{y.as_received_path}"
+    session.add(
+        BundleMember(
+            bundle_id=first.bundle_id,
+            logical_asset_hash=y.logical_asset_hash,
+            artifactclass=y.artifactclass,
+            member_path=name,
+            size_bytes=y.size_bytes,
+            file_sha256=y.logical_asset_hash,
+        )
+    )
+    session.add(
+        AssetLocator(
+            logical_asset_hash=y.logical_asset_hash,
+            pool_id=pool.id,
+            copy_id=both.id,
+            bundle_id=first.bundle_id,
+            native_locator=both.native_locator,
+            member_path=name,
+            representation="raw-bytes",
+        )
+    )
+    one = _copy(session, _member(session, z), pool)
+    session.flush()
+    assert both.id < one.id
+
+    def figures(*ids: int) -> tuple[int, int, int]:
+        return len(ids), sum(ids), sum((number % 46337) ** 2 for number in ids)
+
+    assert occurrence._covering_copy_figures(session, intake) == (
+        (both.id, *figures(x.id, y.id)),
+        (one.id, *figures(z.id)),
+    ), "the figures"
+    assert figures(x.id, y.id) == (2, 46347, 49 + 9)
+    assert occurrence._covering_copy_ids(session, intake) == (both.id, one.id)
