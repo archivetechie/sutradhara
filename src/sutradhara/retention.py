@@ -1019,11 +1019,11 @@ def handover_staging(
             _share_probed or share_probe.probe_share(share.sentinels, share.probe_timeout)
         ):
             return HandoverResult(intake_id, False, None, "share-unavailable")
+        move = _HandoverMove(intake_id, actor=actor, share=share)
     except BaseException:
         # A batch shares one session: no exception leaves with a transaction open.
         session.rollback()
         raise
-    move = _HandoverMove(intake_id, actor=actor, share=share)
     try:
         move.look(session, row)
         if move.plan == _PLAN_UNRESOLVED:
@@ -1338,7 +1338,9 @@ class _HandoverMove(_Move[HandoverResult]):
             self.outcome = "moved"
         else:
             self.outcome = "recovered"
-        failed = _publish_handover(attempt.destination.parent, staging_root, self.receipt)
+        failed = _publish_handover(
+            attempt.destination.parent, staging_root, self.receipt, self.temporaries
+        )
         if failed is None:
             return []
         # The bytes are in the team's folder and the attempt is recorded: leave
@@ -1400,11 +1402,11 @@ def resolve_handover(
         refusal = f"cannot resolve the hand-over of {intake_id!r}"
         if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
             raise RetentionError(f"{refusal}: share-unavailable")
+        move = _ResolveMove(intake_id, actor=actor, reason=reason, share=share, attempt=attempt)
     except BaseException:
         # Every refusal leaves with no transaction open, as the move's own do.
         session.rollback()
         raise
-    move = _ResolveMove(intake_id, actor=actor, reason=reason, share=share, attempt=attempt)
     try:
         return _commit_move(session, row, move, witness_answers=None)
     except _ShareFault as exc:
@@ -1494,7 +1496,7 @@ class _ResolveMove(_Move[HandoverResult]):
         return []
 
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
-        failed = _publish_handover(None, self._held_folder(), self.receipt)
+        failed = _publish_handover(None, self._held_folder(), self.receipt, self.temporaries)
         return [failed] if failed is not None else []
 
     def complete(self, session: Session, row: Intake) -> None:
@@ -1861,7 +1863,10 @@ def _receipt_is_bound(
 
 
 def _publish_handover(
-    team_root: Path | None, staging_root: Path, receipt: _PreparedReceipt | None
+    team_root: Path | None,
+    staging_root: Path,
+    receipt: _PreparedReceipt | None,
+    temporaries: list[Path],
 ) -> str | None:
     """After a rename: both parents durable; then the receipt. A hold on failure.
 
@@ -1876,6 +1881,7 @@ def _publish_handover(
             _fsync_directory(staging_root)
         step = "handover-receipt"
         os.replace(receipt.temporary, receipt.final)
+        temporaries[:] = [path for path in temporaries if path != receipt.temporary]
         step = "handover-fsync"
         _fsync_directory(staging_root)
     except OSError as exc:

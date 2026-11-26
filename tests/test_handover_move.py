@@ -2179,7 +2179,8 @@ def test_abandon_reloads_a_kept_intake(site: Site) -> None:
     _deliver(site)
     with Session(site.engine) as session:
         kept = session.get(Intake, "delivery")
-        assert kept is not None and kept.retention_state == RetentionState.RELEASED
+        assert kept is not None
+        assert kept.retention_state == RetentionState.RELEASED
         _set_state(site, RetentionState.HANDED_OVER)
         with pytest.raises(retention.RetentionError, match="cannot abandon"):
             retention.abandon_retention(session, kept, actor="ops", reason="cancelled")
@@ -2245,3 +2246,120 @@ def test_abandon_refuses_an_unflushed_change(site: Site, expired: bool) -> None:
         assert fresh.requested_profile == previous
     assert _state(site) == RetentionState.RELEASED
     assert "abandoned" not in _actions(site)
+
+
+def _raise_from_move_constructor(*args: Any, **kwargs: Any) -> None:
+    raise RuntimeError("move constructor failed")
+
+
+def test_handover_rolls_back_a_constructor_failure(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deliver(site)
+    monkeypatch.setattr(retention, "_HandoverMove", _raise_from_move_constructor)
+    with Session(site.engine) as session:
+        with pytest.raises(RuntimeError, match="move constructor failed"):
+            retention.handover_staging(session, "delivery", actor="ops")
+        assert not session.in_transaction(), "no transaction left open"
+
+
+def test_resolve_rolls_back_a_constructor_failure(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    _remove_source(site)
+    assert _handover(site).reason == "unresolved"
+    monkeypatch.setattr(retention, "_ResolveMove", _raise_from_move_constructor)
+    with Session(site.engine) as session:
+        with pytest.raises(RuntimeError, match="move constructor failed"):
+            retention.resolve_handover(session, "delivery", actor="ops", reason="moved by hand")
+        assert not session.in_transaction(), "no transaction left open"
+
+
+@pytest.mark.parametrize("fail_fsync", [False, True], ids=["success", "fsync-fails"])
+def test_publishing_releases_the_temporary_name(
+    site: Site, monkeypatch: pytest.MonkeyPatch, fail_fsync: bool
+) -> None:
+    _deliver(site)
+    token = "0" * 32
+    temporary = site.held / "delivery" / f"handed-over.json.{token}.tmp"
+    contents = b"another creator's file"
+    monkeypatch.setattr(retention, "_receipt_token", lambda: token)
+    replace = os.replace
+    fsync = os.fsync
+    published = False
+
+    def replace_and_recreate(source: Path, destination: Path) -> None:
+        nonlocal published
+        replace(source, destination)
+        if source == temporary:
+            temporary.write_bytes(contents)
+            published = True
+
+    def fail_directory_fsync(descriptor: int) -> None:
+        if published and stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(errno.ENOSPC, "simulated")
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "replace", replace_and_recreate)
+    if fail_fsync:
+        monkeypatch.setattr(os, "fsync", fail_directory_fsync)
+    result = _handover(site)
+    remaining = temporary.read_bytes() if temporary.is_file() else None
+    assert remaining == contents, "the file still holds its bytes"
+    if fail_fsync:
+        assert result.reasons == ("handover-fsync:ENOSPC",)
+    else:
+        assert result.handed_over
+
+
+def _flip_after_lookup(
+    monkeypatch: pytest.MonkeyPatch, lookup_name: str, target: Path
+) -> Callable[[], None]:
+    """Arm at a deciding lock, then flip CIFS inode reporting after the target's lookup."""
+    _cifs(monkeypatch)
+    lookup = getattr(retention, lookup_name)
+
+    def watched(path: Path, *args: str) -> tuple[os.stat_result | None, str | None]:
+        result = lookup(path, *args)
+        if path == target:
+            _replace_identity(monkeypatch, server_inodes=False)
+            monkeypatch.setattr(retention, lookup_name, lookup)
+        return result
+
+    return lambda: monkeypatch.setattr(retention, lookup_name, watched)
+
+
+def test_retry_rereads_the_mount_after_the_destination_lookup(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    arm = _flip_after_lookup(monkeypatch, "_lstat_or_absent", site.team / "delivery")
+    _deliver(site)
+    inode = _attempted(site, monkeypatch)
+    source = site.held / "delivery" / "data"
+    renames = _renames(monkeypatch)
+    calls = _before_lock(monkeypatch, {2: arm})
+    result = _handover(site)
+    assert renames == [], "nothing is renamed"
+    assert source.stat().st_ino == inode
+    assert os.listdir(site.team) == []
+    assert result.reasons == _NO_SERVER_INODES
+    assert _state(site) == RetentionState.RELEASED
+    assert calls == [1, 2]
+
+
+def test_reservation_rereads_the_mount_after_the_source_lookup(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = site.held / "delivery" / "data"
+    arm = _flip_after_lookup(monkeypatch, "_lstat_source", source)
+    _deliver(site)
+    calls = _before_lock(monkeypatch, {1: arm})
+    result = _handover(site)
+    assert "handover_attempted" not in _actions(site), "no handover_attempted"
+    assert (source / "clip.mov").exists()
+    assert os.listdir(site.team) == []
+    assert result.reasons == _NO_SERVER_INODES
+    assert _state(site) == RetentionState.RELEASED
+    assert calls == [1]
