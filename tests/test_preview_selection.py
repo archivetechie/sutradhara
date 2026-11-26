@@ -1384,3 +1384,47 @@ def test_t24b_a_run_ends_at_the_items_that_existed_when_it_began(
     second = _t24_invoke()
     assert second.exit_code == 0, second.output
     assert _t24_observed(engine) == {*videos, *added}
+
+
+def test_t29_grouped_reader_with_leading_dots(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The suffix cache must agree with the classifier in either row order."""
+    from sutradhara.intake import VIDEO_EXTENSIONS
+
+    def classify(path: str) -> MediaKind:
+        _, suffix = os.path.splitext(os.path.basename(path))
+        return MediaKind.VIDEO if suffix.lower() in VIDEO_EXTENSIONS else MediaKind.OTHER
+
+    _clock(monkeypatch, T0)
+    with Session(engine) as session:
+        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        _policy(session)
+        deliveries = []
+        names = {}
+        for label, order in (
+            ("dots-first", ("..mov", "clip.mov")),
+            ("dots-last", ("clip.mov", "..mov")),
+        ):
+            intake = _add_intake(session, label)
+            deliveries.append(intake)
+            for name in order:
+                item = _add_item(session, intake, name, 2_000_000)
+                _cover(session, item, pool, at=T0)
+                names[item.id] = name
+
+        with monkeypatch.context() as patch:
+            patch.setattr(derivation, "media_kind_for_path", classify)
+            grouped = [
+                derivation_entries_for_intake(session, intake, now=T0) for intake in deliveries
+            ]
+            assert [[names[item_id] for item_id, _ in pairs] for pairs in grouped] == [
+                ["clip.mov"],
+                ["clip.mov"],
+            ]
+            assert grouped == [_per_item_pairs(session, intake) for intake in deliveries]
+
+        for intake in deliveries:
+            assert derivation_entries_for_intake(session, intake, now=T0) == _per_item_pairs(
+                session, intake
+            )

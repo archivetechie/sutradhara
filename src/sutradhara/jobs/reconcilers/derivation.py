@@ -448,13 +448,12 @@ class _ProfileEntries:
         return entries
 
     def _media_kind(self, path: str) -> MediaKind:
-        # ``media_kind_for_path`` reads only the suffix. For an ordinary file
-        # name (a dot neither first nor last in the last component) that suffix
-        # is the text from the last dot, so one answer serves every such path;
-        # any other path is asked directly.
+        # Cache the suffix only when the last dot has a non-dot before it
+        # and a character after it. Ask the classifier directly for all
+        # other names: pathlib's suffix for e.g. "..mov" varies by version.
         name = path.rpartition("/")[2]
         dot = name.rfind(".")
-        if dot <= 0 or dot == len(name) - 1:
+        if dot <= 0 or dot == len(name) - 1 or name.count(".", 0, dot) == dot:
             return media_kind_for_path(path)
         suffix = name[dot:]
         kind = self._kind_by_suffix.get(suffix)
