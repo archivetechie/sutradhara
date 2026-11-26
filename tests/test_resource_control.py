@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import signal
 import subprocess
 import sys
@@ -403,3 +404,123 @@ def test_role_resolution_uses_kind_and_explicit_override_not_priority() -> None:
     assert rc.resource_role_for_job("transcode", {"priority": -999}) == "medium"
     with pytest.raises(ValueError, match="unknown resource_role"):
         rc.resource_role_for_job("transcode", {"resource_role": 7})
+
+
+# --- order N1, T19: low-role children run on the listed CPUs --------------------------------------
+
+
+def _capture_both_paths(monkeypatch: pytest.MonkeyPatch) -> tuple[list[list[str]], list[list[str]]]:
+    """Record the systemd command and the degraded command without starting either."""
+    systemd: list[list[str]] = []
+    degraded: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        systemd.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def fake_group(
+        args: list[str], *, timeout: float | None, popen_kw: dict[str, Any]
+    ) -> subprocess.CompletedProcess[str]:
+        degraded.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("sutradhara.resource_control.subprocess.run", fake_run)
+    monkeypatch.setattr(rc, "_run_process_group", fake_group)
+    return systemd, degraded
+
+
+def _capability(mode: str) -> rc.ResourceCapability:
+    return rc.ResourceCapability(
+        mode=cast(Any, mode), manager="user", properties=frozenset({"CPUWeight"})
+    )
+
+
+def test_t19_low_role_children_get_the_listed_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    systemd, degraded = _capture_both_paths(monkeypatch)
+    monkeypatch.setenv("SUTRADHARA_LOW_ROLE_CPUS", "0")
+    program = ["/bin/true", "argument"]
+
+    monkeypatch.setattr(rc, "capability", lambda: _capability("systemd"))
+    for role in ("low", "medium", "high"):
+        rc.run_managed(program, role=role, check=False)
+        cmd = systemd[-1]
+        child = cmd[cmd.index("--") + 1 :]
+        assert child[-2:] == program
+        if role == "low":
+            assert child[:3] == ["taskset", "-c", "0"], "after --, before ionice and nice"
+            assert child[3:9] == ["ionice", "-c", "3", "nice", "-n", "19"]
+            assert "taskset" not in cmd[: cmd.index("--")]
+        else:
+            assert "taskset" not in cmd, role
+    assert degraded == []
+
+    monkeypatch.setattr(rc, "capability", lambda: _capability("degraded"))
+    for role in ("low", "medium", "high"):
+        rc.run_managed(program, role=role, check=False)
+        command = degraded[-1]
+        assert command[-2:] == program
+        if role == "low":
+            assert command[:3] == ["taskset", "-c", "0"], "the degraded path pins too"
+            assert command.index("taskset") < min(
+                index for index, part in enumerate(command) if part.endswith(("nice", "ionice"))
+            )
+        else:
+            assert "taskset" not in command, role
+
+    # The fall-back from a failed scope to the degraded path keeps the role.
+    def scope_fails(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="Failed to start transient scope"
+        )
+
+    monkeypatch.setattr("sutradhara.resource_control.subprocess.run", scope_fails)
+    monkeypatch.setattr(rc, "capability", lambda: _capability("systemd"))
+    degraded.clear()
+    rc.run_managed(program, role="low", check=False)
+    assert degraded[-1][:3] == ["taskset", "-c", "0"]
+
+    # Unset: no pinning in either path.
+    monkeypatch.delenv("SUTRADHARA_LOW_ROLE_CPUS")
+    rc.run_managed(program, role="low", check=False)
+    assert "taskset" not in degraded[-1]
+
+
+def test_t19_a_wrong_cpu_list_is_refused_when_the_child_would_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    systemd, degraded = _capture_both_paths(monkeypatch)
+    for mode in ("systemd", "degraded"):
+        monkeypatch.setattr(rc, "capability", lambda mode=mode: _capability(mode))
+        for value in ("", " ", "a", "1-", "0;1", "0\n", "-1", "0,,1"):
+            monkeypatch.setenv("SUTRADHARA_LOW_ROLE_CPUS", value)
+            with pytest.raises(ValueError, match="SUTRADHARA_LOW_ROLE_CPUS"):
+                rc.run_managed(["/bin/true"], role="low", check=False)
+            # Only the low role reads the setting.
+            rc.run_managed(["/bin/true"], role="medium", check=False)
+        for value in ("0", "0-15", "0,2,4-7", "12"):
+            monkeypatch.setenv("SUTRADHARA_LOW_ROLE_CPUS", value)
+            rc.run_managed(["/bin/true"], role="low", check=False)
+            command = (systemd if mode == "systemd" else degraded)[-1]
+            assert ["taskset", "-c", value] == command[command.index("taskset") :][:3]
+        with monkeypatch.context() as patch:
+            patch.setattr(rc.shutil, "which", lambda name: None if name == "taskset" else "/x")
+            with pytest.raises(rc.ResourceControlUnavailable, match="taskset"):
+                rc.run_managed(["/bin/true"], role="low", check=False)
+            rc.run_managed(["/bin/true"], role="high", check=False)
+
+
+def test_t19_a_real_low_role_child_runs_on_the_listed_cpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    cpu = min(os.sched_getaffinity(0))
+    monkeypatch.setenv("SUTRADHARA_LOW_ROLE_CPUS", str(cpu))
+    monkeypatch.setenv("SUTRADHARA_RESOURCE_CONTROL", "off")
+    rc.clear_capability_cache()
+    show = [sys.executable, "-c", "import os; print(sorted(os.sched_getaffinity(0)))"]
+    try:
+        pinned = rc.run_managed(show, role="low", capture_output=True, text=True, check=True)
+        assert pinned.stdout.strip() == f"[{cpu}]"
+        free = rc.run_managed(show, role="medium", capture_output=True, text=True, check=True)
+        assert free.stdout.strip() == str(sorted(os.sched_getaffinity(0)))
+    finally:
+        # The probe result is cached for the process: leave none behind for later tests.
+        rc.clear_capability_cache()
+    assert rc._CAPABILITY_CACHE is None

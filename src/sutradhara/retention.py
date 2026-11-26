@@ -55,6 +55,7 @@ from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers.conditions import CONDITION_SATISFIED
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import (
+    derivation_entries_for_intake,
     derivation_entries_for_item,
     make_target_key,
     parse_target_key,
@@ -1171,24 +1172,18 @@ def _preview_running_holds(session: Session, intake: Intake) -> list[str]:
 def _obligated_profile_holds(session: Session, intake: Intake) -> list[str]:
     if intake.requested_profile is None:
         return []
-    deadline = preview_deadline(session, intake)
-    before_deadline = deadline is None or _utcnow() < deadline
-    items = session.scalars(
-        select(IngestItem)
-        .options(
-            lazyload(IngestItem.derived_from_edges),
-            lazyload(IngestItem.source_for_edges),
-        )
-        .where(_original_predicate(intake))
-    )
+    now = _utcnow()
+    # The grouped answer leaves the preview clock to this function, which
+    # reads it only when it can change the answer (below).
     entries = [
         (
-            make_target_key(item.id, entry.job_kind),
+            make_target_key(item_id, entry.job_kind),
             entry.job_kind,
             any(f.kind == "preview-v1" for f in entry.produces),
         )
-        for item in items
-        for entry in derivation_entries_for_item(session, item)
+        for item_id, entry in derivation_entries_for_intake(
+            session, intake, now=now, with_deadline=False
+        )
     ]
     keys = func.json_each(json.dumps([key for key, _, _ in entries])).table_valued("value")
     conditions: dict[str, str] = {
@@ -1204,12 +1199,20 @@ def _obligated_profile_holds(session: Session, intake: Intake) -> list[str]:
         ).all()
     }
     held: Counter[tuple[str, str]] = Counter()
+    deadline_read = False
+    deadline: dt.datetime | None = None
     for key, job_kind, preview in entries:
         condition = conditions.get(key)
         if condition == CONDITION_SATISFIED:
             continue
-        if preview and (not before_deadline or condition == "blocked"):
-            continue
+        if preview:
+            if condition == "blocked":
+                continue
+            if not deadline_read:
+                deadline = preview_deadline(session, intake)
+                deadline_read = True
+            if deadline is not None and now >= deadline:
+                continue
         held[job_kind, condition if condition is not None else "missing-condition"] += 1
     return [f"derivation:{kind}:{reason}:{count}" for (kind, reason), count in sorted(held.items())]
 
@@ -1258,7 +1261,17 @@ def _prepared_profile_holds(session: Session, intake: Intake) -> list[str]:
     holds: list[str] = []
     for item in _intake_items(session, intake):
         media_kind = media_kind_for_path(item.as_received_path)
-        for entry in entries_for(item.artifactclass, intake.requested_profile, media_kind):
+        entries = entries_for(item.artifactclass, intake.requested_profile, media_kind)
+        # A preview-mode entry is expected only when the one selection rule
+        # wants it for this item; every other entry is expected as before.
+        if any(entry.params.get("mode") == "preview" for entry in entries):
+            wanted = derivation_entries_for_item(session, item)
+            entries = tuple(
+                entry
+                for entry in entries
+                if entry.params.get("mode") != "preview" or entry in wanted
+            )
+        for entry in entries:
             target_key = make_target_key(item.id, entry.job_kind)
             condition = session.scalars(
                 select(ReconciliationCondition).where(

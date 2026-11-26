@@ -33,9 +33,23 @@ class DerivationEntry:
     output_class: str | None
     params: dict[str, object] = field(default_factory=dict)
     resources: tuple[dict[str, object], ...] = ()
+    priority: int = 0
 
 
 PROFILES: dict[tuple[str, str], tuple[DerivationEntry, ...]] = {
+    # The pre-archive backup's viewing copy: one preview per received video,
+    # recorded as a fact on the original, never as a derived item.
+    ("seg-original", "seg-preview"): (
+        DerivationEntry(
+            job_kind="transcode",
+            input_media_kind=MediaKind.VIDEO,
+            produces=(FactSpec(kind="preview-v1", fact_type="index"),),
+            output_class=None,
+            params={"mode": "preview", "timeout_seconds": 14400, "resource_role": "low"},
+            resources=({"pool": "cpu", "count": 8},),
+            priority=10,
+        ),
+    ),
     ("s-masters", "hd-review"): (
         DerivationEntry(
             job_kind="transcode",

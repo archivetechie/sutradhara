@@ -112,11 +112,15 @@ class JobWorker:
         outcomes: list[WorkerJobOutcome] = []
         max_workers = max(self.config.executor_workers or 1, 1)
         futures: dict[Future[WorkerJobOutcome], dict[str, int]] = {}
+        # A claim pass made because a second went by with no job finishing must
+        # not age a blocked candidate: only passes at the start and after a job
+        # ended count towards the starvation guard.
+        aging = True
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             while True:
                 free_slots = max_workers - len(futures)
                 claimed = (
-                    self._claim_available(max_new=free_slots)
+                    self._claim_available(max_new=free_slots, aging=aging)
                     if not self.stop_requested and free_slots > 0
                     else []
                 )
@@ -131,7 +135,8 @@ class JobWorker:
                     futures[future] = granted
                 if not futures:
                     break
-                done, _pending = wait(futures, return_when=FIRST_COMPLETED)
+                done, _pending = wait(futures, timeout=1.0, return_when=FIRST_COMPLETED)
+                aging = bool(done)
                 for future in done:
                     granted = futures.pop(future)
                     try:
@@ -143,14 +148,18 @@ class JobWorker:
                         self.leases.release(granted)
         return outcomes
 
-    def _claim_available(self, *, max_new: int) -> list[tuple[int, dict[str, int]]]:
+    def _claim_available(
+        self, *, max_new: int, aging: bool = True
+    ) -> list[tuple[int, dict[str, int]]]:
         if max_new <= 0:
             return []
         # Claims have no attempt yet. Roll back contention and retry on the next
         # scheduler poll, releasing reservations made by the aborted transaction.
         reserved_before: list[dict[str, int]] = []
         try:
-            return self._claim_available_bounded(max_new=max_new, reserved=reserved_before)
+            return self._claim_available_bounded(
+                max_new=max_new, reserved=reserved_before, aging=aging
+            )
         except Exception as error:
             for granted in reserved_before:
                 self.leases.release(granted)
@@ -159,7 +168,7 @@ class JobWorker:
             raise
 
     def _claim_available_bounded(
-        self, *, max_new: int, reserved: list[dict[str, int]]
+        self, *, max_new: int, reserved: list[dict[str, int]], aging: bool
     ) -> list[tuple[int, dict[str, int]]]:
         claimed: list[tuple[int, dict[str, int]]] = []
         with session_scope(self.engine) as session:
@@ -179,8 +188,11 @@ class JobWorker:
                         session.flush()
                         continue
                     if not self.leases.fits(required):
-                        count = self._blocked_scans.get(candidate.id, 0) + 1
-                        self._blocked_scans[candidate.id] = count
+                        count = self._blocked_scans.get(candidate.id, 0)
+                        if aging:
+                            count += 1
+                            self._blocked_scans[candidate.id] = count
+                        # An aged candidate stops the scan on every pass.
                         if count >= self.config.aging_threshold_scans:
                             break
                         continue

@@ -107,6 +107,10 @@ _CAPABILITY_CACHE: ResourceCapability | None = None
 _DEGRADED_LOGGED = False
 _UNIT_COUNTER = itertools.count(1)
 _SAFE_UNIT_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+# Children of this role are pinned to the CPUs the site lists, when it lists any.
+_PINNED_ROLE = "low"
+_PINNED_ROLE_CPUS_ENV = "SUTRADHARA_LOW_ROLE_CPUS"
+_CPU_LIST_RE = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*")
 
 
 def clear_capability_cache() -> None:
@@ -196,7 +200,7 @@ def run_managed(
             cap = _degrade_or_raise(cap, reason=f"systemd scope launch failed: {exc}")
     else:
         cap = _degrade_or_raise(cap)
-    return _run_degraded(args, profile=profile, timeout=timeout, popen_kw=dict(popen_kw))
+    return _run_degraded(args, role=role, profile=profile, timeout=timeout, popen_kw=dict(popen_kw))
 
 
 def _probe_capability() -> ResourceCapability:
@@ -303,7 +307,7 @@ def _run_systemd(
         f"--unit={unit}",
         *_profile_property_args(profile, cap.properties),
         "--",
-        *_systemd_child_prefix(profile),
+        *_systemd_child_prefix(profile, role),
         *args,
     ]
     try:
@@ -323,7 +327,11 @@ def _run_systemd(
             reason=f"systemd scope setup failed: {_stderr(completed)}",
         )
         return _run_degraded(
-            args, profile=profile, timeout=timeout, popen_kw={**popen_kw, "check": check}
+            args,
+            role=role,
+            profile=profile,
+            timeout=timeout,
+            popen_kw={**popen_kw, "check": check},
         )
     _raise_if_requested(completed, check)
     return completed
@@ -332,12 +340,13 @@ def _run_systemd(
 def _run_degraded(
     args: list[str],
     *,
+    role: str,
     profile: ResourceProfile,
     timeout: float | None,
     popen_kw: dict[str, Any],
 ) -> subprocess.CompletedProcess[Any]:
     check = bool(popen_kw.pop("check", False))
-    command = [*_degraded_child_prefix(profile), *args]
+    command = [*_degraded_child_prefix(profile, role), *args]
     completed = _run_process_group(command, timeout=timeout, popen_kw=popen_kw)
     _raise_if_requested(completed, check)
     return completed
@@ -453,12 +462,18 @@ def _property_args(properties: Mapping[str, str]) -> list[str]:
     return args
 
 
-def _systemd_child_prefix(profile: ResourceProfile) -> list[str]:
-    return [*_ionice_args(profile.ionice), "nice", "-n", str(profile.nice)]
+def _systemd_child_prefix(profile: ResourceProfile, role: str) -> list[str]:
+    return [
+        *_pinned_cpu_prefix(role),
+        *_ionice_args(profile.ionice),
+        "nice",
+        "-n",
+        str(profile.nice),
+    ]
 
 
-def _degraded_child_prefix(profile: ResourceProfile) -> list[str]:
-    prefix: list[str] = []
+def _degraded_child_prefix(profile: ResourceProfile, role: str) -> list[str]:
+    prefix: list[str] = [*_pinned_cpu_prefix(role)]
     nice = shutil.which("nice")
     if profile.nice != 0 and nice is not None:
         prefix.extend([nice, "-n", str(profile.nice)])
@@ -466,6 +481,28 @@ def _degraded_child_prefix(profile: ResourceProfile) -> list[str]:
     if ionice is not None:
         prefix.extend(_ionice_args(profile.ionice, executable=ionice))
     return prefix
+
+
+def _pinned_cpu_prefix(role: str) -> list[str]:
+    """``taskset -c <list>`` for a low-role child when the site lists its CPUs.
+
+    The setting is read when a child is about to start, never at import.
+    """
+
+    if role != _PINNED_ROLE:
+        return []
+    cpus = os.environ.get(_PINNED_ROLE_CPUS_ENV)
+    if cpus is None:
+        return []
+    if _CPU_LIST_RE.fullmatch(cpus) is None:
+        raise ValueError(
+            f"{_PINNED_ROLE_CPUS_ENV} must be a CPU list such as 0-15 or 0,2,4-7; got {cpus!r}"
+        )
+    if shutil.which("taskset") is None:
+        raise ResourceControlUnavailable(
+            f"{_PINNED_ROLE_CPUS_ENV} is set but taskset was not found on PATH"
+        )
+    return ["taskset", "-c", cpus]
 
 
 def _ionice_args(

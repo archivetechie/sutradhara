@@ -34,6 +34,10 @@ OBSERVED_MISSING = "missing"
 WORKABLE_CONDITIONS = (CONDITION_OPEN, CONDITION_BACKOFF)
 HELD_CONDITIONS = (CONDITION_BACKOFF, CONDITION_BLOCKED, CONDITION_SUPPRESSED)
 
+# A backoff with this reason says the share was unreachable, not that the work
+# failed: it is linked and rescheduled but never counted towards giving up.
+REASON_SHARE_TRANSIENT = "share-transient"
+
 DEFAULT_BACKOFF_SECONDS = 60
 DEFAULT_BACKOFF_GIVE_UP_ATTEMPTS = 3
 DEFAULT_CONDITION_MAX_BACKOFF_SECONDS = DEFAULT_MAX_BACKOFF_SECONDS
@@ -134,6 +138,18 @@ def record_condition(
     if condition is None:
         if attempt is not None and attempt.outcome == JobStatus.SUCCEEDED:
             row.last_success_at = attempt.finished_at
+        row.updated_at = now
+        session.flush([row])
+        return row
+
+    if condition == CONDITION_BACKOFF and reason == REASON_SHARE_TRANSIENT:
+        # A parked row stays parked: a share fault must not reopen it.
+        if not was_blocked:
+            row.condition = CONDITION_BACKOFF
+            row.reason = reason
+            row.message = message
+            row.next_eligible_at = next_eligible_at or _default_backoff_due(now, 1)
+            _set_blocked_tool(row, blocked_tool)
         row.updated_at = now
         session.flush([row])
         return row
