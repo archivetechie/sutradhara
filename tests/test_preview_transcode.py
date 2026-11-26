@@ -1420,7 +1420,7 @@ def test_t30a_source_stored_at_partial_name(
     delivery.reconcile()
     outcomes = delivery.drain()
 
-    assert partial.is_file() and partial.read_bytes() == ORIGINAL
+    assert partial.is_file() and partial.read_bytes() == ORIGINAL  # noqa: PT018
     _below_root_refusal(delivery, outcomes)
 
 
@@ -1433,8 +1433,9 @@ def test_t30b_held_link_to_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     delivery.reconcile()
     outcomes = delivery.drain()
 
-    assert partial.is_file() and partial.read_bytes() == ORIGINAL
-    assert held.is_symlink() and held.resolve(strict=True) == partial
+    assert partial.is_file() and partial.read_bytes() == ORIGINAL  # noqa: PT018
+    assert held.is_symlink()
+    assert held.resolve(strict=True) == partial
     _below_root_refusal(delivery, outcomes)
 
 
@@ -1455,7 +1456,7 @@ def test_t30c_preview_root_over_received_files(
     delivery.reconcile()
     outcomes = delivery.drain()
 
-    assert (
+    assert (  # noqa: PT018
         final.is_file()
         and final.read_bytes() == b"received final"
         and partial.is_file()
@@ -1479,7 +1480,8 @@ def test_t30d_hard_link_to_source_at_partial(
         outcomes
     )
     assert source.read_bytes() == ORIGINAL
-    assert source.samefile(partial) and source.stat().st_nlink == 2
+    assert source.samefile(partial)
+    assert source.stat().st_nlink == 2
     _counted_once(delivery, "clip.mov")
 
 
@@ -1529,5 +1531,80 @@ def test_t34_relative_source_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert _row(delivery) == (CONDITION_BACKOFF, "handler-exception", 1)
     with Session(delivery.engine) as session:
         error = session.scalars(select(Job.last_error)).one()
-        assert error is not None and "not absolute" in error
+        assert error is not None
+        assert "not absolute" in error
     assert list(delivery.cache.rglob("*")) == []
+
+
+@needs_tools
+def test_t33_tool_echoes_transient_text_in_source_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = os.strerror(errno.ETIMEDOUT)
+    name = text + ".mov"
+    garbage = (b"DECODE garbage not a video " * 50_000)[:1_200_000]
+    delivery = _deliver(tmp_path, {name: garbage})
+    tools = _Tools(monkeypatch)
+    delivery.reconcile()
+    delivery.drain()
+
+    condition = delivery.condition(name)
+    assert (condition.condition, condition.reason) == (CONDITION_BLOCKED, "stderr-pattern:damage")
+    assert len(tools.of("ffprobe")) == 1
+    assert tools.of("ffmpeg") == []
+    (attempt,) = delivery.attempts()
+    (stderr,) = [
+        o["stderr_excerpt"] for o in attempt.detail["observations"] if "stderr_excerpt" in o
+    ]
+    assert str(delivery.sources[name]) in stderr
+
+    folder = tmp_path / "control"
+    folder.mkdir()
+    control = _deliver(folder, {name: garbage})
+    _Tools(monkeypatch, _exits_with("ffprobe", f"{control.sources[name]}: {text}\n"))
+    probes = _probe_spy(monkeypatch)
+    control.reconcile()
+    control.drain()
+    condition = control.condition(name)
+    assert (condition.condition, condition.reason, condition.attempt_count) == (
+        CONDITION_BACKOFF,
+        REASON_SHARE_TRANSIENT,
+        0,
+    )
+    assert probes == []
+
+
+@pytest.mark.parametrize("option", ["--id", "--limit"], ids=["id", "limit"])
+def test_t35_jobs_run_refuses_before_version_and_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    delivery.reconcile()
+    monkeypatch.setenv("SUTRADHARA_DB_URL", f"sqlite:///{delivery.db}")
+    monkeypatch.delenv("SUTRADHARA_FAKE_TRANSCODE")
+    tools = _Tools(monkeypatch)
+    versions: list[str] = []
+    roots: list[Any] = []
+    resolve = transcode._job_cache_root
+
+    def version(tool: str) -> str:
+        versions.append(tool)
+        return "test"
+
+    def root(params: Any) -> Path:
+        roots.append(params)
+        return resolve(params)
+
+    monkeypatch.setattr(transcode, "current_tool_version", version)
+    monkeypatch.setattr(transcode, "_job_cache_root", root)
+    with Session(delivery.engine) as session:
+        job_id = session.scalars(select(Job.id)).one()
+    ran = CliRunner().invoke(cli, ["jobs", "run", option, str(job_id) if option == "--id" else "0"])
+
+    assert (versions, roots) == ([], [])
+    assert tools.calls == []
+    assert ran.exit_code == 0, ran.output
+    assert "a preview is made only under the worker" in ran.output
+    assert delivery.fact("clip.mov") is None
+    condition = delivery.condition("clip.mov")
+    assert (condition.condition, condition.reason) == (CONDITION_BACKOFF, "superseded")

@@ -519,18 +519,12 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     ):
         return JobResult(ok=False, superseded=True, detail="superseded: preview no longer wanted")
 
-    cache_root = _job_cache_root(params)
     if "\0" in relative or any(part in ("", ".", "..") for part in relative.split("/")):
         raise ValueError(
             f"preview name of ingest_item id={item_id} is not below its delivery's folder: "
             f"{relative!r}"
         )
-    final_path = cache_root / relative
-    partial_path = final_path.with_name(final_path.name + ".partial")
-
     fake = os.environ.get("SUTRADHARA_FAKE_TRANSCODE") == "1"
-    tool_version = "1" if fake else current_tool_version("ffmpeg")
-    touch_tool(ctx, "fake-transcode" if fake else "ffmpeg", tool_version)
     threads = _granted_cpu_threads(ctx)
     role = resource_role_for_job(ctx.job.kind, params)
     timeout_seconds = params.get("timeout_seconds", _PREVIEW_DEFAULT_TIMEOUT_SECONDS)
@@ -550,6 +544,10 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
     result = None
     with ctx.outside_transaction() as outside:
         if outside or not sqlite:
+            tool_version = "1" if fake else current_tool_version("ffmpeg")
+            cache_root = _job_cache_root(params)
+            final_path = cache_root / relative
+            partial_path = final_path.with_name(final_path.name + ".partial")
             result = _make_preview(
                 source_path,
                 cache_root,
@@ -569,6 +567,7 @@ def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> Job
                 "nothing was started"
             ),
         )
+    touch_tool(ctx, "fake-transcode" if fake else "ffmpeg", tool_version)
     _observe_transcode_result(ctx, result, tool_version=tool_version)
 
     kind = result["kind"]
@@ -718,20 +717,23 @@ def _make_preview(
         raise abort.error from None
     except _PreviewFailure as failure:
         _remove_partial(partial, made)
-        return _settle_preview_failure(failure, source)
+        return _settle_preview_failure(failure, source, partial)
     except Exception as exc:
         _remove_partial(partial, made)
         error = exc
         return _settle_preview_failure(
             _PreviewFailure(lambda: _preview_io_error("make the preview", final, error), cause=exc),
             source,
+            partial,
         )
     except BaseException:
         _remove_partial(partial, made)
         raise
 
 
-def _settle_preview_failure(failure: _PreviewFailure, source: Path) -> dict[str, Any]:
+def _settle_preview_failure(
+    failure: _PreviewFailure, source: Path, partial: Path
+) -> dict[str, Any]:
     """The share test, once and only after a failure, then the failure's own kind.
 
     A share fault is told by the exception; else by a tool whose stderr holds
@@ -742,7 +744,7 @@ def _settle_preview_failure(failure: _PreviewFailure, source: Path) -> dict[str,
     said: str | None = None
     if failure.cause is not None and is_transient_share_error(failure.cause):
         said = str(failure.cause)
-    elif (printed := _transient_text_printed(failure)) is not None:
+    elif (printed := _transient_text_printed(failure, source, partial)) is not None:
         said = printed
     elif not probe_share(*probe_configuration()):
         said = "the share probe failed"
@@ -755,12 +757,15 @@ def _settle_preview_failure(failure: _PreviewFailure, source: Path) -> dict[str,
     }
 
 
-def _transient_text_printed(failure: _PreviewFailure) -> str | None:
-    """Name the tool and the transient share errno's text its stderr holds, for a tool's exit."""
+def _transient_text_printed(failure: _PreviewFailure, source: Path, partial: Path) -> str | None:
+    """Look for the system error text outside the paths echoed by the tool."""
 
     if failure.tool_exit is None:
         return None
     tool, stderr = failure.tool_exit
+    # One path can be a prefix of the other. Remove the longer one first.
+    for path in sorted((str(source), str(partial)), key=len, reverse=True):
+        stderr = stderr.replace(path, "")
     for number in sorted(TRANSIENT_SHARE_ERRNOS):
         text = os.strerror(number)
         if text in stderr:
