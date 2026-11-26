@@ -807,8 +807,21 @@ def test_m4_deliveries_held_with_every_hold(world: _World) -> None:
 
 
 def test_m5_previews(world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    # With the base's profiles nothing produces the preview fact.
-    assert world.section("6. Previews") == ["previews: not in this build"]
+    # A build none of whose profiles produces the preview fact says so. The
+    # registry may hold such an entry, so this look is given one without any.
+    with monkeypatch.context() as without_previews:
+        without_previews.setattr(
+            profiles,
+            "PROFILES",
+            {
+                key: entries
+                for key, entries in profiles.PROFILES.items()
+                if not any(
+                    fact.kind == "preview-v1" for entry in entries for fact in entry.produces
+                )
+            },
+        )
+        assert world.section("6. Previews") == ["previews: not in this build"]
     monkeypatch.setitem(
         profiles.PROFILES,
         ("original", "report-test"),
