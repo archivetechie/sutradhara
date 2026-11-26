@@ -80,7 +80,8 @@ def options_error(readback_root: Path | None, readback_events: Path | None) -> s
 
 
 def _read_proc(path: str) -> str:
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    # ``newline="\n"``: the open translates nothing, so a "\r" the kernel wrote stays a "\r".
+    with open(path, encoding="utf-8", errors="replace", newline="\n") as handle:
         return handle.read()
 
 
@@ -89,6 +90,11 @@ def _mount_row(fd: int) -> list[str] | None:
 
     The row is never chosen by device number or by mount point: one mount point can
     carry two rows, two rows can share a device, and ids are reused after an unmount.
+
+    The table is cut where the kernel cuts it and nowhere else: one LF ends a row and
+    one space separates two fields. Inside a field the kernel writes a space, a tab, a
+    newline and a backslash as octal escapes and every other character as it is, so any
+    other white space is text of the field it stands in.
     """
 
     mount_id: str | None = None
@@ -100,9 +106,10 @@ def _mount_row(fd: int) -> list[str] | None:
             break
     if mount_id is None:
         return None
-    for line in _read_proc("/proc/self/mountinfo").splitlines():
-        fields = line.split()
-        if fields and fields[0] == mount_id:
+    # The text after the last LF is an empty row: one empty field, which names no mount id.
+    for line in _read_proc("/proc/self/mountinfo").split("\n"):
+        fields = line.split(" ")
+        if fields[0] == mount_id:
             return fields
     return None
 
@@ -152,7 +159,8 @@ class _AlignedReader:
     """Sequential unbuffered reads of one file, with one running hash over all they return.
 
     Every offset and every length asked for is a multiple of ``ALIGN_BYTES``, into a
-    page-aligned buffer. There is no fallback without ``O_DIRECT``.
+    page-aligned buffer. There is no fallback without ``O_DIRECT``. The one read that is
+    not sequential, the second read of a last unit in ``finish``, is counted and not hashed.
     """
 
     def __init__(
@@ -181,12 +189,12 @@ class _AlignedReader:
             raise
         self._view = memoryview(self._buffer)
 
-    def _read(self, offset: int, want: int) -> int:
+    def _read(self, offset: int, want: int, *, hashed: bool = True) -> int:
         self._before_block()
         window = self._view[:want]
         try:
             got = os.preadv(self.fd, [window], offset)
-            if got:
+            if got and hashed:
                 with window[:got] as part:
                     self.digest.update(part)
         finally:
@@ -214,8 +222,13 @@ class _AlignedReader:
         """Read from the position to the end of a file of ``size`` bytes, and past it.
 
         Returns ``short`` or ``long`` when the file is not ``size`` bytes long, else None.
+
+        A file whose every byte had been read before this call is read once more at its
+        last aligned unit: no read below would return its last byte, and the read after
+        the end returns nothing for a file cut short since then as for a whole one.
         """
 
+        read_whole_before = size > 0 and self.position == size
         aligned = size - size % self._align
         if not self.read_to(aligned):
             return "short"
@@ -228,6 +241,11 @@ class _AlignedReader:
                 return "short"
             if got > tail:
                 return "long"
+        if read_whole_before:
+            # Counted, not hashed (these bytes are in the hash already), and the position stays.
+            got = self._read(size - self._align, self._align, hashed=False)
+            if got != self._align:
+                return "short"
         past = (size + self._align - 1) // self._align * self._align
         if self._read(past, self._align):
             return "long"

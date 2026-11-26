@@ -216,6 +216,78 @@ def test_t11_the_real_proc_names_a_row_for_a_real_descriptor(tmp_path: Path) -> 
         os.close(fd)
 
 
+def _writer_row_under(mnt_id: int) -> str:
+    assert _WRITER_ROW.startswith("610 ")
+    return f"{mnt_id}{_WRITER_ROW.removeprefix('610')}"
+
+
+@pytest.mark.parametrize(
+    "character", ["\u00a0", "\u2003", "\x0b", "\x1f"], ids=["U+00A0", "U+2003", "0x0b", "0x1f"]
+)
+def test_t11_only_a_space_separates_two_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, character: str
+) -> None:
+    """White space the kernel writes as it is inside a mount point is text of that field."""
+    # (a) A read-write row whose mount point goes on with the character and "ro": cut at the
+    # character, "ro" would stand where the per-mount options do.
+    read_write = _READBACK_ROW.replace(" ro,relatime ", " rw,relatime ")
+    assert read_write != _READBACK_ROW
+    posing_read_only = read_write.replace(
+        " /var/tmp/rbv-bench/r ", f" /var/tmp/rbv-bench/r{character}ro "
+    )
+    assert posing_read_only != read_write
+    rows = [_WRITER_ROW, posing_read_only]
+    assert _mount_reason(monkeypatch, tmp_path, rows, 1608) == "not-read-only"
+    # (b) The writer's cached row whose mount point goes on with a separator, a filesystem
+    # type, a source and superblock options: cut at the character, they would be read as the
+    # row's own.
+    mount_point = character.join(["/var/tmp/rbv-bench/w", "ro", "-", "cifs", "s", "ro,cache=none"])
+    writer = _writer_row_under(1608)
+    posing_uncached = writer.replace(" /var/tmp/rbv-bench/w ", f" {mount_point} ")
+    assert posing_uncached != writer
+    assert _mount_reason(monkeypatch, tmp_path, [posing_uncached], 1608) == "not-uncached"
+
+
+@pytest.mark.parametrize(
+    "character",
+    ["\r", "\x0c", "\x1c", "\x85", "\u2028"],
+    ids=["CR", "0x0c", "0x1c", "0x85", "U+2028"],
+)
+def test_t11_only_a_line_feed_ends_a_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, character: str
+) -> None:
+    """A line boundary other than LF inside a mount point starts no row; the real open is used."""
+    # The first row is another mount's: after the character its mount point holds the whole
+    # text of a good row for 1608. The row the kernel wrote for 1608 comes second, and is cached.
+    forged = _EXT4_ROW.replace(" / / ", f" / /mnt/x{character}{_READBACK_ROW} ", 1)
+    assert forged != _EXT4_ROW
+    table = f"{forged}\n{_writer_row_under(1608)}\n"
+    table_file = tmp_path / "mountinfo"
+    table_file.write_text(table, encoding="utf-8", newline="")
+    assert table_file.read_bytes() == table.encode("utf-8")
+    fdinfo_file = tmp_path / "fdinfo"
+    fdinfo_file.write_text(_FDINFO.format(mnt_id=1608), encoding="utf-8", newline="")
+    probe = tmp_path / "probe.bin"
+    probe.write_bytes(b"x")
+    fd = os.open(probe, os.O_RDONLY)
+    real_read_proc = readback._read_proc
+
+    def read_proc(path: str) -> str:
+        # The real open and read, on these files in place of /proc.
+        if path == f"/proc/self/fdinfo/{fd}":
+            return real_read_proc(str(fdinfo_file))
+        assert path == "/proc/self/mountinfo", path
+        return real_read_proc(str(table_file))
+
+    try:
+        monkeypatch.setattr(readback, "_read_proc", read_proc)
+        with pytest.raises(readback.ReadbackMountError) as refused:
+            readback.check_mount(fd, os.fstat(fd).st_dev + 1)
+        assert refused.value.reason == "not-uncached"
+    finally:
+        os.close(fd)
+
+
 # ---- T14 (the appender's part): whole lines from two threads
 
 
@@ -347,6 +419,68 @@ def test_aligned_reader_stops_at_a_short_read(
         reader.close()
     assert calls == [0, 2 * ALIGN]
     assert reader.bytes_read == 3 * ALIGN + 10
+
+
+@pytest.mark.parametrize(
+    ("on_disk", "kind"),
+    [
+        (5 * ALIGN, None),  # left as it was
+        (5 * ALIGN - 100, "short"),  # cut inside its last aligned unit
+        (4 * ALIGN, "short"),  # cut by the whole of that unit
+        (0, "short"),
+        (5 * ALIGN + 1, "long"),  # extended: the read after the end still decides
+    ],
+    ids=["left", "cut-100", "cut-a-unit", "cut-to-nothing", "extended"],
+)
+def test_aligned_reader_proves_the_end_of_a_file_it_had_read_whole(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_disk: int, kind: str | None
+) -> None:
+    """With every byte read before ``finish``, the last aligned unit is read once more.
+
+    The read after the end returns nothing for a file cut short as for a whole one; only
+    bytes returned from the end of the file prove that the end is still there.
+    """
+    monkeypatch.setattr(readback, "BLOCK_BYTES", 2 * ALIGN)
+    size = 5 * ALIGN
+    payload = os.urandom(size)
+    path = tmp_path / "file.bin"
+    path.write_bytes(payload)
+    reads: list[tuple[int, int, int]] = []
+    real_preadv = os.preadv
+
+    def preadv(fd: int, buffers: list[memoryview], offset: int) -> int:
+        got = real_preadv(fd, buffers, offset)
+        reads.append((offset, sum(len(buffer) for buffer in buffers), got))
+        return got
+
+    reader = _aligned_reader(path)
+    try:
+        assert reader.read_to(size) is True
+        assert (reader.position, reader.bytes_read) == (size, size)
+        # Between the read-back of the last boundary and the end: the file changes length.
+        if on_disk < size:
+            os.truncate(path, on_disk)
+        elif on_disk > size:
+            with open(path, "ab") as handle:
+                handle.write(b"\0" * (on_disk - size))
+        monkeypatch.setattr(os, "preadv", preadv)
+        assert reader.finish(size) == kind
+        # In every case the first read is of the file's last aligned unit.
+        assert reads[0][:2] == (size - ALIGN, ALIGN)
+        last_unit = min(ALIGN, max(0, on_disk - (size - ALIGN)))
+        if kind == "short":
+            # Fewer bytes than the unit came back, and no further read is made.
+            assert reads == [(size - ALIGN, ALIGN, last_unit)]
+        else:
+            # The read after the end follows, and returns what lies there.
+            assert reads == [(size - ALIGN, ALIGN, ALIGN), (size, ALIGN, on_disk - size)]
+        # The second read of the unit is counted; it is not hashed and moves nothing.
+        assert reader.bytes_read == size + sum(got for _, _, got in reads)
+        assert reader.position == size
+        if kind != "long":
+            assert reader.digest.hexdigest() == hashlib.sha256(payload).hexdigest()
+    finally:
+        reader.close()
 
 
 def test_aligned_reader_closes_a_descriptor_that_fails_the_mount_check(tmp_path: Path) -> None:
@@ -851,7 +985,12 @@ def test_t1_evidence(rig: _Rig) -> None:
         assert all(
             offset % ALIGN == 0 and asked % ALIGN == 0 for _, _, offset, asked, _, _ in reads
         )
-        assert sum(entry[4] for entry in reads) == size
+        # A file that ends on a segment boundary had been read whole before its end was handed
+        # over: its last aligned unit is read once more, counted and not hashed.
+        repeated = ALIGN if size and size % SEGMENT == 0 else 0
+        assert sum(entry[4] for entry in reads) == size + repeated
+        if repeated:
+            assert reads[-2][2:5] == (size - ALIGN, ALIGN, ALIGN)
         # The last read is the one after the end, and it returned nothing.
         assert reads[-1][2:5] == ((size + ALIGN - 1) // ALIGN * ALIGN, ALIGN, 0)
         _assert_ordinary_answer(upload, relpath, payload)
@@ -994,6 +1133,59 @@ def test_t3_short_and_long(
     assert rig.ledger() == []
     _assert_ordinary_answer(upload, relpath, payload)
     assert rig.record.temp_files() == []
+    assert list(rig.commit({relpath: payload}).reupload_relpaths) == [relpath]
+
+
+@pytest.mark.parametrize(
+    "on_disk",
+    [2 * SEGMENT - 100, 2 * SEGMENT - ALIGN, SEGMENT],
+    ids=["cut-100", "cut-a-unit", "cut-a-segment"],
+)
+def test_t3_short_after_the_last_boundary_was_read_back(rig: _Rig, on_disk: int) -> None:
+    """A file that ends on a boundary and is cut once that boundary read back is not receipted."""
+    relpath = "clip.mov"
+    size = 2 * SEGMENT
+    payload = os.urandom(size)
+    at_full_size: list[int] = []
+
+    def read_back_to_the_end() -> bool:
+        return any(
+            entry[0] == "read" and entry[4] and entry[2] + entry[4] == size
+            for entry in tuple(rig.record.log)
+        )
+
+    def cut(path: Path, synced: int) -> None:
+        # Two fsyncs are made with the file at its full size: the one that makes the last
+        # boundary durable, then the final one. At the final one the reader is first let read
+        # that boundary back, which is every byte of the file, and then the file is cut.
+        if synced != size:
+            return
+        at_full_size.append(synced)
+        if len(at_full_size) == 2:
+            _wait_until(read_back_to_the_end)
+            os.truncate(path, on_disk)
+
+    rig.record.after_fsync = cut
+    upload = rig.upload(relpath, payload)
+    rig.record.after_fsync = None
+    assert at_full_size == [size, size]
+    events = rig.event_lines()
+    assert [event["kind"] for event in events] == ["short"]
+    event = events[0]
+    assert (event["segment_start"], event["segment_end"]) == (size, size)
+    assert event["expected_prefix_sha256"] == _sha(payload)
+    assert event["observed_prefix_sha256"] == _sha(payload)
+    reads = upload.of("read")
+    assert event["bytes_read"] == sum(entry[4] for entry in reads)
+    # The read that found it is the last one made: the last aligned unit, asked for whole.
+    assert reads[-1][2:5] == (size - ALIGN, ALIGN, max(0, on_disk - (size - ALIGN)))
+    # No receipt line, and the ordinary answer with every chunk taken.
+    assert rig.ledger() == []
+    assert upload.of("receipt") == []
+    _assert_ordinary_answer(upload, relpath, payload)
+    # No temporary file, and nothing in data/.
+    assert rig.record.temp_files() == []
+    assert not (rig.intake_dir / "data" / relpath).exists()
     assert list(rig.commit({relpath: payload}).reupload_relpaths) == [relpath]
 
 
