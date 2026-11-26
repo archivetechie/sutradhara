@@ -878,6 +878,15 @@ def test_t15_modes_and_names_are_checked_before_any_work(
     delivery.reconcile()
     with Session(delivery.engine) as session:
         job = session.scalars(select(Job)).one()
+        # T31. A JSON boolean cannot identify an item in either mode.
+        original_params = job.params
+        for mode_params in ({"mode": "preview"}, {"output_class": "proxy"}):
+            job.params = {"ingest_item_id": True, "cache_root": str(delivery.cache), **mode_params}
+            with pytest.raises(ValueError, match=r"params\.ingest_item_id"):
+                transcode.handle_transcode(JobContext(session=session, job=job))
+            assert session.scalar(select(func.count()).select_from(IngestItem)) == 1
+            assert delivery.files() == []
+        job.params = original_params
         item = session.get(IngestItem, delivery.items["clip.mov"])
         assert item is not None
         # T27 (order N1-FR1): a `mode` key that holds no mode is refused, never read as absent.
@@ -1389,3 +1398,136 @@ def test_t28_ffprobe_output_that_is_no_stream_listing_is_an_operational_failure(
         (CONDITION_BLOCKED, "no-video-stream", 0),
         "no_video_stream",
     )
+
+
+def _below_root_refusal(delivery: _Delivery, outcomes: list[WorkerJobOutcome]) -> None:
+    source = delivery.sources["clip.mov"]
+    assert f"check the source: {source}: the source is below the preview root" in _io_refusal(
+        outcomes
+    )
+    assert delivery.fact("clip.mov") is None
+    _counted_once(delivery, "clip.mov")
+
+
+def test_t30a_source_stored_at_partial_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    partial = tmp_path / "previews" / "delivery" / "clip.mov.preview.mp4.partial"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(ORIGINAL)
+    delivery = _deliver(tmp_path, {"clip.mov": partial}, size=1_200_000)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert partial.is_file() and partial.read_bytes() == ORIGINAL
+    _below_root_refusal(delivery, outcomes)
+
+
+def test_t30b_held_link_to_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    held, partial = delivery.sources["clip.mov"], delivery.partial("clip.mov")
+    partial.parent.mkdir(parents=True)
+    held.rename(partial)
+    held.symlink_to(partial)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert partial.is_file() and partial.read_bytes() == ORIGINAL
+    assert held.is_symlink() and held.resolve(strict=True) == partial
+    _below_root_refusal(delivery, outcomes)
+
+
+def test_t30c_preview_root_over_received_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(
+        tmp_path,
+        {
+            "clip.mov": b"x" * 1_200_000,
+            "clip.mov.preview.mp4": b"received final",
+            "clip.mov.preview.mp4.partial": b"received partial",
+        },
+    )
+    delivery.cache = delivery.sources["clip.mov"].parent.parent
+    final, partial = delivery.final("clip.mov"), delivery.partial("clip.mov")
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert (
+        final.is_file()
+        and final.read_bytes() == b"received final"
+        and partial.is_file()
+        and partial.read_bytes() == b"received partial"
+    )
+    _below_root_refusal(delivery, outcomes)
+
+
+def test_t30d_hard_link_to_source_at_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    source, partial = delivery.sources["clip.mov"], delivery.partial("clip.mov")
+    partial.parent.mkdir(parents=True)
+    partial.hardlink_to(source)
+    delivery.reconcile()
+    outcomes = delivery.drain()
+
+    assert delivery.fact("clip.mov") is None
+    assert f"create the partial: {partial}: the partial name is the source file" in _io_refusal(
+        outcomes
+    )
+    assert source.read_bytes() == ORIGINAL
+    assert source.samefile(partial) and source.stat().st_nlink == 2
+    _counted_once(delivery, "clip.mov")
+
+
+def test_t32_source_check_preserves_errno(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    delivery = _fake_delivery(tmp_path, monkeypatch)
+    source = delivery.sources["clip.mov"]
+    probes = _probe_spy(monkeypatch)
+    real_is_file, real_stat = Path.is_file, os.stat
+
+    def is_file(path: Path) -> bool:
+        return False if path == source else real_is_file(path)
+
+    def stat_source(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if path == source:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(source))
+        return real_stat(path, *args, **kwargs)
+
+    delivery.reconcile()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "is_file", is_file)
+        patch.setattr(os, "stat", stat_source)
+        outcomes = delivery.drain()
+    assert _row(delivery) == (CONDITION_BACKOFF, REASON_SHARE_TRANSIENT, 0)
+    assert probes == []
+    assert str(source) in outcomes[0].result.detail
+
+    for case in ("missing", "directory"):
+        folder = tmp_path / case
+        folder.mkdir()
+        control = _fake_delivery(folder, monkeypatch)
+        control_source = control.sources["clip.mov"]
+        control_source.unlink()
+        if case == "directory":
+            control_source.mkdir()
+        control.reconcile()
+        detail = _io_refusal(control.drain())
+        assert f"check the source: {control_source}: not an existing regular file" in detail
+        _counted_once(control, "clip.mov")
+
+
+def test_t34_relative_source_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    delivery = _deliver(tmp_path, {"clip.mov": Path("-report")}, size=1_200_000)
+    delivery.reconcile()
+    delivery.drain()
+
+    assert _row(delivery) == (CONDITION_BACKOFF, "handler-exception", 1)
+    with Session(delivery.engine) as session:
+        error = session.scalars(select(Job.last_error)).one()
+        assert error is not None and "not absolute" in error
+    assert list(delivery.cache.rglob("*")) == []

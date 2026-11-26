@@ -72,7 +72,7 @@ def handle_transcode(ctx: JobContext) -> JobResult:
     if "mode" in params and mode != _PREVIEW_MODE:
         raise ValueError(f"transcode job has unknown params.mode {mode!r}")
     item_id = params.get("ingest_item_id")
-    if not isinstance(item_id, int):
+    if isinstance(item_id, bool) or not isinstance(item_id, int):
         raise ValueError("transcode job requires params.ingest_item_id (int)")
     if mode == _PREVIEW_MODE and (
         ctx.job.recon_domain != DERIVATION_DOMAIN
@@ -493,6 +493,10 @@ class _PreviewAbort(Exception):
 def _handle_preview(ctx: JobContext, item: IngestItem, source_path: Path) -> JobResult:
     """Make one viewing copy of an original and record it as the ``preview_v1`` fact."""
 
+    if not source_path.is_absolute():
+        raise ValueError(
+            f"ingest_item id={item.id} has a metadata.source_path that is not absolute"
+        )
     params = ctx.job.params
     item_id = item.id
     recorded = preview_fact(item)
@@ -777,13 +781,17 @@ def _preview_steps(
     fake: bool,
 ) -> dict[str, Any]:
     with _io_step("check the source", source):
-        regular = source.is_file()
-    if not regular:
-        raise _PreviewFailure(
-            lambda: _preview_io_error("check the source", source, "not an existing regular file")
-        )
+        try:
+            regular = stat.S_ISREG(os.stat(source).st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            regular = False
+        if not regular:
+            raise _refusal("check the source", source, "not an existing regular file")
     with _io_step("open the source", source):
         source.open("rb").close()
+    with _io_step("check the source", source):
+        if Path(os.path.realpath(source, strict=True)).is_relative_to(root):
+            raise _refusal("check the source", source, "the source is below the preview root")
     _walk_to_preview_folder(root, final)
 
     result: dict[str, Any] = {"kind": "ok", "detail": "preview made"}
@@ -845,13 +853,20 @@ def _walk_to_preview_folder(root: Path, final: Path) -> None:
 def _create_partial(source: Path, final: Path, partial: Path, made: _PartialName) -> None:
     """Make the partial name a new file of this attempt, and refuse to write over the source.
 
-    Whatever is at the partial name is removed, never followed. The source and
-    either name being one file is told by device and inode as the client
-    reports them.
+    Refuse a hard link to the source before unlinking anything. A symbolic
+    link at the partial name is checked and removed without following it.
     """
 
+    with _io_step("check the source", source):
+        before_create = os.stat(source)
     with _io_step("remove the stale partial", partial):
-        if _mode_without_following(partial) is not None:
+        try:
+            stale = os.lstat(partial)
+        except FileNotFoundError:
+            pass
+        else:
+            if os.path.samestat(stale, before_create):
+                raise _refusal("create the partial", partial, "the partial name is the source file")
             with suppress(FileNotFoundError):
                 os.unlink(partial)
     with _io_step("create the partial", partial):
