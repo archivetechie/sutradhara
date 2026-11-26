@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Literal, TypeVar
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session, joinedload, lazyload
 
 from sutradhara import handover_fs, share_probe
@@ -259,6 +259,11 @@ class RetentionBatchResult:
 
 @dataclass(frozen=True)
 class _WitnessEvidence:
+    """A witness observation and the copy coordinates it describes."""
+
+    backend_id: int
+    locator: BackendLocator
+    expected_hash: bytes
     eligible: bool
     result: WitnessResult | None
     observed_at: dt.datetime
@@ -269,6 +274,7 @@ class _WitnessRequest:
     """Detached witness input prepared without making a remote call."""
 
     copy_id: int
+    backend_id: int
     eligible: bool
     adapter: RetentionWitnessBackend | None
     locator: BackendLocator
@@ -277,6 +283,15 @@ class _WitnessRequest:
 
 
 WitnessAnswers = dict[int, _WitnessEvidence]
+
+
+def _witness_matches_copy(witness: _WitnessEvidence, copy: Copy) -> bool:
+    """Check the observed coordinates against the copy loaded by this gate."""
+    return (
+        witness.backend_id == copy.backend_id
+        and witness.locator == dict(copy.native_locator)
+        and witness.expected_hash == bytes(copy.integrity_hash)
+    )
 
 
 @dataclass(frozen=True)
@@ -486,27 +501,40 @@ def abandon_retention(
     """Move HELD/RELEASED to terminal ABANDONED without deleting bytes."""
     if not actor or not reason:
         raise ValueError("actor and reason must be non-empty")
-    row = _get_intake(session, intake)
-    if row.retention_state == RetentionState.ABANDONED:
-        return False
-    if row.retention_state not in (RetentionState.HELD, RetentionState.RELEASED):
-        raise RetentionError(f"cannot abandon intake in state={row.retention_state}")
-    previous_state = str(row.retention_state)
-    now = _utcnow()
-    row.retention_state = RetentionState.ABANDONED
-    _add_event(
-        session,
-        intake_id=row.intake_id,
-        subject_type="intake",
-        subject_id=row.intake_id,
-        action="abandoned",
-        operation_id=f"abandon:{row.intake_id}:{uuid.uuid4()}",
-        actor=actor,
-        at=now,
-        detail={"reason": reason, "previous_state": previous_state},
-    )
-    session.flush()
-    return True
+    try:
+        if isinstance(intake, Intake):
+            identity = inspect(intake).identity
+            intake_id = identity[0] if identity is not None else intake.intake_id
+        else:
+            intake_id = intake
+        _begin_immediate(session)
+        row = _require_intake(session, intake_id)
+        if row.retention_state == RetentionState.ABANDONED:
+            session.rollback()
+            return False
+        if row.retention_state not in (RetentionState.HELD, RetentionState.RELEASED):
+            refusal = f"cannot abandon intake in state={row.retention_state}"
+            session.rollback()
+            raise RetentionError(refusal)
+        previous_state = str(row.retention_state)
+        now = _utcnow()
+        row.retention_state = RetentionState.ABANDONED
+        _add_event(
+            session,
+            intake_id=row.intake_id,
+            subject_type="intake",
+            subject_id=row.intake_id,
+            action="abandoned",
+            operation_id=f"abandon:{row.intake_id}:{uuid.uuid4()}",
+            actor=actor,
+            at=now,
+            detail={"reason": reason, "previous_state": previous_state},
+        )
+        session.commit()
+        return True
+    except BaseException:
+        session.rollback()
+        raise
 
 
 def releasable(session: Session, intake: Intake | str) -> bool:
@@ -2301,7 +2329,9 @@ def _obligated_holds(
                 eligible = True
             if eligible:
                 pool_holds.append("rem-unconfirmed")
-        elif witness.eligible and (witness.result is None or not witness.result.confirmed):
+        elif not _witness_matches_copy(witness, copy) or (
+            witness.eligible and (witness.result is None or not witness.result.confirmed)
+        ):
             pool_holds.append("rem-unconfirmed")
         if copy.pool is not None and copy.pool.offsite_gate:
             media_id = _copy_media_id(copy)
@@ -2567,7 +2597,9 @@ def _pool_gate_status(
             if witness_eligible:
                 saw_witness_hold = True
                 continue
-        elif witness.eligible and (witness.result is None or not witness.result.confirmed):
+        elif not _witness_matches_copy(witness, copy) or (
+            witness.eligible and (witness.result is None or not witness.result.confirmed)
+        ):
             saw_witness_hold = True
             continue
         media_id = _copy_media_id(copy)
@@ -2665,6 +2697,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     except Exception as exc:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -2674,6 +2707,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     if not eligible:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=False,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -2684,6 +2718,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     except Exception as exc:
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -2693,6 +2728,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
     if not isinstance(adapter, RetentionWitnessBackend):
         return _WitnessRequest(
             copy_id=copy.id,
+            backend_id=copy.backend_id,
             eligible=True,
             adapter=None,
             locator=dict(copy.native_locator),
@@ -2701,6 +2737,7 @@ def _prepare_copy_witness(copy: Copy) -> _WitnessRequest:
         )
     return _WitnessRequest(
         copy_id=copy.id,
+        backend_id=copy.backend_id,
         eligible=True,
         adapter=adapter,
         locator=dict(copy.native_locator),
@@ -2720,6 +2757,9 @@ def _execute_witness_requests(
                 eligible=False,
                 result=None,
                 observed_at=_utcnow(),
+                backend_id=request.backend_id,
+                locator=request.locator,
+                expected_hash=request.expected_hash,
             )
             continue
         if request.error is not None:
@@ -2727,6 +2767,9 @@ def _execute_witness_requests(
                 eligible=True,
                 result=WitnessResult(False, request.error),
                 observed_at=_utcnow(),
+                backend_id=request.backend_id,
+                locator=request.locator,
+                expected_hash=request.expected_hash,
             )
             continue
         if request.adapter is None:
@@ -2742,6 +2785,9 @@ def _execute_witness_requests(
             eligible=True,
             result=result,
             observed_at=_utcnow(),
+            backend_id=request.backend_id,
+            locator=request.locator,
+            expected_hash=request.expected_hash,
         )
     return answers
 

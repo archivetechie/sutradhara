@@ -2121,3 +2121,127 @@ def test_a_wrong_storage_kind_is_an_error_on_an_empty_catalogue(
     assert result.exit_code == 1, result.output
     assert "SUTRA_SHARE_KIND must be 'cifs' or 'local'" in result.output
     assert _event_count(site) == 0
+
+
+def _relocate_covering_copy(site: Site) -> None:
+    with Session(site.engine) as other:
+        copy = other.scalars(select(Copy)).one()
+        copy.native_locator = {"object": "elsewhere", "copy_id": copy.id}
+        other.commit()
+
+
+def test_handover_rejects_a_witness_for_the_previous_locator(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deliver(site)
+    calls = _before_lock(monkeypatch, {2: lambda: _relocate_covering_copy(site)})
+    result = _handover(site)
+    assert not result.handed_over, "not handed over"
+    assert result.reasons == ("rem-unconfirmed",)
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert os.listdir(site.team) == []
+    assert _state(site) == RetentionState.RELEASED
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert calls == [1, 2]
+
+
+def test_obligated_release_rejects_a_witness_for_the_previous_locator(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deliver(site, released=False)
+    calls = _before_lock(monkeypatch, {2: lambda: _relocate_covering_copy(site)})
+    with session_scope(site.engine) as session:
+        result = retention.run_retention(session, "delivery", actor="ops")
+    assert not result.released, "not released"
+    assert result.reason == "rem-unconfirmed"
+    assert _state(site) == RetentionState.HELD
+    assert calls == [1, 2]
+
+
+def test_witness_matches_each_part_of_the_request(site: Site) -> None:
+    _deliver(site)
+    with Session(site.engine) as session:
+        copy = session.scalars(select(Copy)).one()
+        request = retention._prepare_copy_witness(copy)
+        answer = retention._execute_witness_requests((request,))[copy.id]
+        assert retention._witness_matches_copy(answer, copy)
+        copy.native_locator = {**request.locator, "object": "elsewhere"}
+        assert not retention._witness_matches_copy(answer, copy), "locator changed"
+        copy.native_locator = request.locator
+        copy.integrity_hash = hashlib.sha256(b"other bytes").digest()
+        assert not retention._witness_matches_copy(answer, copy), "hash changed"
+        copy.integrity_hash = request.expected_hash
+        copy.backend_id += 1
+        assert not retention._witness_matches_copy(answer, copy), "backend changed"
+
+
+def test_abandon_reloads_a_kept_intake(site: Site) -> None:
+    _deliver(site)
+    with Session(site.engine) as session:
+        kept = session.get(Intake, "delivery")
+        assert kept is not None and kept.retention_state == RetentionState.RELEASED
+        _set_state(site, RetentionState.HANDED_OVER)
+        with pytest.raises(retention.RetentionError, match="cannot abandon"):
+            retention.abandon_retention(session, kept, actor="ops", reason="cancelled")
+        assert not session.in_transaction()
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert "abandoned" not in _actions(site)
+
+
+def test_abandon_by_id_reads_under_the_lock(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    _deliver(site)
+    calls = _before_lock(monkeypatch, {1: lambda: _set_state(site, RetentionState.HANDED_OVER)})
+    with Session(site.engine) as session:
+        with pytest.raises(retention.RetentionError, match="cannot abandon"):
+            retention.abandon_retention(session, "delivery", actor="ops", reason="cancelled")
+        assert not session.in_transaction()
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert "abandoned" not in _actions(site)
+    assert calls == [1]
+
+
+def test_abandon_ends_the_transaction_on_both_returns(site: Site) -> None:
+    _deliver(site)
+    with Session(site.engine) as session:
+        assert retention.abandon_retention(session, "delivery", actor="ops", reason="cancelled")
+        assert not session.in_transaction(), "the write was committed"
+        assert not retention.abandon_retention(session, "delivery", actor="ops", reason="cancelled")
+        assert not session.in_transaction()
+    assert _state(site) == RetentionState.ABANDONED
+    assert _actions(site) == ["abandoned"]
+
+
+def test_abandon_of_unknown_id_ends_the_transaction(site: Site) -> None:
+    _deliver(site)
+    with Session(site.engine) as session:
+        with pytest.raises(retention.RetentionError, match="does not exist"):
+            retention.abandon_retention(session, "no-such-intake", actor="ops", reason="cancelled")
+        assert not session.in_transaction(), "no transaction left open"
+    assert _state(site) == RetentionState.RELEASED
+    assert "abandoned" not in _actions(site)
+
+
+@pytest.mark.parametrize("expired", [False, True], ids=["by-id", "expired-instance"])
+def test_abandon_refuses_an_unflushed_change(site: Site, expired: bool) -> None:
+    from sqlalchemy import inspect
+
+    _deliver(site)
+    with Session(site.engine) as session:
+        row = session.get(Intake, "delivery")
+        assert row is not None
+        previous = row.requested_profile
+        if expired:
+            session.commit()
+            assert "intake_id" in inspect(row).unloaded
+        row.requested_profile = "changed-and-not-flushed"
+        with pytest.raises(RuntimeError, match="unflushed change"):
+            retention.abandon_retention(
+                session, row if expired else "delivery", actor="ops", reason="cancelled"
+            )
+        assert not session.in_transaction()
+    with Session(site.engine) as other:
+        fresh = other.get(Intake, "delivery")
+        assert fresh is not None
+        assert fresh.requested_profile == previous
+    assert _state(site) == RetentionState.RELEASED
+    assert "abandoned" not in _actions(site)

@@ -1577,3 +1577,66 @@ def _add_condition(session: Session, target_key: str, condition: str) -> None:
 
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
+
+
+def _intake_with_witnessed_copy(session: Session, tmp_path: Path) -> int:
+    pool = _add_pool(
+        session, artifactclass="s-masters", pool_id="witness-pool", kind=BackendKind.REM_TAPE
+    )
+    item = _add_intake_with_item(session, tmp_path, "relocated", artifactclass="s-masters")
+    copy = _add_asset_copy(
+        session,
+        item,
+        backend_id=pool.backend_id,
+        pool_id=pool.id,
+        native_locator={"object_id": "a" * 32, "tape_uuid": "b" * 32},
+        verified=True,
+    )
+    return copy.id
+
+
+def _relocate_at_second_lock(monkeypatch: pytest.MonkeyPatch, engine: Engine, copy_id: int) -> None:
+    begin = retention_module._begin_immediate
+    calls = 0
+
+    def wrapped(session: Session) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            with Session(engine) as other:
+                copy = _copy_by_id(other, copy_id)
+                copy.native_locator = {"object_id": "c" * 32, "tape_uuid": "d" * 32}
+                other.commit()
+        begin(session)
+
+    monkeypatch.setattr(retention_module, "_begin_immediate", wrapped)
+
+
+def test_sweep_rejects_a_witness_for_the_previous_locator(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with session_scope(engine) as session:
+        copy_id = _intake_with_witnessed_copy(session, tmp_path)
+        assert run_retention(session, "relocated", actor="ops").released
+        intake = session.get(Intake, "relocated")
+        assert intake is not None
+        intake.released_at = _now() - dt.timedelta(days=31)
+        staging_root = Path(str(intake.manifest_path)).parent
+    _relocate_at_second_lock(monkeypatch, engine, copy_id)
+    with session_scope(engine) as session:
+        result = sweep_staging(session, "relocated", actor="ops")
+    assert not result.purged, "not purged"
+    assert staging_root.exists()
+    assert result.reason.endswith(":pool:witness-pool:rem-unconfirmed")
+
+
+def test_ordinary_release_rejects_a_witness_for_the_previous_locator(
+    engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with session_scope(engine) as session:
+        copy_id = _intake_with_witnessed_copy(session, tmp_path)
+    _relocate_at_second_lock(monkeypatch, engine, copy_id)
+    with session_scope(engine) as session:
+        result = run_retention(session, "relocated", actor="ops")
+    assert not result.released, "not released"
+    assert result.reason.endswith(":pool:witness-pool:rem-unconfirmed")
