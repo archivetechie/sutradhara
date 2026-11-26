@@ -26,6 +26,11 @@ DEFAULT_GRPC_PORT = 50051
 DEFAULT_LANDING_ROOT = Path("/replica/landing")
 DEFAULT_HEARTBEAT_TTL = dt.timedelta(seconds=60)
 DEFAULT_REGISTRY_SWEEP_INTERVAL_SECONDS = 30.0
+# This bounds the memory one device can make the server hold for one message.
+# Several receives can commit at once. A commit lists every file in a delivery
+# at about 80 bytes plus the path per file, so 256 MiB accommodates 200,000
+# files whose paths average about 1,200 bytes.
+DEFAULT_MAX_RECEIVE_MESSAGE_BYTES = 256 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -43,6 +48,7 @@ class GrpcServerConfig:
     restore: RestoreServiceConfig | None = None
     readback_root: Path | None = None
     readback_events: Path | None = None
+    max_receive_message_bytes: int = DEFAULT_MAX_RECEIVE_MESSAGE_BYTES
 
 
 @dataclass(frozen=True)
@@ -73,6 +79,7 @@ def make_server(config: GrpcServerConfig) -> GrpcServerParts:
             ("grpc.http2.max_pings_without_data", 0),
             ("grpc.http2.initial_stream_window_size", 4 * 1024 * 1024),
             ("grpc.http2.initial_connection_window_size", 4 * 1024 * 1024),
+            ("grpc.max_receive_message_length", config.max_receive_message_bytes),
         ),
     )
     intake_pb2_grpc.add_IntakeServiceServicer_to_server(  # type: ignore[no-untyped-call]

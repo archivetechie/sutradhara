@@ -31,6 +31,7 @@ from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.server import (
     DEFAULT_GRPC_PORT,
     DEFAULT_LANDING_ROOT,
+    DEFAULT_MAX_RECEIVE_MESSAGE_BYTES,
     GrpcServerConfig,
     GrpcServerParts,
     make_server,
@@ -71,6 +72,16 @@ from sutradhara.grpc.server import (
     help="Development/testing only: allow unknown artifactclasses.",
 )
 @click.option(
+    "--grpc-max-receive-message-bytes",
+    "max_receive_message_bytes",
+    envvar="SUTRA_GRPC_MAX_RECEIVE_MESSAGE_BYTES",
+    type=click.IntRange(min=4 * 1024 * 1024, max=2**31 - 1),
+    default=DEFAULT_MAX_RECEIVE_MESSAGE_BYTES,
+    show_default=True,
+    help="Largest gRPC message the server accepts, in bytes. "
+    "The commit message of a delivery lists every file in it.",
+)
+@click.option(
     "--readback-root",
     envvar="SUTRA_RECEIVE_READBACK_ROOT",
     type=click.Path(path_type=Path, file_okay=False),
@@ -96,6 +107,7 @@ def serve_cmd(
     api_port: int,
     socket_mode: str,
     skip_artifactclass_validation: bool,
+    max_receive_message_bytes: int,
     readback_root: Path | None,
     readback_events: Path | None,
 ) -> None:
@@ -136,6 +148,7 @@ def serve_cmd(
                 progress_registry=progress_registry,
                 readback_root=readback_root,
                 readback_events=readback_events,
+                max_receive_message_bytes=max_receive_message_bytes,
             )
         )
         if gate.check_pending():

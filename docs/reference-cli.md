@@ -565,6 +565,7 @@ socket unlink, or output. The five-second grace is not an overall stop deadline.
 | `--api-port INTEGER` | `8770` | Loopback TCP port. |
 | `--socket-mode TEXT` | `660` | Octal mode for the API Unix socket. |
 | `--skip-artifactclass-validation` | off | Development/testing only: allow unknown artifactclasses. |
+| `--grpc-max-receive-message-bytes INTEGER RANGE` | `268435456` | Largest gRPC message the server accepts, in bytes (4194304 to 2147483647); also $SUTRA_GRPC_MAX_RECEIVE_MESSAGE_BYTES. It bounds what one device can make the server hold in memory for one message. The commit message of a delivery lists every file in it, at about 80 bytes plus the path for each; the default takes 200,000 plain files whose paths average about 1,200 bytes (a delivery with packages also carries their member indexes in the same message). |
 
 ### sutra serve-api
 
@@ -608,6 +609,7 @@ Enrollment admin actions do not install these server signal handlers.
 | `--revoke-device TEXT` | | Revoke all certificates for DEVICE_ID. |
 | `--sign-csr FILE` | | Sign a device CSR (with `--token`, `--cert-out FILE`). |
 | `--skip-artifactclass-validation` | off | Development/testing only: allow unknown artifactclasses. |
+| `--max-receive-message-bytes INTEGER RANGE` | `268435456` | Largest gRPC message the server accepts, in bytes (4194304 to 2147483647); also $SUTRA_GRPC_MAX_RECEIVE_MESSAGE_BYTES. It bounds what one device can make the server hold in memory for one message. The commit message of a delivery lists every file in it, at about 80 bytes plus the path for each; the default takes 200,000 plain files whose paths average about 1,200 bytes (a delivery with packages also carries their member indexes in the same message). |
 
 <!-- code-anchor: src/sutradhara/cli/db.py src/sutradhara/cli/admin.py @ 747b3c2 -->
 ## sutra db and sutra admin
