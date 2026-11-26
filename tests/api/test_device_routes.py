@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +18,7 @@ from sutradhara.api.routes_devices import DeviceReceiveRequest, _device_receive_
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import IntakeSourceKind, IntakeStatus, RetentionState
+from sutradhara.grpc import status as grpc_status
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import Card, CommandAck, ConnectedDeviceRegistry, StreamClosed
@@ -71,7 +73,7 @@ def test_get_devices_filters_online_devices_and_includes_durable_receives(
             source_plan_digest="a" * 64,
             artifactclass="s-masters",
             source_kind="card",
-            source_ref="card-1",
+            source_ref=None,
             label="Card 1",
             landing_root=str(tmp_path),
         )
@@ -120,6 +122,8 @@ def test_get_devices_filters_online_devices_and_includes_durable_receives(
             "status": "streaming",
             "releaseSafe": False,
             "keepUntilHandover": False,
+            "sourcePartial": False,
+            "sourceCopyChecked": False,
             "destinationPath": str(tmp_path / "intake-1"),
             "bytesReceived": None,
             "bytesTotal": None,
@@ -144,7 +148,7 @@ def test_streaming_receive_reports_live_byte_progress(
             source_plan_digest="a" * 64,
             artifactclass="s-masters",
             source_kind="card",
-            source_ref="card-1",
+            source_ref=None,
             label="Card 1",
             landing_root=str(tmp_path),
         )
@@ -179,6 +183,8 @@ def test_streaming_receive_reports_live_byte_progress(
             "status": "streaming",
             "releaseSafe": False,
             "keepUntilHandover": False,
+            "sourcePartial": False,
+            "sourceCopyChecked": False,
             **expected,
         }
     ]
@@ -190,6 +196,8 @@ def test_streaming_receive_reports_live_byte_progress(
         "releaseSafe": False,
         "source_release_safe": False,
         "keepUntilHandover": False,
+        "sourcePartial": False,
+        "sourceCopyChecked": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -229,7 +237,7 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
             source_plan_digest="a" * 64,
             artifactclass="s-masters",
             source_kind="card",
-            source_ref="card-1",
+            source_ref=None,
             label="Card 1",
             landing_root=str(tmp_path),
         )
@@ -265,6 +273,8 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
             "status": "verifying",
             "releaseSafe": True,
             "keepUntilHandover": False,
+            "sourcePartial": False,
+            "sourceCopyChecked": False,
             "destinationPath": str(tmp_path / "intake-committed"),
             "bytesReceived": 12,
             "bytesTotal": 12,
@@ -280,6 +290,8 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
         "releaseSafe": True,
         "source_release_safe": True,
         "keepUntilHandover": False,
+        "sourcePartial": False,
+        "sourceCopyChecked": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -1088,7 +1100,7 @@ def test_device_status_reads_same_grpc_marker_logic(api_engine: Engine, tmp_path
             source_plan_digest="a" * 64,
             artifactclass="s-masters",
             source_kind="card",
-            source_ref="card-1",
+            source_ref=None,
             label="Card 1",
             landing_root=str(tmp_path),
         )
@@ -1107,6 +1119,8 @@ def test_device_status_reads_same_grpc_marker_logic(api_engine: Engine, tmp_path
         "releaseSafe": True,
         "source_release_safe": True,
         "keepUntilHandover": False,
+        "sourcePartial": False,
+        "sourceCopyChecked": False,
         "novelty": {
             "total": 0,
             "new": 0,
@@ -1307,7 +1321,7 @@ def test_c1_live_payloads_keep_disk_until_handover(
             source_plan_digest="a" * 64,
             artifactclass="seg-original",
             source_kind="card",
-            source_ref="card-1",
+            source_ref=None,
             label="Card 1",
             landing_root=str(tmp_path),
         )
@@ -1425,3 +1439,302 @@ def test_c1f1_live_non_utf8_torn_summary(api_engine: Engine, tmp_path: Path) -> 
     assert devices.status_code == 200
     assert [item["bytesReceived"] for item in devices.json()["receives"]] == [5]
     assert summary == IntakeReceiptSummary(bytes_total=5, file_count=1)
+
+
+# RBV-W: a delivery received through the agent that named a sub-path of its source
+# (a non-empty ``grpc_intake.source_ref``) keeps the source on both live payloads,
+# whatever the catalogue row says; the eject boolean and its alias are untouched.
+_RBVW_FOLDER = "DCIM/100APPLE"
+
+
+def _rbvw_live_payload(client: TestClient, route: str, intake_id: str) -> dict[str, object]:
+    """Return one delivery's payload from the status route or the device listing."""
+
+    payload: dict[str, object]
+    if route == "status":
+        response = client.get(f"/api/intake/{intake_id}/status", headers=post_headers("operator"))
+        assert response.status_code == 200
+        payload = response.json()
+    else:
+        response = client.get("/api/devices", headers=post_headers("operator"))
+        assert response.status_code == 200
+        receives = response.json()["receives"]
+        assert [item["intakeId"] for item in receives] == [intake_id]
+        payload = receives[0]
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("route", "case"),
+    [
+        pytest.param(route, case, id=f"{route}-{case}")
+        for route in ("status", "devices")
+        for case in _C1_LIVE_KEEP_CASES
+    ],
+)
+def test_rbvw_live_folder_receive_keeps_source(
+    api_engine: Engine,
+    tmp_path: Path,
+    route: str,
+    case: str,
+) -> None:
+    """A verified agent receive of one folder keeps the source in every retention state."""
+
+    seed_artifactclass(api_engine, "seg-original")
+    registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
+    seeded = _C1_LIVE_KEEP_CASES[case]
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        assert policy is not None
+        policy.handover_team_root = "/srv/seg-team"
+        policy.handover_name_rule = "label-or-id"
+        grpc_store.insert_intake(
+            session,
+            intake_id="rbvw-folder",
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-rbvw-folder",
+            source_plan_digest="a" * 64,
+            artifactclass="seg-original",
+            source_kind="card",
+            source_ref=_RBVW_FOLDER,
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+        grpc_store.set_committed_digest(session, "rbvw-folder", "b" * 64)
+        if seeded is not None:
+            obligated, retention_state, skipped_count, _ = seeded
+            session.add(
+                Intake(
+                    intake_id="rbvw-folder",
+                    operator="ada",
+                    source_kind=IntakeSourceKind.CARD,
+                    source_ref="card-1",
+                    artifactclass="seg-original",
+                    label="Card 1",
+                    status=IntakeStatus.REGISTERED,
+                    retention_state=retention_state,
+                    skipped_count=skipped_count,
+                    handover_team_root="/srv/seg-team" if obligated else None,
+                    created_at=registered_at,
+                    updated_at=registered_at,
+                    registered_at=registered_at,
+                )
+            )
+    intake_dir = tmp_path / "rbvw-folder"
+    intake_dir.mkdir()
+    (intake_dir / "intake.verified.json").write_text("{}", encoding="utf-8")
+    client = TestClient(make_api_app(api_engine))
+
+    payload = _rbvw_live_payload(client, route, "rbvw-folder")
+
+    assert payload["sourcePartial"] is True
+    assert payload["keepUntilHandover"] is True
+    assert payload["releaseSafe"] is True
+    if route == "status":
+        assert payload["source_release_safe"] is True
+
+
+@pytest.mark.parametrize("route", ["status", "devices"])
+def test_rbvw_live_empty_source_ref_is_whole_source(
+    api_engine: Engine,
+    tmp_path: Path,
+    route: str,
+) -> None:
+    """An empty ``grpc_intake.source_ref`` reads as the whole source, as NULL does."""
+
+    with session_scope(api_engine) as session:
+        grpc_store.insert_intake(
+            session,
+            intake_id="rbvw-empty",
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-rbvw-empty",
+            source_plan_digest="a" * 64,
+            artifactclass="s-masters",
+            source_kind="card",
+            source_ref="",
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+    client = TestClient(make_api_app(api_engine))
+
+    payload = _rbvw_live_payload(client, route, "rbvw-empty")
+
+    assert payload["sourcePartial"] is False
+    assert payload["keepUntilHandover"] is False
+
+
+# RBV-2: "the source's copy is checked" (``sourceCopyChecked``) on both live payloads.
+# The base delivery meets every condition: an agent receive of the whole source,
+# registered and held, nothing skipped, three files committed and three read back, and
+# a clean verified marker. Each case departs from it in the one thing its name says.
+_RBV2_LIVE_INTAKE = "rbv2-live"
+
+
+@dataclass(frozen=True)
+class _Rbv2LiveDelivery:
+    """What one RBV-2 live case seeds: the two rows and the marker files."""
+
+    source_ref: str | None = None
+    catalogue_row: bool = True
+    status: IntakeStatus = IntakeStatus.REGISTERED
+    retention_state: RetentionState = RetentionState.HELD
+    skipped_count: int | None = 0
+    # (committed_file_count, readback_file_count); None leaves both columns NULL.
+    counts: tuple[int, int] | None = (3, 3)
+    markers: tuple[tuple[str, str], ...] = (("intake.verified.json", "{}"),)
+
+
+_RBV2_LIVE_BASE = _Rbv2LiveDelivery()
+# Each case: (the delivery, the fact).
+_RBV2_LIVE_CASES: dict[str, tuple[_Rbv2LiveDelivery, bool]] = {
+    "checked": (_RBV2_LIVE_BASE, True),
+    "folder": (replace(_RBV2_LIVE_BASE, source_ref=_RBVW_FOLDER), False),
+    "no-catalogue-row": (replace(_RBV2_LIVE_BASE, catalogue_row=False), False),
+    "quarantined": (replace(_RBV2_LIVE_BASE, status=IntakeStatus.QUARANTINED), False),
+    "handed-over": (replace(_RBV2_LIVE_BASE, retention_state=RetentionState.HANDED_OVER), False),
+    "unresolved": (
+        replace(_RBV2_LIVE_BASE, retention_state=RetentionState.HANDOVER_UNRESOLVED),
+        False,
+    ),
+    "skipped-1": (replace(_RBV2_LIVE_BASE, skipped_count=1), False),
+    "skipped-null": (replace(_RBV2_LIVE_BASE, skipped_count=None), False),
+    "counts-null": (replace(_RBV2_LIVE_BASE, counts=None), False),
+    "counts-short": (replace(_RBV2_LIVE_BASE, counts=(3, 2)), False),
+    "counts-zero": (replace(_RBV2_LIVE_BASE, counts=(0, 0)), False),
+    "no-marker": (replace(_RBV2_LIVE_BASE, markers=()), False),
+    "discrepancy": (
+        replace(
+            _RBV2_LIVE_BASE,
+            markers=(("intake.verified.json", "{}"), ("intake.discrepancy.json", "{}")),
+        ),
+        False,
+    ),
+    "marker-unparseable": (
+        replace(_RBV2_LIVE_BASE, markers=(("intake.verified.json", "{"),)),
+        False,
+    ),
+    "marker-errors": (
+        replace(
+            _RBV2_LIVE_BASE,
+            markers=(("intake.verified.json", '{"details": {"errors": ["x"]}}'),),
+        ),
+        False,
+    ),
+}
+
+
+def _rbv2_seed_live_delivery(
+    api_engine: Engine,
+    tmp_path: Path,
+    delivery: _Rbv2LiveDelivery,
+) -> None:
+    """Seed one committed agent receive, its catalogue row and its marker files."""
+
+    seed_artifactclass(api_engine, "seg-original")
+    registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        assert policy is not None
+        policy.handover_team_root = "/srv/seg-team"
+        policy.handover_name_rule = "label-or-id"
+        grpc_store.insert_intake(
+            session,
+            intake_id=_RBV2_LIVE_INTAKE,
+            operator="ada",
+            device_id="mac-1",
+            idempotency_key="key-rbv2-live",
+            source_plan_digest="a" * 64,
+            artifactclass="seg-original",
+            source_kind="card",
+            source_ref=delivery.source_ref,
+            label="Card 1",
+            landing_root=str(tmp_path),
+        )
+        grpc_store.set_committed_digest(session, _RBV2_LIVE_INTAKE, "b" * 64)
+        if delivery.counts is not None:
+            committed_file_count, readback_file_count = delivery.counts
+            grpc_store.set_readback_counts(
+                session,
+                _RBV2_LIVE_INTAKE,
+                committed_file_count=committed_file_count,
+                readback_file_count=readback_file_count,
+            )
+        if delivery.catalogue_row:
+            session.add(
+                Intake(
+                    intake_id=_RBV2_LIVE_INTAKE,
+                    operator="ada",
+                    source_kind=IntakeSourceKind.CARD,
+                    source_ref="card-1",
+                    artifactclass="seg-original",
+                    label="Card 1",
+                    status=delivery.status,
+                    retention_state=delivery.retention_state,
+                    skipped_count=delivery.skipped_count,
+                    handover_team_root="/srv/seg-team",
+                    created_at=registered_at,
+                    updated_at=registered_at,
+                    registered_at=registered_at,
+                )
+            )
+    intake_dir = tmp_path / _RBV2_LIVE_INTAKE
+    intake_dir.mkdir()
+    for name, text in delivery.markers:
+        (intake_dir / name).write_text(text, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("route", "case"),
+    [
+        pytest.param(route, case, id=f"{route}-{case}")
+        for route in ("status", "devices")
+        for case in _RBV2_LIVE_CASES
+    ],
+)
+def test_rbv2_live_source_copy_checked(
+    api_engine: Engine,
+    tmp_path: Path,
+    route: str,
+    case: str,
+) -> None:
+    """The source's copy is checked only when the database and the markers both say so."""
+
+    delivery, checked = _RBV2_LIVE_CASES[case]
+    _rbv2_seed_live_delivery(api_engine, tmp_path, delivery)
+    client = TestClient(make_api_app(api_engine))
+
+    payload = _rbvw_live_payload(client, route, _RBV2_LIVE_INTAKE)
+
+    assert payload["sourceCopyChecked"] is checked
+    if case == "checked":
+        # The fact stands beside the keep statement and does not change it.
+        assert payload["keepUntilHandover"] is True
+        assert payload["sourcePartial"] is False
+
+
+@pytest.mark.parametrize("route", ["status", "devices"])
+def test_rbv2_live_reads_markers_once(
+    api_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    route: str,
+) -> None:
+    """A live payload takes the fact's marker half from the one read it already makes."""
+
+    _rbv2_seed_live_delivery(api_engine, tmp_path, _RBV2_LIVE_BASE)
+    marker_reads: list[Path] = []
+    read_markers = grpc_status.marker_status
+
+    def recording_marker_status(intake_dir: Path) -> tuple[str | None, list[str]]:
+        marker_reads.append(intake_dir)
+        return read_markers(intake_dir)
+
+    monkeypatch.setattr(grpc_status, "marker_status", recording_marker_status)
+    client = TestClient(make_api_app(api_engine))
+
+    payload = _rbvw_live_payload(client, route, _RBV2_LIVE_INTAKE)
+
+    assert payload["sourceCopyChecked"] is True
+    assert marker_reads == [tmp_path / _RBV2_LIVE_INTAKE]

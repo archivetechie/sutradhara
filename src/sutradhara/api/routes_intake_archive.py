@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -153,7 +154,15 @@ def get_intakes(
 def get_intake(request: Request, intake_id: str) -> dict[str, object]:
     """Return one intake with virtual-path items and item-id derivation edges."""
 
+    from sutradhara.grpc import store as grpc_store
+    from sutradhara.grpc.status import (
+        intake_landing_path,
+        source_copy_checked_in_database,
+        source_copy_verified_on_share,
+    )
+
     require_view(parse_identity(request.headers))
+    checked_intake_dir: Path | None = None
     with session_scope(request.app.state.engine) as session:
         row = _intake_row(session, intake_id)
         if row is None:
@@ -177,7 +186,18 @@ def get_intake(request: Request, intake_id: str) -> dict[str, object]:
         )
         payload["items"] = [_ingest_item_payload(item) for item in items]
         payload["derivations"] = _derivation_payloads(session, intake_id)
-        return payload
+        # "The source's copy is checked": the database conditions first, and the
+        # delivery's folder taken only when they hold. Its markers are read
+        # below, once the session is closed: a stalled share must not hold a
+        # database transaction.
+        if source_copy_checked_in_database(session, intake_id):
+            delivery = grpc_store.get_intake(session, intake_id)
+            if delivery is not None:
+                checked_intake_dir = intake_landing_path(delivery)
+    payload["source_copy_checked"] = (
+        checked_intake_dir is not None and source_copy_verified_on_share(checked_intake_dir)
+    )
+    return payload
 
 
 @router.get("/api/ui/archive/bundles")
@@ -384,9 +404,10 @@ def _intake_payload(
     novelty: dict[str, int] | None = None,
 ) -> dict[str, object]:
     from sutradhara.catalog.types import RetentionState
-    from sutradhara.grpc.status import keep_until_handover
+    from sutradhara.grpc.status import keep_until_handover, source_is_partial
 
     purge = purge_status(session, intake)
+    source_partial = source_is_partial(session, intake.intake_id)
     payload: dict[str, object] = {
         "intake_id": _text(intake.intake_id),
         "operator": _text(intake.operator),
@@ -411,7 +432,11 @@ def _intake_payload(
         # The archive read model's wipe permission: an intake with a persisted
         # hand-over obligation may be wiped only once durably handed over, for
         # every source kind; others keep today's card-and-registered rule.
-        "source_release_safe": (
+        # Before either: a delivery received through the agent that named a
+        # sub-path of its source (`source_is_partial`) is never safe to wipe,
+        # whatever its retention state.
+        "source_release_safe": not source_partial
+        and (
             (
                 intake.status == IntakeStatus.REGISTERED
                 and intake.retention_state == RetentionState.HANDED_OVER
@@ -422,6 +447,7 @@ def _intake_payload(
         "source_keep_until_handover": keep_until_handover(
             session, intake_id=intake.intake_id, artifactclass=intake.artifactclass
         ),
+        "source_partial": source_partial,
         "novelty": novelty
         or {
             "total": 0,
