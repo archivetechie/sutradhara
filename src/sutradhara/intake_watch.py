@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import logging
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -49,7 +50,9 @@ TERMINAL_MARKERS = (
     "intake.discrepancy.json",
 )
 ROUTE_REGISTER_STATUSES = {"ready", "already-registered", "quarantined"}
-VERIFICATION_PROGRESS_PASSES = 2
+VERIFICATION_PROGRESS_PASSES = 1
+VERIFICATION_PROGRESS_INTERVAL = 0.5
+logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], None]
 EventSink = Callable[["WatchEvent"], None]
@@ -374,13 +377,13 @@ def _process_candidate(
             event="intake-skipped", path=candidate, status="skipped", reason="not-stable"
         )
 
+    progress = _VerificationProgressWriter(candidate)
     try:
-        progress = _VerificationProgressWriter(candidate)
         inspection = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
             validation_attempts=validation_attempts,
-            verification_progress=progress.for_pass(0),
+            verification_progress=progress,
         )
     except Exception as exc:
         if is_transient_share_error(exc):
@@ -392,7 +395,7 @@ def _process_candidate(
                 error=str(exc),
             )
         _remember_error(candidate, state)
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         return WatchEvent(
             event="intake-error",
             path=candidate,
@@ -410,7 +413,7 @@ def _process_candidate(
             cache_root=cache_root,
             cloud_backend_name=cloud_backend_name,
             cloud_pool_id=cloud_pool_id,
-            verification_progress=progress.for_pass(1),
+            progress=progress,
         )
     if inspection.status == "incomplete":
         return WatchEvent(
@@ -431,7 +434,7 @@ def _process_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=progress.for_pass(1),
+                progress=progress,
             )
         return WatchEvent(
             event="intake-validation-retry",
@@ -460,7 +463,7 @@ def _register_candidate(
     cache_root: Path,
     cloud_backend_name: str,
     cloud_pool_id: str,
-    verification_progress: Callable[[int, int], None] | None = None,
+    progress: _VerificationProgressWriter,
 ) -> WatchEvent:
     session = session_factory()
     try:
@@ -472,7 +475,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=verification_progress,
+                verification_progress=progress,
             )
         else:
             outcome = accept_intake(
@@ -483,7 +486,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=verification_progress,
+                verification_progress=progress,
             )
         session.commit()
     except IntakeDiscrepancyError as exc:
@@ -496,7 +499,7 @@ def _register_candidate(
                 intake_id=exc.intake_id,
                 terminal_state="failed",
             )
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         publish_intake_marker(exc.marker)
         return WatchEvent(
             event="intake-discrepancy",
@@ -525,7 +528,7 @@ def _register_candidate(
                 intake_id=candidate.name,
                 terminal_state="failed",
             )
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         return WatchEvent(
             event="intake-error",
             path=candidate,
@@ -537,7 +540,7 @@ def _register_candidate(
         session.close()
 
     publish_intake_marker(outcome.marker)
-    _write_verification_completed(candidate)
+    _write_verification_completed(progress)
     if outcome.status == IntakeStatus.QUARANTINED.value:
         event_name = "intake-quarantined"
     elif outcome.reason == "already-registered":
@@ -599,54 +602,43 @@ def _inspect_once(
 
 
 class _VerificationProgressWriter:
-    """Write cumulative verification bytes across watcher validation passes."""
+    """Track one candidate's verification bytes even when its sidecar is unavailable."""
 
     def __init__(self, intake_dir: Path) -> None:
         self.intake_dir = intake_dir
+        self.last_numbers = (0, 0)
+        self.last_write: float | None = None
 
-    def for_pass(self, pass_index: int) -> Callable[[int, int], None]:
-        """Return a progress sink for one validation pass."""
+    def __call__(self, bytes_verified: int, bytes_total: int) -> None:
+        total = max(0, bytes_total) * VERIFICATION_PROGRESS_PASSES
+        self.last_numbers = (min(total, max(0, bytes_verified)), total)
+        now = time.monotonic()
+        if self.last_write is None or now - self.last_write >= VERIFICATION_PROGRESS_INTERVAL:
+            self.last_write = now
+            self.write("running", *self.last_numbers)
 
-        def update(bytes_verified: int, bytes_total: int) -> None:
-            total = max(0, int(bytes_total))
-            cumulative_total = total * VERIFICATION_PROGRESS_PASSES
-            cumulative_verified = (pass_index * total) + max(0, int(bytes_verified))
+    def write(self, state: str, verified: int, total: int) -> None:
+        try:
             write_verification_progress(
-                self.intake_dir,
-                state="running",
-                bytes_verified=cumulative_verified,
-                bytes_total=cumulative_total,
+                self.intake_dir, state=state, bytes_verified=verified, bytes_total=total
             )
+        except OSError as exc:
+            logger.warning("Could not write verification progress for %s: %s", self.intake_dir, exc)
 
-        return update
-
-
-def _write_verification_completed(candidate: Path) -> None:
-    current = _read_progress_numbers(candidate)
-    total = current[1]
-    write_verification_progress(
-        candidate,
-        state="completed",
-        bytes_verified=total,
-        bytes_total=total,
-    )
+    def numbers(self) -> tuple[int, int]:
+        current = read_verification_progress(self.intake_dir)
+        if current is None:
+            return self.last_numbers
+        return current.bytes_verified, current.bytes_total
 
 
-def _write_verification_failed(candidate: Path) -> None:
-    current = _read_progress_numbers(candidate)
-    write_verification_progress(
-        candidate,
-        state="failed",
-        bytes_verified=current[0],
-        bytes_total=current[1],
-    )
+def _write_verification_completed(progress: _VerificationProgressWriter) -> None:
+    _, total = progress.numbers()
+    progress.write("completed", total, total)
 
 
-def _read_progress_numbers(candidate: Path) -> tuple[int, int]:
-    progress = read_verification_progress(candidate)
-    if progress is None:
-        return (0, 0)
-    return (progress.bytes_verified, progress.bytes_total)
+def _write_verification_failed(progress: _VerificationProgressWriter) -> None:
+    progress.write("failed", *progress.numbers())
 
 
 def _candidate_dirs(landing_root: Path) -> list[Path]:

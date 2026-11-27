@@ -49,7 +49,7 @@ def test_watch_once_registers_completed_receive(
     progress = read_verification_progress(result.intake_dir)
     assert progress is not None
     assert progress.state == "completed"
-    assert progress.bytes_verified == progress.bytes_total == 10
+    assert progress.bytes_verified == progress.bytes_total == 5
     with session_scope(engine) as session:
         intake = session.get(Intake, result.intake_id)
         assert intake is not None
@@ -607,3 +607,128 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
             assert list(session.scalars(select(Job).where(Job.kind == "cloud-blob"))) == []
     finally:
         engine.dispose()
+
+
+def _one_read_bag(parent, *, files=3, packaged=False):
+    source = parent / "source"
+    members = source / "Project.fcpbundle" if packaged else source
+    members.mkdir(parents=True)
+    for index in range(files):
+        (members / f"clip-{index:02}.mov").write_bytes(b"x" * (index + 1))
+    return receive_source(
+        source,
+        landing=parent / "landing",
+        source_kind="card",
+        operator="op",
+        artifactclass="video-master",
+    ).intake_dir
+
+
+def _watch(landing, engine, **kwargs):
+    return process_landing_once(
+        landing,
+        engine=engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        cache_root=landing.parent / "cache",
+        cloud_backend_name="none",
+        use_lock=False,
+        **kwargs,
+    )
+
+
+def test_one_read_progress_one_pass_and_throttled(engine, tmp_path, monkeypatch):
+    import time
+    from itertools import count
+    from types import SimpleNamespace
+
+    from sutradhara import intake_watch as watch
+
+    writes = []
+    write = watch.write_verification_progress
+
+    def record(path, **kwargs):
+        writes.append((kwargs["state"], kwargs["bytes_verified"], kwargs["bytes_total"]))
+        return write(path, **kwargs)
+
+    monkeypatch.setattr(watch, "write_verification_progress", record)
+    for name, clock in [("fixed", lambda: 0.0), ("advancing", count(0.0, 1.0).__next__)]:
+        root = _one_read_bag(tmp_path / name, files=20)
+        total = sum(path.stat().st_size for path in (root / "data").iterdir())
+        monkeypatch.setattr(
+            watch,
+            "time",
+            SimpleNamespace(
+                monotonic=clock,
+                time=time.time,
+                sleep=time.sleep,
+            ),
+        )
+        writes.clear()
+        events = _watch(root.parent, engine)
+        running = [entry for entry in writes if entry[0] == "running"]
+        if name == "fixed":
+            assert len(running) == 1
+        else:
+            assert len(running) > 1
+        assert writes == [*running, ("completed", total, total)]
+        assert [event.event for event in events] == ["intake-registered"]
+
+
+def test_one_read_progress_errors_never_fail_the_watcher(engine, tmp_path, monkeypatch):
+    import errno
+
+    from sutradhara import intake_watch as watch
+
+    root = _one_read_bag(tmp_path)
+
+    def deny(*args, **kwargs):
+        raise OSError(errno.EACCES, "progress write denied")
+
+    monkeypatch.setattr(watch, "write_verification_progress", deny)
+    events = _watch(root.parent, engine)
+    assert [event.event for event in events] == ["intake-registered"]
+    assert (root / "intake.verified.json").is_file()
+    with session_scope(engine) as session:
+        assert session.get(Intake, root.name).status == IntakeStatus.REGISTERED
+
+
+@pytest.mark.parametrize("route", ["watcher", "cli"])
+def test_one_read_inode_stored_signed(engine, tmp_path, monkeypatch, route):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from sutradhara import intake
+    from sutradhara.catalog.models import IngestItem
+
+    root = _one_read_bag(tmp_path)
+    validate = intake.validate_bag
+
+    def inject_inodes(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        inodes = (2**63 - 1, 2**63, 2**64 - 1)
+        records = tuple(
+            replace(record, st_ino=ino)
+            for record, ino in zip(result.actual_records, inodes, strict=True)
+        )
+        return replace(result, actual_records=records)
+
+    monkeypatch.setattr(intake, "validate_bag", inject_inodes)
+    if route == "watcher":
+        events = _watch(root.parent, engine)
+        assert [event.event for event in events] == ["intake-registered"]
+    else:
+        with session_scope(engine) as session:
+            register_intake(session, root, cache_root=tmp_path / "cache", cloud_backend_name="none")
+    with session_scope(engine) as session:
+        assert session.execute(
+            select(IngestItem.as_received_path, IngestItem.st_ino).order_by(
+                IngestItem.as_received_path
+            )
+        ).all() == [
+            ("clip-00.mov", 2**63 - 1),
+            ("clip-01.mov", -(2**63)),
+            ("clip-02.mov", -1),
+        ]

@@ -875,6 +875,12 @@ def _transition_receive_intent(
     )
 
 
+def _signed_inode(value: int | None) -> int | None:
+    """Store the inode's 64 bits in the catalog's signed integer column."""
+
+    return value - 2**64 if value is not None and value >= 2**63 else value
+
+
 def _register_payload_record(
     session: Session,
     intake: Intake,
@@ -933,7 +939,7 @@ def _register_payload_record(
             as_received_path=as_received_path,
             virtual_path=as_received_path,
             st_dev=record.st_dev,
-            st_ino=record.st_ino,
+            st_ino=_signed_inode(record.st_ino),
             size_bytes=record.size_bytes,
             artifactclass=intake.artifactclass,
             disposition=disposition,
@@ -948,7 +954,7 @@ def _register_payload_record(
         item.logical_asset = asset
         item.virtual_path = item.virtual_path or as_received_path
         item.st_dev = record.st_dev
-        item.st_ino = record.st_ino
+        item.st_ino = _signed_inode(record.st_ino)
         item.size_bytes = record.size_bytes
         item.artifactclass = intake.artifactclass
         item.item_metadata = {**(item.item_metadata or {}), **metadata}
