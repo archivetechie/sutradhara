@@ -1892,12 +1892,61 @@ fn check_collisions(entries: &[SourceEntry]) -> ReceiveResult<()> {
 
 /// Validate the names that an upload plan would place on the Windows share.
 fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
+    use std::collections::HashMap;
+
+    #[derive(Clone, Copy)]
+    struct Member<'a> {
+        name: &'a str,
+        is_file: bool,
+        path_index: usize,
+    }
+
+    #[derive(Default)]
+    struct Directory<'a> {
+        lower: HashMap<String, Member<'a>>,
+        upper: HashMap<String, Member<'a>>,
+        children: HashMap<&'a str, Directory<'a>>,
+    }
+
+    let mut root = Directory::default();
     let mut first_error = None;
     let mut offending_paths = 0_usize;
-    for entry in entries {
-        for component in entry.relpath.split('/') {
-            if let Some(rule) = windows_name_violation(component) {
+    for (path_index, entry) in entries.iter().enumerate() {
+        let mut parent = &mut root;
+        let mut components = entry.relpath.split('/').peekable();
+        let mut path_offends = false;
+        while let Some(component) = components.next() {
+            let is_file = components.peek().is_none();
+            let member = Member {
+                name: component,
+                is_file,
+                path_index,
+            };
+            // Keep the earliest witness for each fold, even on an offending path.
+            let lower = parent
+                .lower
+                .entry(component.to_lowercase())
+                .or_insert(member);
+            let upper = parent
+                .upper
+                .entry(windows_upper_key(component))
+                .or_insert(member);
+            let collision = [lower, upper]
+                .into_iter()
+                .filter(|prior| prior.name != component || prior.is_file != is_file)
+                .min_by_key(|prior| prior.path_index);
+
+            if !path_offends
+                && let Some(rule) = windows_name_violation(component).or_else(|| {
+                    collision.map(|prior| format!(
+                    "and \"{}\" in \"{}\" are one name to Windows, which ignores letter case",
+                    printable_windows_name(prior.name),
+                    printable_windows_name(&entries[prior.path_index].relpath),
+                ))
+                })
+            {
                 offending_paths += 1;
+                path_offends = true;
                 first_error.get_or_insert_with(|| {
                     format!(
                         "cannot receive \"{}\": the name \"{}\" {rule}",
@@ -1905,7 +1954,9 @@ fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
                         printable_windows_name(component),
                     )
                 });
-                break;
+            }
+            if !is_file {
+                parent = parent.children.entry(component).or_default();
             }
         }
     }
@@ -1921,6 +1972,21 @@ fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
         )),
     }
     Err(ReceiveError::new(message))
+}
+
+fn windows_upper_key(component: &str) -> String {
+    component
+        .chars()
+        .map(|ch| {
+            let mut uppercase = ch.to_uppercase();
+            let first = uppercase.next().unwrap_or(ch);
+            if uppercase.next().is_none() {
+                first
+            } else {
+                ch
+            }
+        })
+        .collect()
 }
 
 fn windows_name_violation(component: &str) -> Option<String> {

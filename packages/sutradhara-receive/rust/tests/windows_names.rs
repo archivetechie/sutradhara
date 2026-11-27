@@ -184,6 +184,90 @@ fn w6_permitted_names() {
 }
 
 #[test]
+fn w7a_folder_case_collision() {
+    let root = source(&["Reel1/a.mov", "reel1/b.mov"]);
+    assert_rule(
+        root.path(),
+        "reel1/b.mov",
+        "reel1",
+        "and \"Reel1\" in \"Reel1/a.mov\" are one name to Windows, which ignores letter case",
+    );
+    for (earlier, later) in [("ß", "ẞ"), ("ᾳ", "ᾼ")] {
+        let first = format!("{earlier}/a.mov");
+        let path = format!("{later}/b.mov");
+        let root = source(&[&path, &first, &format!("{earlier}/z.mov")]);
+        assert_rule(
+            root.path(),
+            &path,
+            later,
+            &format!(
+                "and \"{earlier}\" in \"{first}\" are one name to Windows, which ignores letter case"
+            ),
+        );
+    }
+}
+
+#[test]
+fn w7b_file_against_folder() {
+    let root = source(&["a", "A/b.mov"]);
+    assert_rule(
+        root.path(),
+        "a",
+        "a",
+        "and \"A\" in \"A/b.mov\" are one name to Windows, which ignores letter case",
+    );
+}
+
+#[test]
+fn w7c_final_sigma() {
+    let root = source(&["ας.mov", "ασ.mov"]);
+    assert_rule(
+        root.path(),
+        "ασ.mov",
+        "ασ.mov",
+        "and \"ας.mov\" in \"ας.mov\" are one name to Windows, which ignores letter case",
+    );
+    let distinct = source(&["ß.mov", "SS.mov"]);
+    assert_eq!(accepted(distinct.path()).0, ["SS.mov", "ß.mov"]);
+}
+
+#[test]
+fn w7d_same_text_file_and_folder() {
+    let root = source(&["Café", "Cafe\u{301}/b.mov"]);
+    assert_rule(
+        root.path(),
+        "Café/b.mov",
+        "Café",
+        "and \"Café\" in \"Café\" are one name to Windows, which ignores letter case",
+    );
+}
+
+#[test]
+fn w8_first_path_and_count() {
+    let root = source(&["b:1.mov", "a?.mov", "c*.mov"]);
+    let message = refusal(root.path());
+    assert_eq!(
+        message,
+        "cannot receive \"a?.mov\": the name \"a?.mov\" contains \"?\", which Windows does not allow in a name; 2 more paths in this source break Windows naming rules too"
+    );
+    assert!(!message.contains(root.path().to_str().unwrap()));
+
+    let root = source(&["Reel1/a.mov", "reel1/b.mov", "reel1/c.mov"]);
+    assert_eq!(
+        refusal(root.path()),
+        "cannot receive \"reel1/b.mov\": the name \"reel1\" and \"Reel1\" in \"Reel1/a.mov\" are one name to Windows, which ignores letter case; 1 more path in this source breaks a Windows naming rule too"
+    );
+
+    // The first path already offends. Its parent must still provide the
+    // collision that makes the otherwise valid second path count.
+    let root = source(&["Reel/a?:.mov", "reel/b.mov"]);
+    assert_eq!(
+        refusal(root.path()),
+        "cannot receive \"Reel/a?:.mov\": the name \"a?:.mov\" contains \"?\", which Windows does not allow in a name; 1 more path in this source breaks a Windows naming rule too"
+    );
+}
+
+#[test]
 fn w9_whole_path_check_runs_first() {
     for pair in [
         ["Café.mov", "Cafe\u{301}.mov"],
