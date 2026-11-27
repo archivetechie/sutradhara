@@ -33,6 +33,7 @@ from sutradhara.catalog.types import (
 )
 from sutradhara.cli.main import cli
 from sutradhara.jobs.models import Job
+from sutradhara.occurrence import obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.test_retention import _add_intake_with_item, _add_pool, _DeleteBackend
 
@@ -74,7 +75,7 @@ def _cover(
     at: dt.datetime | None = None,
 ) -> Copy:
     identifier = f"bundle-{item.id}-{suffix}"
-    member_name = name or f"{item.intake_id}/{item.as_received_path}"
+    member_name = name or obligated_member_name(item.intake_id, item.as_received_path)
     session.add(Bundle(id=identifier, **bundle_kwargs(seed=identifier), status="sealed"))
     session.flush()
     session.add(

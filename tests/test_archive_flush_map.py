@@ -78,6 +78,7 @@ from sutradhara.catalog.types import (
     IntakeStatus,
     content_hash,
 )
+from sutradhara.occurrence import obligated_member_name
 from sutradhara.rem_archive_cli import RemArchiveBuildResult
 from sutradhara.replication import PoolTarget
 from sutradhara.resource_control import ResourceControlUnavailable
@@ -701,7 +702,9 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
         assert {row[3] for row in rows} == {str(len(payload))}
         assert all(Path(row[1]).is_absolute() for row in rows)
     assert len(expected) == deliveries
-    assert set(expected) == {f"delivery-{index}/shared.bin" for index in range(deliveries)}
+    assert set(expected) == {
+        obligated_member_name(f"delivery-{index}", "shared.bin") for index in range(deliveries)
+    }
     return engine, bundle_id
 
 

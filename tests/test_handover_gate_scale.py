@@ -47,6 +47,7 @@ from sutradhara.jobs.models import ReconciliationCondition
 from sutradhara.jobs.reconcilers import profiles
 from sutradhara.jobs.reconcilers.derivation import make_target_key
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec
+from sutradhara.occurrence import obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.test_retention import _DeleteBackend
 
@@ -190,7 +191,7 @@ def _seed(path: Path, count: int) -> tuple[str, Path]:
                 received = f"{i}.{suffix}"
                 stored = f"stored/{received}" if i % 2 == 0 else received
                 metadata = {"stored_member_path": stored} if i % 2 == 0 else {}
-                member_name = f"scale/{stored}"
+                member_name = obligated_member_name("scale", stored)
                 bundle_no = i // per_bundle
                 size = 1000 + i
                 assets.append({"content_sha256": asset_hash, "size_bytes": size})

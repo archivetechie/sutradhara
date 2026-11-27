@@ -62,6 +62,7 @@ from sutradhara.jobs.models import JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers import profiles
 from sutradhara.jobs.reconcilers.derivation import make_target_key
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec
+from sutradhara.occurrence import obligated_member_name
 from sutradhara.sealing.port import Representation
 from tests.bundle_group_helpers import bundle_kwargs
 
@@ -322,7 +323,11 @@ class _World:
         if item is None:
             session.add(LogicalAsset(content_sha256=digest, size_bytes=10))
             session.flush()
-        member_name = f"{item.intake_id}/{item.as_received_path}" if item is not None else name
+        member_name = (
+            obligated_member_name(item.intake_id, item.as_received_path)
+            if item is not None
+            else name
+        )
         session.add(
             BundleMember(
                 bundle_id=name,

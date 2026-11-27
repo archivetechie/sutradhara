@@ -40,6 +40,7 @@ from sutradhara.catalog.models import (
 from sutradhara.catalog.session import create_all, locator_key, make_engine, session_scope
 from sutradhara.catalog.types import CopyHealth, CopySource, RetentionState
 from sutradhara.cli.main import cli
+from sutradhara.occurrence import obligated_member_name
 from sutradhara.retention import HandoverResult
 from tests.test_handover_gate import _cover, _seed, _witnesses
 from tests.test_retention import _add_cloud_copy, _add_pool
@@ -258,7 +259,7 @@ def _extra_copy(session: Session, item: IngestItem, first: Copy) -> Copy:
             copy_id=copy.id,
             bundle_id=first.bundle_id,
             native_locator=locator,
-            member_path=f"{item.intake_id}/{item.as_received_path}",
+            member_path=obligated_member_name(item.intake_id, item.as_received_path),
             representation="raw-bytes",
         )
     )
@@ -720,7 +721,7 @@ def test_receipt(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
         low = _cover(session, plain, b, suffix="b")
         high = _cover(session, plain, a, suffix="a")
         low.native_locator = {**low.native_locator, "tape_uuid": "TAPE-B"}
-        name = "delivery/kept/stored.mov"
+        name = "delivery/data/kept/stored.mov"
         stored_b = _cover(session, stored, b, suffix="b", name=name)
         _cover(session, stored, a, suffix="a", name=name)
         _cover(session, derived, a, suffix="a")
@@ -747,7 +748,7 @@ def test_receipt(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
             },
         ]
         assert low.id < high.id
-        assert captured[stored.id] == "delivery/kept/stored.mov"
+        assert captured[stored.id] == "delivery/data/kept/stored.mov"
     staging_root = site.held / "delivery"
     (staging_root / "handed-over.json.tmp").write_bytes(b"{half a receipt")
     (staging_root / "handed-over.json").write_bytes(b"an older receipt, not JSON")
@@ -1780,7 +1781,7 @@ def _two_originals_on_one_copy(site: Site) -> tuple[int, int, int]:
         intake.handover_team_root = str(site.team)
         y = _add_original(session, site, intake, "second.mov", {})
         c1 = _cover(session, x, pool)
-        name = f"{y.intake_id}/{y.as_received_path}"
+        name = obligated_member_name(y.intake_id, y.as_received_path)
         session.add(
             BundleMember(
                 bundle_id=c1.bundle_id,
