@@ -27,6 +27,9 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.durability import _copy_health_filter, _policy_targets
 from sutradhara.replication import ReplicationError
+from sutradhara_receive import DATA_DIR_NAME
+
+_PAYLOAD_INFIX = f"/{DATA_DIR_NAME}/"
 
 # Each squared remainder stays under 2**31, so that a sum over a large delivery
 # does not overflow SQLite's 64-bit ``sum``.
@@ -62,12 +65,17 @@ def _original_predicate(intake: Intake) -> Any:
     )
 
 
+def obligated_member_name(intake_id: str, stored_member_path: str) -> str:
+    """Return the archive name of a hand-over original within its receive package."""
+    return f"{intake_id}{_PAYLOAD_INFIX}{stored_member_path}"
+
+
 def _stored_name() -> Any:
-    """C2's registered stored-name expression, shared by every query here."""
+    """SQL equivalent of obligated_member_name for each original's registered path."""
     stored = func.json_extract(IngestItem.item_metadata, "$.stored_member_path")
     return (
         IngestItem.intake_id
-        + literal("/")
+        + literal(_PAYLOAD_INFIX)
         + case(
             (
                 and_(

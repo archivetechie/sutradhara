@@ -55,6 +55,7 @@ from sutradhara.catalog.models import (
     Intake,
 )
 from sutradhara.catalog.types import IntakeStatus, RetentionState
+from sutradhara.occurrence import obligated_member_name
 from sutradhara.rem_archive_cli import run_rem_archive_scan
 from sutradhara.staging import StagingHeld, stage_and_enqueue_artifact
 from sutradhara.structured_logs import emit_structured_event
@@ -94,7 +95,7 @@ class EnqueueItem:
       source relative to the scan root instead.
     - ``archive_path`` overrides the name stored inside the archive. ``None``
       means "the same as ``member_path``". Obligated intake originals instead
-      supply their delivery-prefixed canonical archive name.
+      supply the name returned by ``obligated_member_name``.
     """
 
     logical_asset_hash: bytes
@@ -298,7 +299,7 @@ def enqueue_intake_batch(
         metadata = item.item_metadata or {}
         stored = metadata.get("stored_member_path")
         member_path = stored if isinstance(stored, str) and stored else item.as_received_path
-        archive_path = f"{intake_id}/{member_path}" if obligated else None
+        archive_path = obligated_member_name(intake_id, member_path) if obligated else None
         source = scan_root / member_path
         if archive_path is not None:
             source = _original_source(item, scan_root, archive_path)
@@ -559,7 +560,9 @@ def _held_delivery_selection(session: Session) -> list[str]:
         if item_id is None or identifier in invalid:
             continue
         stored = (metadata or {}).get("stored_member_path")
-        name = f"{identifier}/{stored if isinstance(stored, str) and stored else received}"
+        name = obligated_member_name(
+            identifier, stored if isinstance(stored, str) and stored else received
+        )
         key = (artifactclass, name)
         if key in expected:
             invalid.add(identifier)
