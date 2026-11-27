@@ -24,10 +24,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from sutradhara.catalog.session import make_engine, make_session_factory
 from sutradhara.catalog.types import IntakeStatus
 from sutradhara.intake import (
-    InspectReport,
+    IntakeAttempt,
     IntakeDiscrepancyError,
     accept_intake,
-    inspect_intake,
+    inspect_intake_attempt,
     publish_intake_marker,
     register_intake,
 )
@@ -379,12 +379,33 @@ def _process_candidate(
 
     progress = _VerificationProgressWriter(candidate)
     try:
-        inspection = _inspect_with_retries(
+        attempt = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
             validation_attempts=validation_attempts,
             verification_progress=progress,
         )
+        inspection = attempt.report
+        should_register = (
+            inspection.status in ROUTE_REGISTER_STATUSES or inspection.status == "invalid"
+        )
+        if should_register and not _snapshot_is_unchanged(candidate, state):
+            if inspection.status == "invalid":
+                return WatchEvent(
+                    event="intake-validation-retry",
+                    path=candidate,
+                    intake_id=inspection.intake_id,
+                    status=inspection.status,
+                    reason=inspection.reason or "bag-invalid",
+                    details=inspection.details,
+                )
+            return WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                intake_id=inspection.intake_id,
+                status="retry",
+                reason="not-stable",
+            )
     except Exception as exc:
         if is_transient_share_error(exc):
             return WatchEvent(
@@ -404,7 +425,7 @@ def _process_candidate(
             error=str(exc),
         )
 
-    if inspection.status in ROUTE_REGISTER_STATUSES:
+    if should_register:
         return _register_candidate(
             candidate,
             session_factory=session_factory,
@@ -413,6 +434,7 @@ def _process_candidate(
             cache_root=cache_root,
             cloud_backend_name=cloud_backend_name,
             cloud_pool_id=cloud_pool_id,
+            attempt=attempt,
             progress=progress,
         )
     if inspection.status == "incomplete":
@@ -422,26 +444,6 @@ def _process_candidate(
             intake_id=inspection.intake_id,
             status=inspection.status,
             reason=inspection.reason or "bag-incomplete",
-            details=inspection.details,
-        )
-    if inspection.status == "invalid":
-        if _snapshot_is_unchanged(candidate, state):
-            return _register_candidate(
-                candidate,
-                session_factory=session_factory,
-                artifactclass=artifactclass,
-                prepare_profile=prepare_profile,
-                cache_root=cache_root,
-                cloud_backend_name=cloud_backend_name,
-                cloud_pool_id=cloud_pool_id,
-                progress=progress,
-            )
-        return WatchEvent(
-            event="intake-validation-retry",
-            path=candidate,
-            intake_id=inspection.intake_id,
-            status=inspection.status,
-            reason=inspection.reason or "bag-invalid",
             details=inspection.details,
         )
     return WatchEvent(
@@ -464,6 +466,7 @@ def _register_candidate(
     cloud_backend_name: str,
     cloud_pool_id: str,
     progress: _VerificationProgressWriter,
+    attempt: IntakeAttempt,
 ) -> WatchEvent:
     session = session_factory()
     try:
@@ -475,7 +478,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=progress,
+                attempt=attempt,
             )
         else:
             outcome = accept_intake(
@@ -486,7 +489,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=progress,
+                attempt=attempt,
             )
         session.commit()
     except IntakeDiscrepancyError as exc:
@@ -566,22 +569,22 @@ def _inspect_with_retries(
     session_factory: sessionmaker[Session] | Callable[[], Session],
     validation_attempts: int,
     verification_progress: Callable[[int, int], None] | None = None,
-) -> InspectReport:
+) -> IntakeAttempt:
     attempts = max(1, validation_attempts)
-    report = _inspect_once(
+    attempt = _inspect_once(
         candidate,
         session_factory=session_factory,
         verification_progress=verification_progress,
     )
     for _ in range(1, attempts):
-        if report.status not in {"incomplete", "invalid"}:
+        if attempt.report.status not in {"incomplete", "invalid"}:
             break
-        report = _inspect_once(
+        attempt = _inspect_once(
             candidate,
             session_factory=session_factory,
             verification_progress=verification_progress,
         )
-    return report
+    return attempt
 
 
 def _inspect_once(
@@ -589,10 +592,10 @@ def _inspect_once(
     *,
     session_factory: sessionmaker[Session] | Callable[[], Session],
     verification_progress: Callable[[int, int], None] | None = None,
-) -> InspectReport:
+) -> IntakeAttempt:
     session = session_factory()
     try:
-        return inspect_intake(
+        return inspect_intake_attempt(
             session,
             candidate,
             verification_progress=verification_progress,
@@ -698,11 +701,12 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
         PACKAGE_INDEX_NAME,
     ):
         _append_path_snapshot(entries, candidate / name, name)
+    for name in (DATA_DIR_NAME, "payload"):
+        payload_root = candidate / name
+        if payload_root.exists():
+            for path in sorted(payload_root.rglob("*")):
+                _append_path_snapshot(entries, path, path.relative_to(candidate).as_posix())
     data_root = candidate / DATA_DIR_NAME
-    if data_root.exists():
-        for path in sorted(data_root.rglob("*")):
-            relpath = f"{DATA_DIR_NAME}/{path.relative_to(data_root).as_posix()}"
-            _append_path_snapshot(entries, path, relpath)
     manifest_path = candidate / MANIFEST_NAME
     try:
         manifest = read_manifest_sha256(manifest_path)
