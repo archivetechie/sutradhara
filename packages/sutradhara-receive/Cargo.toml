@@ -18,6 +18,10 @@ python = ["dep:pyo3"]
 name = "fixtures"
 path = "rust/tests/fixtures.rs"
 
+[[test]]
+name = "windows_names"
+path = "rust/tests/windows_names.rs"
+
 [[bin]]
 name = "sutra-receive"
 path = "rust/src/bin/sutra-receive.rs"

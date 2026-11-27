@@ -1121,6 +1121,7 @@ pub fn plan_payload_units(source: &Path) -> ReceiveResult<PayloadPlan> {
     validate_source_root(&source_root)?;
     let (entries, rejected) = scan_source(&source_root)?;
     check_collisions(&entries)?;
+    check_windows_names(&entries)?;
     let units = entries
         .iter()
         .map(payload_unit_from_entry)
@@ -1887,6 +1888,94 @@ fn check_collisions(entries: &[SourceEntry]) -> ReceiveResult<()> {
         }
     }
     Ok(())
+}
+
+/// Validate the names that an upload plan would place on the Windows share.
+fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
+    let mut first_error = None;
+    let mut offending_paths = 0_usize;
+    for entry in entries {
+        for component in entry.relpath.split('/') {
+            if let Some(rule) = windows_name_violation(component) {
+                offending_paths += 1;
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "cannot receive \"{}\": the name \"{}\" {rule}",
+                        printable_windows_name(&entry.relpath),
+                        printable_windows_name(component),
+                    )
+                });
+                break;
+            }
+        }
+    }
+
+    let Some(mut message) = first_error else {
+        return Ok(());
+    };
+    match offending_paths - 1 {
+        0 => {}
+        1 => message.push_str("; 1 more path in this source breaks a Windows naming rule too"),
+        n => message.push_str(&format!(
+            "; {n} more paths in this source break Windows naming rules too"
+        )),
+    }
+    Err(ReceiveError::new(message))
+}
+
+fn windows_name_violation(component: &str) -> Option<String> {
+    // A package selected as the source has a raw basename. Its controls and
+    // backslashes can be outside the member-name escape grammar.
+    let decoded = unescape_member_name(component);
+    let spelled = decoded.as_deref().unwrap_or(component.as_bytes());
+    if spelled.iter().any(u8::is_ascii_control) {
+        return Some("contains a control character, which Windows does not allow in a name".into());
+    }
+    if let Some(&byte) = spelled.iter().find(|byte| br#"<>:"\|?*"#.contains(byte)) {
+        let character = char::from(byte);
+        return Some(format!(
+            "contains \"{character}\", which Windows does not allow in a name"
+        ));
+    }
+    if component.ends_with(' ') {
+        return Some("ends with a space, which Windows does not allow".into());
+    }
+    if component.ends_with('.') {
+        return Some("ends with a dot, which Windows does not allow".into());
+    }
+    const DEVICES: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
+        "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    ];
+    let stem = component
+        .split_once('.')
+        .map_or(component, |(stem, _)| stem);
+    if DEVICES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return Some(format!("uses the reserved Windows device name \"{stem}\""));
+    }
+    let length = component.encode_utf16().count();
+    if length > 255 {
+        return Some(format!(
+            "is {length} UTF-16 code units long, and Windows allows at most 255"
+        ));
+    }
+    None
+}
+
+fn printable_windows_name(text: &str) -> String {
+    let mut printable = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_control() {
+            push_hex_escape(&mut printable, ch as u8);
+        } else {
+            printable.push(ch);
+        }
+    }
+    printable
 }
 
 fn copy_or_package_entry_with_observer<F>(
