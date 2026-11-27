@@ -44,6 +44,7 @@ from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers import profiles
 from sutradhara.jobs.reconcilers.derivation import make_target_key
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec
+from sutradhara.occurrence import obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.test_retention import _add_condition, _add_intake_with_item, _add_pool, _DeleteBackend
 
@@ -85,7 +86,7 @@ def _cover(
     at: dt.datetime | None = None,
 ) -> Copy:
     identifier = f"bundle-{item.id}-{suffix}"
-    member_name = name or f"{item.intake_id}/{item.as_received_path}"
+    member_name = name or obligated_member_name(item.intake_id, item.as_received_path)
     session.add(Bundle(id=identifier, **bundle_kwargs(seed=identifier), status="sealed"))
     session.flush()
     session.add(
@@ -274,7 +275,9 @@ def test_obligated_release_cli(
         pool = _add_pool(session, artifactclass="original", pool_id="a")
         _intake, item = _seed(session, tmp_path)
         covering = _cover(session, item, pool)
-        other = _cover(session, item, pool, suffix="other", name="another/clip.mov")
+        other = _cover(
+            session, item, pool, suffix="other", name=obligated_member_name("another", "clip.mov")
+        )
         legacy_pool = _add_pool(session, artifactclass="legacy", pool_id="legacy")
         _legacy, legacy_item = _seed(
             session, tmp_path, "legacy", obligated=False, artifactclass="legacy"

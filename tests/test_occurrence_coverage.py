@@ -28,7 +28,7 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.catalog.session import create_all, locator_key, make_engine
 from sutradhara.catalog.types import CopyHealth, CopySource, IntakeSourceKind, IntakeStatus
-from sutradhara.occurrence import CoverageCount
+from sutradhara.occurrence import CoverageCount, obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.test_retention import _add_pool
 
@@ -96,7 +96,7 @@ def _member(
     digest: bytes | None = None,
 ) -> BundleMember:
     identifier = f"bundle-{item.id}-{len(session.new)}-{session.query(Bundle).count()}"
-    name = name or f"{item.intake_id}/{item.as_received_path}"
+    name = name or obligated_member_name(item.intake_id, item.as_received_path)
     artifactclass = artifactclass or item.artifactclass
     bundle = Bundle(
         id=identifier,
@@ -332,7 +332,89 @@ def test_stored_name_matches_enqueue(
     names = dict(session.execute(select(IngestItem.id, occurrence._stored_name())).all())
     for item in items:
         assert names[item.id] == captured[item.id], item.as_received_path
-    assert names[items[1].id] == "delivery/stored.mov"
+    assert names[items[1].id] == "delivery/data/stored.mov"
+
+
+def test_obligated_member_name_across_catalogue_and_enqueue(
+    session: Session, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQL, direct enqueue and held selection agree on every registered spelling."""
+    intake = _intake(session)
+    root = tmp_path / intake.intake_id / "data"
+    intake.manifest_path = str(root.parent / "manifest-sha256.txt")
+    session.add(
+        ArtifactClassPolicyRecord(
+            artifactclass="original",
+            ruleset="keep-all",
+            expect="messy",
+            target_bytes=1000,
+            max_age_seconds=3600,
+            restore_preference=[],
+            min_copies=1,
+            min_impl_families=1,
+        )
+    )
+    items = []
+    for received, stored, expected in (
+        ("plain.mov", None, "plain.mov"),
+        ("DCIM/100MSDCF/DSC09226.JPG", None, "DCIM/100MSDCF/DSC09226.JPG"),
+        ("Café/über.mov", None, "Café/über.mov"),
+        (r"a\\b/x\xff.mov", None, r"a\\b/x\xff.mov"),
+        ("received.mov", "stored/renamed.mov", "stored/renamed.mov"),
+        ("empty.mov", "", "empty.mov"),
+    ):
+        source = root / received
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_bytes(received.encode())
+        metadata = {"source_path": str(source), "payload_root": str(root)}
+        if stored is not None:
+            metadata["stored_member_path"] = stored
+        items.append(
+            (
+                _item(session, intake, received, size=source.stat().st_size, metadata=metadata),
+                expected,
+            )
+        )
+
+    names = dict(session.execute(select(IngestItem.id, occurrence._stored_name())).all())
+    for item, expected in items:
+        assert names[item.id] == obligated_member_name(intake.intake_id, expected)
+        assert names[item.id] == f"{intake.intake_id}/data/{expected}"
+
+    captured = {}
+
+    def capture(_session: Session, **kwargs: Any) -> None:
+        captured.update({item.ingest_item_id: item.stored_archive_path for item in kwargs["items"]})
+
+    monkeypatch.setattr(archive_enqueue, "scan_enqueue_batch", capture)
+    archive_enqueue.enqueue_intake_batch(session, intake_id=intake.intake_id)
+    assert captured == names
+
+    members = []
+    for item, _ in items:
+        member = _member(session, item, name=names[item.id])
+        member.source_metadata = {"ingest_item_id": item.id}
+        members.append(member)
+    session.flush()
+    assert archive_enqueue._held_delivery_selection(session) == []
+    session.delete(members[0])
+    session.flush()
+    assert archive_enqueue._held_delivery_selection(session) == ["delivery"]
+
+
+def test_old_shape_copy_does_not_cover_original(session: Session) -> None:
+    """A verified copy counts once its member has the obligated name."""
+    intake = _intake(session)
+    pool = _add_pool(session, artifactclass="original", pool_id="a")
+    item = _item(session, intake, "x.mov")
+    _copy(session, _member(session, item, name="delivery/x.mov"), pool)
+    coverage = occurrence.occurrence_coverage(session, intake)
+    assert coverage.verified.files == 0
+    assert coverage.not_enqueued.files == 1
+    _copy(session, _member(session, item, name=obligated_member_name("delivery", "x.mov")), pool)
+    coverage = occurrence.occurrence_coverage(session, intake)
+    assert coverage.verified.files == 1
+    assert coverage.total.files == 1
 
 
 def test_set_based() -> None:
@@ -483,7 +565,7 @@ def test_receipt_rows(session: Session) -> None:
     high = _copy(session, plain_member, a)
     low.native_locator = {**low.native_locator, "tape_uuid": "tape-b"}
     # Covered in one required pool only: still a row, for the rows are not a gate.
-    stored_member = _member(session, stored, name="delivery/kept/s.mov")
+    stored_member = _member(session, stored, name="delivery/data/kept/s.mov")
     only = _copy(session, stored_member, a)
     _copy(session, _member(session, derived), a)
     session.flush()
@@ -499,7 +581,7 @@ def test_receipt_rows(session: Session) -> None:
     assert [tuple(row) for row in rows] == [
         (
             "a-received.mov",
-            "delivery/kept/s.mov",
+            "delivery/data/kept/s.mov",
             stored.logical_asset_hash,
             4,
             only.id,
@@ -508,7 +590,7 @@ def test_receipt_rows(session: Session) -> None:
         ),
         (
             "b-plain.mov",
-            "delivery/b-plain.mov",
+            "delivery/data/b-plain.mov",
             plain.logical_asset_hash,
             3,
             low.id,
@@ -517,7 +599,7 @@ def test_receipt_rows(session: Session) -> None:
         ),
         (
             "c-uncovered.mov",
-            "delivery/c-uncovered.mov",
+            "delivery/data/c-uncovered.mov",
             uncovered.logical_asset_hash,
             5,
             None,
@@ -544,7 +626,7 @@ def test_covering_copy_figures(session: Session) -> None:
     first = _member(session, x)
     both = _copy(session, first, pool)
     # The same copy covers y too: a member of its bundle and a locator on it.
-    name = f"{y.intake_id}/{y.as_received_path}"
+    name = obligated_member_name(y.intake_id, y.as_received_path)
     session.add(
         BundleMember(
             bundle_id=first.bundle_id,
