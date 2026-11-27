@@ -1121,6 +1121,7 @@ pub fn plan_payload_units(source: &Path) -> ReceiveResult<PayloadPlan> {
     validate_source_root(&source_root)?;
     let (entries, rejected) = scan_source(&source_root)?;
     check_collisions(&entries)?;
+    check_windows_names(&entries, &source_root)?;
     let units = entries
         .iter()
         .map(payload_unit_from_entry)
@@ -1887,6 +1888,165 @@ fn check_collisions(entries: &[SourceEntry]) -> ReceiveResult<()> {
         }
     }
     Ok(())
+}
+
+/// Validate the names that an upload plan would place on the Windows share.
+fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveResult<()> {
+    use std::collections::HashMap;
+
+    #[derive(Clone, Copy)]
+    struct Member<'a> {
+        name: &'a str,
+        is_file: bool,
+        path_index: usize,
+    }
+
+    #[derive(Default)]
+    struct Directory<'a> {
+        lower: HashMap<String, Member<'a>>,
+        upper: HashMap<String, Member<'a>>,
+        children: HashMap<&'a str, Directory<'a>>,
+    }
+
+    let mut root = Directory::default();
+    let mut first_error = None;
+    let mut offending_paths = 0_usize;
+    for (path_index, entry) in entries.iter().enumerate() {
+        let is_root_package = entry.source_path == source_root;
+        let mut parent = &mut root;
+        let mut components = entry.relpath.split('/').peekable();
+        let mut path_offends = false;
+        while let Some(component) = components.next() {
+            let is_file = components.peek().is_none();
+            let member = Member {
+                name: component,
+                is_file,
+                path_index,
+            };
+            // Keep the earliest witness for each fold, even on an offending path.
+            let lower = parent
+                .lower
+                .entry(component.to_lowercase())
+                .or_insert(member);
+            let upper = parent
+                .upper
+                .entry(windows_upper_key(component))
+                .or_insert(member);
+            let collision = [lower, upper]
+                .into_iter()
+                .filter(|prior| prior.name != component || prior.is_file != is_file)
+                .min_by_key(|prior| prior.path_index);
+
+            if !path_offends
+                && let Some(rule) =
+                    windows_name_violation(component, is_root_package).or_else(|| {
+                        collision.map(|prior| format!(
+                    "and \"{}\" in \"{}\" are one name to Windows, which ignores letter case",
+                    printable_windows_name(prior.name),
+                    printable_windows_name(&entries[prior.path_index].relpath),
+                ))
+                    })
+            {
+                offending_paths += 1;
+                path_offends = true;
+                first_error.get_or_insert_with(|| {
+                    format!(
+                        "cannot receive \"{}\": the name \"{}\" {rule}",
+                        printable_windows_name(&entry.relpath),
+                        printable_windows_name(component),
+                    )
+                });
+            }
+            if !is_file {
+                parent = parent.children.entry(component).or_default();
+            }
+        }
+    }
+
+    let Some(mut message) = first_error else {
+        return Ok(());
+    };
+    match offending_paths - 1 {
+        0 => {}
+        1 => message.push_str("; 1 more path in this source breaks a Windows naming rule too"),
+        n => message.push_str(&format!(
+            "; {n} more paths in this source break Windows naming rules too"
+        )),
+    }
+    Err(ReceiveError::new(message))
+}
+
+fn windows_upper_key(component: &str) -> String {
+    component
+        .chars()
+        .map(|ch| {
+            let mut uppercase = ch.to_uppercase();
+            let first = uppercase.next().unwrap_or(ch);
+            if uppercase.next().is_none() {
+                first
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn windows_name_violation(component: &str, is_root_package: bool) -> Option<String> {
+    // scan_source copies a root package's basename verbatim, even a literal \x41.
+    let decoded = if is_root_package {
+        None
+    } else {
+        unescape_member_name(component).ok()
+    };
+    let spelled = decoded.as_deref().unwrap_or(component.as_bytes());
+    if spelled.iter().any(u8::is_ascii_control) {
+        return Some("contains a control character, which Windows does not allow in a name".into());
+    }
+    if let Some(&byte) = spelled.iter().find(|byte| br#"<>:"\|?*"#.contains(byte)) {
+        let character = char::from(byte);
+        return Some(format!(
+            "contains \"{character}\", which Windows does not allow in a name"
+        ));
+    }
+    if component.ends_with(' ') {
+        return Some("ends with a space, which Windows does not allow".into());
+    }
+    if component.ends_with('.') {
+        return Some("ends with a dot, which Windows does not allow".into());
+    }
+    const DEVICES: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
+        "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+    ];
+    let stem = component
+        .split_once('.')
+        .map_or(component, |(stem, _)| stem);
+    if DEVICES
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return Some(format!("uses the reserved Windows device name \"{stem}\""));
+    }
+    let length = component.encode_utf16().count();
+    if length > 255 {
+        return Some(format!(
+            "is {length} UTF-16 code units long, and Windows allows at most 255"
+        ));
+    }
+    None
+}
+
+fn printable_windows_name(text: &str) -> String {
+    let mut printable = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_control() {
+            push_hex_escape(&mut printable, ch as u8);
+        } else {
+            printable.push(ch);
+        }
+    }
+    printable
 }
 
 fn copy_or_package_entry_with_observer<F>(
