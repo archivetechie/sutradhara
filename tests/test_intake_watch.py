@@ -947,3 +947,84 @@ def test_one_read_parity_with_two_pass_route(tmp_path, monkeypatch, case):
         finally:
             engine.dispose()
     assert snapshots[0] == snapshots[1]
+
+
+@pytest.fixture
+def identity_bag(tmp_path, request):
+    # c1_committed_bag starts the real servicer with tmp_path / "landing".
+    if request.param == "spelling":
+        target = tmp_path / "real-landing"
+        target.mkdir()
+        (tmp_path / "landing").symlink_to(target, target_is_directory=True)
+    return request.param, request.getfixturevalue("c1_committed_bag")
+
+
+@pytest.mark.parametrize(
+    "identity_bag",
+    ["renamed", "sentinel", "other-root", "other-root-registered", "spelling"],
+    indirect=True,
+)
+def test_one_read_identity_binding(identity_bag, tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    from sqlalchemy import select
+
+    from sutradhara.api.store import IdempotencyRecord
+    from sutradhara.intake_watch import TERMINAL_MARKERS
+
+    case, bag = identity_bag
+    root = bag.root.resolve()
+    if case == "renamed":
+        root = root.rename(root.with_name("other-folder"))
+    elif case == "sentinel":
+        path = root / "intake.json"
+        sentinel = json.loads(path.read_text())
+        sentinel["intake_id"] = "another-id"
+        path.write_text(json.dumps(sentinel))
+    elif case.startswith("other-root"):
+        copy = tmp_path / "other-landing" / root.name
+        shutil.copytree(root, copy)
+        if case == "other-root-registered":
+            initial = _watch(root.parent, bag.engine)
+            assert [event.event for event in initial] == ["intake-registered"]
+        root = copy
+    counts = _payload_hash_counts(root, monkeypatch)
+    events = _watch(root.parent, bag.engine)
+    if case.startswith("other-root"):
+        assert [event.event for event in events] == ["intake-identity-refused"]
+        assert events[0].error.startswith("identity: receive row landing root")
+        assert (events[0].intake_id, events[0].status, events[0].reason) == (
+            bag.intake_id,
+            "refused",
+            "landing-root",
+        )
+        assert all(count == 0 for count in counts.values())
+        assert not any((root / name).exists() for name in TERMINAL_MARKERS)
+        assert read_verification_progress(root) is None
+    elif case == "spelling":
+        assert [event.event for event in events] == ["intake-registered"]
+    else:
+        assert [event.event for event in events] == ["intake-quarantined"]
+        marker = json.loads((root / "intake.quarantined.json").read_text())
+        assert marker["intake_id"] == root.name
+        assert any(
+            error.startswith(f"identity: folder {root.name!r}")
+            for error in marker["details"]["errors"]
+        )
+    with session_scope(bag.engine) as session:
+        original = session.get(Intake, bag.intake_id)
+        intent = session.scalars(select(IdempotencyRecord.status)).one()
+        if case == "renamed":
+            assert original is None
+            assert session.get(Intake, root.name).status == IntakeStatus.QUARANTINED
+            assert intent == "started"
+        elif case == "sentinel":
+            assert original.status == IntakeStatus.QUARANTINED
+            assert intent == "quarantined"
+        elif case == "other-root":
+            assert original is None
+            assert intent == "started"
+        else:
+            assert original.status == IntakeStatus.REGISTERED
+            assert intent == "committed"

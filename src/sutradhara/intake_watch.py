@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from sutradhara.catalog.session import make_engine, make_session_factory
 from sutradhara.catalog.types import IntakeStatus
+from sutradhara.grpc.store import GrpcIntake
 from sutradhara.intake import (
     IntakeAttempt,
     IntakeDiscrepancyError,
@@ -379,6 +380,9 @@ def _process_candidate(
 
     progress = _VerificationProgressWriter(candidate)
     try:
+        refusal = _check_landing_root(candidate, session_factory)
+        if refusal is not None:
+            return refusal
         attempt = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
@@ -454,6 +458,32 @@ def _process_candidate(
         reason="unknown-inspect-status",
         details={"status": inspection.status},
     )
+
+
+def _check_landing_root(
+    candidate: Path, session_factory: sessionmaker[Session] | Callable[[], Session]
+) -> WatchEvent | None:
+    """Leave the owning receive intent untouched if this delivery is in another root."""
+
+    session = session_factory()
+    try:
+        row = session.get(GrpcIntake, candidate.name)
+        if row is None or not isinstance(row.landing_root, str) or not row.landing_root:
+            return None
+        row_root = Path(row.landing_root).resolve()
+        parent = candidate.resolve().parent
+        if row_root == parent:
+            return None
+        return WatchEvent(
+            event="intake-identity-refused",
+            path=candidate,
+            intake_id=candidate.name,
+            status="refused",
+            reason="landing-root",
+            error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+        )
+    finally:
+        session.close()
 
 
 def _register_candidate(

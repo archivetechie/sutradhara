@@ -184,6 +184,7 @@ class _ValidatedPayload:
     manifest_digest: str | None
     details: dict[str, Any]
     skipped_count: int | None = None
+    bag_intake_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,6 +228,25 @@ def inspect_intake_attempt(
 
     ctx = _read_intake_context(intake_dir)
     validated = _validate_payload(ctx, verification_progress=verification_progress)
+    folder = ctx.root.name
+    label = validated.bag_intake_id
+    sentinel = ctx.sentinel.get("intake_id")
+    if not folder or sentinel != folder or (ctx.is_bag and label != folder):
+        message = (
+            f"identity: folder {folder!r}, bag Intake-Id {label!r} and sentinel "
+            f"intake_id {sentinel!r} do not agree"
+        )
+        validated = replace(
+            validated,
+            intake_id=folder,
+            valid=False,
+            complete=True,
+            records=[],
+            details={
+                **validated.details,
+                "errors": [*validated.details.get("errors", []), message],
+            },
+        )
     return IntakeAttempt(_inspect_report(session, ctx, validated), ctx, validated)
 
 
@@ -761,6 +781,7 @@ def _validate_payload(
             manifest_digest=digest,
             details=validation.details(),
             skipped_count=_parse_skipped_count(validation.metadata.get("Skipped-Count")),
+            bag_intake_id=validation.metadata.get("Intake-Id"),
         )
     records = _hash_payload(ctx.payload_root, verification_progress=verification_progress)
     return _ValidatedPayload(
