@@ -1121,7 +1121,7 @@ pub fn plan_payload_units(source: &Path) -> ReceiveResult<PayloadPlan> {
     validate_source_root(&source_root)?;
     let (entries, rejected) = scan_source(&source_root)?;
     check_collisions(&entries)?;
-    check_windows_names(&entries)?;
+    check_windows_names(&entries, &source_root)?;
     let units = entries
         .iter()
         .map(payload_unit_from_entry)
@@ -1891,7 +1891,7 @@ fn check_collisions(entries: &[SourceEntry]) -> ReceiveResult<()> {
 }
 
 /// Validate the names that an upload plan would place on the Windows share.
-fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
+fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveResult<()> {
     use std::collections::HashMap;
 
     #[derive(Clone, Copy)]
@@ -1912,6 +1912,7 @@ fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
     let mut first_error = None;
     let mut offending_paths = 0_usize;
     for (path_index, entry) in entries.iter().enumerate() {
+        let is_root_package = entry.source_path == source_root;
         let mut parent = &mut root;
         let mut components = entry.relpath.split('/').peekable();
         let mut path_offends = false;
@@ -1937,13 +1938,14 @@ fn check_windows_names(entries: &[SourceEntry]) -> ReceiveResult<()> {
                 .min_by_key(|prior| prior.path_index);
 
             if !path_offends
-                && let Some(rule) = windows_name_violation(component).or_else(|| {
-                    collision.map(|prior| format!(
+                && let Some(rule) =
+                    windows_name_violation(component, is_root_package).or_else(|| {
+                        collision.map(|prior| format!(
                     "and \"{}\" in \"{}\" are one name to Windows, which ignores letter case",
                     printable_windows_name(prior.name),
                     printable_windows_name(&entries[prior.path_index].relpath),
                 ))
-                })
+                    })
             {
                 offending_paths += 1;
                 path_offends = true;
@@ -1989,10 +1991,13 @@ fn windows_upper_key(component: &str) -> String {
         .collect()
 }
 
-fn windows_name_violation(component: &str) -> Option<String> {
-    // A package selected as the source has a raw basename. Its controls and
-    // backslashes can be outside the member-name escape grammar.
-    let decoded = unescape_member_name(component);
+fn windows_name_violation(component: &str, is_root_package: bool) -> Option<String> {
+    // scan_source copies a root package's basename verbatim, even a literal \x41.
+    let decoded = if is_root_package {
+        None
+    } else {
+        unescape_member_name(component).ok()
+    };
     let spelled = decoded.as_deref().unwrap_or(component.as_bytes());
     if spelled.iter().any(u8::is_ascii_control) {
         return Some("contains a control character, which Windows does not allow in a name".into());

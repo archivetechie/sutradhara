@@ -69,6 +69,28 @@ fn w1_reserved_characters() {
 }
 
 #[test]
+fn w1r_root_package_literal_hex_escape() {
+    let root = source(&[r"a\x41.fcpbundle/clip.mov"]);
+    assert_rule(
+        &root.path().join(r"a\x41.fcpbundle"),
+        r"a\x41.fcpbundle.tar",
+        r"a\x41.fcpbundle.tar",
+        r#"contains "\", which Windows does not allow in a name"#,
+    );
+}
+
+#[test]
+fn w1r_nested_package_literal_hex_escape() {
+    let root = source(&[r"a\x41b.fcpbundle/clip.mov"]);
+    assert_rule(
+        root.path(),
+        r"a\\x41b.fcpbundle.tar",
+        r"a\\x41b.fcpbundle.tar",
+        r#"contains "\", which Windows does not allow in a name"#,
+    );
+}
+
+#[test]
 fn w2_control_characters() {
     let rule = "contains a control character, which Windows does not allow in a name";
     for byte in [0x01, 0x0a, 0x1f, 0x7f] {
