@@ -364,6 +364,9 @@ def _emit_watch_event(event: WatchEvent, *, json_lines: bool) -> None:
     if event.event == "intake-registered":
         click.echo(f"{name}: registered items={event.item_count} jobs={event.jobs_submitted}")
         return
+    if event.event == "intake-identity-refused":
+        click.echo(f"{name}: intake-identity-refused reason={event.reason} error={event.error}")
+        return
     click.echo(f"{name}: {event.event} reason={event.reason}")
 
 

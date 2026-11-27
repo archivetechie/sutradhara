@@ -834,6 +834,81 @@ def test_one_read_drift_discards_and_retries(engine, tmp_path, monkeypatch, chan
     assert [(event.event, event.reason) for event in second] == [expected]
 
 
+def test_payload_mtime_change_after_inspection_retries_not_stable(engine, tmp_path, monkeypatch):
+    """The watcher retries a legacy payload changed between inspection and registration."""
+    import json
+    import os
+
+    from sutradhara import intake_watch as watch
+
+    landing = tmp_path / "landing"
+    root = landing / "20261127-legacy-0001"
+    payload = root / "payload" / "clip.mov"
+    payload.parent.mkdir(parents=True)
+    payload.write_bytes(b"legacy-bytes")
+    (root / "intake.json").write_text(
+        json.dumps(
+            {
+                "intake_id": root.name,
+                "source_kind": "card",
+                "operator": "op",
+                "status": "complete",
+            }
+        )
+    )
+    state = watch.WatchState()
+    inspect = watch._inspect_with_retries
+
+    def drift(*args, **kwargs):
+        inspected = inspect(*args, **kwargs)
+        before = payload.stat()
+        os.utime(payload, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+        return inspected
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "_inspect_with_retries", drift)
+        first = _watch(landing, engine, state=state, artifactclass="video-master")
+    assert [(event.event, event.reason) for event in first] == [
+        ("intake-validation-retry", "not-stable")
+    ]
+    with session_scope(engine) as session:
+        assert session.get(Intake, root.name) is None
+    assert not any((root / name).exists() for name in watch.TERMINAL_MARKERS)
+    second = _watch(landing, engine, state=state, artifactclass="video-master")
+    assert [event.event for event in second] == ["intake-registered"]
+
+
+def test_recheck_transient_share_error_retries_share_transient(engine, tmp_path, monkeypatch):
+    """A transient share failure in the watcher's re-check leaves the delivery retryable."""
+    import errno
+
+    from sutradhara import intake_watch as watch
+
+    root = _one_read_bag(tmp_path)
+    snapshot = watch._stability_snapshot
+    calls = 0
+
+    def fail_recheck(candidate):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError(errno.EIO, "Input/output error")
+        return snapshot(candidate)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "_stability_snapshot", fail_recheck)
+        events = _watch(root.parent, engine)
+    assert [(event.event, event.reason) for event in events] == [
+        ("intake-validation-retry", "share-transient")
+    ]
+    assert calls == 2
+    with session_scope(engine) as session:
+        assert session.get(Intake, root.name) is None
+    assert not any((root / name).exists() for name in watch.TERMINAL_MARKERS)
+    progress = read_verification_progress(root)
+    assert progress is None or progress.state != "failed"
+
+
 def _parity_snapshot(engine, root):
     import json
 
@@ -947,6 +1022,55 @@ def test_one_read_parity_with_two_pass_route(tmp_path, monkeypatch, case):
         finally:
             engine.dispose()
     assert snapshots[0] == snapshots[1]
+
+
+def test_once_cli_exits_nonzero_and_prints_error_on_landing_root_refusal(
+    c1_committed_bag, tmp_path
+):
+    """The one-shot text CLI exposes a wrong-root refusal without changing its intent."""
+    import shutil
+
+    from click.testing import CliRunner
+    from sqlalchemy import select
+
+    from sutradhara.api.store import IdempotencyRecord
+    from sutradhara.cli.main import cli
+
+    bag = c1_committed_bag
+    root = tmp_path / "other-landing" / bag.root.name
+    shutil.copytree(bag.root, root)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "intake",
+            "watch",
+            "--landing-root",
+            str(root.parent),
+            "--once",
+            "--settle-seconds",
+            "0",
+            "--stable-polls",
+            "1",
+        ],
+    )
+    prefix = (
+        f"{root.name}: intake-identity-refused "
+        "reason=landing-root error=identity: receive row landing root"
+    )
+    line_found = any(line.startswith(prefix) for line in result.output.splitlines())
+    assert (result.exit_code, line_found) == (1, True), result.output
+    with session_scope(bag.engine) as session:
+        assert session.get(Intake, bag.intake_id) is None
+        assert session.scalars(select(IdempotencyRecord.status)).one() == "started"
+
+
+def test_is_bad_once_outcome_includes_identity_refused():
+    """One-shot identity refusals fail while retries, skips, and registrations stay benign."""
+    from sutradhara.intake_watch import WatchEvent
+
+    assert WatchEvent(event="intake-identity-refused").is_bad_once_outcome
+    for event in ("intake-validation-retry", "intake-skipped", "intake-registered"):
+        assert not WatchEvent(event=event).is_bad_once_outcome
 
 
 @pytest.fixture
