@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import logging
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -22,11 +23,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from sutradhara.catalog.session import make_engine, make_session_factory
 from sutradhara.catalog.types import IntakeStatus
+from sutradhara.grpc.store import GrpcIntake
 from sutradhara.intake import (
-    InspectReport,
+    IntakeAttempt,
     IntakeDiscrepancyError,
     accept_intake,
-    inspect_intake,
+    inspect_intake_attempt,
     publish_intake_marker,
     register_intake,
 )
@@ -49,7 +51,9 @@ TERMINAL_MARKERS = (
     "intake.discrepancy.json",
 )
 ROUTE_REGISTER_STATUSES = {"ready", "already-registered", "quarantined"}
-VERIFICATION_PROGRESS_PASSES = 2
+VERIFICATION_PROGRESS_PASSES = 1
+VERIFICATION_PROGRESS_INTERVAL = 0.5
+logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], None]
 EventSink = Callable[["WatchEvent"], None]
@@ -374,14 +378,38 @@ def _process_candidate(
             event="intake-skipped", path=candidate, status="skipped", reason="not-stable"
         )
 
+    progress = _VerificationProgressWriter(candidate)
     try:
-        progress = _VerificationProgressWriter(candidate)
-        inspection = _inspect_with_retries(
+        refusal = _check_landing_root(candidate, session_factory)
+        if refusal is not None:
+            return refusal
+        attempt = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
             validation_attempts=validation_attempts,
-            verification_progress=progress.for_pass(0),
+            verification_progress=progress,
         )
+        inspection = attempt.report
+        should_register = (
+            inspection.status in ROUTE_REGISTER_STATUSES or inspection.status == "invalid"
+        )
+        if should_register and not _snapshot_is_unchanged(candidate, state):
+            if inspection.status == "invalid":
+                return WatchEvent(
+                    event="intake-validation-retry",
+                    path=candidate,
+                    intake_id=inspection.intake_id,
+                    status=inspection.status,
+                    reason=inspection.reason or "bag-invalid",
+                    details=inspection.details,
+                )
+            return WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                intake_id=inspection.intake_id,
+                status="retry",
+                reason="not-stable",
+            )
     except Exception as exc:
         if is_transient_share_error(exc):
             return WatchEvent(
@@ -392,7 +420,7 @@ def _process_candidate(
                 error=str(exc),
             )
         _remember_error(candidate, state)
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         return WatchEvent(
             event="intake-error",
             path=candidate,
@@ -401,7 +429,7 @@ def _process_candidate(
             error=str(exc),
         )
 
-    if inspection.status in ROUTE_REGISTER_STATUSES:
+    if should_register:
         return _register_candidate(
             candidate,
             session_factory=session_factory,
@@ -410,7 +438,8 @@ def _process_candidate(
             cache_root=cache_root,
             cloud_backend_name=cloud_backend_name,
             cloud_pool_id=cloud_pool_id,
-            verification_progress=progress.for_pass(1),
+            attempt=attempt,
+            progress=progress,
         )
     if inspection.status == "incomplete":
         return WatchEvent(
@@ -419,26 +448,6 @@ def _process_candidate(
             intake_id=inspection.intake_id,
             status=inspection.status,
             reason=inspection.reason or "bag-incomplete",
-            details=inspection.details,
-        )
-    if inspection.status == "invalid":
-        if _snapshot_is_unchanged(candidate, state):
-            return _register_candidate(
-                candidate,
-                session_factory=session_factory,
-                artifactclass=artifactclass,
-                prepare_profile=prepare_profile,
-                cache_root=cache_root,
-                cloud_backend_name=cloud_backend_name,
-                cloud_pool_id=cloud_pool_id,
-                verification_progress=progress.for_pass(1),
-            )
-        return WatchEvent(
-            event="intake-validation-retry",
-            path=candidate,
-            intake_id=inspection.intake_id,
-            status=inspection.status,
-            reason=inspection.reason or "bag-invalid",
             details=inspection.details,
         )
     return WatchEvent(
@@ -451,6 +460,32 @@ def _process_candidate(
     )
 
 
+def _check_landing_root(
+    candidate: Path, session_factory: sessionmaker[Session] | Callable[[], Session]
+) -> WatchEvent | None:
+    """Leave the owning receive intent untouched if this delivery is in another root."""
+
+    session = session_factory()
+    try:
+        row = session.get(GrpcIntake, candidate.name)
+        if row is None or not isinstance(row.landing_root, str) or not row.landing_root:
+            return None
+        row_root = Path(row.landing_root).resolve()
+        parent = candidate.resolve().parent
+        if row_root == parent:
+            return None
+        return WatchEvent(
+            event="intake-identity-refused",
+            path=candidate,
+            intake_id=candidate.name,
+            status="refused",
+            reason="landing-root",
+            error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+        )
+    finally:
+        session.close()
+
+
 def _register_candidate(
     candidate: Path,
     *,
@@ -460,7 +495,8 @@ def _register_candidate(
     cache_root: Path,
     cloud_backend_name: str,
     cloud_pool_id: str,
-    verification_progress: Callable[[int, int], None] | None = None,
+    progress: _VerificationProgressWriter,
+    attempt: IntakeAttempt,
 ) -> WatchEvent:
     session = session_factory()
     try:
@@ -472,7 +508,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=verification_progress,
+                attempt=attempt,
             )
         else:
             outcome = accept_intake(
@@ -483,7 +519,7 @@ def _register_candidate(
                 cache_root=cache_root,
                 cloud_backend_name=cloud_backend_name,
                 cloud_pool_id=cloud_pool_id,
-                verification_progress=verification_progress,
+                attempt=attempt,
             )
         session.commit()
     except IntakeDiscrepancyError as exc:
@@ -496,7 +532,7 @@ def _register_candidate(
                 intake_id=exc.intake_id,
                 terminal_state="failed",
             )
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         publish_intake_marker(exc.marker)
         return WatchEvent(
             event="intake-discrepancy",
@@ -525,7 +561,7 @@ def _register_candidate(
                 intake_id=candidate.name,
                 terminal_state="failed",
             )
-        _write_verification_failed(candidate)
+        _write_verification_failed(progress)
         return WatchEvent(
             event="intake-error",
             path=candidate,
@@ -537,7 +573,7 @@ def _register_candidate(
         session.close()
 
     publish_intake_marker(outcome.marker)
-    _write_verification_completed(candidate)
+    _write_verification_completed(progress)
     if outcome.status == IntakeStatus.QUARANTINED.value:
         event_name = "intake-quarantined"
     elif outcome.reason == "already-registered":
@@ -563,22 +599,22 @@ def _inspect_with_retries(
     session_factory: sessionmaker[Session] | Callable[[], Session],
     validation_attempts: int,
     verification_progress: Callable[[int, int], None] | None = None,
-) -> InspectReport:
+) -> IntakeAttempt:
     attempts = max(1, validation_attempts)
-    report = _inspect_once(
+    attempt = _inspect_once(
         candidate,
         session_factory=session_factory,
         verification_progress=verification_progress,
     )
     for _ in range(1, attempts):
-        if report.status not in {"incomplete", "invalid"}:
+        if attempt.report.status not in {"incomplete", "invalid"}:
             break
-        report = _inspect_once(
+        attempt = _inspect_once(
             candidate,
             session_factory=session_factory,
             verification_progress=verification_progress,
         )
-    return report
+    return attempt
 
 
 def _inspect_once(
@@ -586,10 +622,10 @@ def _inspect_once(
     *,
     session_factory: sessionmaker[Session] | Callable[[], Session],
     verification_progress: Callable[[int, int], None] | None = None,
-) -> InspectReport:
+) -> IntakeAttempt:
     session = session_factory()
     try:
-        return inspect_intake(
+        return inspect_intake_attempt(
             session,
             candidate,
             verification_progress=verification_progress,
@@ -599,54 +635,43 @@ def _inspect_once(
 
 
 class _VerificationProgressWriter:
-    """Write cumulative verification bytes across watcher validation passes."""
+    """Track one candidate's verification bytes even when its sidecar is unavailable."""
 
     def __init__(self, intake_dir: Path) -> None:
         self.intake_dir = intake_dir
+        self.last_numbers = (0, 0)
+        self.last_write: float | None = None
 
-    def for_pass(self, pass_index: int) -> Callable[[int, int], None]:
-        """Return a progress sink for one validation pass."""
+    def __call__(self, bytes_verified: int, bytes_total: int) -> None:
+        total = max(0, bytes_total) * VERIFICATION_PROGRESS_PASSES
+        self.last_numbers = (min(total, max(0, bytes_verified)), total)
+        now = time.monotonic()
+        if self.last_write is None or now - self.last_write >= VERIFICATION_PROGRESS_INTERVAL:
+            self.last_write = now
+            self.write("running", *self.last_numbers)
 
-        def update(bytes_verified: int, bytes_total: int) -> None:
-            total = max(0, int(bytes_total))
-            cumulative_total = total * VERIFICATION_PROGRESS_PASSES
-            cumulative_verified = (pass_index * total) + max(0, int(bytes_verified))
+    def write(self, state: str, verified: int, total: int) -> None:
+        try:
             write_verification_progress(
-                self.intake_dir,
-                state="running",
-                bytes_verified=cumulative_verified,
-                bytes_total=cumulative_total,
+                self.intake_dir, state=state, bytes_verified=verified, bytes_total=total
             )
+        except OSError as exc:
+            logger.warning("Could not write verification progress for %s: %s", self.intake_dir, exc)
 
-        return update
-
-
-def _write_verification_completed(candidate: Path) -> None:
-    current = _read_progress_numbers(candidate)
-    total = current[1]
-    write_verification_progress(
-        candidate,
-        state="completed",
-        bytes_verified=total,
-        bytes_total=total,
-    )
+    def numbers(self) -> tuple[int, int]:
+        current = read_verification_progress(self.intake_dir)
+        if current is None:
+            return self.last_numbers
+        return current.bytes_verified, current.bytes_total
 
 
-def _write_verification_failed(candidate: Path) -> None:
-    current = _read_progress_numbers(candidate)
-    write_verification_progress(
-        candidate,
-        state="failed",
-        bytes_verified=current[0],
-        bytes_total=current[1],
-    )
+def _write_verification_completed(progress: _VerificationProgressWriter) -> None:
+    _, total = progress.numbers()
+    progress.write("completed", total, total)
 
 
-def _read_progress_numbers(candidate: Path) -> tuple[int, int]:
-    progress = read_verification_progress(candidate)
-    if progress is None:
-        return (0, 0)
-    return (progress.bytes_verified, progress.bytes_total)
+def _write_verification_failed(progress: _VerificationProgressWriter) -> None:
+    progress.write("failed", *progress.numbers())
 
 
 def _candidate_dirs(landing_root: Path) -> list[Path]:
@@ -706,11 +731,12 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
         PACKAGE_INDEX_NAME,
     ):
         _append_path_snapshot(entries, candidate / name, name)
+    for name in (DATA_DIR_NAME, "payload"):
+        payload_root = candidate / name
+        if payload_root.exists():
+            for path in sorted(payload_root.rglob("*")):
+                _append_path_snapshot(entries, path, path.relative_to(candidate).as_posix())
     data_root = candidate / DATA_DIR_NAME
-    if data_root.exists():
-        for path in sorted(data_root.rglob("*")):
-            relpath = f"{DATA_DIR_NAME}/{path.relative_to(data_root).as_posix()}"
-            _append_path_snapshot(entries, path, relpath)
     manifest_path = candidate / MANIFEST_NAME
     try:
         manifest = read_manifest_sha256(manifest_path)

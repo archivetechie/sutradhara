@@ -184,6 +184,16 @@ class _ValidatedPayload:
     manifest_digest: str | None
     details: dict[str, Any]
     skipped_count: int | None = None
+    bag_intake_id: str | None = None
+
+
+@dataclass(frozen=True)
+class IntakeAttempt:
+    """Inspection result and the evidence registration may reuse for this delivery."""
+
+    report: InspectReport
+    _context: _IntakeContext
+    _validated: _ValidatedPayload
 
 
 def inspect_landing_root(
@@ -205,6 +215,44 @@ def inspect_intake(
 
     ctx = _read_intake_context(intake_dir)
     validated = _validate_payload(ctx, verification_progress=verification_progress)
+    return _inspect_report(session, ctx, validated)
+
+
+def inspect_intake_attempt(
+    session: Session,
+    intake_dir: str | Path,
+    *,
+    verification_progress: VerificationProgressSink | None = None,
+) -> IntakeAttempt:
+    """Inspect once and retain the validated records for the watcher's deciding transaction."""
+
+    ctx = _read_intake_context(intake_dir)
+    validated = _validate_payload(ctx, verification_progress=verification_progress)
+    folder = ctx.root.name
+    label = validated.bag_intake_id
+    sentinel = ctx.sentinel.get("intake_id")
+    if not folder or sentinel != folder or (ctx.is_bag and label != folder):
+        message = (
+            f"identity: folder {folder!r}, bag Intake-Id {label!r} and sentinel "
+            f"intake_id {sentinel!r} do not agree"
+        )
+        validated = replace(
+            validated,
+            intake_id=folder,
+            valid=False,
+            complete=True,
+            records=[],
+            details={
+                **validated.details,
+                "errors": [*validated.details.get("errors", []), message],
+            },
+        )
+    return IntakeAttempt(_inspect_report(session, ctx, validated), ctx, validated)
+
+
+def _inspect_report(
+    session: Session, ctx: _IntakeContext, validated: _ValidatedPayload
+) -> InspectReport:
     existing = session.get(Intake, validated.intake_id)
     artifactclass = _optional_str(validated.metadata.get("artifactclass"))
     if existing is not None and existing.status == IntakeStatus.REGISTERED:
@@ -275,11 +323,18 @@ def register_intake(
     cloud_backend_name: str = "cloud-temp",
     cloud_pool_id: str = "cloud-temp",
     verification_progress: VerificationProgressSink | None = None,
+    attempt: IntakeAttempt | None = None,
 ) -> IntakeRegisterOutcome:
     """Validate and explicitly admit one intake into the catalog."""
 
-    ctx = _read_intake_context(intake_dir)
-    validated = _validate_payload(ctx, verification_progress=verification_progress)
+    if attempt is None:
+        ctx = _read_intake_context(intake_dir)
+        validated = _validate_payload(ctx, verification_progress=verification_progress)
+    else:
+        ctx = attempt._context
+        if ctx.root != Path(intake_dir).resolve():
+            raise ValueError(f"intake attempt is for {ctx.root}, not {intake_dir}")
+        validated = attempt._validated
     resolved_class = _resolve_artifactclass(ctx, validated.metadata, artifactclass)
     metadata = {**validated.metadata, "artifactclass": resolved_class}
     existing = session.get(Intake, validated.intake_id)
@@ -466,6 +521,7 @@ def accept_intake(
     cloud_backend_name: str = "cloud-temp",
     cloud_pool_id: str = "cloud-temp",
     verification_progress: VerificationProgressSink | None = None,
+    attempt: IntakeAttempt | None = None,
 ) -> IntakeRegisterOutcome:
     """Register one intake and optionally prepare it in the caller's transaction."""
 
@@ -477,6 +533,7 @@ def accept_intake(
         cloud_backend_name=cloud_backend_name,
         cloud_pool_id=cloud_pool_id,
         verification_progress=verification_progress,
+        attempt=attempt,
     )
     if prepare_profile is None or outcome.status != IntakeStatus.REGISTERED.value:
         return outcome
@@ -724,6 +781,7 @@ def _validate_payload(
             manifest_digest=digest,
             details=validation.details(),
             skipped_count=_parse_skipped_count(validation.metadata.get("Skipped-Count")),
+            bag_intake_id=validation.metadata.get("Intake-Id"),
         )
     records = _hash_payload(ctx.payload_root, verification_progress=verification_progress)
     return _ValidatedPayload(
@@ -875,6 +933,12 @@ def _transition_receive_intent(
     )
 
 
+def _signed_inode(value: int | None) -> int | None:
+    """Store the inode's 64 bits in the catalog's signed integer column."""
+
+    return value - 2**64 if value is not None and value >= 2**63 else value
+
+
 def _register_payload_record(
     session: Session,
     intake: Intake,
@@ -933,7 +997,7 @@ def _register_payload_record(
             as_received_path=as_received_path,
             virtual_path=as_received_path,
             st_dev=record.st_dev,
-            st_ino=record.st_ino,
+            st_ino=_signed_inode(record.st_ino),
             size_bytes=record.size_bytes,
             artifactclass=intake.artifactclass,
             disposition=disposition,
@@ -948,7 +1012,7 @@ def _register_payload_record(
         item.logical_asset = asset
         item.virtual_path = item.virtual_path or as_received_path
         item.st_dev = record.st_dev
-        item.st_ino = record.st_ino
+        item.st_ino = _signed_inode(record.st_ino)
         item.size_bytes = record.size_bytes
         item.artifactclass = intake.artifactclass
         item.item_metadata = {**(item.item_metadata or {}), **metadata}

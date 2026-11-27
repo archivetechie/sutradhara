@@ -49,7 +49,7 @@ def test_watch_once_registers_completed_receive(
     progress = read_verification_progress(result.intake_dir)
     assert progress is not None
     assert progress.state == "completed"
-    assert progress.bytes_verified == progress.bytes_total == 10
+    assert progress.bytes_verified == progress.bytes_total == 5
     with session_scope(engine) as session:
         intake = session.get(Intake, result.intake_id)
         assert intake is not None
@@ -340,7 +340,7 @@ def test_c1_watch_share_faults_leave_no_verdict(c1_committed_bag, monkeypatch, f
             def checksum(path, *args, **kwargs):
                 if Path(path).name == core.TAGMANIFEST_NAME:
                     validations[0] += 1
-                    if validations[0] == (1 if fault == "inspect" else 2):
+                    if validations[0] == 1:
                         raise OSError(errno.EIO, "watch tagmanifest")
                 return read(path, *args, **kwargs)
 
@@ -607,3 +607,424 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
             assert list(session.scalars(select(Job).where(Job.kind == "cloud-blob"))) == []
     finally:
         engine.dispose()
+
+
+def _one_read_bag(parent, *, files=3, packaged=False):
+    source = parent / "source"
+    members = source / "Project.fcpbundle" if packaged else source
+    members.mkdir(parents=True)
+    for index in range(files):
+        (members / f"clip-{index:02}.mov").write_bytes(b"x" * (index + 1))
+    return receive_source(
+        source,
+        landing=parent / "landing",
+        source_kind="card",
+        operator="op",
+        artifactclass="video-master",
+    ).intake_dir
+
+
+def _watch(landing, engine, **kwargs):
+    return process_landing_once(
+        landing,
+        engine=engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        cache_root=landing.parent / "cache",
+        cloud_backend_name="none",
+        use_lock=False,
+        **kwargs,
+    )
+
+
+def test_one_read_progress_one_pass_and_throttled(engine, tmp_path, monkeypatch):
+    import time
+    from itertools import count
+    from types import SimpleNamespace
+
+    from sutradhara import intake_watch as watch
+
+    writes = []
+    write = watch.write_verification_progress
+
+    def record(path, **kwargs):
+        writes.append((kwargs["state"], kwargs["bytes_verified"], kwargs["bytes_total"]))
+        return write(path, **kwargs)
+
+    monkeypatch.setattr(watch, "write_verification_progress", record)
+    for name, clock in [("fixed", lambda: 0.0), ("advancing", count(0.0, 1.0).__next__)]:
+        root = _one_read_bag(tmp_path / name, files=20)
+        total = sum(path.stat().st_size for path in (root / "data").iterdir())
+        monkeypatch.setattr(
+            watch,
+            "time",
+            SimpleNamespace(
+                monotonic=clock,
+                time=time.time,
+                sleep=time.sleep,
+            ),
+        )
+        writes.clear()
+        events = _watch(root.parent, engine)
+        running = [entry for entry in writes if entry[0] == "running"]
+        if name == "fixed":
+            assert len(running) == 1
+        else:
+            assert len(running) > 1
+        assert writes == [*running, ("completed", total, total)]
+        assert [event.event for event in events] == ["intake-registered"]
+
+
+def test_one_read_progress_errors_never_fail_the_watcher(engine, tmp_path, monkeypatch):
+    import errno
+
+    from sutradhara import intake_watch as watch
+
+    root = _one_read_bag(tmp_path)
+
+    def deny(*args, **kwargs):
+        raise OSError(errno.EACCES, "progress write denied")
+
+    monkeypatch.setattr(watch, "write_verification_progress", deny)
+    events = _watch(root.parent, engine)
+    assert [event.event for event in events] == ["intake-registered"]
+    assert (root / "intake.verified.json").is_file()
+    with session_scope(engine) as session:
+        assert session.get(Intake, root.name).status == IntakeStatus.REGISTERED
+
+
+@pytest.mark.parametrize("route", ["watcher", "cli"])
+def test_one_read_inode_stored_signed(engine, tmp_path, monkeypatch, route):
+    from dataclasses import replace
+
+    from sqlalchemy import select
+
+    from sutradhara import intake
+    from sutradhara.catalog.models import IngestItem
+
+    root = _one_read_bag(tmp_path)
+    validate = intake.validate_bag
+
+    def inject_inodes(*args, **kwargs):
+        result = validate(*args, **kwargs)
+        inodes = (2**63 - 1, 2**63, 2**64 - 1)
+        records = tuple(
+            replace(record, st_ino=ino)
+            for record, ino in zip(result.actual_records, inodes, strict=True)
+        )
+        return replace(result, actual_records=records)
+
+    monkeypatch.setattr(intake, "validate_bag", inject_inodes)
+    if route == "watcher":
+        events = _watch(root.parent, engine)
+        assert [event.event for event in events] == ["intake-registered"]
+    else:
+        with session_scope(engine) as session:
+            register_intake(session, root, cache_root=tmp_path / "cache", cloud_backend_name="none")
+    with session_scope(engine) as session:
+        assert session.execute(
+            select(IngestItem.as_received_path, IngestItem.st_ino).order_by(
+                IngestItem.as_received_path
+            )
+        ).all() == [
+            ("clip-00.mov", 2**63 - 1),
+            ("clip-01.mov", -(2**63)),
+            ("clip-02.mov", -1),
+        ]
+
+
+def _payload_hash_counts(root, monkeypatch):
+    """Count each payload hash at either its Python or its native entry point."""
+    from sutradhara_receive import core
+
+    counts = {path: 0 for path in (root / "data").rglob("*") if path.is_file()}
+    python_hash = core.sha256_file
+    native = core._native
+
+    def count_python(path, *, progress=None):
+        path = Path(path)
+        if path in counts and (native is None or progress is not None):
+            counts[path] += 1
+        return python_hash(path, progress=progress)
+
+    class CountNative:
+        def __getattr__(self, name):
+            return getattr(native, name)
+
+        def sha256_file(self, path):
+            if Path(path) in counts:
+                counts[Path(path)] += 1
+            return native.sha256_file(path)
+
+        def hash_payload_tree_json(self, directory, **kwargs):
+            for path in counts:
+                if path.is_relative_to(directory):
+                    counts[path] += 1
+            return native.hash_payload_tree_json(directory, **kwargs)
+
+    monkeypatch.setattr(core, "sha256_file", count_python)
+    if native is not None:
+        monkeypatch.setattr(core, "_native", CountNative())
+    return counts
+
+
+def _flip_one_byte(root):
+    path = root / "data" / "clip-00.mov"
+    payload = path.read_bytes()
+    path.write_bytes(bytes([payload[0] ^ 1]) + payload[1:])
+
+
+@pytest.mark.parametrize("route", ["register", "accept", "already-registered", "invalid"])
+def test_one_read_payload_opened_once(engine, tmp_path, monkeypatch, route):
+    from sutradhara.jobs.reconcilers import profiles
+
+    root = _one_read_bag(tmp_path)
+    profile = None
+    if route == "already-registered":
+        with session_scope(engine) as session:
+            register_intake(session, root, cloud_backend_name="none", cache_root=tmp_path / "cache")
+    elif route == "accept":
+        profile = "one-read"
+        monkeypatch.setitem(profiles.PROFILES, ("video-master", profile), ())
+    elif route == "invalid":
+        _flip_one_byte(root)
+    counts = _payload_hash_counts(root, monkeypatch)
+    events = _watch(root.parent, engine, prepare_profile=profile)
+    assert list(counts.values()) == [1, 1, 1]
+    expected = {"invalid": "intake-quarantined", "already-registered": "intake-already-registered"}
+    assert [event.event for event in events] == [expected.get(route, "intake-registered")]
+
+
+@pytest.mark.parametrize("change", ["mtime", "late-file"])
+def test_one_read_drift_discards_and_retries(engine, tmp_path, monkeypatch, change):
+    import os
+
+    from sutradhara import intake_watch as watch
+
+    root = _one_read_bag(tmp_path)
+    state = watch.WatchState()
+    inspect = watch._inspect_with_retries
+
+    def change_after_inspection(*args, **kwargs):
+        inspected = inspect(*args, **kwargs)
+        if change == "mtime":
+            path = root / "data" / "clip-00.mov"
+            before = path.stat()
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+        else:
+            (root / "data" / "late.mov").write_bytes(b"late")
+        return inspected
+
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "_inspect_with_retries", change_after_inspection)
+        events = _watch(root.parent, engine, state=state)
+    assert [(event.event, event.reason) for event in events] == [
+        ("intake-validation-retry", "not-stable")
+    ]
+    with session_scope(engine) as session:
+        assert session.get(Intake, root.name) is None
+    assert not any((root / name).exists() for name in watch.TERMINAL_MARKERS)
+    second = _watch(root.parent, engine, state=state)
+    expected = (
+        ("intake-registered", None)
+        if change == "mtime"
+        else ("intake-validation-retry", "bag-incomplete")
+    )
+    assert [(event.event, event.reason) for event in second] == [expected]
+
+
+def _parity_snapshot(engine, root):
+    import json
+
+    from sqlalchemy import select
+
+    from sutradhara.catalog.models import IngestItem, LogicalAsset
+    from sutradhara.intake_watch import TERMINAL_MARKERS
+
+    landing = root.parent
+    with session_scope(engine) as session:
+        intake = session.scalars(select(Intake)).one()
+        intake_fields = (
+            intake.intake_id,
+            intake.status,
+            intake.artifactclass,
+            intake.source_kind,
+            intake.operator,
+            intake.label,
+            intake.manifest_digest,
+            intake.skipped_count,
+            intake.requested_profile,
+            intake.handover_team_root,
+            Path(intake.manifest_path).relative_to(landing),
+        )
+        items = {}
+        for item in session.scalars(select(IngestItem)):
+            metadata = dict(item.item_metadata)
+            # Stored paths can point at a package's tar instead of the logical member name.
+            inode = Path(metadata["source_path"]).lstat().st_ino
+            assert item.st_ino == (inode - 2**64 if inode >= 2**63 else inode)
+            for name in ("source_path", "payload_root", "package_index_path"):
+                if name in metadata:
+                    metadata[name] = str(
+                        Path("<landing>") / Path(metadata[name]).relative_to(landing)
+                    )
+            items[item.as_received_path] = (
+                item.virtual_path,
+                item.size_bytes,
+                item.logical_asset_hash,
+                item.disposition,
+                item.prior_intake_id,
+                item.disposition_evidence,
+                metadata,
+            )
+        assets = {
+            asset.content_sha256: (
+                asset.size_bytes,
+                asset.human_label,
+                asset.media_kind,
+                asset.media_info,
+                asset.validity,
+                asset.validity_note,
+                asset.rejected_by,
+                asset.rejection_reason,
+            )
+            for asset in session.scalars(select(LogicalAsset))
+        }
+    markers = {}
+    for name in TERMINAL_MARKERS:
+        path = root / name
+        if path.exists():
+            marker = json.loads(path.read_text())
+            marker.pop("registered_at", None)
+            marker.pop("quarantined_at", None)
+            if marker.get("manifest_path"):
+                marker["manifest_path"] = Path(marker["manifest_path"]).relative_to(landing)
+            markers[name] = marker
+    return intake_fields, items, assets, markers
+
+
+@pytest.mark.parametrize("case", ["plain", "packaged", "invalid", "accept"])
+def test_one_read_parity_with_two_pass_route(tmp_path, monkeypatch, case):
+    import shutil
+
+    from sutradhara.intake import accept_intake, inspect_intake, publish_intake_marker
+    from sutradhara.jobs.reconcilers import profiles
+
+    bag = _one_read_bag(tmp_path / "original", packaged=case == "packaged")
+    if case == "packaged":
+        assert [p.name for p in (bag / "data").iterdir()] == ["Project.fcpbundle.tar"]
+        assert (bag / "package-index.json").is_file()
+    if case == "invalid":
+        _flip_one_byte(bag)
+    profile = "one-read" if case == "accept" else None
+    if profile:
+        monkeypatch.setitem(profiles.PROFILES, ("video-master", profile), ())
+
+    snapshots = []
+    for route in ("standalone", "watcher"):
+        root = tmp_path / route / "landing" / bag.name
+        shutil.copytree(bag, root)
+        engine = make_engine("sqlite:///:memory:")
+        try:
+            create_all(engine)
+            if route == "standalone":
+                kwargs = dict(cloud_backend_name="none", cache_root=root.parent.parent / "cache")
+                with session_scope(engine) as session:
+                    inspect_intake(session, root)
+                with session_scope(engine) as session:
+                    if profile:
+                        outcome = accept_intake(session, root, prepare_profile=profile, **kwargs)
+                    else:
+                        outcome = register_intake(session, root, **kwargs)
+                publish_intake_marker(outcome.marker)
+            else:
+                events = _watch(root.parent, engine, prepare_profile=profile)
+                assert [event.event for event in events] == [
+                    "intake-quarantined" if case == "invalid" else "intake-registered"
+                ]
+            snapshots.append(_parity_snapshot(engine, root))
+        finally:
+            engine.dispose()
+    assert snapshots[0] == snapshots[1]
+
+
+@pytest.fixture
+def identity_bag(tmp_path, request):
+    # c1_committed_bag starts the real servicer with tmp_path / "landing".
+    if request.param == "spelling":
+        target = tmp_path / "real-landing"
+        target.mkdir()
+        (tmp_path / "landing").symlink_to(target, target_is_directory=True)
+    return request.param, request.getfixturevalue("c1_committed_bag")
+
+
+@pytest.mark.parametrize(
+    "identity_bag",
+    ["renamed", "sentinel", "other-root", "other-root-registered", "spelling"],
+    indirect=True,
+)
+def test_one_read_identity_binding(identity_bag, tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    from sqlalchemy import select
+
+    from sutradhara.api.store import IdempotencyRecord
+    from sutradhara.intake_watch import TERMINAL_MARKERS
+
+    case, bag = identity_bag
+    root = bag.root.resolve()
+    if case == "renamed":
+        root = root.rename(root.with_name("other-folder"))
+    elif case == "sentinel":
+        path = root / "intake.json"
+        sentinel = json.loads(path.read_text())
+        sentinel["intake_id"] = "another-id"
+        path.write_text(json.dumps(sentinel))
+    elif case.startswith("other-root"):
+        copy = tmp_path / "other-landing" / root.name
+        shutil.copytree(root, copy)
+        if case == "other-root-registered":
+            initial = _watch(root.parent, bag.engine)
+            assert [event.event for event in initial] == ["intake-registered"]
+        root = copy
+    counts = _payload_hash_counts(root, monkeypatch)
+    events = _watch(root.parent, bag.engine)
+    if case.startswith("other-root"):
+        assert [event.event for event in events] == ["intake-identity-refused"]
+        assert events[0].error.startswith("identity: receive row landing root")
+        assert (events[0].intake_id, events[0].status, events[0].reason) == (
+            bag.intake_id,
+            "refused",
+            "landing-root",
+        )
+        assert all(count == 0 for count in counts.values())
+        assert not any((root / name).exists() for name in TERMINAL_MARKERS)
+        assert read_verification_progress(root) is None
+    elif case == "spelling":
+        assert [event.event for event in events] == ["intake-registered"]
+    else:
+        assert [event.event for event in events] == ["intake-quarantined"]
+        marker = json.loads((root / "intake.quarantined.json").read_text())
+        assert marker["intake_id"] == root.name
+        assert any(
+            error.startswith(f"identity: folder {root.name!r}")
+            for error in marker["details"]["errors"]
+        )
+    with session_scope(bag.engine) as session:
+        original = session.get(Intake, bag.intake_id)
+        intent = session.scalars(select(IdempotencyRecord.status)).one()
+        if case == "renamed":
+            assert original is None
+            assert session.get(Intake, root.name).status == IntakeStatus.QUARANTINED
+            assert intent == "started"
+        elif case == "sentinel":
+            assert original.status == IntakeStatus.QUARANTINED
+            assert intent == "quarantined"
+        elif case == "other-root":
+            assert original is None
+            assert intent == "started"
+        else:
+            assert original.status == IntakeStatus.REGISTERED
+            assert intent == "committed"
