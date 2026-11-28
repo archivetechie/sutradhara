@@ -48,6 +48,7 @@ from sutradhara.archive_restore import (
     read_member_bytes,
 )
 from sutradhara.arrangement import SourceMapEntry, render_source_map
+from sutradhara.artifactclass_policy import hdcache_policy_from_json
 from sutradhara.backend.port import (
     BackendError,
     BackendMediaError,
@@ -1290,7 +1291,8 @@ def _flush_bundle(
         _record_bundle_copy_outbox(session, bundle.id)
     _schedule_bundle_copy_fast_path(session, bundle.id)
     set_committed_value(bundle, "members", _current_bundle_members(session, bundle_id))
-    enqueue_post_flush_hdcache_fills(session, bundle.id)
+    if _any_member_class_caches(session, bundle):
+        enqueue_post_flush_hdcache_fills(session, bundle.id)
     return FanoutResult(
         bundle.id,
         tuple(copy_ids),
@@ -1300,6 +1302,19 @@ def _flush_bundle(
         condition_reason=condition_reason,
         condition_message=condition_message,
     )
+
+
+def _any_member_class_caches(session: Session, bundle: Bundle) -> bool:
+    """Check the flushed batch's member classes for an enabled disk cache policy."""
+    classes = {member.artifactclass for member in bundle.members}
+    if not classes:
+        return False
+    configs = session.scalars(
+        select(ArtifactClassPolicyRecord.hdcache_config).where(
+            ArtifactClassPolicyRecord.artifactclass.in_(classes)
+        )
+    )
+    return any(hdcache_policy_from_json(raw).enabled for raw in configs)
 
 
 # The map route requires one containing root and a group bundle's sources are
