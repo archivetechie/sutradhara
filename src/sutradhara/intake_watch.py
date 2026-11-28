@@ -95,7 +95,12 @@ class WatchEvent:
     def is_bad_once_outcome(self) -> bool:
         """Return true when a one-shot run should surface a nonzero exit."""
 
-        return self.event in {"intake-quarantined", "intake-discrepancy", "intake-error"}
+        return self.event in {
+            "intake-quarantined",
+            "intake-discrepancy",
+            "intake-error",
+            "intake-identity-refused",
+        }
 
 
 @dataclass
