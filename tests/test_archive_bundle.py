@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, event, inspect, select
+from sqlalchemy.orm import Session
 
 from sutradhara.archive_bundle import (
     UnknownBundlePool,
@@ -226,3 +228,117 @@ def test_enqueue_artifact_escapes_default_member_path_from_raw_filename(
         )
 
         assert member.member_path == r"legacy-\xff\\name.bin"
+
+
+def _add_enqueue_policy(session: Session) -> ArtifactClassPolicyRecord:
+    """Set up an archive class whose accumulator stays open throughout these tests."""
+    policy = ArtifactClassPolicyRecord(
+        artifactclass="o-archive",
+        ruleset="rem-object.o.v1",
+        expect="messy",
+        target_bytes=10**9,
+        max_age_seconds=3600,
+        restore_preference=[],
+    )
+    backend = Backend(
+        name="rem",
+        kind=BackendKind.REM_TAPE,
+        tier=BackendTier.SELF_DESCRIBING,
+    )
+    session.add(backend)
+    session.flush()
+    session.add(
+        Pool(
+            id="archive-pool",
+            backend_id=backend.id,
+            representation=Representation.REM_OBJECT_V1.value,
+        )
+    )
+    session.add(ArtifactClassPool(artifactclass="o-archive", pool_id="archive-pool", active=True))
+    session.add(policy)
+    session.flush()
+    return policy
+
+
+def test_open_bundle_lookup_leaves_its_collections_unloaded(engine: Engine, tmp_path: Path) -> None:
+    """The production lookup defers collections and still reads members on access."""
+    with session_scope(engine) as s:
+        policy = _add_enqueue_policy(s)
+        for i in range(5):
+            data = f"member-{i}".encode()
+            source = tmp_path / f"member-{i}.bin"
+            source.write_bytes(data)
+            asset_hash = _hash(data)
+            s.add(LogicalAsset(content_sha256=asset_hash, size_bytes=len(data)))
+            s.flush()
+            enqueue_artifact(
+                s,
+                artifactclass="o-archive",
+                policy=policy,
+                logical_asset_hash=asset_hash,
+                source_path=source,
+            )
+
+    with session_scope(engine) as s:
+        policy = s.get(ArtifactClassPolicyRecord, "o-archive")
+        assert policy is not None
+        bundle, created = get_or_create_open_bundle(s, artifactclass="o-archive", policy=policy)
+
+        assert created is False
+        assert {"members", "locators", "copies", "review_decisions"} <= inspect(bundle).unloaded
+        assert len(bundle.members) == 5
+
+
+def test_append_cost_does_not_grow_with_the_open_batch(engine: Engine, tmp_path: Path) -> None:
+    """Appends avoid selectin member loads as the open accumulator grows."""
+    statements: list[str] = []
+    statements_by_append: dict[int, list[str]] = {}
+
+    def record_statement(
+        _conn: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(statement)
+
+    with session_scope(engine) as s:
+        policy = _add_enqueue_policy(s)
+        for i in range(121):
+            data = f"member-{i}".encode()
+            source = tmp_path / f"member-{i}.bin"
+            source.write_bytes(data)
+            asset_hash = _hash(data)
+            s.add(LogicalAsset(content_sha256=asset_hash, size_bytes=len(data)))
+            s.flush()
+            sampled = i + 1 in (21, 121)
+            if sampled:
+                statements.clear()
+                event.listen(engine, "before_cursor_execute", record_statement)
+            try:
+                enqueue_artifact(
+                    s,
+                    artifactclass="o-archive",
+                    policy=policy,
+                    logical_asset_hash=asset_hash,
+                    source_path=source,
+                )
+            finally:
+                if sampled:
+                    event.remove(engine, "before_cursor_execute", record_statement)
+            if sampled:
+                statements_by_append[i + 1] = list(statements)
+
+        bundle, _ = get_or_create_open_bundle(s, artifactclass="o-archive", policy=policy)
+        assert bundle.member_count == 121
+
+    counts = {append: len(sql) for append, sql in statements_by_append.items()}
+    assert counts[21] == counts[121]
+    member_loads = [
+        statement
+        for statement in statements_by_append[121]
+        if re.search(r"FROM bundle_member\b.*bundle_member\.bundle_id IN", statement, re.S)
+    ]
+    assert not member_loads, f"{counts=}, selectin member loads: {len(member_loads)}"
