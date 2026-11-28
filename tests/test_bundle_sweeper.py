@@ -3694,6 +3694,98 @@ def _fr1_cacheable_bundle(engine, tmp_path):
     return bundle_id, digest
 
 
+def test_flush_skips_the_cache_fill_when_no_member_class_caches(engine, tmp_path, monkeypatch):
+    """A sealed batch of three uncached members never calls the cache fill step."""
+    with session_scope(engine) as session:
+        _install_class(session, "uncached", pools=("p-a", "p-b"))
+        bundle_ids = set()
+        for name in ("first.bin", "second.bin", "third.bin"):
+            bundle = _enqueue(
+                session,
+                artifactclass="uncached",
+                source=_source(tmp_path, name),
+                member_path=name,
+            )
+            bundle_ids.add(bundle.id)
+        assert len(bundle_ids) == 1
+        bundle_id = bundle_ids.pop()
+
+    calls = []
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.enqueue_post_flush_hdcache_fills",
+        lambda session, bundle_id: calls.append(bundle_id),
+    )
+    backend = _RbaBackend()
+    with session_scope(engine) as session:
+        result = flush_bundle(
+            session,
+            bundle_id=bundle_id,
+            backends=_backends(session, backend),
+            builder=LocalArchiveBuilder(),
+        )
+        assert not result.partial
+        bundle = session.get(Bundle, bundle_id)
+        assert bundle.status == "sealed"
+        assert len(bundle.members) == 3
+        assert calls == []
+
+
+def test_flush_runs_the_cache_fill_when_one_member_class_caches(engine, tmp_path, monkeypatch):
+    """A mixed-class batch fills only the member whose class enables the cache."""
+    from sutradhara.artifactclass_policy import HdcachePolicy
+    from sutradhara.hdcache.fill import JOB_KIND
+    from sutradhara.jobs.models import Job
+
+    monkeypatch.setenv("SUTRADHARA_HDCACHE_SCRATCH_ROOT", str(tmp_path))
+    with session_scope(engine) as session:
+        for artifactclass in ("cached", "uncached"):
+            _install_class(session, artifactclass, pools=("p-a", "p-b"))
+        apply_artifactclass_policy(
+            session,
+            "cached",
+            ArtifactClassPolicy(
+                ruleset="cached.rules",
+                placements=(PlacementPolicy("p-a"), PlacementPolicy("p-b")),
+                bundling=BundlingPolicy(target_gb=0.001, max_age_seconds=3600),
+                restore_preference=("p-a", "p-b"),
+                expect="messy",
+                hdcache=HdcachePolicy(enabled=True, privacy_level="none"),
+                durability=DurabilityPolicy(min_copies=1, min_impl_families=1),
+            ),
+        )
+        digests = {}
+        bundle_ids = set()
+        for artifactclass in ("cached", "uncached"):
+            name = f"{artifactclass}.bin"
+            source = _source(tmp_path, name)
+            digests[artifactclass] = _digest(source.read_bytes()).hex()
+            bundle = _enqueue(session, artifactclass=artifactclass, source=source, member_path=name)
+            bundle_ids.add(bundle.id)
+        assert len(bundle_ids) == 1
+        bundle_id = bundle_ids.pop()
+        session.refresh(bundle, ["members"])
+        assert {member.artifactclass for member in bundle.members} == {"cached", "uncached"}
+        assert len(bundle.members) == 2
+
+    backend = _RbaBackend()
+    with session_scope(engine) as session:
+        result = flush_bundle(
+            session,
+            bundle_id=bundle_id,
+            backends=_backends(session, backend),
+            builder=LocalArchiveBuilder(),
+        )
+        assert not result.partial
+        assert session.get(Bundle, bundle_id).status == "sealed"
+        fills = list(session.scalars(select(Job).where(Job.kind == JOB_KIND)))
+        assert any(
+            job.params["content_sha256"] == digests["cached"]
+            and job.params["bundle_key"] == bundle_id
+            for job in fills
+        ), "mixed-class flush did not enqueue the cached member's hdcache_fill job"
+        assert not any(job.params["content_sha256"] == digests["uncached"] for job in fills)
+
+
 def test_fr1_flush_direct_enqueues_hdcache_fill(engine, tmp_path, monkeypatch):
     """F1/M18: fresh-session callers enqueue fills after explicitly reloading members."""
     from sutradhara.hdcache.fill import JOB_KIND
