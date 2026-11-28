@@ -776,6 +776,86 @@ def test_m4_hand_over_without_a_preview_profile_marks_nothing(world: _World) -> 
     assert section[1:3] == ["Thursday (d-done): moved", "Friday (d-done-two): handed_over"]
 
 
+def test_m4_hand_over_marks_only_a_wanted_preview_left_unmade(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A closed condition does not prove a wanted preview was made; its fact does."""
+    monkeypatch.setitem(
+        profiles.PROFILES,
+        ("original", "report-test"),
+        (
+            DerivationEntry(
+                "transcode",
+                MediaKind.VIDEO,
+                (FactSpec("preview-v1", "index"),),
+                None,
+                params={"mode": "preview"},
+            ),
+        ),
+    )
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            (big,) = world._delivery(
+                session,
+                "d-big-done",
+                RetentionState.HANDED_OVER,
+                label="Saturday",
+                files={"big.mov": 1_000_000},
+            )
+            world._condition(session, "derivation", make_target_key(big.id, "transcode"), "backoff")
+            world._event(session, "staging_handed_over", "d-big-done", {"outcome": "moved"})
+            world._delivery(
+                session,
+                "d-small-done",
+                RetentionState.HANDED_OVER,
+                label="Sunday",
+                files={"small.mov": 999_999},
+            )
+            world._event(session, "staging_handed_over", "d-small-done", {"outcome": "moved"})
+            for intake_id, label, observed_state, made in (
+                ("d-closed-done", "Monday", "missing", False),
+                ("d-made-done", "Tuesday", "present", True),
+                ("d-late-done", "Wednesday", "missing", True),
+            ):
+                (item,) = world._delivery(
+                    session,
+                    intake_id,
+                    RetentionState.HANDED_OVER,
+                    label=label,
+                    files={"big.mov": 1_000_000},
+                )
+                if made:
+                    item.item_metadata = {
+                        "preview_v1": {
+                            "path": "x/big.mov.preview.mp4",
+                            "sha256": "a" * 64,
+                            "size": 10,
+                        }
+                    }
+                session.add(
+                    ReconciliationCondition(
+                        domain="derivation",
+                        target_key=make_target_key(item.id, "transcode"),
+                        condition="satisfied",
+                        observed_state=observed_state,
+                        updated_at=world.now,
+                    )
+                )
+                world._event(session, "staging_handed_over", intake_id, {"outcome": "moved"})
+    finally:
+        engine.dispose()
+    assert world.section("4. Hand-over")[1:8] == [
+        "Thursday (d-done): moved",
+        "Friday (d-done-two): handed_over",
+        "Saturday (d-big-done): moved; handed over without every preview",
+        "Sunday (d-small-done): moved",
+        "Monday (d-closed-done): moved; handed over without every preview",
+        "Tuesday (d-made-done): moved",
+        "Wednesday (d-late-done): moved",
+    ]
+
+
 def test_m4_deliveries_held_with_every_hold(world: _World) -> None:
     engine = make_read_only_engine(world.url)
     with Session(engine) as session:
@@ -809,6 +889,49 @@ def test_m4_deliveries_held_with_every_hold(world: _World) -> None:
 
 
 # --- M5: previews -------------------------------------------------------------------
+
+
+def test_m5_previews_waiting_are_the_ones_the_rule_wants(
+    world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only an eligible original inside the live preview window is waiting."""
+    monkeypatch.setitem(
+        profiles.PROFILES,
+        ("original", "report-test"),
+        (
+            DerivationEntry(
+                "transcode",
+                MediaKind.VIDEO,
+                (FactSpec("preview-v1", "index"),),
+                None,
+                params={"mode": "preview"},
+            ),
+        ),
+    )
+    monkeypatch.setenv("SUTRADHARA_CACHE_ROOT", str(tmp_path))
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            world._delivery(
+                session,
+                "d-floor",
+                RetentionState.HELD,
+                files={"big.mov": 1_000_000, "small.mov": 999_999, "._huge.mov": 2_000_000},
+            )
+            world._delivery(
+                session,
+                "d-late",
+                RetentionState.HANDOVER_UNRESOLVED,
+                files={"late.mov": 1_000_000},
+            )
+    finally:
+        engine.dispose()
+    section = world.section("6. Previews")
+    assert section[:2] == [
+        "previews waiting, by state:",
+        "missing-condition: 1 file(s), 1,000,000 bytes (0.00 GB)",
+    ]
+    assert len(section) == 3
 
 
 def test_m5_previews(world: _World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
