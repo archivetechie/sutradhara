@@ -22,7 +22,7 @@ from typing import Any, cast
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from sutradhara.bundle_group import (
     BASIS_SOURCE_DERIVED,
@@ -189,6 +189,12 @@ def merge_member_source_metadata(
 def _find_open_accumulator(session: Session, fingerprint: str) -> Bundle | None:
     return session.scalars(
         select(Bundle)
+        .options(
+            lazyload(Bundle.members),
+            lazyload(Bundle.locators),
+            lazyload(Bundle.copies),
+            lazyload(Bundle.review_decisions),
+        )
         .where(
             Bundle.bundle_group == fingerprint,
             Bundle.status == "open",
