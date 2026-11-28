@@ -32,7 +32,7 @@ from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from sutradhara.api.store import DEVICE_RECEIVE_ENDPOINT, IdempotencyRecord
 from sutradhara.archive_window import (
@@ -43,8 +43,8 @@ from sutradhara.archive_window import (
     SWEEP_DEDUPE_KEY,
 )
 from sutradhara.backend import factory
+from sutradhara.catalog.facts import preview_fact
 from sutradhara.catalog.models import (
-    AssetDerivation,
     Backend,
     Bundle,
     BundleMember,
@@ -61,13 +61,12 @@ from sutradhara.catalog.types import (
     RetentionState,
 )
 from sutradhara.durability import bundle_replication_status
-from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
 from sutradhara.jobs.models import LIVE_JOB_STATUS_VALUES, Job, ReconciliationCondition
 from sutradhara.jobs.reconcilers import profiles
 from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED, CONDITION_SATISFIED
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
-from sutradhara.jobs.reconcilers.derivation import make_target_key
+from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import occurrence_coverage
 from sutradhara.retention import retention_status
 
@@ -358,31 +357,29 @@ class _Report:
         )
         return out
 
+    def _wanted_previews(self, intake: Intake, *, with_window: bool) -> dict[str, int]:
+        """Map the funnel's wanted preview targets of an intake's originals to item ids."""
+        return {
+            make_target_key(item_id, entry.job_kind): item_id
+            for item_id, entry in derivation_entries_for_intake(
+                self.session, intake, now=self.now, with_window=with_window
+            )
+            if any(fact.kind == _PREVIEW_FACT for fact in entry.produces)
+        }
+
     def _preview_states(self, intake: Intake) -> list[tuple[int, int, str, Any]]:
-        """Each original with a preview entry: item id, bytes, condition state, its row."""
+        """Each wanted preview in its window: item id, bytes, condition state, its row."""
         session = self.session
-        originals = session.execute(
-            select(
-                IngestItem.id,
-                IngestItem.artifactclass,
-                IngestItem.as_received_path,
-                IngestItem.size_bytes,
-            ).where(
-                IngestItem.intake_id == intake.intake_id,
-                ~select(AssetDerivation.id)
-                .where(AssetDerivation.derived_item_id == IngestItem.id)
-                .correlate(IngestItem)
-                .exists(),
-            )
-        ).all()
-        wanted: dict[str, tuple[int, int]] = {}
-        for item_id, artifactclass, path, size in originals:
-            entries = profiles.entries_for(
-                artifactclass, intake.requested_profile, media_kind_for_path(path)
-            )
-            for entry in entries:
-                if any(fact.kind == _PREVIEW_FACT for fact in entry.produces):
-                    wanted[make_target_key(item_id, entry.job_kind)] = (item_id, int(size))
+        wanted = self._wanted_previews(intake, with_window=True)
+        ids = sorted(set(wanted.values()))
+        sizes: dict[int, int] = {}
+        for index in range(0, len(ids), _IN_CHUNK):
+            for item_id, size in session.execute(
+                select(IngestItem.id, IngestItem.size_bytes).where(
+                    IngestItem.id.in_(ids[index : index + _IN_CHUNK])
+                )
+            ):
+                sizes[item_id] = int(size)
         rows: dict[str, ReconciliationCondition] = {}
         keys = sorted(wanted)
         for index in range(0, len(keys), _IN_CHUNK):
@@ -396,17 +393,25 @@ class _Report:
         return [
             (
                 item_id,
-                size,
+                sizes[item_id],
                 rows[key].condition if key in rows else "missing-condition",
                 rows.get(key),
             )
-            for key, (item_id, size) in wanted.items()
+            for key, item_id in wanted.items()
         ]
 
     def _lacks_a_preview(self, intake: Intake) -> bool:
-        return any(
-            state != CONDITION_SATISFIED for _id, _size, state, _row in self._preview_states(intake)
-        )
+        """Whether a wanted original lacks a recorded preview, even after its window closes."""
+        ids = sorted(set(self._wanted_previews(intake, with_window=False).values()))
+        for index in range(0, len(ids), _IN_CHUNK):
+            items = self.session.scalars(
+                select(IngestItem)
+                .options(lazyload("*"))
+                .where(IngestItem.id.in_(ids[index : index + _IN_CHUNK]))
+            )
+            if any(preview_fact(item) is None for item in items):
+                return True
+        return False
 
     # --- 5 ----------------------------------------------------------------
 

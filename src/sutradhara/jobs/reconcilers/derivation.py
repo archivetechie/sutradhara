@@ -305,6 +305,7 @@ def derivation_entries_for_intake(
     *,
     now: dt.datetime | None = None,
     with_deadline: bool = True,
+    with_window: bool = True,
 ) -> list[tuple[int, DerivationEntry]]:
     """Select the wanted entries of every original of one intake, as ``(item id, entry)``.
 
@@ -313,6 +314,10 @@ def derivation_entries_for_intake(
     columns in one statement. ``with_deadline=False`` leaves out the clock, and
     only the clock, of the preview window: the caller then owes the comparison
     with ``preview_deadline`` for every preview-mode entry it is given.
+    ``with_window=False`` leaves out the whole window (the intake's state, its
+    hand-over attempt and the clock), so the answer is what the rule wants of
+    the intake's originals whenever it is asked, as the morning report reads a
+    delivery already handed over.
     """
 
     profile_name = intake.requested_profile
@@ -358,9 +363,12 @@ def derivation_entries_for_intake(
         )
         .order_by(IngestItem.id)
     ).all()
-    moment = now if now is not None else _utcnow()
-    window_open = _once(
-        lambda: _window_open(session, intake, now=moment, with_deadline=with_deadline)
+    if with_window:
+        moment = now if now is not None else _utcnow()
+    window_open: Callable[[], bool] = (
+        _once(lambda: _window_open(session, intake, now=moment, with_deadline=with_deadline))
+        if with_window
+        else lambda: True
     )
     profile_entries = _ProfileEntries(profile_name)
     pairs: list[tuple[int, DerivationEntry]] = []
