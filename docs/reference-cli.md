@@ -113,6 +113,104 @@ combines register with recording a prepare profile, and `watch` runs the
 registrar as a polling loop. `sutra prepare` records the derivation profile
 for an already-registered intake.
 
+### sutra intake adopt FOLDER
+
+Expose a finished ordinary folder already on the held share to the existing
+watcher registration funnel. This command hashes files in place once and moves
+the folder itself into a hidden receive package's `data/`, then exposes the
+complete package atomically. It creates only the five description files:
+`bagit.txt`, `bag-info.txt`, `manifest-sha256.txt`, `tagmanifest-sha256.txt`, and
+`intake.json` last. It does not copy, rewrite or delete payloads. Accepted empty
+subdirectories remain intact. The original pathname disappears during adoption;
+the later move into the team folder still waits for read-back and hand-over gates.
+
+| Option | Configuration fallback | Default |
+|---|---|---|
+| `--operator` | none; required human attribution | none |
+| `--artifactclass` | none; required installed class | none |
+| `--landing-root` | `SUTRA_RECEIVE_LANDING_ROOT` | none |
+| `--share-root` | `SUTRA_SHARE_ROOT` | none |
+| `--restored-root` | `SUTRA_RESTORED_ROOT` | none |
+| `--previews-root` | `SUTRADHARA_CACHE_ROOT` | none |
+
+The fifth configured root, the team destination, comes from the class's installed
+`handover.team_root`. All five roots and the source must already be real
+directories without symlink components. No roots are created. Source and landing
+must be on the same device; source must be strictly inside the share and cannot
+overlap landing, team, restored or previews in either direction. The class must
+have a hand-over obligation; its placement and copy counts remain policy choices.
+New metadata files and the wrapper use the process's existing umask/default
+creation permissions; adoption changes no source permissions or ownership.
+
+Preflight refuses symlinks, special files, empty/dir-only sources, nested mounts,
+native package directories, top-level `data` in any case, unreadable members,
+canonical name transformations/collisions, control and line-boundary characters,
+and metadata that cannot survive bag-info normalization. It lists the first 50
+distinct offending paths and the exact remainder. Original basename becomes
+`Label`; the absolute original path becomes `Source-Ref`; `Source-Kind` is `share`.
+The minted id must remain a safe hand-over fallback of at most 200 UTF-8 bytes.
+
+Exit 0 prints the exposed id and path, awaiting watcher registration. It does not
+mean registration or tape work has completed. The watcher independently validates
+the bytes; successful stable adoption and registration require two full reads.
+A byte mismatch quarantines. Missing/extra members cause validation retry with no
+row. Empty directories have no member records; stability checks detect changes
+between the watcher's snapshots. Exit 2 means preflight refusal; exit 1 means
+operational failure before confirmed exposure, including any uncertain rename.
+
+After either rename error or destination identity mismatch, nothing is cleaned
+up: the command reports endpoint and wrapper-data types/devices/inodes or absence,
+and says `send this text to Lane A`. Before the first rename call it cleans only
+its successfully created exact metadata names and its empty wrapper. No recovery
+command or automatic residue cleanup is provided.
+
+Every immediate `.adopt-*` residue, including case variants, refuses a new start.
+The listing includes each entry's type/size, its children's names/types/sizes,
+whether `data` is a real directory, and listing errors. For example:
+
+```text
+'/configured/landing/.adopt-example': type=directory size=<observed size>
+  'manifest-sha256.txt': type=file size=7
+  real data directory: False
+send this listing to Lane A
+```
+
+A wrapper with a real `data` directory reports `real data directory: True`;
+a symlink named `data` reports its own type and does not count as real data.
+Foreign, partial, malformed and empty wrappers are all reported without inferring
+ownership. Send the listing for inspection; do not attempt another adoption
+through the residue or treat it as permission to remove or rename anything.
+
+Directory sync follows wrapper creation, metadata completion and both rename
+parents (destination before source). Unsupported sync warns once. Before the first
+rename, lost wrapper durability leaves the payload at its original path. From the
+first rename call onward, unsupported directory sync, including the initial
+landing sync, means neither pathname is guaranteed after power loss. Process-crash
+tests do not establish share power-loss durability. A sync error after confirmed
+exposure returns exit 0 with id/path and a warning, including for EIO.
+
+#### Datamover operator sheet
+
+```sh
+/opt/sutradhara/site/sutra-site intake adopt '<folder>' --operator '<human>' --artifactclass seg-original
+```
+
+The carrying kit supplies share root `/mnt/seg-share`, landing
+`/mnt/seg-share/01-incoming/z-received`, restored
+`/mnt/seg-share/restored-from-backup`, and previews `/mnt/seg-previews`.
+The installed class supplies team root `/mnt/seg-share/02-backupdone`.
+These are operator-site values, not product defaults. The supervisor verifies
+that all roots exist and that `seg-original` requests the site's one copy.
+
+Do not change seg-original while adoptions run, through watcher registration:
+the watcher reads the installed policy again at that boundary. Operating
+assumptions: one adoption at a time on datamover; nobody changes the source or
+its parent during the command; only system writers use receiving; no bind mount
+or second mount of the share lies inside the share root. The separate read-back
+mount is outside it on its own device. No additional concurrent-adopter detector
+or policy freeze is built. Storage-path deployment verification and real tape
+read-back remain the supervisor's external harness work.
+
 ### sutra intake inspect PATH
 
 Validate an intake directory or landing root without catalog writes.

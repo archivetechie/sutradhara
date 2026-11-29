@@ -777,3 +777,81 @@ def _sentinel_payload(intake_id: str, *, source_kind: str, manifest: bool) -> di
         "artifactclass": "video-master",
         "label": intake_id,
     }
+
+
+@pytest.mark.parametrize(
+    "kind", ["card", "drive", "upload", "handoff", "download", "other", "share"]
+)
+@pytest.mark.parametrize("manifest", [False, True], ids=["legacy", "bag"])
+def test_adopt_origin_registration_ignores_forged_labels(engine, tmp_path, kind, manifest):
+    """All registration entries assign origin, independently of transport labels."""
+    from sutradhara_receive.core import tagmanifest_text
+
+    clip = _write_intake(
+        tmp_path, "origin", source_kind=kind, files={"clip.mov": b"origin"}, manifest=manifest
+    )
+    root = clip.parents[1]
+    sentinel = json.loads((root / "intake.json").read_text())
+    sentinel.update(fixity_origin="legacy_unknown", transport="source_read")
+    (root / "intake.json").write_text(json.dumps(sentinel))
+    if manifest:
+        with (root / "bag-info.txt").open("a") as handle:
+            handle.write("Fixity-Origin: legacy_unknown\nTransport: source_read\n")
+        (root / "tagmanifest-sha256.txt").write_text(
+            tagmanifest_text(root, ["bagit.txt", "bag-info.txt", "manifest-sha256.txt"])
+        )
+    with session_scope(engine) as session:
+        result = register_intake(
+            session, root, artifactclass="video-master", cloud_backend_name="none"
+        )
+        row = session.get(Intake, result.intake_id)
+        assert result.status == "registered"
+        assert row.source_kind == kind
+        assert row.fixity_origin == "landed_read"
+        assert result.marker.payload["release_signal"] == (kind == "card")
+        assert "fixity_origin" not in result.marker.payload
+
+
+def test_adopt_origin_missing_data_is_quarantined(engine, tmp_path):
+    """Landed procedure provenance also records a failed validation without payload."""
+    clip = _write_intake(
+        tmp_path, "missing", source_kind="card", files={"clip.mov": b"origin"}, manifest=True
+    )
+    root = clip.parents[1]
+    clip.unlink()
+    clip.parent.rmdir()
+    with session_scope(engine) as session:
+        outcome = register_intake(session, root, cloud_backend_name="none")
+        row = session.get(Intake, "missing")
+        assert outcome.status == "quarantined"
+        assert outcome.details
+        assert row.status == "quarantined"
+        assert row.fixity_origin == "landed_read"
+
+
+@pytest.mark.parametrize("quarantine", [False, True], ids=["registered-legacy", "quarantined-bag"])
+def test_adopt_origin_preserves_historical_retry(engine, tmp_path, quarantine):
+    """Both retry arms preserve a discriminating historical first origin."""
+    clip = _write_intake(
+        tmp_path,
+        "historical",
+        source_kind="card",
+        files={"clip.mov": b"original"},
+        manifest=quarantine,
+        corrupt_manifest=quarantine,
+    )
+    root = clip.parents[1]
+    with session_scope(engine) as session:
+        initial = register_intake(
+            session, root, artifactclass="video-master", cloud_backend_name="none"
+        )
+        assert initial.status == ("quarantined" if quarantine else "registered")
+        session.get(Intake, "historical").fixity_origin = "legacy_unknown"
+    if quarantine:
+        clip.write_bytes(b"original")
+    with session_scope(engine) as session:
+        result = register_intake(
+            session, root, artifactclass="video-master", cloud_backend_name="none"
+        )
+        assert result.status == "registered"
+        assert session.get(Intake, "historical").fixity_origin == "legacy_unknown"

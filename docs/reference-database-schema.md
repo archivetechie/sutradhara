@@ -102,7 +102,8 @@ as evidence but creates no registered `ingest_item` rows.
 |---|---|---|
 | `intake_id` | text, PK | Stable identifier for the received batch. |
 | `operator` | text | Operator associated with receipt. |
-| `source_kind` | enum | `card`, `drive`, `upload`, `handoff`, `download`, or `other`. |
+| `source_kind` | enum | `card`, `drive`, `upload`, `handoff`, `download`, `other`, or `share`. |
+| `fixity_origin` | VARCHAR(32), NOT NULL | `landed_read` or `legacy_unknown`; ORM and SQL default to `legacy_unknown`. |
 | `source_ref` | text, optional | Human/source-system reference. |
 | `card_id` | text, optional, indexed | Opaque physical-card identity used for duplicate-receive history. |
 | `device_id` | text, optional | Enrolled helper/device that reported the card. |
@@ -119,6 +120,23 @@ as evidence but creates no registered `ingest_item` rows.
 | `release_policy_fingerprint` | text, optional | Versioned digest of the gate-relevant policy snapshot frozen at release. |
 | `staging_tombstoned_at`, `staging_tombstone_path` | time/text, optional pair | Atomic-rename recovery marker committed before tombstone garbage collection. |
 | `staging_deleted_at` | time, optional | When temporary landing bytes were actually deleted. |
+
+`landed_read` means the catalogue applied its own registration procedure to
+the presented intake directory. Status and discrepancies record what that
+procedure could verify: even a newly quarantined bag missing `data/` receives
+this value, without claiming that payload bytes were read. It makes no storage
+membership or transport attestation. Registration assigns it on insert only;
+re-registration, quarantine repair and later lifecycle updates preserve the
+first value. Package labels cannot choose it. The intake API exposes it; the
+`intake.verified.json` receipt does not.
+
+Migration `e8f0a2b4c6d9` (SQLite only) backfills every existing intake with
+`legacy_unknown`, preserving all old fields and child rows. Named CHECKs
+`ck_intake_source_kind` and `ck_intake_fixity_origin` enforce the value sets.
+Exact old/new schema signatures allow rerunning a migration interrupted after
+DDL commit but before the revision stamp; mixed signatures refuse changes.
+Downgrade refuses any `share` row, otherwise removes origin and restores the
+six-source CHECK, including when non-share rows have `landed_read`.
 
 ### `ingest_item`
 

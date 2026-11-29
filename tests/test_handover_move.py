@@ -2364,3 +2364,91 @@ def test_reservation_rereads_the_mount_after_the_source_lookup(
     assert result.reasons == _NO_SERVER_INODES
     assert _state(site) == RetentionState.RELEASED
     assert calls == [1]
+
+
+@pytest.mark.parametrize("case", ["label", "collision", "unsafe-id-boundary"])
+def test_adopt_real_handover_preserves_original_folder(site, tmp_path, case):
+    """T11 fixture coverage witnesses exercise hand-over, not a real tape read-back."""
+    from sutradhara.catalog.session import make_read_only_engine
+    from sutradhara.intake_adopt import adopt_intake
+    from sutradhara.intake_watch import process_landing_once
+
+    label = "Unsafe?" if case == "unsafe-id-boundary" else "Original Folder"
+    source = tmp_path / label
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"adopt hand-over")
+    (source / "empty").mkdir()
+    inode = source.stat().st_ino
+    restored, previews = tmp_path / "restored", tmp_path / "previews"
+    restored.mkdir()
+    previews.mkdir()
+    with session_scope(site.engine) as session:
+        _pool(session, "a")
+        session.add(
+            ArtifactClassPolicyRecord(
+                artifactclass="original",
+                ruleset="keep-all",
+                expect="messy",
+                target_bytes=1000,
+                max_age_seconds=3600,
+                restore_preference=[],
+                min_copies=1,
+                min_impl_families=1,
+                handover_team_root=str(site.team),
+                handover_name_rule="label-or-id",
+            )
+        )
+    ro = make_read_only_engine(str(site.engine.url))
+    try:
+        result = adopt_intake(
+            source,
+            landing_root=site.held,
+            share_root=tmp_path,
+            restored_root=restored,
+            previews_root=previews,
+            artifactclass="original",
+            operator="a" * 158 if case == "unsafe-id-boundary" else "human",
+            engine=ro,
+        )
+    finally:
+        ro.dispose()
+    events = process_landing_once(
+        site.held,
+        engine=site.engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        cache_root=previews,
+        cloud_backend_name="none",
+        use_lock=False,
+    )
+    assert [event.event for event in events] == ["intake-registered"]
+    with session_scope(site.engine) as session:
+        intake = session.get(Intake, result.intake_id)
+        assert intake.source_kind == "share"
+        assert intake.fixity_origin == "landed_read"
+        assert intake.label == label
+        item = session.scalars(
+            select(IngestItem).where(IngestItem.intake_id == result.intake_id)
+        ).one()
+        _cover(session, item, _pool(session, "a"), suffix="adopt")
+        _release(session, intake)
+    if case == "collision":
+        occupied = site.team / label
+        occupied.mkdir()
+        (occupied / "foreign").write_bytes(b"foreign")
+        expected = site.team / f"{label} ({result.intake_id})"
+    elif case == "unsafe-id-boundary":
+        assert len(result.intake_id.encode()) == 200
+        expected = site.team / result.intake_id
+    else:
+        expected = site.team / label
+    moved = _handover(site, result.intake_id)
+    assert moved.handed_over, moved
+    assert moved.destination_path == str(expected)
+    assert expected.stat().st_ino == inode
+    assert (expected / "clip.mov").read_bytes() == b"adopt hand-over"
+    assert {path.name for path in expected.iterdir()} == {"clip.mov", "empty"}
+    assert not (result.path / "data").exists()
+    if case == "collision":
+        assert (site.team / label / "foreign").read_bytes() == b"foreign"

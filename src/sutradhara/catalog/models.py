@@ -47,6 +47,7 @@ from sutradhara.catalog.types import (
     CopyHealth,
     CopySource,
     IngestDisposition,
+    IntakeFixityOrigin,
     IntakeSourceKind,
     IntakeStatus,
     IntegrityHashProvenance,
@@ -131,8 +132,12 @@ class Intake(Base):
     __tablename__ = "intake"
     __table_args__ = (
         CheckConstraint(
-            "source_kind IN ('card', 'drive', 'upload', 'handoff', 'download', 'other')",
+            "source_kind IN ('card', 'drive', 'upload', 'handoff', 'download', 'other', 'share')",
             name="ck_intake_source_kind",
+        ),
+        CheckConstraint(
+            "fixity_origin IN ('landed_read', 'legacy_unknown')",
+            name="ck_intake_fixity_origin",
         ),
         CheckConstraint(
             "status IN ('receiving', 'verifying', 'quarantined', 'registered')",
@@ -165,6 +170,12 @@ class Intake(Base):
     handover_team_root: Mapped[str | None] = mapped_column(Text, nullable=True)
     operator: Mapped[str] = mapped_column(String(128), nullable=False)
     source_kind: Mapped[IntakeSourceKind] = mapped_column(String(32), nullable=False)
+    fixity_origin: Mapped[IntakeFixityOrigin] = mapped_column(
+        String(32),
+        nullable=False,
+        default=IntakeFixityOrigin.LEGACY_UNKNOWN,
+        server_default="legacy_unknown",
+    )
     source_ref: Mapped[str | None] = mapped_column(String(1024), nullable=True)
     card_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     device_id: Mapped[str | None] = mapped_column(String(256), nullable=True)

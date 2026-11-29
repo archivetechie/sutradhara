@@ -213,6 +213,7 @@ def test_servicer_start_upload_commit_watch_and_owner_check(engine: Engine, tmp_
     with session_scope(engine) as session:
         intake = session.get(Intake, start.intake_id)
         assert intake is not None
+        assert intake.fixity_origin == "landed_read"
         assert intake.card_id == "card-key-1"
         assert intake.device_id == "mac-1"
         intent = session.scalars(

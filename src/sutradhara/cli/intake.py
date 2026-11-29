@@ -28,6 +28,72 @@ def intake_group() -> None:
     """Inspect and register landing intakes."""
 
 
+@intake_group.command("adopt")
+@click.argument("folder", type=click.Path(path_type=Path, file_okay=False))
+@click.option("--operator", required=True, help="Human requesting adoption.")
+@click.option("--artifactclass", required=True, help="Installed class with a hand-over obligation.")
+@click.option(
+    "--landing-root",
+    envvar="SUTRA_RECEIVE_LANDING_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--share-root",
+    envvar="SUTRA_SHARE_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--restored-root",
+    envvar="SUTRA_RESTORED_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--previews-root",
+    envvar="SUTRADHARA_CACHE_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+def intake_adopt(
+    folder: Path,
+    operator: str,
+    artifactclass: str,
+    landing_root: Path,
+    share_root: Path,
+    restored_root: Path,
+    previews_root: Path,
+) -> None:
+    """Expose a finished share folder for watcher registration."""
+    from sutradhara.catalog.session import make_read_only_engine
+    from sutradhara.intake_adopt import AdoptionFailed, AdoptionRefused, adopt_intake
+
+    engine = make_read_only_engine()
+    try:
+        result = adopt_intake(
+            folder,
+            operator=operator,
+            artifactclass=artifactclass,
+            landing_root=landing_root,
+            share_root=share_root,
+            restored_root=restored_root,
+            previews_root=previews_root,
+            engine=engine,
+        )
+    except AdoptionRefused as exc:
+        click.echo(f"refused: {exc}", err=True)
+        sys.exit(2)
+    except AdoptionFailed as exc:
+        click.echo(f"failed: {exc}", err=True)
+        sys.exit(1)
+    finally:
+        engine.dispose()
+    click.echo(f"exposed {result.intake_id}: {result.path}; awaiting watcher registration")
+    if result.warning:
+        click.echo(f"warning: {result.warning}", err=True)
+
+
 @intake_group.command("inspect")
 @click.argument("path", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON report.")

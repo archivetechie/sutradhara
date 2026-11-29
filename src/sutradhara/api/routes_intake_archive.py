@@ -412,6 +412,7 @@ def _intake_payload(
         "intake_id": _text(intake.intake_id),
         "operator": _text(intake.operator),
         "source_kind": _value(intake.source_kind),
+        "fixity_origin": _value(intake.fixity_origin),
         "artifactclass": _text(intake.artifactclass),
         "label": None if intake.label is None else _text(intake.label),
         "status": _value(intake.status),

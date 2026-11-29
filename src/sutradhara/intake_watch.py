@@ -680,6 +680,8 @@ def _write_verification_failed(progress: _VerificationProgressWriter) -> None:
 
 
 def _candidate_dirs(landing_root: Path) -> list[Path]:
+    if landing_root.name.casefold().startswith(".adopt-"):
+        raise ValueError("adoption staging cannot be a watch root")
     if not landing_root.exists():
         raise FileNotFoundError(landing_root)
     if (landing_root / "intake.json").exists():

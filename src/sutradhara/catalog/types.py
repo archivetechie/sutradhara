@@ -133,6 +133,14 @@ class IntakeSourceKind(StrEnum):
     HANDOFF = "handoff"
     DOWNLOAD = "download"
     OTHER = "other"
+    SHARE = "share"
+
+
+class IntakeFixityOrigin(StrEnum):
+    """Catalogue procedure provenance; status records what it could verify."""
+
+    LANDED_READ = "landed_read"
+    LEGACY_UNKNOWN = "legacy_unknown"
 
 
 class IntakeStatus(StrEnum):
