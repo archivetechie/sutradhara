@@ -2159,3 +2159,89 @@ def test_bundle_copy_ledger_migration_populated_round_trip(tmp_path):
             ).fetchall()
             == []
         )
+
+
+@pytest.mark.parametrize("schema", ["model", "migration"])
+def test_adopt_source_origin_contract(tmp_path, monkeypatch, schema):
+    """Assert literal shape and SQL enforcement independently on both schema routes."""
+    import sqlalchemy as sa
+    from alembic import command
+    from alembic.config import Config
+
+    from sutradhara.catalog.models import Intake
+    from sutradhara.catalog.session import create_all, make_engine, session_scope
+    from sutradhara.catalog.types import IntakeFixityOrigin, IntakeSourceKind
+
+    db = tmp_path / "adopt.db"
+    url = f"sqlite:///{db}"
+    engine = make_engine(url)
+    if schema == "model":
+        create_all(engine)
+    else:
+        monkeypatch.setenv("SUTRADHARA_DB_URL", url)
+        config = Config()
+        config.set_main_option(
+            "script_location", str(Path(__file__).resolve().parents[1] / "alembic")
+        )
+        command.upgrade(config, "e8f0a2b4c6d9")
+    try:
+        inspector = sa.inspect(engine)
+        columns = {c["name"]: c for c in inspector.get_columns("intake")}
+        assert str(columns["fixity_origin"]["type"]) == "VARCHAR(32)"
+        assert columns["fixity_origin"]["nullable"] is False
+        assert columns["fixity_origin"]["default"] == "'legacy_unknown'"
+        assert str(columns["source_kind"]["type"]) == "VARCHAR(32)"
+        assert columns["source_kind"]["nullable"] is False
+        assert columns["source_kind"]["default"] is None
+        checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints("intake")}
+        assert (
+            checks.get("ck_intake_fixity_origin")
+            == "fixity_origin IN ('landed_read', 'legacy_unknown')"
+        )
+        assert (
+            checks.get("ck_intake_source_kind")
+            == "source_kind IN ('card', 'drive', 'upload', 'handoff', 'download', 'other', 'share')"
+        )
+        assert {v.value for v in IntakeFixityOrigin} == {"landed_read", "legacy_unknown"}
+        assert {v.value for v in IntakeSourceKind} == {
+            "card",
+            "drive",
+            "upload",
+            "handoff",
+            "download",
+            "other",
+            "share",
+        }
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at) VALUES ('sql-default', 'op', 'share', 'original', 'registered', '2026-11-29', '2026-11-29')"
+            )
+            assert conn.execute("SELECT fixity_origin FROM intake").fetchone() == (
+                "legacy_unknown",
+            )
+            for column, value in [
+                ("source_kind", "forged"),
+                ("source_kind", None),
+                ("fixity_origin", None),
+                ("fixity_origin", "source_read"),
+                ("fixity_origin", "forged"),
+            ]:
+                with pytest.raises(sqlite3.IntegrityError):
+                    conn.execute(f"UPDATE intake SET {column}=?", (value,))
+            for value in ["landed_read", "legacy_unknown"]:
+                conn.execute("UPDATE intake SET fixity_origin=?", (value,))
+            for value in ["card", "drive", "upload", "handoff", "download", "other", "share"]:
+                conn.execute("UPDATE intake SET source_kind=?", (value,))
+        with session_scope(engine) as session:
+            row = Intake(
+                intake_id="orm-default",
+                operator="op",
+                source_kind="share",
+                artifactclass="original",
+                status="registered",
+            )
+            session.add(row)
+            session.flush()
+            assert row.fixity_origin == "legacy_unknown"
+    finally:
+        engine.dispose()

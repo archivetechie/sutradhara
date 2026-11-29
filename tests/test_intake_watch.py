@@ -17,6 +17,8 @@ from sutradhara.intake import register_intake
 from sutradhara.intake_watch import process_landing_once
 from sutradhara.verification_progress import read_verification_progress
 from sutradhara_receive import receive_source
+from tests.test_intake_adopt import adopt_site as adopt_site
+from tests.test_intake_adopt import adopt_template as adopt_template
 
 
 @pytest.fixture
@@ -739,13 +741,22 @@ def _payload_hash_counts(root, monkeypatch):
     from sutradhara_receive import core
 
     counts = {path: 0 for path in (root / "data").rglob("*") if path.is_file()}
+    identities = {(path.stat().st_dev, path.stat().st_ino): path for path in counts}
+
+    def original_path(path):
+        try:
+            found = Path(path).stat()
+        except OSError:
+            return None
+        return identities.get((found.st_dev, found.st_ino))
+
     python_hash = core.sha256_file
     native = core._native
 
     def count_python(path, *, progress=None):
-        path = Path(path)
-        if path in counts and (native is None or progress is not None):
-            counts[path] += 1
+        key = original_path(path)
+        if key is not None and (native is None or progress is not None):
+            counts[key] += 1
         return python_hash(path, progress=progress)
 
     class CountNative:
@@ -753,8 +764,9 @@ def _payload_hash_counts(root, monkeypatch):
             return getattr(native, name)
 
         def sha256_file(self, path):
-            if Path(path) in counts:
-                counts[Path(path)] += 1
+            key = original_path(path)
+            if key is not None:
+                counts[key] += 1
             return native.sha256_file(path)
 
         def hash_payload_tree_json(self, directory, **kwargs):
@@ -1152,3 +1164,196 @@ def test_one_read_identity_binding(identity_bag, tmp_path, monkeypatch):
         else:
             assert original.status == IntakeStatus.REGISTERED
             assert intent == "committed"
+
+
+def test_adopt_cli_watcher_and_landing_sweep(adopt_site, monkeypatch):
+    """T1: CLI exposure, sweep survival and real preview-enabled registration."""
+    import datetime as dt
+    import json
+    import re
+
+    from click.testing import CliRunner
+    from sqlalchemy import select
+
+    from sutradhara.catalog.models import IngestItem
+    from sutradhara.cli.main import cli
+    from sutradhara.grpc.server import sweep_landing_once
+    from sutradhara.jobs.reconcilers import profiles
+    from sutradhara.occurrence import obligated_member_name
+    from sutradhara_receive import core
+    from tests.test_intake_adopt import FILES, _catalog_rows, _cli_args
+
+    site = adopt_site
+    assert core._native is not None  # Real native adoption integration, no per-file claim.
+    (site.source / "nested").mkdir()
+    (site.source / "nested/notes.txt").write_bytes(b"notes")
+    originals = {
+        p.relative_to(site.source).as_posix(): (p.stat().st_ino, p.read_bytes())
+        for p in site.source.rglob("*")
+        if p.is_file()
+    }
+    monkeypatch.setitem(profiles.PROFILES, ("original", "adopt-preview"), ())
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 0, result.output
+    identifier = re.search(r"exposed ([^:]+):", result.output).group(1)
+    root = site.landing / identifier
+    assert _catalog_rows(site)["intake"] == []
+    assert _catalog_rows(site)["ingest_item"] == []
+    assert _catalog_rows(site)["grpc_intake"] == []
+    # A missing exposure is diagnosed at the registration assertion below.
+    # When present, assert exact pre-watcher contents, killing marker insertion.
+    if root.exists():
+        assert {p.name for p in root.iterdir()} == {*FILES, "data"}
+        exposure = dt.datetime.fromisoformat(
+            json.loads((root / "intake.json").read_text())["created_at"]
+        )
+    else:
+        exposure = dt.datetime.now(dt.UTC)
+    stale = site.landing / "stale-control"
+    stale.mkdir()
+    (stale / ".receiving.json").write_text("{}")
+    sweep_time = exposure + dt.timedelta(hours=25)
+    sweep_landing_once(site.landing, now=sweep_time)
+    assert not stale.exists(), "the stale sentinel-less control proves the sweep ran"
+    survived_before = {name: (root / "data" / name).exists() for name in originals}
+    events = process_landing_once(
+        site.landing,
+        engine=site.engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        prepare_profile="adopt-preview",
+        cache_root=site.previews,
+        cloud_backend_name="none",
+        use_lock=False,
+    )
+    assert [event.event for event in events] == ["intake-registered"]
+    assert all(survived_before.values())
+    sweep_landing_once(site.landing, now=sweep_time)
+    for name, (inode, content) in originals.items():
+        path = root / "data" / name
+        assert path.stat().st_ino == inode
+        assert path.read_bytes() == content
+    assert (root / "data/empty").is_dir()
+    with session_scope(site.engine) as session:
+        intake = session.get(Intake, identifier)
+        assert intake.source_kind == "share"
+        assert intake.fixity_origin == "landed_read"
+        assert intake.label == "Finished Folder"
+        assert intake.operator == "Ada Human"
+        assert intake.artifactclass == "original"
+        assert intake.handover_team_root == str(site.team)
+        assert intake.source_ref == str(site.source)
+        assert intake.skipped_count == 0
+        assert intake.requested_profile == "adopt-preview"
+        items = list(session.scalars(select(IngestItem).where(IngestItem.intake_id == identifier)))
+        assert {item.as_received_path for item in items} == set(originals)
+        for item in items:
+            stored = item.item_metadata.get("stored_member_path") or item.as_received_path
+            assert stored == item.as_received_path
+            assert (
+                obligated_member_name(identifier, stored)
+                == f"{identifier}/data/{item.as_received_path}"
+            )
+            assert item.item_metadata["source_path"] == str(root / "data" / stored)
+    progress = read_verification_progress(root)
+    assert progress.state == "completed"
+    assert (
+        progress.bytes_total
+        == progress.bytes_verified
+        == sum(len(v[1]) for v in originals.values())
+    )
+
+
+def test_adopt_one_hash_per_phase(adopt_site, monkeypatch):
+    """T5 counts actual Python payload hashes, by inode across the source rename."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara_receive import core
+    from tests.test_intake_adopt import _watch
+
+    site = adopt_site
+    destination = site.share / "data"
+    site.source.rename(destination)
+    site.source = destination
+    (site.source / "second.bin").write_bytes(b"second")
+    monkeypatch.setattr(core, "_native", None)
+    counts = _payload_hash_counts(site.share, monkeypatch)
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    assert list(counts.values()) == [1, 1]
+    for path in counts:
+        counts[path] = 0
+    assert [event.event for event in _watch(site)] == ["intake-registered"]
+    assert list(counts.values()) == [1, 1], "watch validation plus registration must not rehash"
+    with session_scope(site.engine) as session:
+        assert session.get(Intake, result.intake_id).fixity_origin == "landed_read"
+
+
+def test_adopt_inventory_drift_before_move(adopt_site, monkeypatch):
+    from sutradhara import intake_adopt as adopt
+    from tests.test_intake_adopt import _catalog_rows
+
+    site = adopt_site
+    real = adopt._sync_directory
+    changed = False
+
+    def change(path):
+        nonlocal changed
+        real(path)
+        if path.name.startswith(".adopt-") and not changed:
+            (site.source / "late-empty").mkdir()
+            changed = True
+
+    monkeypatch.setattr(adopt, "_sync_directory", change)
+    with pytest.raises(adopt.AdoptionFailed, match="inventory changed"):
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert changed
+    assert site.source.is_dir()
+    assert (site.source / "clip.mov").read_bytes() == b"original bytes"
+    assert list(site.landing.iterdir()) == []
+    assert _catalog_rows(site)["intake"] == []
+
+
+def test_adopt_bytes_changed_after_hash_quarantines(adopt_site, monkeypatch):
+    import os
+
+    from sutradhara import intake_adopt as adopt
+    from tests.test_intake_adopt import _watch
+
+    site = adopt_site
+    real = adopt._sync_directory
+    changed = False
+
+    def change(path):
+        nonlocal changed
+        real(path)
+        if not changed:
+            clip = site.source / "clip.mov"
+            old = clip.stat()
+            content = clip.read_bytes()
+            clip.write_bytes(bytes([content[0] ^ 1]) + content[1:])
+            os.utime(clip, ns=(old.st_atime_ns, old.st_mtime_ns))
+            changed = True
+
+    monkeypatch.setattr(adopt, "_sync_directory", change)
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    assert changed
+    assert [event.event for event in _watch(site)] == ["intake-quarantined"]
+    with session_scope(site.engine) as session:
+        row = session.get(Intake, result.intake_id)
+        assert row.status == "quarantined"
+        assert row.fixity_origin == "landed_read"
+
+
+def test_adopt_missing_member_holds_without_row(adopt_site):
+    from sutradhara import intake_adopt as adopt
+    from tests.test_intake_adopt import _catalog_rows, _watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/clip.mov").unlink()
+    events = _watch(site)
+    assert [(event.event, event.reason) for event in events] == [
+        ("intake-validation-retry", "bag-incomplete")
+    ]
+    assert _catalog_rows(site)["intake"] == []
+    assert not (result.path / "intake.quarantined.json").exists()

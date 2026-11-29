@@ -35,6 +35,7 @@ from sutradhara.catalog.models import (
 from sutradhara.catalog.types import (
     AssetValidity,
     IngestDisposition,
+    IntakeFixityOrigin,
     IntakeSourceKind,
     IntakeStatus,
     MediaKind,
@@ -327,6 +328,11 @@ def register_intake(
 ) -> IntakeRegisterOutcome:
     """Validate and explicitly admit one intake into the catalog."""
 
+    if any(
+        path.name.casefold().startswith(".adopt-")
+        for path in (Path(intake_dir), Path(intake_dir).resolve())
+    ):
+        raise ValueError("adoption staging is not an admissible intake")
     if attempt is None:
         ctx = _read_intake_context(intake_dir)
         validated = _validate_payload(ctx, verification_progress=verification_progress)
@@ -365,6 +371,7 @@ def register_intake(
             metadata=metadata,
             manifest_path=ctx.manifest_path,
             status=IntakeStatus.QUARANTINED,
+            fixity_origin=IntakeFixityOrigin.LANDED_READ,
         )
         intake.manifest_digest = validated.manifest_digest
         session.flush()
@@ -393,6 +400,7 @@ def register_intake(
         metadata=metadata,
         manifest_path=ctx.manifest_path,
         status=IntakeStatus.VERIFYING,
+        fixity_origin=IntakeFixityOrigin.LANDED_READ,
     )
     for record in validated.records:
         _register_payload_record(session, intake, ctx.payload_root, record)
@@ -722,10 +730,16 @@ def _iter_intake_dirs(landing_root: str | Path) -> list[Path]:
     root = Path(landing_root).resolve()
     if not root.exists():
         raise FileNotFoundError(root)
+    if root.name.casefold().startswith(".adopt-"):
+        return []
     if (root / "intake.json").exists():
         return [root]
     return sorted(
-        path for path in root.iterdir() if path.is_dir() and (path / "intake.json").exists()
+        path
+        for path in root.iterdir()
+        if not path.name.casefold().startswith(".adopt-")
+        and path.is_dir()
+        and (path / "intake.json").exists()
     )
 
 
@@ -868,6 +882,7 @@ def _upsert_intake(
     metadata: dict[str, Any],
     manifest_path: Path | None,
     status: IntakeStatus,
+    fixity_origin: IntakeFixityOrigin,
 ) -> Intake:
     source_kind = _source_kind(str(metadata.get("source_kind") or IntakeSourceKind.OTHER.value))
     artifactclass = _optional_str(metadata.get("artifactclass"))
@@ -880,6 +895,7 @@ def _upsert_intake(
             intake_id=intake_id,
             operator=str(metadata.get("operator") or os.environ.get("USER") or "unknown"),
             source_kind=source_kind,
+            fixity_origin=fixity_origin,
             source_ref=_optional_str(metadata.get("source_ref")),
             artifactclass=artifactclass,
             label=_optional_str(metadata.get("label")),

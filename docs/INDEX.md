@@ -8,9 +8,10 @@
 - [Quickstart](guide-quickstart.md) — local setup and first catalog workflow.
 - [Deployment guide](guide-deployment.md) — production services, Remanence,
   key bootstrap, and reverse-proxy trust boundary.
-- [Data-model walkthrough](guide-data-model-walkthrough.md) — catalog concepts and
-  relationships.
-- [CLI reference](reference-cli.md) — operator commands, including retention,
+- [Data-model walkthrough](guide-data-model-walkthrough.md) — catalog concepts,
+  relationships, and intake source/fixity provenance (ADOPT-1).
+- [CLI reference](reference-cli.md) — operator commands, including ADOPT-1 share
+  adoption, its configuration, residue reporting and datamover operator sheet; retention,
   offsite confirmation, revocation, correction surfaces, and server SIGTERM/SIGINT
   cleanup with five-second gRPC grace, completed-stop output and status, and
   best-effort limits.
@@ -20,7 +21,8 @@
   restore read planning so other tapes can still be planned.
 - [Database schema reference](reference-database-schema.md) — authoritative tables,
   constraints, evidence projections, retention receipts, and compatibility
-  downgrade export policy.
+  downgrade export policy, including ADOPT-1's share source and immutable
+  registration origin, conservative backfill, and guarded SQLite migration.
 - [Retention evidence journal](reference-retention-journal.md) — locked chained
   export, append-only DR shipping, checking, corrections, and ops alarms.
 - [Glossary](reference-glossary.md) — project terminology, including the canonical

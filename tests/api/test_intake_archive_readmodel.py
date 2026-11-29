@@ -55,6 +55,7 @@ INTAKE_KEYS = {
     "intake_id",
     "operator",
     "source_kind",
+    "fixity_origin",
     "artifactclass",
     "label",
     "status",
@@ -1682,3 +1683,38 @@ def test_rbv2_list_row_has_no_fact_and_reads_no_markers(
     assert len(rows) == 1
     assert set(rows[0]) == INTAKE_KEYS
     assert folders == []
+
+
+@pytest.mark.parametrize("origin", ["landed_read", "legacy_unknown"])
+@pytest.mark.parametrize("state", [RetentionState.HELD, RetentionState.HANDED_OVER])
+@pytest.mark.parametrize("route", ["list", "detail"])
+def test_adopt_readmodel_origin_and_release(api_engine, tmp_path, origin, state, route):
+    """Share provenance is visible without bypassing the hand-over release gate."""
+    seed_artifactclass(api_engine, "adopt-original")
+    with session_scope(api_engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "adopt-original")
+        policy.handover_team_root = str(tmp_path / "team")
+        policy.handover_name_rule = "label-or-id"
+        row = _add_intake(
+            session,
+            "adopt-read",
+            artifactclass="adopt-original",
+            created_at=dt.datetime(2026, 11, 29, tzinfo=dt.UTC),
+        )
+        row.source_kind = "share"
+        row.fixity_origin = origin
+        row.retention_state = state
+        row.handover_team_root = policy.handover_team_root
+        row.skipped_count = 0
+    with TestClient(make_api_app(api_engine)) as client:
+        response = client.get(
+            "/api/ui/intakes" + ("/adopt-read" if route == "detail" else ""),
+            headers=auth_headers("viewer"),
+        )
+    assert response.status_code == 200
+    payload = response.json() if route == "detail" else response.json()["intakes"][0]
+    assert set(payload) == (INTAKE_DETAIL_KEYS if route == "detail" else INTAKE_KEYS)
+    assert payload["intake_id"] == "adopt-read"
+    assert payload["source_kind"] == "share"
+    assert payload["fixity_origin"] == origin
+    assert payload["source_release_safe"] is (state == RetentionState.HANDED_OVER)
