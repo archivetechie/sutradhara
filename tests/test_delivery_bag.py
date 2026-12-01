@@ -34,6 +34,7 @@ from sutradhara.catalog.models import (
     Pool,
 )
 from sutradhara.catalog.session import session_scope
+from sutradhara.catalog.types import CopyHealth
 from sutradhara.cli.main import cli
 from sutradhara.grpc.assembly import assemble_committed_bag
 from sutradhara.intake import register_intake
@@ -49,7 +50,7 @@ from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import post, receive_body
 from tests.api.test_incoming_routes import site as site
-from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag, _install_class
 from tests.test_archive_flush_map import _WriteBackend
 from tests.test_archive_window import _FixNight
 from tests.test_grpc_assembly import _entry, _facts, _row
@@ -903,4 +904,273 @@ def test_t7_a_refused_delivery_does_not_end_the_held_pass(tmp_path, monkeypatch)
     with session_scope(eng) as session:
         assert _delivery_members(session, "a-first") == _whole_delivery("a-first")
         assert _delivery_members(session, "z-next") == _whole_delivery("z-next")
+    eng.dispose()
+
+
+def _bundle_ids(engine) -> set[str]:
+    with session_scope(engine) as session:
+        return set(session.scalars(select(Bundle.id)))
+
+
+def _pending(identifier: str, bundle_id: str, pools=("second-pool", "shared-pool")) -> list[str]:
+    return [f"{identifier} pool {pool}: pending: {bundle_id}" for pool in pools]
+
+
+def test_t8_only_a_sealed_batch_with_a_healthy_copy_covers_a_pool(tmp_path, monkeypatch) -> None:
+    eng, _, group = _written_at_the_base(tmp_path, monkeypatch, ("alpha",))
+    before = _bundle_ids(eng)
+    assert _catch_up(tmp_path, monkeypatch, "--apply").exit_code == 0
+    (batch,) = _bundle_ids(eng) - before
+    _flush(batch)
+    with session_scope(eng) as session:
+        written = session.get(Bundle, batch)
+        assert written.status == "sealed"
+        assert {(copy.pool_id, copy.health, copy.deleted_at) for copy in written.copies} == {
+            ("second-pool", CopyHealth.OK, None),
+            ("shared-pool", CopyHealth.OK, None),
+        }
+    covered = _catch_up(tmp_path, monkeypatch)
+    assert (covered.exit_code, covered.output) == (0, "")
+
+    def plan_with(change, restore) -> list[str]:
+        with session_scope(eng) as session:
+            change(session.get(Bundle, batch))
+        result = _catch_up(tmp_path, monkeypatch)
+        assert result.exit_code == 0, result.output or repr(result.exception)
+        with session_scope(eng) as session:
+            restore(session.get(Bundle, batch))
+        return result.output.splitlines()
+
+    def set_health(pool: str, health: CopyHealth):
+        def change(bundle: Bundle) -> None:
+            (copy,) = [copy for copy in bundle.copies if copy.pool_id == pool]
+            copy.health = health
+
+        return change
+
+    def set_status(status: str):
+        def change(bundle: Bundle) -> None:
+            bundle.status = status
+
+        return change
+
+    # A copy whose read-back failed covers nothing: that pool is planned, the other stays covered.
+    assert plan_with(
+        set_health("second-pool", CopyHealth.SUSPECT), set_health("second-pool", CopyHealth.OK)
+    ) == _uncovered("alpha", group, pools=("second-pool",))
+    # An aborted tag batch is no holder: planned again, not pending.
+    assert plan_with(set_status("aborted"), set_status("sealed")) == _uncovered("alpha", group)
+    # A sealed tag batch with no undeleted copy is not on its way to tape: planned, not pending.
+    with session_scope(eng) as session:
+        for copy in session.get(Bundle, batch).copies:
+            copy.deleted_at = dt.datetime(2026, 12, 1, tzinfo=dt.UTC)
+    before = _bundle_ids(eng)
+    replanned = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert replanned.exit_code == 0
+    (second_batch,) = _bundle_ids(eng) - before
+    assert replanned.output.splitlines() == [
+        *_uncovered("alpha", group),
+        f"batch {second_batch}: group {group}: 1 deliveries",
+    ]
+    # The new open batch lists both pools: pending, beside the sealed one that covers nothing.
+    rerun = _catch_up(tmp_path, monkeypatch)
+    assert (rerun.exit_code, rerun.output.splitlines()) == (0, _pending("alpha", second_batch))
+    eng.dispose()
+
+
+def _two_groups_written_at_the_base(tmp_path, monkeypatch) -> tuple:
+    """Two obligated classes with different pool sets, one delivery each, written with no tag member.
+
+    Returns the engine, each delivery's bundle group and each delivery's pools.
+    """
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    with session_scope(eng) as session:
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="second-pool", backend_id=backend_id, representation="rem-object-v1"))
+        films = _install_class(session, "films", ruleset="", target_bytes=10000)
+        films.handover_team_root = "/team"
+        films.handover_name_rule = "label-or-id"
+        session.add(ArtifactClassPool(artifactclass="films", pool_id="second-pool", active=True))
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.backend_from_row", lambda row: backend)
+    pools = {"alpha": ("shared-pool",), "gamma": ("second-pool", "shared-pool")}
+    with monkeypatch.context() as base:
+        base.setattr(delivery_bag, "_append_delivery_tags", lambda session, intake: None)
+        for identifier, artifactclass in (("alpha", "photos"), ("gamma", "films")):
+            _c2_register_bag(
+                eng,
+                tmp_path / identifier,
+                {"one.bin": identifier.encode()},
+                artifactclass=artifactclass,
+            )
+            assert _enqueue_intake(identifier).exit_code == 0
+    with session_scope(eng) as session:
+        groups = {
+            name.partition("/")[0]: group
+            for name, group in session.execute(
+                select(BundleMember.member_path, Bundle.bundle_group).join(
+                    Bundle, Bundle.id == BundleMember.bundle_id
+                )
+            )
+        }
+    assert len(set(groups.values())) == len(groups) == 2
+    for bundle_id in sorted(_bundle_ids(eng)):
+        _flush(bundle_id)
+    return eng, groups, pools
+
+
+def _fail_first_tag_append(monkeypatch, intake_id: str, error: Exception) -> list[str]:
+    """Make the funnel raise ``error`` once, at the first tag member of one delivery."""
+    real_append = delivery_bag._append
+    raised: list[str] = []
+
+    def failing_once(session, **arguments):
+        tag = arguments.get("delivery_tag")
+        if tag is not None and tag[0] == intake_id and not raised:
+            raised.append(tag[1])
+            raise error
+        return real_append(session, **arguments)
+
+    monkeypatch.setattr(delivery_bag, "_append", failing_once)
+    return raised
+
+
+@pytest.mark.parametrize("refused", [1, 0])
+def test_t9_a_group_whose_fill_fails_is_rolled_back_and_the_run_goes_on(
+    tmp_path, monkeypatch, refused
+) -> None:
+    eng, groups, pools = _two_groups_written_at_the_base(tmp_path, monkeypatch)
+    # Batches are minted in group order; the fill of one group is refused once.
+    by_group = sorted(groups, key=groups.__getitem__)
+    faulty, sound = by_group[refused], by_group[1 - refused]
+    planned = [
+        line
+        for identifier in ("alpha", "gamma")
+        for line in _uncovered(identifier, groups[identifier], pools=pools[identifier])
+    ]
+    before = _bundle_ids(eng)
+    with monkeypatch.context() as fault:
+        refusals = _fail_first_tag_append(
+            fault, faulty, BundleStateError("the bundle was claimed by a flush")
+        )
+        applied = _catch_up(tmp_path, monkeypatch, "--apply")
+    minted = _bundle_ids(eng) - before
+    assert len(minted) == 1, applied.output or repr(applied.exception)
+    (first_batch,) = minted
+    outcome = {
+        faulty: (
+            f"{faulty}: left: bag-tag-hold: {faulty}: bag-info.txt: "
+            "the bundle was claimed by a flush"
+        ),
+        sound: f"batch {first_batch}: group {groups[sound]}: 1 deliveries",
+    }
+    assert applied.output.splitlines() == [*planned, *(outcome[name] for name in by_group)]
+    assert applied.exit_code == 1
+    assert applied.exception is None or isinstance(applied.exception, SystemExit)
+    assert refusals == ["bag-info.txt"]
+    with session_scope(eng) as session:
+        assert _tag_members(session, sound).keys() == {first_batch}
+        assert _tag_members(session, faulty) == {}
+
+    # A rerun plans only the group that was rolled back.
+    before = _bundle_ids(eng)
+    rerun = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert rerun.exit_code == 0, rerun.output or repr(rerun.exception)
+    (second_batch,) = _bundle_ids(eng) - before
+    lines = {
+        faulty: _uncovered(faulty, groups[faulty], pools=pools[faulty]),
+        sound: _pending(sound, first_batch, pools=pools[sound]),
+    }
+    assert rerun.output.splitlines() == [
+        *lines["alpha"],
+        *lines["gamma"],
+        f"batch {second_batch}: group {groups[faulty]}: 1 deliveries",
+    ]
+    with session_scope(eng) as session:
+        assert _tag_members(session, faulty).keys() == {second_batch}
+    eng.dispose()
+
+
+def test_t9_a_placement_changed_after_the_plan_mints_no_batch(tmp_path, monkeypatch) -> None:
+    identifiers = ("alpha", "beta")
+    eng, _, group = _written_at_the_base(tmp_path, monkeypatch, identifiers)
+    real_refresh = delivery_bag._refresh_delivery
+    refreshed: list[str] = []
+
+    def changing(session, identifier):
+        refreshed.append(identifier)
+        # The plan took the writer once per delivery; this is --apply taking it again.
+        if len(refreshed) == len(identifiers) + 1:
+            backend_id = session.scalar(select(Backend.id))
+            session.add(
+                Pool(id="third-pool", backend_id=backend_id, representation="rem-object-v1")
+            )
+            session.add(
+                ArtifactClassPool(artifactclass="photos", pool_id="third-pool", active=True)
+            )
+            session.flush()
+        return real_refresh(session, identifier)
+
+    monkeypatch.setattr(delivery_bag, "_refresh_delivery", changing)
+    before = _bundle_ids(eng)
+    applied = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert _bundle_ids(eng) == before
+    assert applied.output.splitlines() == [
+        *_uncovered("alpha", group),
+        *_uncovered("beta", group),
+        "alpha: left: placement-changed",
+        "beta: left: placement-changed",
+    ]
+    assert applied.exit_code == 1
+    assert len(refreshed) == 2 * len(identifiers)
+    with session_scope(eng) as session:
+        assert _tag_members(session, "alpha") == _tag_members(session, "beta") == {}
+    eng.dispose()
+
+
+def test_t9_an_error_that_ends_the_run_still_prints_what_was_committed(
+    tmp_path, monkeypatch
+) -> None:
+    eng, groups, pools = _two_groups_written_at_the_base(tmp_path, monkeypatch)
+    first, second = sorted(groups, key=groups.__getitem__)
+    before = _bundle_ids(eng)
+    _fail_first_tag_append(monkeypatch, second, RuntimeError("the catalogue went away"))
+    applied = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert type(applied.exception) is RuntimeError
+    assert applied.exit_code == 1
+    (first_batch,) = _bundle_ids(eng) - before
+    assert applied.output.splitlines() == [
+        *_uncovered("alpha", groups["alpha"], pools=pools["alpha"]),
+        *_uncovered("gamma", groups["gamma"], pools=pools["gamma"]),
+        f"batch {first_batch}: group {groups[first]}: 1 deliveries",
+    ]
+    with session_scope(eng) as session:
+        assert _tag_members(session, first).keys() == {first_batch}
+        assert _tag_members(session, second) == {}
+    eng.dispose()
+
+
+def test_t9_a_pool_outside_the_family_after_the_plan_mints_no_batch(tmp_path, monkeypatch) -> None:
+    eng, _, group = _written_at_the_base(tmp_path, monkeypatch, ("alpha",))
+    real_require = delivery_bag._require_rem_object_pools
+    refusal = (
+        "bag-tag-config: class photos targets pool shared-pool (d2tar-raw); "
+        "tag files go only to REM-OBJECT pools"
+    )
+    checked: list[str] = []
+
+    def refusing(session, artifactclass):
+        checked.append(artifactclass)
+        # The plan checked the class once for each of its two pools; this is --apply's check.
+        if len(checked) == 3:
+            raise delivery_bag.ArchiveEnqueueError(refusal)
+        return real_require(session, artifactclass)
+
+    monkeypatch.setattr(delivery_bag, "_require_rem_object_pools", refusing)
+    before = _bundle_ids(eng)
+    applied = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert _bundle_ids(eng) == before
+    assert applied.output.splitlines() == [*_uncovered("alpha", group), f"alpha: left: {refusal}"]
+    assert applied.exit_code == 1
+    assert checked == ["photos"] * 3
     eng.dispose()

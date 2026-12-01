@@ -439,20 +439,22 @@ their originals.
 
 It reads every registered hand-over delivery and each pool that holds a
 written copy of one of its originals. A delivery is covered in a pool when a
-batch that is neither void nor held holds its whole tag set and has a copy
-there. Covered pairs are not listed, so a pool is covered once the command
-prints nothing for it. The other pairs are printed, one line each:
+sealed batch holds its whole tag set and has a copy there that is not deleted
+and whose health is `ok`. A held, aborted or void batch covers nothing, and
+neither does a sealed batch whose copy in the pool is deleted or not `ok`.
+Covered pairs are not listed, so a pool is covered once the command prints
+nothing for it. The other pairs are printed, one line each:
 
 | Line | Meaning |
 |---|---|
 | `<intake_id> pool <pool>: uncovered: tag set joins the batch of group <group>` | The delivery's tag files, exactly as they lie in its held folder, join one new batch for that bundle group. |
-| `<intake_id> pool <pool>: pending: <bundle id>` | A batch that holds the set exists, lists the pool, and is not written yet. Nothing is planned. |
-| `<intake_id>: left: <reason>` | A tag file is absent or differs from its recorded digest. Nothing is planned for the delivery. |
+| `<intake_id> pool <pool>: pending: <bundle id>` | An open or flushing batch holds the set and lists the pool: it is on its way to tape. Nothing is planned. |
+| `<intake_id>: left: <reason>` | A tag file is absent, cannot be read or differs from its recorded digest: nothing is planned for the delivery. With `--apply`, also a delivery left out of its group's batch: the class's placement changed after the plan (`placement-changed`), it names a pool outside the REM-OBJECT family, or the batch was refused while it was filled (the refusal's text). |
 | `<intake_id> pool <pool>: left: <reason>` | The class's placement changed (`placement-changed`), or it names a pool outside the REM-OBJECT family. Nothing is planned for the pair. |
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--apply` | off | Write the plan: one new batch per bundle group, committed group by group, each reported as `batch <bundle id>: group <group>: <n> deliveries`. Without it the plan is printed and nothing is written. |
+| `--apply` | off | Write the plan: one new batch per bundle group, committed group by group, each reported as `batch <bundle id>: group <group>: <n> deliveries`. Each group's deliveries are checked again before its batch is minted. A group whose batch is refused is rolled back and its deliveries are `left`; the other groups are still written. Without it the plan is printed and nothing is written. |
 
 A new batch is an ordinary open bundle of its group and is written to tape
 by the group's age rule. The command never deletes or rewrites a held file,
@@ -460,7 +462,8 @@ and a rerun plans nothing for what an earlier run did. It takes the enqueue
 lock (`SUTRA_ENQUEUE_LOCK_PATH`); when a window or an enqueue pass holds it,
 it prints `skipped: a window or an enqueue pass holds the lock` and exits 0.
 The exit status is 1 when any line is `left`, with or without `--apply`,
-and 0 otherwise.
+and 0 otherwise. However the run ends, it prints every plan line and the
+`batch` line of every group it committed.
 
 <!-- code-anchor: src/sutradhara/cli/virtual.py src/sutradhara/virtual_arrangement.py @ 747b3c2 -->
 ## sutra virtual, tag, reject, unreject

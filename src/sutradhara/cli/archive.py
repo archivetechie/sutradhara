@@ -895,20 +895,25 @@ def bag_catch_up(apply_: bool) -> None:
 
     lockfile = Path(_site_setting(_ENQUEUE_LOCK_SETTING))
     lockfile.parent.mkdir(parents=True, exist_ok=True)
-    with lockfile.open("a+") as lock:
-        try:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            click.echo("skipped: a window or an enqueue pass holds the lock")
-            return
-        try:
-            with session_scope(make_engine()) as session:
-                lines, left = _bag_catch_up(session, apply=apply_)
-                if not apply_:
-                    session.rollback()
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-    for line in lines:
-        click.echo(line)
+    lines: list[str] = []
+    left = 0
+    try:
+        with lockfile.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                click.echo("skipped: a window or an enqueue pass holds the lock")
+                return
+            try:
+                with session_scope(make_engine()) as session:
+                    left = _bag_catch_up(session, apply=apply_, lines=lines)
+                    if not apply_:
+                        session.rollback()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        # However the run ends, what it planned and what it committed is printed.
+        for line in lines:
+            click.echo(line)
     if left:
         raise click.exceptions.Exit(1)
