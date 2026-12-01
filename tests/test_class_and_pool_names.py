@@ -4,6 +4,7 @@ and the pool ``backup-tape`` beside a frozen ``seg-tape``, each on an operator's
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,10 +12,31 @@ import pytest
 from click.testing import CliRunner
 from sqlalchemy import select
 
-from sutradhara.catalog.models import ArtifactClassPolicyRecord, IngestItem, Intake
-from sutradhara.catalog.session import session_scope
+from sutradhara.archive_bundle import enqueue_artifact
+from sutradhara.archive_fanout import LocalArchiveBuilder, flush_bundle
+from sutradhara.archive_restore import restore_asset
+from sutradhara.artifactclass_policy import (
+    apply_artifactclass_policy_file,
+    get_artifactclass_policy,
+)
+from sutradhara.bundle_group import fingerprint_basis
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    ArtifactClassPool,
+    Backend,
+    IngestItem,
+    Intake,
+    LogicalAsset,
+    Pool,
+)
+from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.catalog.types import BackendKind, BackendTier
 from sutradhara.cli.main import cli
+from sutradhara.jobs.reconcilers import bundle_copy
+from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING
+from sutradhara.sealing.port import Representation
 from sutradhara_receive import core
+from tests.test_archive_fanout_restore import _ArchiveWriteBackend
 from tests.test_intake_adopt import _cli_args, _watch
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
@@ -103,3 +125,129 @@ def test_adoption_writes_the_field_and_registration_reads_it(
             select(IngestItem.artifactclass).where(IngestItem.intake_id == intake.intake_id)
         ).all()
         assert classes == [CLASS]
+
+
+def _policy_document(path: Path, *, placement: str, preference: list[str]) -> Path:
+    """One pool's placement; a single copy meets the floor, as on the site."""
+
+    path.write_text(
+        f"""ruleset = "keep-all.rules"
+expect = "messy"
+[[placements]]
+pool = "{placement}"
+role = "plain"
+[bundling]
+target_gb = 0.000001
+max_age = "48h"
+[restore]
+preference = {json.dumps(preference)}
+[durability]
+min_copies = 1
+min_impl_families = 1
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_backup_tape_takes_new_writes_and_seg_tape_stays_restorable(tmp_path: Path):
+    """T5, route A: the new pool is the class's only placement; the old pool is
+    frozen, still read by restore, and its bundle is due a copy to the new pool."""
+
+    engine = make_engine("sqlite:///:memory:")
+    create_all(engine)
+    tape = _ArchiveWriteBackend("seg-rem")
+    bodies = {"first.mov": b"written before the rename", "second.mov": b"written after it"}
+
+    def flush_one(session, backend_id: int, name: str) -> str:
+        source = tmp_path / name
+        source.write_bytes(bodies[name])
+        digest = hashlib.sha256(bodies[name]).digest()
+        session.add(LogicalAsset(content_sha256=digest, size_bytes=len(bodies[name])))
+        session.flush()
+        bundle, _, _ = enqueue_artifact(
+            session,
+            artifactclass=CLASS,
+            policy=get_artifactclass_policy(session, CLASS),
+            logical_asset_hash=digest,
+            source_path=source,
+            member_path=name,
+        )
+        flush_bundle(
+            session,
+            bundle_id=bundle.id,
+            backends={backend_id: tape},
+            builder=LocalArchiveBuilder(),
+        )
+        return bundle.id
+
+    try:
+        with session_scope(engine) as session:
+            row = Backend(
+                name="seg-rem", kind=BackendKind.REM_TAPE, tier=BackendTier.SELF_DESCRIBING
+            )
+            session.add(row)
+            session.flush()
+            session.add_all(
+                Pool(
+                    id=pool_id,
+                    backend_id=row.id,
+                    representation=Representation.REM_OBJECT_V1.value,
+                )
+                for pool_id in ("seg-tape", "backup-tape")
+            )
+            session.flush()
+            backend_id = row.id
+            apply_artifactclass_policy_file(
+                session,
+                CLASS,
+                _policy_document(
+                    tmp_path / "before.toml", placement="seg-tape", preference=["seg-tape"]
+                ),
+            )
+            first_bundle = flush_one(session, backend_id, "first.mov")
+            assert tape.writes == ["seg-tape"]
+
+        with session_scope(engine) as session:
+            apply_artifactclass_policy_file(
+                session,
+                CLASS,
+                _policy_document(
+                    tmp_path / "after.toml",
+                    placement="backup-tape",
+                    preference=["backup-tape", "seg-tape"],
+                ),
+            )
+
+        with session_scope(engine) as session:
+            second_bundle = flush_one(session, backend_id, "second.mov")
+            assert second_bundle != first_bundle
+            assert tape.writes[1:] == ["backup-tape"]
+
+            memberships = {
+                membership.pool_id: membership.active
+                for membership in session.scalars(
+                    select(ArtifactClassPool).where(ArtifactClassPool.artifactclass == CLASS)
+                )
+            }
+            assert memberships == {"seg-tape": False, "backup-tape": True}
+            record = session.get(ArtifactClassPolicyRecord, CLASS)
+            assert record.bundle_group == fingerprint_basis(
+                [{"pool": "backup-tape", "representation": Representation.REM_OBJECT_V1.value}]
+            )
+
+            restored = restore_asset(
+                session,
+                asset_hash=hashlib.sha256(bodies["first.mov"]).digest(),
+                artifactclass=CLASS,
+                destination=tmp_path / "restored-first.mov",
+                backends={backend_id: tape},
+            )
+            assert restored.pool_id == "seg-tape"
+            assert restored.output_path.read_bytes() == bodies["first.mov"]
+
+            repair = bundle_copy.observe(session, first_bundle)
+            assert repair.desired is True
+            assert repair.observed_state == OBSERVED_MISSING
+    finally:
+        engine.dispose()
