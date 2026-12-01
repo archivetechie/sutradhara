@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import fcntl
 import hashlib
+import os
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -698,4 +700,207 @@ def test_t5_the_catch_up_covers_every_delivery_in_every_pool(tmp_path, monkeypat
     flush(second_batch)
     covered = _catch_up(tmp_path, monkeypatch)
     assert (covered.exit_code, covered.output) == (0, "")
+    eng.dispose()
+
+
+# --- FR1: the gate's fixes ---------------------------------------------------------
+
+
+def _refuse_open(monkeypatch, path: Path, code: int) -> None:
+    """Make ``os.open`` of one path fail with ``code``; a chmod does not refuse a root-run suite."""
+    real_open = os.open
+
+    def faulty(target, *arguments, **options):
+        if isinstance(target, (str, os.PathLike)) and os.fspath(target) == str(path):
+            raise OSError(code, os.strerror(code), str(path))
+        return real_open(target, *arguments, **options)
+
+    monkeypatch.setattr(os, "open", faulty)
+
+
+def _refuse_read(monkeypatch, path: Path, code: int) -> None:
+    """Make the first ``os.read`` of one path's descriptor fail with ``code``."""
+    real_open, real_read = os.open, os.read
+    opened: set[int] = set()
+
+    def recording(target, *arguments, **options):
+        descriptor = real_open(target, *arguments, **options)
+        if isinstance(target, (str, os.PathLike)) and os.fspath(target) == str(path):
+            opened.add(descriptor)
+        return descriptor
+
+    def faulty(descriptor, size):
+        if descriptor in opened:
+            opened.discard(descriptor)
+            raise OSError(code, os.strerror(code))
+        return real_read(descriptor, size)
+
+    monkeypatch.setattr(os, "open", recording)
+    monkeypatch.setattr(os, "read", faulty)
+
+
+def _whole_delivery(identifier: str) -> list[str]:
+    """The members of a one-original delivery enqueued whole."""
+    return sorted([f"{identifier}/data/one.bin", *(f"{identifier}/{name}" for name in _TAG_SET)])
+
+
+def _two_fresh_deliveries(tmp_path, monkeypatch):
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    for identifier in ("a-first", "z-next"):
+        _c2_register_bag(eng, tmp_path / identifier, {"one.bin": identifier.encode()})
+    return eng
+
+
+def test_t6_an_unreadable_tag_file_holds_one_delivery_and_the_pass_goes_on(
+    tmp_path, monkeypatch
+) -> None:
+    eng = _two_fresh_deliveries(tmp_path, monkeypatch)
+    _refuse_open(monkeypatch, tmp_path / "a-first" / "bag-info.txt", errno.EACCES)
+    result = _enqueue_held(tmp_path, monkeypatch)
+    assert result.exit_code == 1
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "z-next") == _whole_delivery("z-next")
+        assert _delivery_members(session, "a-first") == []
+        assert session.get(Intake, "a-first").retention_state == "held"
+    assert result.output == (
+        "Error: refused held deliveries:\n"
+        "'a-first': bag-tag-hold: a-first: bag-info.txt: cannot be read: EACCES\n"
+    )
+    eng.dispose()
+
+
+def test_t6_a_transient_share_fault_still_ends_the_pass(tmp_path, monkeypatch) -> None:
+    eng = _two_fresh_deliveries(tmp_path, monkeypatch)
+    _refuse_open(monkeypatch, tmp_path / "a-first" / "bag-info.txt", errno.ESTALE)
+    result = _enqueue_held(tmp_path, monkeypatch)
+    assert result.exit_code == 1
+    assert type(result.exception) is OSError
+    assert result.exception.errno == errno.ESTALE
+    assert "bag-tag-hold" not in result.output
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "a-first") == []
+        assert _delivery_members(session, "z-next") == []
+    eng.dispose()
+
+
+def test_t6_a_read_fault_holds_the_delivery(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(eng, tmp_path / "unread", {"one.bin": b"one"})
+    _refuse_read(monkeypatch, tmp_path / "unread" / "bagit.txt", errno.EACCES)
+    result = _enqueue_intake("unread")
+    assert result.exit_code == 1
+    assert result.output == "Error: bag-tag-hold: unread: bagit.txt: cannot be read: EACCES\n"
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "unread") == []
+    eng.dispose()
+
+
+def _flush(bundle_id: str) -> None:
+    result = CliRunner().invoke(
+        cli, ["archive", "bundle", "flush", bundle_id, "--rem-bin", resolve_rem_bin()]
+    )
+    assert result.exit_code == 0, result.output or repr(result.exception)
+
+
+def _written_at_the_base(tmp_path, monkeypatch, identifiers) -> tuple:
+    """T5's kind of catalogue: originals enqueued with no tag member, written to two pools.
+
+    Returns the engine, the written bundle's id and its bundle group.
+    """
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    with session_scope(eng) as session:
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="second-pool", backend_id=backend_id, representation="rem-object-v1"))
+        session.add(ArtifactClassPool(artifactclass="photos", pool_id="second-pool", active=True))
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.backend_from_row", lambda row: backend)
+    with monkeypatch.context() as base:
+        base.setattr(delivery_bag, "_append_delivery_tags", lambda session, intake: None)
+        for identifier in identifiers:
+            _c2_register_bag(eng, tmp_path / identifier, {"one.bin": identifier.encode()})
+            assert _enqueue_intake(identifier).exit_code == 0
+    with session_scope(eng) as session:
+        (written_id,) = session.scalars(select(Bundle.id))
+        group = session.get(Bundle, written_id).bundle_group
+    _flush(written_id)
+    return eng, written_id, group
+
+
+def _uncovered(identifier: str, group: str, pools=("second-pool", "shared-pool")) -> list[str]:
+    return [
+        f"{identifier} pool {pool}: uncovered: tag set joins the batch of group {group}"
+        for pool in pools
+    ]
+
+
+def test_t6_the_catch_up_leaves_a_delivery_whose_tag_file_cannot_be_read(
+    tmp_path, monkeypatch
+) -> None:
+    eng, _, group = _written_at_the_base(tmp_path, monkeypatch, ("alpha", "faulty"))
+    _refuse_open(monkeypatch, tmp_path / "faulty" / "bag-info.txt", errno.EACCES)
+    plan = _catch_up(tmp_path, monkeypatch)
+    assert plan.output.splitlines() == [
+        *_uncovered("alpha", group),
+        "faulty: left: bag-tag-hold: faulty: bag-info.txt: cannot be read: EACCES",
+    ]
+    assert plan.exit_code == 1
+    eng.dispose()
+
+
+def test_t7_a_funnel_refusal_is_the_delivery_s_hold(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    _c2_register_bag(eng, tmp_path / "moved", {"one.bin": b"one"})
+    with monkeypatch.context() as base:
+        base.setattr(delivery_bag, "_append_delivery_tags", lambda session, intake: None)
+        assert _enqueue_intake("moved").exit_code == 0
+    with session_scope(eng) as session:
+        (bundle_id,) = session.scalars(select(Bundle.id))
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="second-pool", backend_id=backend_id, representation="rem-object-v1"))
+        session.add(ArtifactClassPool(artifactclass="photos", pool_id="second-pool", active=True))
+    # The older open bundle is of the old group: the funnel refuses the first tag member.
+    result = _enqueue_intake("moved")
+    assert result.exit_code == 1
+    assert result.output == (
+        "Error: bag-tag-hold: moved: bag-info.txt: "
+        f"bundle {bundle_id!r} no longer matches the class placement\n"
+    )
+    with session_scope(eng) as session:
+        assert _tag_members(session, "moved") == {}
+        assert _delivery_members(session, "moved") == ["moved/data/one.bin"]
+    eng.dispose()
+
+
+def test_t7_a_refused_delivery_does_not_end_the_held_pass(tmp_path, monkeypatch) -> None:
+    eng = _two_fresh_deliveries(tmp_path, monkeypatch)
+    real_append = delivery_bag._append
+
+    def refusing(session, **arguments):
+        tag = arguments.get("delivery_tag")
+        if tag is not None and tag[0] == "a-first":
+            raise BundleStateError(f"bundle {arguments['bundle'].id!r} is not open")
+        return real_append(session, **arguments)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(delivery_bag, "_append", refusing)
+        result = _enqueue_held(tmp_path, monkeypatch)
+    assert result.exit_code == 1
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "z-next") == _whole_delivery("z-next")
+        assert _delivery_members(session, "a-first") == []
+        assert list(session.scalars(select(Bundle.id))) == [
+            session.scalar(select(BundleMember.bundle_id).limit(1))
+        ]
+    assert result.output.startswith(
+        "Error: refused held deliveries:\n'a-first': bag-tag-hold: a-first: bag-info.txt: bundle "
+    )
+    assert result.output.endswith(" is not open\n")
+
+    # The delivery is tried again next cycle, and enqueued whole.
+    second = _enqueue_held(tmp_path, monkeypatch)
+    assert second.exit_code == 0, second.output or repr(second.exception)
+    assert second.output.splitlines() == ["a-first"]
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "a-first") == _whole_delivery("a-first")
+        assert _delivery_members(session, "z-next") == _whole_delivery("z-next")
     eng.dispose()

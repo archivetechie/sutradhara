@@ -29,7 +29,13 @@ from typing import cast
 from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import _DELIVERY_TAG_KEY, _append, _as_utc, _new_bundle
+from sutradhara.archive_bundle import (
+    _DELIVERY_TAG_KEY,
+    BundleStateError,
+    _append,
+    _as_utc,
+    _new_bundle,
+)
 from sutradhara.archive_enqueue import ArchiveEnqueueError, _refresh_delivery
 from sutradhara.artifactclass_policy import get_artifactclass_policy
 from sutradhara.bundle_group import basis_pool_ids, compute_bundle_group, effective_group_thresholds
@@ -48,6 +54,7 @@ from sutradhara.intake_watch import TERMINAL_MARKERS
 from sutradhara.occurrence import _originals, _stored_name
 from sutradhara.retention import HANDOVER_RECEIPT_NAME
 from sutradhara.sealing.port import Representation
+from sutradhara.share_probe import is_transient_share_error
 from sutradhara.site_zone import site_zone
 from sutradhara.verification_progress import VERIFICATION_PROGRESS_NAME
 from sutradhara_receive import (
@@ -121,25 +128,43 @@ def _tag_hold(intake_id: str, name: str, reason: str) -> ArchiveEnqueueError:
     return ArchiveEnqueueError(f"bag-tag-hold: {intake_id}: {name}: {reason}")
 
 
+def _unreadable(exc: OSError) -> str:
+    """The hold reason for an ``OSError`` of a held file's open, stat or read: its errno's name."""
+    code = errno.errorcode.get(exc.errno) if exc.errno is not None else None
+    return f"cannot be read: {code or exc.strerror or type(exc).__name__}"
+
+
 def _read_held_file(folder: Path, intake_id: str, name: str) -> tuple[bytes, bytes, int]:
-    """Read one held file by name, without following a link; return bytes, digest, size."""
+    """Read one held file by name, without following a link; return bytes, digest, size.
+
+    A file that cannot be opened, examined or read holds its delivery. A transient
+    share fault is no verdict on the delivery: it is raised as it came, so the pass
+    ends and its caller waits and retries.
+    """
     path = folder / name
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise _tag_hold(intake_id, name, f"is absent from {folder}") from exc
     except OSError as exc:
-        if exc.errno != errno.ELOOP:
+        if exc.errno == errno.ELOOP:
+            raise _tag_hold(intake_id, name, "is a link, not a regular file") from exc
+        if is_transient_share_error(exc):
             raise
-        raise _tag_hold(intake_id, name, "is a link, not a regular file") from exc
+        raise _tag_hold(intake_id, name, _unreadable(exc)) from exc
     try:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise _tag_hold(intake_id, name, "is not a regular file")
-        digest = hashlib.sha256()
-        chunks: list[bytes] = []
-        while chunk := os.read(descriptor, _READ_CHUNK_BYTES):
-            digest.update(chunk)
-            chunks.append(chunk)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise _tag_hold(intake_id, name, "is not a regular file")
+            digest = hashlib.sha256()
+            chunks: list[bytes] = []
+            while chunk := os.read(descriptor, _READ_CHUNK_BYTES):
+                digest.update(chunk)
+                chunks.append(chunk)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise
+            raise _tag_hold(intake_id, name, _unreadable(exc)) from exc
     finally:
         os.close(descriptor)
     data = b"".join(chunks)
@@ -255,7 +280,10 @@ def _fill_bundle_with_tags(
     intake_id: str,
     tags: tuple[_DeliveryTagFile, ...],
 ) -> int:
-    """Append every tag member the bundle lacks; return how many were appended."""
+    """Append every tag member the bundle lacks; return how many were appended.
+
+    A member the funnel refuses holds the delivery, with the refusal as the reason.
+    """
     names = {tag.member_name(intake_id): tag for tag in tags}
     held = {
         path: digest
@@ -273,19 +301,22 @@ def _fill_bundle_with_tags(
         if session.get(LogicalAsset, tag.sha256) is None:
             session.add(LogicalAsset(content_sha256=tag.sha256, size_bytes=tag.size_bytes))
             session.flush()
-        _append(
-            session,
-            bundle=bundle,
-            artifactclass=artifactclass,
-            logical_asset_hash=tag.sha256,
-            member_path=member_name,
-            source_path=str(tag.path),
-            size_bytes=tag.size_bytes,
-            file_sha256=tag.sha256,
-            source=tag.path,
-            metadata={},
-            delivery_tag=(intake_id, tag.name),
-        )
+        try:
+            _append(
+                session,
+                bundle=bundle,
+                artifactclass=artifactclass,
+                logical_asset_hash=tag.sha256,
+                member_path=member_name,
+                source_path=str(tag.path),
+                size_bytes=tag.size_bytes,
+                file_sha256=tag.sha256,
+                source=tag.path,
+                metadata={},
+                delivery_tag=(intake_id, tag.name),
+            )
+        except BundleStateError as exc:
+            raise _tag_hold(intake_id, tag.name, str(exc)) from exc
         appended += 1
     return appended
 
