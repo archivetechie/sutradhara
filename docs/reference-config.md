@@ -52,6 +52,35 @@ when old encrypted objects must remain readable.
 | `SUTRA_RECEIVE_SOURCE_ROOT` | `/replica/sources` | Root under which the API's server-side receive resolves operator-selected source ids. (`api/sources.py`) |
 | `SUTRA_RECEIVE_LANDING_ROOT` | `/replica/landing` | Landing root the API's server-side receive writes bags into. (`api/sources.py`) |
 
+### Incoming folders in the console
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUTRA_INCOMING_ROOT` | unset (required) | Absolute directory whose immediate children the console offers. Must be strictly beneath `SUTRA_SHARE_ROOT`. (`api/routes_incoming.py`) |
+| `SUTRA_INCOMING_ARTIFACTCLASS` | unset (required) | Policy class used for every incoming-folder inspection and console Receive; its policy must specify an absolute hand-over team root. (`api/routes_incoming.py`) |
+| `SUTRA_INCOMING_SETTLE_SECONDS` | `300` | Non-negative decimal integer: how long the server must have observed the same inventory before showing ready. `0` permits immediate readiness. (`api/routes_incoming.py`) |
+| `SUTRA_SHARE_ROOT` | unset (required) | Absolute share root for incoming-folder inspection and adoption. (`api/routes_incoming.py`, `cli/intake.py`) |
+| `SUTRA_RESTORED_ROOT` | unset (required) | Absolute restored-files root, protected from adoption. (`api/routes_incoming.py`, `cli/intake.py`) |
+
+`sutra serve` reads these settings for the console on each request, including
+all three required roots: `SUTRA_SHARE_ROOT`, `SUTRA_RECEIVE_LANDING_ROOT` and
+`SUTRA_RESTORED_ROOT`. Console incoming routes require an explicit absolute
+`SUTRA_RECEIVE_LANDING_ROOT`; the legacy Receive API's default above does not
+apply. The previews root is `jobs.config.derivation_cache_root()`: the resolved
+`SUTRADHARA_CACHE_ROOT`, or its default `/var/lib/replica/cache`. All roots must
+be real directories. Landing, team, restored and previews areas are protected;
+a protected directory inside incoming is allowed and hidden, but a protected
+root cannot contain incoming. Invalid configuration refuses the whole request,
+even when incoming is empty.
+
+A listing's `ready` applies to the viewer and the folder's own name. It does
+not apply the share's naming rule. Receive inspects again with the operator
+and chosen name and applies the naming rule to that chosen name. Readiness
+tracks names, kinds, sizes and modification times, not file contents. A change
+restarts the settle period; a server restart forgets it. A replacement with an
+identical inventory retains its age. Writers must leave the folder and its
+parent unchanged during adoption.
+
 <!-- code-anchor: src/sutradhara/resource_control.py @ 747b3c2 -->
 ## Resource control
 
