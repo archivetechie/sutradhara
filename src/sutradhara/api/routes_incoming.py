@@ -462,15 +462,24 @@ def _resolve(
     engine: Engine,
     store: _SettleStore,
     number: int,
+    open_probe: bool = True,
 ) -> _Resolved:
-    """Resolve the folder `segments`, whose parent has passed the walk and holds `names`."""
+    """Resolve the folder `segments`, whose parent has passed the walk and holds `names`.
+
+    Only the listing passes `open_probe=False`; the detail and a Receive always probe.
+    """
     failure = _member(config, segments, names, store, number)
     if failure is not None:
         return failure
     folder_id = "/".join(segments)
     with store.observation(config.incoming, folder_id) as observed:
         result = _inspect_child(
-            config, config.incoming.joinpath(*segments), operator, label, engine
+            config,
+            config.incoming.joinpath(*segments),
+            operator,
+            label,
+            engine,
+            open_probe=open_probe,
         )
         if result.inspection is not None:
             ready = store.inspected(
@@ -536,7 +545,12 @@ def _check_level(config: _Configuration, child: Path) -> _Resolved | None:
 
 
 def _inspect_child(
-    config: _Configuration, child: Path, operator: str, label: str, engine: Engine
+    config: _Configuration,
+    child: Path,
+    operator: str,
+    label: str,
+    engine: Engine,
+    open_probe: bool = True,
 ) -> _Resolved:
     """The folder's own level (rows 10-13), then row 14: adoption's inspection."""
     failure = _check_level(config, child)
@@ -553,6 +567,7 @@ def _inspect_child(
             operator=operator,
             label=label,
             engine=engine,
+            open_probe=open_probe,
         )
         return _Resolved(inspection=inspection)
     except Exception as exc:
@@ -662,7 +677,11 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
             if not _valid_id(name) or len(above) == _MAX_DEPTH:
                 continue
             child = (*above, name)
-            result = _resolve(config, child, names, operator, name, engine, state.settle, number)
+            # The listing moves nothing, so it leaves out the open of every file on each
+            # poll; the detail and a Receive keep it, as does adoption itself.
+            result = _resolve(
+                config, child, names, operator, name, engine, state.settle, number, open_probe=False
+            )
             if not result.hidden:
                 folders.append(_folder(config, child, result))
     return {

@@ -216,8 +216,15 @@ def _representable(value: str) -> bool:
     )
 
 
-def _inventory(source: Path, payload_root: Path) -> tuple[tuple[str, str, int, int], ...]:
-    """Collect failures across readable branches, including directory-only names."""
+def _inventory(
+    source: Path, payload_root: Path, *, open_probe: bool = True
+) -> tuple[tuple[str, str, int, int], ...]:
+    """Collect failures across readable branches, including directory-only names.
+
+    `open_probe=False` leaves out the read-only open of each regular file and nothing
+    else: the rows, their order and every other refusal are the same. Adoption never
+    passes it; only a listing, which moves nothing, may.
+    """
     rows: list[tuple[str, str, int, int]] = []
     errors: dict[str, set[str]] = {}
     keys: dict[str, list[str]] = {}
@@ -279,11 +286,12 @@ def _inventory(source: Path, payload_root: Path) -> tuple[tuple[str, str, int, i
                     pending.append(path)
             elif kind == "file":
                 regular_count += 1
-                try:
-                    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                    os.close(descriptor)
-                except OSError as exc:
-                    bad(relative, f"read-only open denied: {exc}")
+                if open_probe:
+                    try:
+                        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                        os.close(descriptor)
+                    except OSError as exc:
+                        bad(relative, f"read-only open denied: {exc}")
             else:
                 bad(relative, f"unsupported {kind}")
     for paths in keys.values():
@@ -375,8 +383,14 @@ def inspect_folder(
     operator: str,
     label: str,
     engine: Engine,
+    open_probe: bool = True,
 ) -> FolderInspection:
-    """Run adoption's admission checks without minting, collisions, hashing or writes."""
+    """Run adoption's admission checks without minting, collisions, hashing or writes.
+
+    `open_probe=False` is for a listing only: it leaves out the read-only open of each
+    file (see `_inventory`), so a file that cannot be opened is found by the detail and
+    by a Receive, not by the listing.
+    """
     now = dt.datetime.now(dt.UTC)
     with Session(engine) as session:
         policy = session.get(ArtifactClassPolicyRecord, artifactclass)
@@ -400,7 +414,13 @@ def inspect_folder(
             code="configuration",
         )
     _metadata(source, label, identifier, operator, artifactclass, now, 0, 0)
-    rows = _inventory(source, landing_root / identifier / "data")
+    payload_root = landing_root / identifier / "data"
+    # The probing call keeps its two-argument form; the keyword goes only with a listing.
+    rows = (
+        _inventory(source, payload_root)
+        if open_probe
+        else _inventory(source, payload_root, open_probe=False)
+    )
     latest = max(row[3] for row in rows)
     return FolderInspection(
         revision=inventory_revision(rows),

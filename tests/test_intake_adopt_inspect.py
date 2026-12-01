@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import os
 import shutil
@@ -151,3 +152,68 @@ def test_native_and_callback_payload_receipts_and_manifest_match(adopt_site):
     total = sum(r.size_bytes for r in native)
     assert progress[0] == (0, total)
     assert progress[-1] == (total, total)
+
+
+# CLA-2D-S1: `open_probe=False` leaves out the per-file open and nothing else.
+
+
+def test_inspection_without_open_probe_is_the_same_inventory(adopt_site, monkeypatch):
+    site = adopt_site
+    session = site.source / "day" / "session"
+    session.mkdir(parents=True)
+    (session / "b.mov").write_bytes(b"more bytes")
+    before = _tree(site.share)
+    real = os.open
+    opened = []
+    denied = []
+
+    def spy(path, *args, **kwargs):
+        opened.append(os.fspath(path))
+        if os.fspath(path) in denied:
+            raise PermissionError(errno.EACCES, "open denial", os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(adopt.os, "open", spy)
+    probed = adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    assert sorted(opened) == sorted([str(site.source / "clip.mov"), str(session / "b.mov")])
+    opened.clear()
+    bare = adopt.inspect_folder(
+        site.source, label=site.source.name, open_probe=False, **site.kwargs()
+    )
+    assert opened == []
+    assert bare == probed
+    assert bare.revision == probed.revision
+    assert bare.rows == probed.rows
+    payload = site.landing / "standin" / "data"
+    assert adopt._inventory(site.source, payload, open_probe=False) == probed.rows
+    # A file that cannot be opened is found only with the probe; the inventory is the same.
+    denied.append(str(session / "b.mov"))
+    with pytest.raises(adopt.AdoptionRefused) as refused:
+        adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    assert (refused.value.code, refused.value.problems) == (
+        "folder_contents",
+        ("day/session/b.mov",),
+    )
+    assert (
+        adopt.inspect_folder(site.source, label=site.source.name, open_probe=False, **site.kwargs())
+        == probed
+    )
+    assert _tree(site.share) == before
+
+
+def test_inspection_without_open_probe_keeps_every_other_refusal(adopt_site):
+    site = adopt_site
+    os.mkfifo(site.source / "pipe")
+    (site.source / "data").mkdir()
+    (site.source / "é.txt").write_bytes(b"non-NFC")
+    (site.source / "link").symlink_to(site.source / "clip.mov")
+    before = _tree(site.share)
+    with pytest.raises(adopt.AdoptionRefused) as probed:
+        adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    with pytest.raises(adopt.AdoptionRefused) as bare:
+        adopt.inspect_folder(site.source, label=site.source.name, open_probe=False, **site.kwargs())
+    assert bare.value.code == probed.value.code == "folder_contents"
+    assert bare.value.problems == probed.value.problems
+    assert len(probed.value.problems) == 4
+    assert str(bare.value) == str(probed.value)
+    assert _tree(site.share) == before
