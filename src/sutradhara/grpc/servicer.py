@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -82,6 +83,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
 
     def __init__(self, config: GrpcIntakeConfig) -> None:
         self.config = config
+        self.server_session = uuid.uuid4().hex
         self.progress_registry = config.progress_registry or ReceiveProgressRegistry()
         self._runtime: dict[str, _RuntimeState] = {}
         self._runtime_lock = threading.Lock()
@@ -289,6 +291,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     committed_file_count=len(committed_relpaths),
                     readback_file_count=readback_file_count,
                 )
+                grpc_store.set_commit_session(session, row.intake_id, self.server_session)
                 grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
         except BaseException:
             if not rollback_attempted:
@@ -362,6 +365,8 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             bytes_total=total,
         )
         verifier: readback.Verifier | None = None
+        written: os.stat_result | None = None
+        named: os.stat_result | None = None
         try:
             with temp_path.open("xb") as handle:
                 if readback_root is not None:
@@ -421,24 +426,44 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 else:
                     # The reader is stopped and joined before the writing handle closes.
                     verifier.stop()
-            server_sha = digest.hexdigest()
-            if verifier is not None:
-                agreed = not verifier.failed() and verifier.finish(received, server_sha)
-                reader_ended = verifier.stop()
-                if not (agreed and reader_ended):
-                    # Not receipted: the commit asks for the file again. A reader that could
-                    # not be joined still holds the file, which then stays where it is.
-                    if reader_ended:
-                        temp_path.unlink(missing_ok=True)
+                server_sha = digest.hexdigest()
+                if verifier is not None:
+                    agreed = not verifier.failed() and verifier.finish(received, server_sha)
+                    reader_ended = verifier.stop()
+                    if agreed and reader_ended:
+                        written = os.fstat(handle.fileno())
+            if verifier is not None and not (agreed and reader_ended):
+                # Not receipted: the commit asks for the file again. A reader that could
+                # not be joined still holds the file, which then stays where it is.
+                if reader_ended:
+                    temp_path.unlink(missing_ok=True)
+                self.progress_registry.complete_file(row.intake_id, relpath=relpath)
+                return intake_pb2.FileReceipt(
+                    relpath=relpath,
+                    server_sha256=server_sha,
+                    received_bytes=received,
+                )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            temp_path.replace(destination)
+            _fsync_dir(destination.parent)
+            if written is not None:
+                named = os.lstat(destination)
+                if not (
+                    stat.S_ISREG(named.st_mode)
+                    and (named.st_dev, named.st_ino) == (written.st_dev, written.st_ino)
+                    and named.st_size == received
+                ):
+                    LOG.error(
+                        "receive read-back identity changed: intake_id=%s relpath=%s",
+                        row.intake_id,
+                        relpath,
+                    )
                     self.progress_registry.complete_file(row.intake_id, relpath=relpath)
                     return intake_pb2.FileReceipt(
                         relpath=relpath,
                         server_sha256=server_sha,
                         received_bytes=received,
                     )
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temp_path.replace(destination)
-            _fsync_dir(destination.parent)
             self.progress_registry.update_file(
                 row.intake_id,
                 relpath=relpath,
@@ -452,6 +477,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     digest=server_sha,
                     size=received,
                     readback_sha256=None if verifier is None else verifier.readback_sha256,
+                    ino=None if named is None else named.st_ino,
+                    mtime_ns=None if named is None else named.st_mtime_ns,
+                    server_session=None if named is None else self.server_session,
                 )
             self.progress_registry.complete_file(row.intake_id, relpath=relpath)
             return intake_pb2.FileReceipt(
@@ -710,6 +738,9 @@ def _append_receipt(
     digest: str,
     size: int,
     readback_sha256: str | None = None,
+    ino: int | None = None,
+    mtime_ns: int | None = None,
+    server_session: str | None = None,
 ) -> None:
     """Publish a complete prefix before appending, preserving open readers' inodes."""
 
@@ -717,6 +748,12 @@ def _append_receipt(
     payload: dict[str, str | int] = {"relpath": relpath, "server_sha256": digest, "bytes": size}
     if readback_sha256 is not None:
         payload["readback_sha256"] = readback_sha256
+    if ino is not None:
+        payload["ino"] = ino
+    if mtime_ns is not None:
+        payload["mtime_ns"] = mtime_ns
+    if server_session is not None:
+        payload["server_session"] = server_session
     temp_path: Path | None = None
     try:
         with path.open("a+b") as ledger:

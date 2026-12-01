@@ -140,6 +140,7 @@ class IntakeFixityOrigin(StrEnum):
     """Catalogue procedure provenance; status records what it could verify."""
 
     LANDED_READ = "landed_read"
+    RECEIVE_READBACK = "receive_readback"
     LEGACY_UNKNOWN = "legacy_unknown"
 
 

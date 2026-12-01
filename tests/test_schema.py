@@ -2194,15 +2194,20 @@ def test_adopt_source_origin_contract(tmp_path, monkeypatch, schema):
         assert columns["source_kind"]["nullable"] is False
         assert columns["source_kind"]["default"] is None
         checks = {c["name"]: c["sqltext"] for c in inspector.get_check_constraints("intake")}
-        assert (
-            checks.get("ck_intake_fixity_origin")
-            == "fixity_origin IN ('landed_read', 'legacy_unknown')"
+        assert checks.get("ck_intake_fixity_origin") == (
+            "fixity_origin IN ('landed_read', 'legacy_unknown', 'receive_readback')"
+            if schema == "model"
+            else "fixity_origin IN ('landed_read', 'legacy_unknown')"
         )
         assert (
             checks.get("ck_intake_source_kind")
             == "source_kind IN ('card', 'drive', 'upload', 'handoff', 'download', 'other', 'share')"
         )
-        assert {v.value for v in IntakeFixityOrigin} == {"landed_read", "legacy_unknown"}
+        assert {v.value for v in IntakeFixityOrigin} == {
+            "landed_read",
+            "legacy_unknown",
+            "receive_readback",
+        }
         assert {v.value for v in IntakeSourceKind} == {
             "card",
             "drive",
@@ -2228,7 +2233,9 @@ def test_adopt_source_origin_contract(tmp_path, monkeypatch, schema):
             ]:
                 with pytest.raises(sqlite3.IntegrityError):
                     conn.execute(f"UPDATE intake SET {column}=?", (value,))
-            for value in ["landed_read", "legacy_unknown"]:
+            for value in ["landed_read", "legacy_unknown"] + (
+                ["receive_readback"] if schema == "model" else []
+            ):
                 conn.execute("UPDATE intake SET fixity_origin=?", (value,))
             for value in ["card", "drive", "upload", "handoff", "download", "other", "share"]:
                 conn.execute("UPDATE intake SET source_kind=?", (value,))
