@@ -1,13 +1,15 @@
-"""Read-only incoming-folder views backed by adoption's own admission checks.
+"""Incoming-folder views and serialized Receives through durable adoption.
 
 Each request validates the full site configuration before resolving children.
-Synchronous routes keep filesystem/catalogue work off the event loop; ordered
+Synchronous GETs and threaded Receive work keep I/O off the event loop; ordered
 observations prevent slow inspections from restoring stale settle ages.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import logging
 import os
 import re
@@ -18,16 +20,21 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
+from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import HTTPException
-from sqlalchemy import Engine
+from pydantic import BaseModel, ConfigDict, StrictStr, field_validator
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
 from sutradhara import intake_adopt as adopt
 from sutradhara.api.identity import parse_identity
+from sutradhara.api.store import IdempotencyRecord
 from sutradhara.catalog.models import ArtifactClassPolicyRecord
-from sutradhara.catalog.session import make_read_only_engine
+from sutradhara.catalog.session import make_read_only_engine, make_session_factory
+from sutradhara.handover_fs import safe_component
 from sutradhara.jobs.config import derivation_cache_root
 
 router = APIRouter(prefix="/api/ui")
@@ -546,3 +553,259 @@ def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
         "folder": _folder(config, folder_id, result),
         "directories": _directories(result.inspection),
     }
+
+
+_ENDPOINT = "POST /api/ui/intake-adoptions"
+_WARNING = (
+    "The delivery was received, but the server could not confirm that its place in the "
+    "receiving area would survive a power loss; ask the archive administrator to check it."
+)
+
+
+class _ReceiveRequest(BaseModel):
+    """Strict transport shape; admission and naming checks run in outcome-table order."""
+
+    model_config = ConfigDict(extra="forbid")
+    folder_id: StrictStr
+    revision: StrictStr
+    name: StrictStr
+    idempotency_key: UUID
+
+    @field_validator("folder_id", "name", "revision")
+    @classmethod
+    def encodable_string(cls, value: str) -> str:
+        """Reject non-UTF-8 strings before the prescribed request hash is computed."""
+        value.encode("utf-8")
+        return value
+
+
+def _request_hash(body: _ReceiveRequest) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"folder_id": body.folder_id, "name": body.name, "revision": body.revision},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _replay(stored_hash: str, response: dict[str, Any] | None, request_hash: str) -> dict[str, Any]:
+    if stored_hash != request_hash or response is None:
+        _error(409, "idempotency_conflict", "This key was used for another request.")
+    return response
+
+
+def _read_replay(
+    app_engine: Engine, key: tuple[str, str], request_hash: str
+) -> dict[str, Any] | None:
+    try:
+        with _read_engine(app_engine) as engine, Session(engine) as session:
+            record = session.scalar(
+                select(IdempotencyRecord).where(
+                    IdempotencyRecord.operator_username == key[0],
+                    IdempotencyRecord.endpoint == _ENDPOINT,
+                    IdempotencyRecord.idempotency_key == key[1],
+                )
+            )
+            completed = (
+                (record.request_hash, record.response_json)
+                if record is not None and record.status == "completed"
+                else None
+            )
+    except Exception:
+        LOG.exception("Incoming completed-receive read failed")
+        _error(503, "unavailable", "The catalogue could not be read.")
+    return _replay(*completed, request_hash) if completed is not None else None
+
+
+def _memory_replay(
+    state: _IncomingState, key: tuple[str, str], request_hash: str
+) -> dict[str, Any] | None:
+    """Caller holds state_lock; this section performs no I/O or awaits."""
+    completed = state.completed.get(key)
+    if completed is not None:
+        return _replay(*completed, request_hash)
+    inflight = state.inflight.get(key)
+    if inflight is not None:
+        if inflight != request_hash:
+            _error(409, "idempotency_conflict", "This key was used for another request.")
+        _error(409, "already_in_progress", "This receive is already running.")
+    return None
+
+
+def _record_completed(
+    app_engine: Engine, key: tuple[str, str], request_hash: str, response: dict[str, Any]
+) -> None:
+    """Insert only a completed Receive; persistence failure cannot undo adoption."""
+    try:
+        now = _now()
+        factory = make_session_factory(app_engine)
+        with factory.begin() as session:
+            session.add(
+                IdempotencyRecord(
+                    operator_username=key[0],
+                    endpoint=_ENDPOINT,
+                    idempotency_key=key[1],
+                    request_hash=request_hash,
+                    status="completed",
+                    intake_id=response["intake_id"],
+                    response_json=response,
+                    created_at=now,
+                    updated_at=now,
+                    last_heartbeat=now,
+                )
+            )
+    except Exception:
+        LOG.exception("Incoming completed-receive record could not be stored")
+
+
+def _post_refusal(
+    code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
+) -> dict[str, Any]:
+    return {"status": "refused", **_refusal(code, problems=problems, settle_seconds=settle_seconds)}
+
+
+def _receive_worker(
+    app_engine: Engine,
+    state: _IncomingState,
+    token: object,
+    key: tuple[str, str],
+    request_hash: str,
+    config: _Configuration,
+    body: _ReceiveRequest,
+) -> dict[str, Any]:
+    """Own the slot through exposure, record insertion and read-engine disposal."""
+    with state.state_lock:
+        if state.current is None or state.current["token"] is not token:
+            return {}
+        state.current["started"] = True
+    response = None
+
+    def progress(done: int, total: int) -> None:
+        with state.state_lock:
+            if state.current is not None and state.current["token"] is token:
+                state.current["bytes_done"] = done
+                state.current["bytes_total"] = total
+
+    try:
+        with _read_engine(app_engine) as engine:
+            names = _enumerate(config)
+            result = _resolve(
+                config, body.folder_id, names, key[0], body.name, engine, state.settle
+            )
+            if result.inspection is None:
+                return _post_refusal(result.code or "refused", problems=result.problems)
+            if result.inspection.revision != body.revision:
+                return _post_refusal("folder_changed")
+            if not result.ready:
+                return _post_refusal("still_being_written", settle_seconds=config.settle_seconds)
+            try:
+                adopted = adopt.adopt_intake(
+                    config.incoming / body.folder_id,
+                    landing_root=config.landing,
+                    share_root=config.share,
+                    restored_root=config.restored,
+                    previews_root=config.previews,
+                    artifactclass=config.artifactclass,
+                    operator=key[0],
+                    engine=engine,
+                    label=body.name,
+                    expected_revision=body.revision,
+                    progress=progress,
+                )
+            except adopt.AdoptionRefused as exc:
+                LOG.exception("Incoming adoption refused")
+                with state.settle.observation(config.incoming, body.folder_id) as number:
+                    state.settle.refused(
+                        config.incoming, body.folder_id, number, exc.code, known=True
+                    )
+                return _post_refusal(exc.code, problems=exc.problems)
+            except adopt.AdoptionFailed:
+                LOG.exception("Incoming adoption failed")
+                return {
+                    "status": "failed",
+                    "code": "adoption_failed",
+                    "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+                    "next_action": "Tell the archive administrator before receiving it again.",
+                }
+            with state.settle.observation(config.incoming, body.folder_id) as number:
+                state.settle.refused(
+                    config.incoming, body.folder_id, number, "folder_missing", known=True
+                )
+            response = {
+                "status": "adopted",
+                "intake_id": adopted.intake_id,
+                "warning": _WARNING if adopted.warning is not None else None,
+            }
+            if adopted.warning is not None:
+                LOG.error("Incoming adoption warning: %s", adopted.warning)
+            _record_completed(app_engine, key, request_hash, response)
+            return response
+    finally:
+        # Independent of the engine context: disposal failure must not retain ownership.
+        with state.state_lock:
+            if response is not None:
+                state.completed[key] = (request_hash, response)
+            if state.current is not None and state.current["token"] is token:
+                state.inflight.pop(key, None)
+                state.current = None
+
+
+@router.post("/intake-adoptions")
+async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str, Any]:
+    """Replay, admit and run exactly one token-owned Receive off the event loop."""
+    identity = parse_identity(request.headers)
+    if (
+        not identity.has_capability("can_receive")
+        or not request.headers.get("x-authentik-username", "").strip()
+    ):
+        _error(403, "forbidden", "You cannot receive incoming folders.")
+    key = identity.operator_username, str(body.idempotency_key)
+    request_hash = _request_hash(body)
+    app_engine = request.app.state.engine
+    state: _IncomingState = request.app.state.incoming
+    replay = await anyio.to_thread.run_sync(_read_replay, app_engine, key, request_hash)
+    if replay is not None:
+        return replay
+    with state.state_lock:
+        replay = _memory_replay(state, key, request_hash)
+    if replay is not None:
+        return replay
+    config = await anyio.to_thread.run_sync(_configuration, app_engine)
+    if not _valid_id(body.folder_id):
+        return _post_refusal("folder_missing")
+    if not safe_component(body.name):
+        return _post_refusal("name_invalid")
+    token = object()
+    started_at = _iso(_now())
+    with state.state_lock:
+        replay = _memory_replay(state, key, request_hash)
+        if replay is not None:
+            return replay
+        if state.current is not None:
+            return _post_refusal("busy")
+        state.inflight[key] = request_hash
+        state.current = {
+            "token": token,
+            "folder_id": body.folder_id,
+            "name": body.name,
+            "started_at": started_at,
+            "started": False,
+            "bytes_done": None,
+            "bytes_total": None,
+        }
+    try:
+        return await anyio.to_thread.run_sync(
+            _receive_worker, app_engine, state, token, key, request_hash, config, body
+        )
+    finally:
+        # No await: cancellation before a worker starts releases its reservation.
+        with state.state_lock:
+            if (
+                state.current is not None
+                and state.current["token"] is token
+                and not state.current["started"]
+            ):
+                state.inflight.pop(key, None)
+                state.current = None

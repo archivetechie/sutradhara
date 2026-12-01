@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -435,6 +436,9 @@ def _adopt_intake(
     artifactclass: str,
     operator: str,
     engine: Engine,
+    label: str | None = None,
+    expected_revision: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> AdoptionResult:
     """Admit and expose an ordinary folder, using a caller-supplied read-only engine."""
     now = dt.datetime.now(dt.UTC)
@@ -483,12 +487,25 @@ def _adopt_intake(
                     f"intake id already exists in {table.__tablename__}: {identifier!r}",
                     code="id_collision",
                 )
-    metadata = _metadata(source, source.name, identifier, operator, artifactclass, now, 0, 0)
+    metadata = _metadata(
+        source,
+        source.name if label is None else label,
+        identifier,
+        operator,
+        artifactclass,
+        now,
+        0,
+        0,
+    )
     before = _inventory(source, final / "data")
+    if expected_revision is not None and inventory_revision(before) != expected_revision:
+        raise AdoptionRefused(
+            "source inventory differs from the selected revision", code="folder_changed"
+        )
     identity = _identity(source)
     locations = (source, wrapper, final, wrapper / "data", final / "data")
     try:
-        receipts = hash_payload_tree(source, reject_native_packages=True)
+        receipts = hash_payload_tree(source, reject_native_packages=True, progress=progress)
         actual = [(r.relpath, r.size_bytes) for r in receipts]
         expected = [(name, size) for name, kind, size, _ in before if kind == "file"]
         if sorted(actual) != expected:
@@ -600,6 +617,9 @@ def adopt_intake(
     artifactclass: str,
     operator: str,
     engine: Engine,
+    label: str | None = None,
+    expected_revision: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> AdoptionResult:
     """Expose a folder or report observed locations without attempting recovery."""
     try:
@@ -612,6 +632,9 @@ def adopt_intake(
             artifactclass=artifactclass,
             operator=operator,
             engine=engine,
+            label=label,
+            expected_revision=expected_revision,
+            progress=progress,
         )
     except (AdoptionRefused, AdoptionFailed):
         raise

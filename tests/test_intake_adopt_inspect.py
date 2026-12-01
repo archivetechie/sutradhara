@@ -126,3 +126,28 @@ def test_inspection_label_and_residue_order(adopt_site):
     with pytest.raises(adopt.AdoptionRefused) as caught:
         adopt.inspect_folder(site.source, label="Name", **site.kwargs())
     assert caught.value.code == "adoption_residue"
+
+
+def test_native_and_callback_payload_receipts_and_manifest_match(adopt_site):
+    from sutradhara_receive import core
+
+    assert core._native is not None
+    site = adopt_site
+    nested = site.source / "nested"
+    nested.mkdir()
+    (nested / "unicode-é").write_bytes(b"nested data" * 100)
+    (nested / "empty").write_bytes(b"")
+    native = core.hash_payload_tree(site.source, reject_native_packages=True)
+    progress = []
+    python = core.hash_payload_tree(
+        site.source,
+        reject_native_packages=True,
+        progress=lambda done, total: progress.append((done, total)),
+    )
+    assert {r.relpath: r for r in native} == {r.relpath: r for r in python}
+    assert core.bagit_manifest_text(
+        {r.relpath: r.sha256_hex for r in native}
+    ) == core.bagit_manifest_text({r.relpath: r.sha256_hex for r in python})
+    total = sum(r.size_bytes for r in native)
+    assert progress[0] == (0, total)
+    assert progress[-1] == (total, total)

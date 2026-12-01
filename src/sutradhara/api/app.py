@@ -104,7 +104,14 @@ def create_app(
         _request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
-        return _error_response(400, "validation_error", str(exc))
+        detail = (
+            "invalid request"
+            if _request.url.path.startswith(
+                ("/api/ui/incoming-folders", "/api/ui/intake-adoptions")
+            )
+            else str(exc)
+        )
+        return _error_response(400, "validation_error", detail)
 
     app.include_router(session_router)
     app.include_router(receive_router)

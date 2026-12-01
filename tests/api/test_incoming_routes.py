@@ -7,18 +7,24 @@ import errno
 import json
 import os
 import shutil
+import threading
+import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from sutradhara import intake_adopt as adopt
 from sutradhara.api import routes_incoming as incoming
 from sutradhara.api.app import create_app
-from sutradhara.catalog.models import ArtifactClassPolicyRecord
-from tests.api.conftest import auth_headers
+from sutradhara.api.store import IdempotencyRecord
+from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
+from tests.api.conftest import auth_headers, post_headers
+from tests.test_intake_adopt import _tree, _watch
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 
@@ -628,3 +634,762 @@ def test_read_engines_are_per_call_and_disposed_off_loop(client, site, monkeypat
     assert len(created) == 2
     assert all(entry["disposed"] for entry in created)
     assert "injected disposal failure" in caplog.text
+
+
+POST = "/api/ui/intake-adoptions"
+
+
+def receive_body(client, site, **changes):
+    return {
+        "folder_id": site.source.name,
+        "revision": folder(client, site)["revision"],
+        "name": "Named delivery",
+        "idempotency_key": str(uuid.uuid4()),
+        **changes,
+    }
+
+
+def post(client, body, **kwargs):
+    return client.post(POST, json=body, headers=post_headers(), **kwargs)
+
+
+def records(site):
+    with Session(site.engine) as session:
+        return list(session.scalars(select(IdempotencyRecord)))
+
+
+def assert_free(app):
+    with app.state.incoming.state_lock:
+        assert app.state.incoming.current is None
+        assert app.state.incoming.inflight == {}
+
+
+def other_folder(client, site):
+    other = site.source.parent / "Other"
+    other.mkdir()
+    (other / "file").write_bytes(b"other")
+    revision = client.get(detail(other.name)).json()["folder"]["revision"]
+    return {
+        "folder_id": other.name,
+        "revision": revision,
+        "name": "Other name",
+        "idempotency_key": str(uuid.uuid4()),
+    }
+
+
+@contextmanager
+def call_thread(call):
+    """Capture thread failures and always join with a bound, including assertion failures."""
+    output = []
+    errors = []
+
+    def run():
+        try:
+            output.append(call())
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        yield output
+    finally:
+        thread.join(15)
+        assert not thread.is_alive()
+        assert not errors, errors
+
+
+@pytest.mark.parametrize("warning", [False, True])
+def test_post_adopts_named_delivery_and_replays(client, site, app, monkeypatch, caplog, warning):
+    from sutradhara_receive import read_bag_info
+
+    body = receive_body(client, site)
+    source = str(site.source)
+    if warning:
+
+        def unsupported(path):
+            raise OSError(errno.ENOTSUP, "injected directory sync unsupported", str(path))
+
+        monkeypatch.setattr(adopt, "_sync_directory", unsupported)
+    response = post(client, body)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload == {
+        "status": "adopted",
+        "intake_id": payload["intake_id"],
+        "warning": incoming._WARNING if warning else None,
+    }
+    package = site.landing / payload["intake_id"]
+    metadata = read_bag_info(package / "bag-info.txt")
+    assert metadata["Label"] == body["name"]
+    assert metadata["Source-Ref"] == source
+    assert not site.source.exists()
+    assert (package / "data" / "clip.mov").read_bytes() == b"original bytes"
+    assert len(records(site)) == 1
+    if warning:
+        assert "directory sync unsupported; pathname durability" in caplog.text
+        assert "directory sync unsupported" not in response.text
+    monkeypatch.delenv("SUTRA_INCOMING_ROOT")
+    assert post(client, body).json() == payload
+    with TestClient(create_app(site.engine, ensure_schema=False)) as restarted:
+        assert post(restarted, body).json() == payload
+    conflict = post(client, body | {"name": "Another name"})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["error"] == "idempotency_conflict"
+    assert_free(app)
+
+
+@pytest.mark.parametrize("fault", ["extra", "uuid", "missing", "type", "malformed"])
+def test_post_validation_is_flat_and_private(client, site, fault):
+    body = receive_body(client, site)
+    if fault == "extra":
+        body["extra"] = "no"
+    elif fault == "uuid":
+        body["idempotency_key"] = "bad"
+    elif fault == "missing":
+        del body["name"]
+    elif fault == "type":
+        body["folder_id"] = 1
+    response = (
+        client.post(POST, content="{", headers=post_headers())
+        if fault == "malformed"
+        else post(client, body)
+    )
+    assert response.status_code == 400
+    assert response.json() == {"error": "validation_error", "detail": "invalid request"}
+
+
+@pytest.mark.parametrize(
+    ("fault", "status", "code"),
+    [
+        ("media", 415, "unsupported_media_type"),
+        ("origin", 403, "forbidden_origin"),
+        ("malformed_no_user", 400, "validation_error"),
+        ("no_user", 403, "forbidden"),
+        ("blank_user", 403, "forbidden"),
+        ("viewer", 403, "forbidden"),
+        ("configuration", 503, "incoming_not_configured"),
+        ("replay_read", 503, "unavailable"),
+    ],
+)
+def test_post_transport_and_permissions(client, site, app, monkeypatch, fault, status, code):
+    body = receive_body(client, site)
+    headers = post_headers()
+    content = json.dumps(body)
+    if fault == "media":
+        headers["Content-Type"] = "text/plain"
+        headers["X-Authentik-Username"] = ""
+    elif fault == "origin":
+        headers["Origin"] = "http://foreign.test"
+        content = "{"
+    elif fault in {"no_user", "blank_user", "malformed_no_user"}:
+        headers["X-Authentik-Username"] = " " if fault == "blank_user" else ""
+        if fault == "malformed_no_user":
+            content = "{"
+    elif fault == "viewer":
+        headers = post_headers("viewer")
+    elif fault == "configuration":
+        monkeypatch.delenv("SUTRA_INCOMING_ROOT")
+    elif fault == "replay_read":
+
+        def fail(*args):
+            raise OSError("private catalogue location")
+
+        monkeypatch.setattr(incoming, "make_read_only_engine", fail)
+    calls = []
+    monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+    response = client.post(POST, content=content, headers=headers)
+    assert response.status_code == status
+    error = (
+        response.json()
+        if fault in {"media", "origin", "malformed_no_user"}
+        else response.json()["detail"]
+    )
+    assert error["error"] == code
+    if fault == "replay_read":
+        assert error["detail"] == "The catalogue could not be read."
+    assert calls == []
+    assert_free(app)
+
+
+@pytest.mark.parametrize(
+    ("case", "code", "calls_expected"),
+    [
+        ("absent", "folder_missing", 0),
+        ("invalid_id", "folder_missing", 0),
+        ("symlink", "not_a_folder", 0),
+        ("protected", "protected_area", 0),
+        ("name", "name_invalid", 0),
+        ("metadata", "metadata", 0),
+        ("contents", "folder_contents", 0),
+        ("settle", "still_being_written", 0),
+        ("stale", "folder_changed", 0),
+        ("changed_after_inspection", "folder_changed", 1),
+        ("busy", "busy", 0),
+        ("location", "location", 0),
+        ("residue", "adoption_residue", 0),
+        ("collision", "id_collision", 1),
+        ("policy", "configuration", 0),
+        ("unreadable", "unreadable", 0),
+        ("exception", "refused", 0),
+        ("absent_busy", "busy", 0),
+        ("invalid_name_protected", "name_invalid", 0),
+        ("scan_busy", "busy", 0),
+        ("scan", "incoming_unavailable", 0),
+        ("descendant", "unreadable", 0),
+    ],
+)
+def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
+    body = receive_body(client, site)
+    real_adopt = adopt.adopt_intake
+    calls = []
+    changed_tree = []
+
+    def receive(*args, **kwargs):
+        calls.append(kwargs)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "adopt_intake", receive)
+    if case in {"absent", "absent_busy"}:
+        body["folder_id"] = "absent"
+    if case == "invalid_id":
+        body["folder_id"] = "../bad"
+    if case == "symlink":
+        link = site.source.parent / "linked"
+        link.symlink_to(site.source, target_is_directory=True)
+        body["folder_id"] = link.name
+    if case in {"protected", "invalid_name_protected"}:
+        body["folder_id"] = site.landing.name
+        (site.landing / ".adopt-residue").mkdir()
+    if case in {"name", "invalid_name_protected"}:
+        body["name"] = "CON"
+    if case == "metadata":
+        body["name"] = "Name\u2028bad"
+    if case == "contents":
+        os.mkfifo(site.source / "pipe")
+    if case == "settle":
+        monkeypatch.setenv("SUTRA_INCOMING_SETTLE_SECONDS", "300")
+    if case == "stale":
+        body["revision"] = "old"
+    if case == "changed_after_inspection":
+        real_inspect = adopt.inspect_folder
+
+        def change(*args, **kwargs):
+            result = real_inspect(*args, **kwargs)
+            (site.source / "new").write_bytes(b"new")
+            changed_tree.append(_tree(site.share))
+            return result
+
+        monkeypatch.setattr(adopt, "inspect_folder", change)
+    if case in {"busy", "absent_busy", "scan_busy"}:
+        with app.state.incoming.state_lock:
+            app.state.incoming.current = {"token": object(), "started": True}
+    if case == "location":
+        real_device = adopt._device
+        monkeypatch.setattr(adopt, "_device", lambda p: -1 if p == site.source else real_device(p))
+    if case == "residue":
+        (site.landing / ".adopt-residue").mkdir()
+    if case == "collision":
+        identifier = "20260101-ada-" + "a" * 32
+        monkeypatch.setattr(adopt, "_mint_intake_id", lambda *a: identifier)
+        with Session(site.engine) as session, session.begin():
+            session.add(
+                Intake(
+                    intake_id=identifier,
+                    operator="op",
+                    source_kind="card",
+                    artifactclass="original",
+                )
+            )
+    if case == "policy":
+        real_config = incoming._configuration
+
+        def remove(engine):
+            config = real_config(engine)
+            with Session(site.engine) as session, session.begin():
+                session.delete(session.get(ArtifactClassPolicyRecord, "original"))
+            return config
+
+        monkeypatch.setattr(incoming, "_configuration", remove)
+    if case == "unreadable":
+        real_stat = adopt._lstat
+
+        def fail(path):
+            if path == site.source / "clip.mov":
+                raise OSError(errno.EIO, "private", str(path))
+            return real_stat(path)
+
+        # Read failure before inventory's aggregation is inspection's OSError.
+        real_inspect = adopt.inspect_folder
+
+        def inspect(*args, **kwargs):
+            adopt._lstat(site.source / "clip.mov")
+            return real_inspect(*args, **kwargs)
+
+        monkeypatch.setattr(adopt, "_lstat", fail)
+        monkeypatch.setattr(adopt, "inspect_folder", inspect)
+    if case in {"exception", "descendant"}:
+
+        def fail(*args, **kwargs):
+            if case == "descendant":
+                (site.source / "clip.mov").unlink()
+                raise FileNotFoundError("descendant gone")
+            raise RuntimeError("private error")
+
+        monkeypatch.setattr(adopt, "inspect_folder", fail)
+    if case in {"scan", "scan_busy"}:
+        real_scan = os.scandir
+
+        def scan(path):
+            if Path(path) == site.source.parent:
+                raise OSError("private enumeration error")
+            return real_scan(path)
+
+        monkeypatch.setattr(incoming.os, "scandir", scan)
+    before = _tree(site.share)
+    response = post(client, body)
+    if case == "scan":
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == code
+    else:
+        assert response.status_code == 200
+        assert response.json() == {
+            "status": "refused",
+            **incoming._refusal(
+                code,
+                problems=("pipe",) if case == "contents" else (),
+                settle_seconds=300 if case == "settle" else 0,
+            ),
+        }
+    assert len(calls) == calls_expected
+    assert str(site.base) not in response.text
+    if case == "changed_after_inspection":
+        assert _tree(site.share) == changed_tree[0]
+    elif case != "descendant":
+        assert _tree(site.share) == before
+    assert records(site) == []
+    if case not in {"busy", "absent_busy", "scan_busy"}:
+        assert_free(app)
+
+
+def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypatch, caplog):
+    body = receive_body(client, site)
+    real = adopt._rename
+    calls = []
+
+    def rename(source, target):
+        calls.append((source, target))
+        if len(calls) == 2:
+            raise OSError(errno.EIO, "injected exposure failure", str(source))
+        return real(source, target)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    response = post(client, body)
+    assert response.json() == {
+        "status": "failed",
+        "code": "adoption_failed",
+        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+        "next_action": "Tell the archive administrator before receiving it again.",
+    }
+    (wrapper,) = site.landing.iterdir()
+    assert wrapper.name.startswith(".adopt-")
+    assert (wrapper / "data" / "clip.mov").read_bytes() == b"original bytes"
+    assert not site.source.exists()
+    assert str(wrapper) in caplog.text
+    assert str(site.base) not in response.text
+    assert records(site) == []
+    assert_free(app)
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+def test_post_record_failure_and_restart(client, site, app, monkeypatch, caplog, after_commit):
+    body = receive_body(client, site)
+    real_factory = incoming.make_session_factory
+
+    class BrokenFactory:
+        @contextmanager
+        def begin(self):
+            if not after_commit:
+                raise RuntimeError("injected before commit")
+            with real_factory(site.engine).begin() as session:
+                yield session
+            raise RuntimeError("injected after commit")
+
+    monkeypatch.setattr(incoming, "make_session_factory", lambda engine: BrokenFactory())
+    response = post(client, body)
+    payload = response.json()
+    assert payload["status"] == "adopted"
+    assert len(records(site)) == int(after_commit)
+    assert "injected" in caplog.text
+    assert post(client, body).json() == payload
+    assert_free(app)
+    calls = []
+    monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+    with TestClient(create_app(site.engine, ensure_schema=False)) as restarted:
+        retry = post(restarted, body)
+        assert retry.json() == (
+            payload
+            if after_commit
+            else {"status": "refused", **incoming._refusal("folder_missing")}
+        )
+    assert calls == []
+    result = _watch(site)
+    assert [event.event for event in result] == ["intake-registered"]
+    with Session(site.engine) as session:
+        intake = session.get(Intake, payload["intake_id"])
+        assert intake.label == body["name"]
+
+
+def test_post_progress_keeps_console_responsive_and_keys_owned(client, site, app, monkeypatch):
+    from sutradhara_receive import core
+
+    assert core._native is not None
+    body = receive_body(client, site)
+    other = other_folder(client, site)
+    entered, release = threading.Event(), threading.Event()
+    real_hash = adopt.hash_payload_tree
+
+    def hashing(path, *, progress=None, **kwargs):
+        def paused(done, total):
+            progress(done, total)
+            if done > 0 and not entered.is_set():
+                entered.set()
+                assert release.wait(12)
+
+        return real_hash(path, progress=paused if progress is not None else None, **kwargs)
+
+    monkeypatch.setattr(adopt, "hash_payload_tree", hashing)
+    with call_thread(lambda: post(client, body)) as holder:
+        try:
+            assert entered.wait(10), "No positive callback update reached the console"
+            with call_thread(lambda: client.get(LIST)) as listings:
+                pass
+            progress = listings[0].json()["adoption"]
+            assert progress["folder_id"] == body["folder_id"]
+            assert progress["name"] == body["name"]
+            assert progress["bytes_done"] > 0
+            assert progress["bytes_total"] == 14
+            with call_thread(lambda: post(client, other)) as competitors:
+                pass
+            assert competitors[0].json()["code"] == "busy"
+            assert client.get(LIST).json()["adoption"] == progress
+            same = post(client, body)
+            conflict = post(client, body | {"name": "Different"})
+            assert same.status_code == conflict.status_code == 409
+            assert same.json()["detail"]["error"] == "already_in_progress"
+            assert conflict.json()["detail"]["error"] == "idempotency_conflict"
+        finally:
+            release.set()
+    assert holder[0].json()["status"] == "adopted"
+    assert len(list(site.landing.iterdir())) == 1
+    assert not list(site.landing.glob(".adopt-*"))
+    assert not site.source.exists()
+    assert (site.source.parent / other["folder_id"]).exists()
+    assert_free(app)
+
+
+@pytest.mark.parametrize("same_body", [True, False])
+def test_post_row8_rechecks_completed_map(client, site, app, monkeypatch, same_body):
+    body = receive_body(client, site)
+    other = other_folder(client, site)
+    later = body if same_body else other | {"idempotency_key": body["idempotency_key"]}
+    entered, release = threading.Event(), threading.Event()
+    real_config = incoming._configuration
+    first = True
+    guard = threading.Lock()
+
+    def held_config(engine):
+        nonlocal first
+        config = real_config(engine)
+        with guard:
+            hold = first
+            first = False
+        if hold:
+            entered.set()
+            assert release.wait(12)
+        return config
+
+    monkeypatch.setattr(incoming, "_configuration", held_config)
+    # B passes replay/flight checks first, then waits in row 5 while A completes.
+    with call_thread(lambda: post(client, later)) as delayed:
+        try:
+            assert entered.wait(10)
+            winner = post(client, body)
+            assert winner.json()["status"] == "adopted"
+        finally:
+            release.set()
+    if same_body:
+        assert delayed[0].json() == winner.json()
+    else:
+        assert delayed[0].status_code == 409
+        assert delayed[0].json()["detail"]["error"] == "idempotency_conflict"
+    assert len(list(site.landing.iterdir())) == 1
+    assert_free(app)
+
+
+def test_post_adoption_tombstone_beats_older_listing(client, site, app, monkeypatch):
+    body = receive_body(client, site)
+    entered, release = threading.Event(), threading.Event()
+    real = adopt.inspect_folder
+    first = True
+    guard = threading.Lock()
+
+    def delayed(*args, **kwargs):
+        nonlocal first
+        result = real(*args, **kwargs)
+        with guard:
+            hold = first
+            first = False
+        if hold:
+            entered.set()
+            assert release.wait(12)
+        return result
+
+    monkeypatch.setattr(adopt, "inspect_folder", delayed)
+    key = site.source.parent, site.source.name
+    with call_thread(lambda: client.get(LIST)) as listing:
+        try:
+            assert entered.wait(10)
+            assert post(client, body).json()["status"] == "adopted"
+            entry = app.state.incoming.settle.entries[key]
+            assert entry.revision is None
+        finally:
+            release.set()
+    assert listing[0].json()["folders"][0]["state"] == "still_being_written"
+    assert app.state.incoming.settle.entries[key] == entry
+    assert client.get(LIST).json()["folders"] == []
+    assert app.state.incoming.settle.entries[key].revision is None
+
+
+@pytest.mark.parametrize("status", ["in_progress", "completed"])
+def test_post_existing_record_only_completed_counts(client, site, app, status, caplog):
+    body = receive_body(client, site)
+    with Session(site.engine) as session, session.begin():
+        session.add(
+            IdempotencyRecord(
+                operator_username="ada",
+                endpoint=incoming._ENDPOINT,
+                idempotency_key=body["idempotency_key"],
+                request_hash="other",
+                status=status,
+            )
+        )
+    response = post(client, body)
+    if status == "completed":
+        assert response.status_code == 409
+        assert response.json()["detail"]["error"] == "idempotency_conflict"
+        assert site.source.exists()
+    else:
+        assert response.json()["status"] == "adopted"
+        assert "could not be stored" in caplog.text
+        assert post(client, body).json() == response.json()
+    assert_free(app)
+
+
+def test_post_refusal_stores_nothing_and_key_can_retry(client, site):
+    body = receive_body(client, site, revision="stale")
+    assert post(client, body).json()["code"] == "folder_changed"
+    assert records(site) == []
+    body["revision"] = folder(client, site)["revision"]
+    assert post(client, body).json()["status"] == "adopted"
+
+
+def test_post_engine_disposal_failure_still_releases_slot(client, site, app, monkeypatch, caplog):
+    body = receive_body(client, site)
+    real = incoming.make_read_only_engine
+    created = []
+
+    def build(url):
+        engine = real(url)
+        close = engine.dispose
+
+        def dispose():
+            close()
+            raise RuntimeError("injected worker disposal failure")
+
+        monkeypatch.setattr(engine, "dispose", dispose)
+        created.append(engine)
+        return engine
+
+    monkeypatch.setattr(incoming, "make_read_only_engine", build)
+    assert post(client, body).json()["status"] == "adopted"
+    assert len(created) == 3
+    assert "injected worker disposal failure" in caplog.text
+    assert_free(app)
+
+
+@pytest.mark.parametrize("phase", ["worker", "replay", "queued"])
+def test_post_cancel_ownership_through_asgi(client, site, app, monkeypatch, phase):
+    import anyio
+    import httpx2
+
+    body = receive_body(client, site)
+    other = other_folder(client, site)
+    release = threading.Event()
+    calls = []
+    real_adopt = adopt.adopt_intake
+    real_replay = incoming._read_replay
+    real_run_sync = anyio.to_thread.run_sync
+
+    async def scenario():
+        entered = anyio.Event()
+        returned = anyio.Event()
+        scope_ready = anyio.Event()
+        scopes = []
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        old_tokens = limiter.total_tokens
+        blocked = anyio.Event()
+        holder_finished = anyio.Event()
+
+        def pause():
+            anyio.from_thread.run_sync(entered.set)
+            assert release.wait(12)
+
+        def adoption(*args, **kwargs):
+            calls.append(kwargs)
+            if phase == "worker":
+                pause()
+            return real_adopt(*args, **kwargs)
+
+        def replay(*args):
+            if phase == "replay":
+                pause()
+            return real_replay(*args)
+
+        def block_thread():
+            anyio.from_thread.run_sync(blocked.set)
+            assert release.wait(12)
+
+        async def hold_token():
+            try:
+                await real_run_sync(block_thread)
+            finally:
+                holder_finished.set()
+
+        async with anyio.create_task_group() as group:
+
+            async def wrapped_run_sync(func, *args, **kwargs):
+                if phase == "queued" and func is incoming._receive_worker and not entered.is_set():
+                    limiter.total_tokens = 1
+                    group.start_soon(hold_token)
+                    await blocked.wait()
+                    entered.set()
+                return await real_run_sync(func, *args, **kwargs)
+
+            monkeypatch.setattr(adopt, "adopt_intake", adoption)
+            monkeypatch.setattr(incoming, "_read_replay", replay)
+            monkeypatch.setattr(anyio.to_thread, "run_sync", wrapped_run_sync)
+            transport = httpx2.ASGITransport(app=app)
+            async with httpx2.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as async_client:
+
+                async def request():
+                    try:
+                        with anyio.CancelScope() as scope:
+                            scopes.append(scope)
+                            scope_ready.set()
+                            await async_client.post(POST, json=body, headers=post_headers())
+                    finally:
+                        returned.set()
+
+                group.start_soon(request)
+                try:
+                    with anyio.fail_after(10):
+                        await scope_ready.wait()
+                        await entered.wait()
+                    if phase in {"worker", "queued"}:
+                        with app.state.incoming.state_lock:
+                            assert app.state.incoming.current is not None
+                            assert app.state.incoming.current["started"] is (phase == "worker")
+                    scopes[0].cancel()
+                    if phase == "worker":
+                        await anyio.sleep(0.05)
+                        assert not returned.is_set()
+                        with anyio.fail_after(5):
+                            busy = await async_client.post(POST, json=other, headers=post_headers())
+                        assert busy.json()["code"] == "busy"
+                    elif phase == "queued":
+                        with anyio.fail_after(5):
+                            await returned.wait()
+                        assert_free(app)
+                        assert calls == []
+                finally:
+                    release.set()
+                with anyio.fail_after(10):
+                    await returned.wait()
+                    if phase == "queued":
+                        await holder_finished.wait()
+                limiter.total_tokens = old_tokens
+                assert_free(app)
+                assert len(calls) == (1 if phase == "worker" else 0)
+                assert len(records(site)) == (1 if phase == "worker" else 0)
+                if phase == "queued":
+                    with anyio.fail_after(10):
+                        next_receive = await async_client.post(
+                            POST, json=other, headers=post_headers()
+                        )
+                    assert next_receive.json()["status"] == "adopted"
+                    assert_free(app)
+
+    try:
+        anyio.run(scenario)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("field", ["folder_id", "name", "revision"])
+def test_post_surrogate_is_transport_validation(client, site, app, monkeypatch, field):
+    # Write JSON by hand: sending an actual surrogate through a client encoder
+    # could fail before the ASGI request reaches FastAPI's request model.
+    values = {"folder_id": '"Folder"', "name": '"Name"', "revision": '"revision"'}
+    values[field] = r'"bad\udcff"'
+    content = (
+        '{"folder_id":'
+        + values["folder_id"]
+        + ',"name":'
+        + values["name"]
+        + ',"revision":'
+        + values["revision"]
+        + ',"idempotency_key":"00000000-0000-0000-0000-000000000001"}'
+    )
+    calls = []
+    monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+    response = client.post(POST, content=content, headers=post_headers())
+    assert response.status_code == 400
+    assert response.json() == {"error": "validation_error", "detail": "invalid request"}
+    assert calls == []
+    assert records(site) == []
+    assert_free(app)
+
+
+@pytest.mark.parametrize("fault", ["no_user", "configuration", "replay", "media", "origin"])
+def test_post_surrogate_validation_precedence(client, site, app, monkeypatch, fault):
+    content = r'{"folder_id":"Folder","name":"bad\udcff","revision":"revision","idempotency_key":"00000000-0000-0000-0000-000000000001"}'
+    headers = post_headers()
+    if fault == "no_user":
+        headers["X-Authentik-Username"] = ""
+    elif fault == "configuration":
+        monkeypatch.delenv("SUTRA_INCOMING_ROOT")
+    elif fault == "replay":
+
+        def unexpected(*args):
+            pytest.fail("replay ran before request validation")
+
+        monkeypatch.setattr(incoming, "_read_replay", unexpected)
+    elif fault == "media":
+        headers["Content-Type"] = "text/plain"
+    else:
+        headers["Origin"] = "http://foreign.test"
+    response = client.post(POST, content=content, headers=headers)
+    if fault == "media":
+        assert response.status_code == 415
+        assert response.json()["error"] == "unsupported_media_type"
+    elif fault == "origin":
+        assert response.status_code == 403
+        assert response.json()["error"] == "forbidden_origin"
+    else:
+        assert response.status_code == 400
+        assert response.json() == {"error": "validation_error", "detail": "invalid request"}
+    assert records(site) == []
+    assert_free(app)
