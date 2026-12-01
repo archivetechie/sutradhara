@@ -52,6 +52,16 @@ from tests.api.conftest import auth_headers, make_api_app, seed_artifactclass
 from tests.bundle_group_helpers import bundle_kwargs
 
 INTAKE_KEYS = {
+    "journey_stage",
+    "tape_written_at",
+    "tape_checked_at",
+    "tape_media_ids",
+    "handed_over_at",
+    "handover_path",
+    "source_label",
+    "source_paths",
+    "attention",
+    "history",
     "intake_id",
     "operator",
     "source_kind",

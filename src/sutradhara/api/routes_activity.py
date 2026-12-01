@@ -30,6 +30,7 @@ async def get_activity(request: Request, days: int = 7) -> dict[str, object]:
             request.app.state.engine,
             days=days,
             now=getattr(request.app.state, "activity_now", None),
+            progress_registry=getattr(request.app.state, "grpc_progress_registry", None),
         )
     )
 

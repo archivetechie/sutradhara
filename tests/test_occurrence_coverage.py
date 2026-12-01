@@ -445,6 +445,7 @@ def test_set_based() -> None:
                     occurrence.occurrence_coverage,
                     occurrence._covering_copy_ids,
                     occurrence.preview_deadline,
+                    occurrence.coverage_times,
                 ):
                     statements.clear()
                     call(session, intake)
@@ -661,3 +662,53 @@ def test_covering_copy_figures(session: Session) -> None:
     ), "the figures"
     assert figures(x.id, y.id) == (2, 46347, 49 + 9)
     assert occurrence._covering_copy_ids(session, intake) == (both.id, one.id)
+
+
+def test_coverage_times(session: Session) -> None:
+    """Independent pair completeness and minima, including a backend-rejected digest."""
+    from sutradhara.occurrence import CoverageTimes, coverage_times
+
+    base = dt.datetime(2026, 12, 1, tzinfo=dt.UTC)
+    t = [base + dt.timedelta(hours=i) for i in range(12)]
+    intake = _intake(session)
+    pools = [_add_pool(session, artifactclass="original", pool_id=p) for p in ("a", "b")]
+    assert coverage_times(session, intake) == CoverageTimes(None, None)
+    items = [_item(session, intake, name) for name in ("a.mov", "b.mov")]
+    members = [_member(session, item) for item in items]
+    for i, member in enumerate(members):
+        for j, pool in enumerate(pools):
+            copy = _copy(session, member, pool)
+            copy.first_observed_at = t[3] if (i, j) == (1, 1) else t[1]
+            if (i, j) == (1, 1):
+                _receipt(session, copy, t[4], backend_ok=False)
+                _receipt(session, copy, t[6])
+                _receipt(session, copy, t[8], source="restore")
+                _receipt(session, copy, t[9], source="scrub", measured=False)
+                # A second locator covers this very same original/pool pair.
+                later = _copy(session, _member(session, items[1]), pool)
+                later.first_observed_at = t[9]
+                _receipt(session, later, t[10])
+            else:
+                _receipt(session, copy, t[2])
+    session.flush()
+    result = coverage_times(session, intake)
+    assert result.checked_at == t[6]
+    assert result.written_at == t[3]
+    uncovered = _item(session, intake, "uncovered.mov")
+    assert coverage_times(session, intake) == CoverageTimes(None, None)
+    member = _member(session, uncovered)
+    for i, pool in enumerate(pools):
+        copy = _copy(session, member, pool)
+        copy.first_observed_at = t[4]
+        if i == 0:
+            _receipt(session, copy, t[5])
+    session.flush()
+    result = coverage_times(session, intake)
+    assert result.written_at == t[4]
+    assert result.checked_at is None
+    no_pools = _intake(session, "no-pools")
+    _item(session, no_pools, "orphan.mov", artifactclass="unconfigured")
+    assert coverage_times(session, no_pools) == CoverageTimes(None, None)
+    no_pools.handover_team_root = None
+    with pytest.raises(ValueError, match="requires a handover obligation"):
+        coverage_times(session, no_pools)

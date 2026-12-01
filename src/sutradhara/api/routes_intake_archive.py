@@ -25,6 +25,7 @@ from sutradhara.api.console import (
     sanitize_json,
     sanitize_text,
 )
+from sutradhara.api.delivery_journey import _Journey, _journey_payload, _journey_payloads
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_bundle import bundle_artifactclasses
 from sutradhara.archive_predicate import intake_archive_state_expr, intake_archived_expr
@@ -107,6 +108,9 @@ def get_intakes(
     days_filter = _optional_days(days)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN")
         aggregates = _intake_aggregates_subquery()
         archived = intake_archived_expr()
         query = (
@@ -134,6 +138,7 @@ def get_intakes(
             query = query.where(Intake.created_at >= days_filter)
         rows = list(session.execute(query))
         summaries = novelty_summaries(session, [row[0].intake_id for row in rows])
+        journeys = _journey_payloads(session, [row[0] for row in rows])
         intakes = [
             _intake_payload(
                 session,
@@ -143,6 +148,7 @@ def get_intakes(
                 archive_state=str(row[3]),
                 archived=bool(row[4]),
                 novelty=summaries[row[0].intake_id],
+                journey=journeys[row[0].intake_id],
             )
             for row in rows
         ]
@@ -164,6 +170,9 @@ def get_intake(request: Request, intake_id: str) -> dict[str, object]:
     require_view(parse_identity(request.headers))
     checked_intake_dir: Path | None = None
     with session_scope(request.app.state.engine) as session:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN")
         row = _intake_row(session, intake_id)
         if row is None:
             raise_console_error(404, "not_found", f"unknown intake {intake_id!r}")
@@ -402,12 +411,14 @@ def _intake_payload(
     archive_state: str,
     archived: bool,
     novelty: dict[str, int] | None = None,
+    journey: _Journey | None = None,
 ) -> dict[str, object]:
     from sutradhara.catalog.types import RetentionState
-    from sutradhara.grpc.status import keep_until_handover, source_is_partial
 
     purge = purge_status(session, intake)
-    source_partial = source_is_partial(session, intake.intake_id)
+    if journey is None:
+        journey = _journey_payload(session, intake)
+    source_partial = journey.source_partial
     payload: dict[str, object] = {
         "intake_id": _text(intake.intake_id),
         "operator": _text(intake.operator),
@@ -445,9 +456,7 @@ def _intake_payload(
             if intake.handover_team_root is not None
             else (intake.source_kind == "card" and intake.status == IntakeStatus.REGISTERED)
         ),
-        "source_keep_until_handover": keep_until_handover(
-            session, intake_id=intake.intake_id, artifactclass=intake.artifactclass
-        ),
+        "source_keep_until_handover": journey.source_keep_until_handover,
         "source_partial": source_partial,
         "novelty": novelty
         or {
@@ -459,6 +468,7 @@ def _intake_payload(
             "legacy_unknown": 0,
         },
     }
+    payload.update(journey.fields)
     return payload
 
 
