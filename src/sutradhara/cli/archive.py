@@ -875,3 +875,40 @@ def _manifest_signer(path: str | None) -> HmacManifestSigner | None:
         key=key_path.read_bytes().rstrip(b"\r\n"),
         key_id=key_path.name,
     )
+
+
+@archive_group.command("bag-catch-up")
+@click.option(
+    "--apply",
+    "apply_",
+    is_flag=True,
+    help="Write the planned batches. Without it the plan is printed and nothing is written.",
+)
+def bag_catch_up(apply_: bool) -> None:
+    """Give deliveries already on tape the BagIt tag files they lack, once per pool."""
+    from sutradhara.delivery_bag import _bag_catch_up
+
+    lockfile = Path(_site_setting(_ENQUEUE_LOCK_SETTING))
+    lockfile.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    left = 0
+    try:
+        with lockfile.open("a+") as lock:
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                click.echo("skipped: a window or an enqueue pass holds the lock")
+                return
+            try:
+                with session_scope(make_engine()) as session:
+                    left = _bag_catch_up(session, apply=apply_, lines=lines)
+                    if not apply_:
+                        session.rollback()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        # However the run ends, what it planned and what it committed is printed.
+        for line in lines:
+            click.echo(line)
+    if left:
+        raise click.exceptions.Exit(1)

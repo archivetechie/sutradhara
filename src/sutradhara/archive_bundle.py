@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.orm import Session, lazyload
@@ -48,6 +48,7 @@ from sutradhara.catalog.models import (
 from sutradhara.catalog.types import is_content_hash
 from sutradhara.jobs.attempts import default_worker_id
 from sutradhara.structured_logs import emit_structured_event
+from sutradhara_receive import DATA_DIR_NAME
 from sutradhara_receive.member_name import escape_path_name, escape_path_text
 
 
@@ -117,6 +118,12 @@ _NAME_LADDER_PREFIXES = (10, 20, 32, 48, 64)
 # found its own members again: no noop branch, the whole submission re-hashed
 # on every call, and its bundle missing from the reported result.
 SUBMISSION_LINKS_KEY = "submission_links"
+
+# The marker one of a delivery's BagIt tag members carries in ``source_metadata``:
+# ``{"intake_id": ..., "file": ...}``. Only ``_append`` writes it, from its
+# ``delivery_tag`` argument, which only ``sutradhara.delivery_bag`` passes; a
+# caller's own ``source_metadata`` may not carry it.
+_DELIVERY_TAG_KEY = "delivery_tag"
 
 
 def submission_links(metadata: dict[str, Any] | None) -> list[tuple[str, int]]:
@@ -336,6 +343,10 @@ def enqueue_artifact(
     read the whole submission a second time for no new information. Omitted,
     both are measured here as before.
     """
+    if _DELIVERY_TAG_KEY in (source_metadata or {}):
+        raise BundleStateError(
+            f"source_metadata key {_DELIVERY_TAG_KEY!r} is reserved for a delivery's tag files"
+        )
     _require_asset(session, logical_asset_hash)
     source = Path(source_path)
     if size_bytes is None:
@@ -464,8 +475,22 @@ def _append(
     file_sha256: bytes | None,
     source: Path,
     metadata: dict[str, Any],
+    delivery_tag: tuple[str, str] | None = None,
 ) -> tuple[Bundle, BundleMember, bool]:
-    """The single append funnel both enqueue routings end in."""
+    """The single append funnel both enqueue routings end in.
+
+    ``delivery_tag`` is ``(intake_id, file)`` for one of a delivery's BagIt tag
+    files; only ``sutradhara.delivery_bag`` passes it. Such a member is named
+    ``<intake_id>/<file>`` and enters only an open bundle that already holds an
+    original of that delivery, or that holds nothing but tag members. It is the
+    one member a marked bundle accepts, it is never renamed by the naming
+    ladder, and its append never marks a bundle: a paired accumulator at its
+    target is marked after an original's append.
+    """
+    if delivery_tag is None and _DELIVERY_TAG_KEY in metadata:
+        raise BundleStateError(
+            f"source_metadata key {_DELIVERY_TAG_KEY!r} is reserved for a delivery's tag files"
+        )
     # Take the write boundary before refreshing: an ORM object selected before
     # another class rolled or claimed this group is not append authority.
     session.execute(
@@ -481,7 +506,21 @@ def _append(
     if current_group != bundle.bundle_group:
         raise BundleStateError(f"bundle {bundle.id!r} no longer matches the class placement")
     staged_digest = _sha256_file(source) if file_sha256 is None else file_sha256
-    if bundle.archive_id is not None and bundle.member_count:
+    if delivery_tag is not None:
+        _require_delivery_tag_place(session, bundle, member_path, delivery_tag)
+        final_path, _, _ = _resolve_member_name(
+            session,
+            bundle_id=bundle.id,
+            artifactclass=artifactclass,
+            requested=member_path,
+            file_sha256=staged_digest,
+            logical_asset_hash=logical_asset_hash,
+        )
+        if final_path != member_path:
+            raise MemberNamingError(f"tag file name must not be tagged: {member_path!r}")
+        intake_id, file = delivery_tag
+        metadata = {**metadata, _DELIVERY_TAG_KEY: {"intake_id": intake_id, "file": file}}
+    elif bundle.archive_id is not None and bundle.member_count:
         occupant = session.scalar(
             select(BundleMember).where(
                 BundleMember.bundle_id == bundle.id,
@@ -535,6 +574,7 @@ def _append(
     if (
         created
         and paired
+        and delivery_tag is None
         and bundle.status == "open"
         and bundle.archive_id is None
         and bundle.target_bytes > 0
@@ -543,6 +583,47 @@ def _append(
         bundle.archive_id = f"archive-{bundle.id}"
         session.flush()
     return bundle, member, created
+
+
+def _require_delivery_tag_place(
+    session: Session, bundle: Bundle, member_path: str, delivery_tag: tuple[str, str]
+) -> None:
+    """Refuse a tag member that is misnamed or whose delivery the bundle does not hold."""
+    intake_id, file = delivery_tag
+    if (
+        not file
+        or "/" in file
+        or file in {".", "..", DATA_DIR_NAME}
+        or member_path != f"{intake_id}/{file}"
+    ):
+        raise BundleStateError(
+            f"tag member {member_path!r} is not named <intake_id>/<file> for {delivery_tag!r}"
+        )
+    # An exact prefix comparison: LIKE would fold case and read the id's wildcards.
+    payload_prefix = f"{intake_id}/{DATA_DIR_NAME}/"
+    holds_original = session.scalar(
+        select(BundleMember.id)
+        .where(
+            BundleMember.bundle_id == bundle.id,
+            func.substr(BundleMember.member_path, 1, len(payload_prefix)) == payload_prefix,
+        )
+        .limit(1)
+    )
+    if holds_original is not None:
+        return
+    holds_another_member = session.scalar(
+        select(BundleMember.id)
+        .where(
+            BundleMember.bundle_id == bundle.id,
+            func.json_type(BundleMember.source_metadata, f"$.{_DELIVERY_TAG_KEY}").is_(None),
+        )
+        .limit(1)
+    )
+    if holds_another_member is not None:
+        raise BundleStateError(
+            f"bundle {bundle.id!r} holds no original of delivery {intake_id!r}; "
+            f"cannot append its tag file {file!r}"
+        )
 
 
 def bundle_due(

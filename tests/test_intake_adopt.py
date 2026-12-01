@@ -881,6 +881,10 @@ _CRASH_POINTS += [
 def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pinned_id, point):
     site = adopt_site
     before = _tree(site.source)
+    from sutradhara.site_zone import site_zone
+
+    # Adoption's start in site time: the site date, the zone's name and the instant.
+    started_at = dt.datetime(2026, 11, 29, 1, 2, tzinfo=dt.UTC).astimezone(site_zone())
     metadata = core.bag_info_metadata(
         intake_id=pinned_id,
         source_kind="share",
@@ -888,11 +892,13 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
         source_ref=str(site.source),
         artifactclass="original",
         label=site.source.name,
-        started_at=dt.datetime(2026, 11, 29, 1, 2, tzinfo=dt.UTC),
+        started_at=started_at,
         file_count=1,
         total_bytes=len(b"original bytes"),
         skipped_count=0,
     )
+    metadata["Bagging-Timezone"] = site_zone().key
+    metadata["Receive-Started"] = started_at.isoformat(timespec="seconds")
     expected_files = {
         "bagit.txt": core.BAGIT_TEXT,
         "bag-info.txt": core.bag_info_text(metadata),

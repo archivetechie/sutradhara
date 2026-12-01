@@ -529,6 +529,7 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
     from sutradhara.jobs.engine import submit
     from sutradhara.jobs.models import Job
     from sutradhara.jobs.worker import JobWorker
+    from sutradhara_receive import bag_info_metadata, write_bagit_files
 
     engine = make_engine(f"sqlite:///{tmp_path / 'lineage.db'}")
     create_all(engine)
@@ -547,7 +548,23 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
             path = data / "shared.bin"
             path.write_bytes(payload)
             manifest = root / "manifest-sha256.txt"
-            manifest.write_text(f"{digest.hex()}  data/shared.bin\n")
+            # Real tag files: the enqueue archives them beside the original.
+            write_bagit_files(
+                root,
+                entries={"shared.bin": digest.hex()},
+                metadata=bag_info_metadata(
+                    intake_id=identifier,
+                    source_kind="card",
+                    operator="C2",
+                    source_ref=None,
+                    artifactclass="lineage",
+                    label=identifier,
+                    started_at=dt.datetime(2026, 11, 24, tzinfo=dt.UTC),
+                    file_count=1,
+                    total_bytes=len(payload),
+                    skipped_count=0,
+                ),
+            )
             session.add(
                 Intake(
                     intake_id=identifier,
@@ -556,6 +573,7 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
                     artifactclass="lineage",
                     status=IntakeStatus.REGISTERED,
                     manifest_path=str(manifest),
+                    manifest_digest=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                     handover_team_root="/team",
                 )
             )
@@ -590,7 +608,12 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
         bundle = session.scalars(select(Bundle)).one()
         bundle_id = bundle.id
         bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
-        expected = {row.member_path: str(originals[row.source_path]) for row in bundle.members}
+        # The originals' lineage; each delivery's tag members (no /data/ in the name) carry none.
+        expected = {
+            row.member_path: str(originals[row.source_path])
+            for row in bundle.members
+            if "/data/" in row.member_path
+        }
         assert list(session.scalars(select(SubmissionMember))) == []
 
     class BackendWithRefusal(_WriteBackend):
@@ -640,7 +663,11 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
 
             with session_scope(engine) as session:
                 row = session.scalars(
-                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                    select(BundleMember).where(
+                        BundleMember.bundle_id == bundle_id,
+                        BundleMember.member_path
+                        == obligated_member_name("delivery-0", "shared.bin"),
+                    )
                 ).one()
                 linked_id = _add_submission_lineage(
                     session,
@@ -663,7 +690,11 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
             outside.write_bytes(payload)
             with session_scope(engine) as session:
                 row = session.scalars(
-                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                    select(BundleMember).where(
+                        BundleMember.bundle_id == bundle_id,
+                        BundleMember.member_path
+                        == obligated_member_name("delivery-0", "shared.bin"),
+                    )
                 ).one()
                 row.source_path = str(outside)
         writes_before_repair = backend._counter
@@ -693,7 +724,10 @@ def _c2_lineage_run(tmp_path, monkeypatch, request, *, source, deliveries, repai
             assert (state["source_copy_id"] is None) == (source == "staging")
     assert maps
     for text in maps:
-        rows = [line.split("\t") for line in text.rstrip("\n").split("\n")[1:]]
+        lines = [line.split("\t") for line in text.rstrip("\n").split("\n")[1:]]
+        assert all(len(row) == 5 for row in lines)
+        # The originals' rows; the tag rows are named without /data/.
+        rows = [row for row in lines if "/data/" in row[0]]
         # BASE's single occurrence reaches this assertion with a blank fifth column.
         assert {row[0]: row[4] for row in rows} == expected
         assert text.splitlines()[0] == MAP_HEADER
@@ -2106,7 +2140,9 @@ def test_fr1_confinement_lstat_eio(tmp_path, monkeypatch, claim_change):
     source = tmp_path / "lstat" / "data" / "member.bin"
     with session_scope(engine) as session:
         enqueue_intake_batch(session, intake_id="lstat")
-        row = session.scalars(select(BundleMember)).one()
+        row = session.scalars(
+            select(BundleMember).where(BundleMember.member_path == "lstat/data/member.bin")
+        ).one()
         bundle_id, member_id = row.bundle_id, row.id
         session.get(Bundle, bundle_id).archive_id = f"archive-{bundle_id}"
     probes, io_calls, writer_free = [], [], []
@@ -2189,7 +2225,9 @@ def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
     monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
     with session_scope(engine) as session:
         enqueue_intake_batch(session, intake_id="compatible")
-        row = session.scalars(select(BundleMember)).one()
+        row = session.scalars(
+            select(BundleMember).where(BundleMember.member_path == "compatible/data/member.bin")
+        ).one()
         bundle_id, member_id = row.bundle_id, row.id
     if case == "ledger":
         with session_scope(engine) as session:
@@ -2225,17 +2263,29 @@ def test_fr1_confinement_compatibility(tmp_path, monkeypatch, case):
     else:
         source.unlink()
         with session_scope(engine) as session:
-            with pytest.raises(ArchiveFanoutError, match="all were quarantined"):
-                flush_bundle(
-                    session,
-                    bundle_id=bundle_id,
-                    builder=builder,
-                    backends=_backends_for(session, backend),
-                )
+            # The original is quarantined; the batch seals with the delivery's four tag members.
+            flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=builder,
+                backends=_backends_for(session, backend),
+            )
             member = session.get(BundleMember, member_id)
             assert member.bundle_id != bundle_id
             assert session.get(Bundle, member.bundle_id).status == "held"
-            assert backend._counter == 0
+            assert session.get(Bundle, bundle_id).status == "sealed"
+            assert {
+                row.member_path
+                for row in session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                )
+            } == {
+                "compatible/bag-info.txt",
+                "compatible/bagit.txt",
+                "compatible/manifest-sha256.txt",
+                "compatible/tagmanifest-sha256.txt",
+            }
+            assert backend._counter == 1
     engine.dispose()
 
 
