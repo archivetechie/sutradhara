@@ -25,6 +25,7 @@ from sutradhara.api.console import (
     sanitize_json,
     sanitize_text,
 )
+from sutradhara.api.delivery_journey import _journey_payload
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_bundle import bundle_artifactclasses
 from sutradhara.archive_predicate import intake_archive_state_expr, intake_archived_expr
@@ -107,6 +108,9 @@ def get_intakes(
     days_filter = _optional_days(days)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN")
         aggregates = _intake_aggregates_subquery()
         archived = intake_archived_expr()
         query = (
@@ -164,6 +168,9 @@ def get_intake(request: Request, intake_id: str) -> dict[str, object]:
     require_view(parse_identity(request.headers))
     checked_intake_dir: Path | None = None
     with session_scope(request.app.state.engine) as session:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN")
         row = _intake_row(session, intake_id)
         if row is None:
             raise_console_error(404, "not_found", f"unknown intake {intake_id!r}")
@@ -459,6 +466,7 @@ def _intake_payload(
             "legacy_unknown": 0,
         },
     }
+    payload.update(_journey_payload(session, intake))
     return payload
 
 

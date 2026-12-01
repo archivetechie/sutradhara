@@ -55,6 +55,14 @@ class OccurrenceCoverage:
     verified: CoverageCount
 
 
+@dataclass(frozen=True)
+class CoverageTimes:
+    """Independent times when every original/pool has measured and clean evidence."""
+
+    written_at: dt.datetime | None
+    checked_at: dt.datetime | None
+
+
 def _original_predicate(intake: Intake) -> Any:
     return and_(
         IngestItem.intake_id == intake.intake_id,
@@ -299,6 +307,61 @@ def _receipt_rows(session: Session, intake: Intake) -> Sequence[Row[Any]]:
     ).all()
 
 
+def _clean_receipt() -> Any:
+    """The clean measured-receipt predicate shared by coverage clocks."""
+    return and_(
+        VerifyReceipt.measured_digest == VerifyReceipt.expected_digest,
+        VerifyReceipt.backend_ok.is_(True),
+        VerifyReceipt.failure_kind.is_(None),
+    )
+
+
+def coverage_times(session: Session, intake: Intake) -> CoverageTimes:
+    """Aggregate first evidence per original/pool, requiring each clock's completeness.
+
+    The outer join leaves a missing-pool class incomplete. Written coverage is
+    independent of receipts; clean coverage uses the same predicate as preview.
+    """
+    required = _required_pools(session, intake)
+    written = (
+        _covering_query(required)
+        .with_only_columns(func.min(Copy.first_observed_at))
+        .scalar_subquery()
+    )
+    checked = (
+        _covering_query(required)
+        .with_only_columns(func.min(VerifyReceipt.at))
+        .join(VerifyReceipt, VerifyReceipt.copy_id == Copy.id)
+        .where(_clean_receipt())
+        .scalar_subquery()
+    )
+    pairs = (
+        select(written.label("written"), checked.label("checked"))
+        .select_from(IngestItem)
+        .outerjoin(required, required.c.artifactclass == IngestItem.artifactclass)
+        .where(_original_predicate(intake))
+        .subquery()
+    )
+    total, written_count, written_at, checked_count, checked_at = session.execute(
+        select(
+            func.count(),
+            func.count(pairs.c.written),
+            func.max(pairs.c.written),
+            func.count(pairs.c.checked),
+            func.max(pairs.c.checked),
+        ).select_from(pairs)
+    ).one()
+
+    def complete(count: int, value: dt.datetime | None) -> dt.datetime | None:
+        if not total or count != total or value is None:
+            return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=dt.UTC)
+        return value.astimezone(dt.UTC)
+
+    return CoverageTimes(complete(written_count, written_at), complete(checked_count, checked_at))
+
+
 def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:
     """Latest first clean covering receipt per original/pool, plus 24 hours."""
     required = _required_pools(session, intake)
@@ -306,11 +369,7 @@ def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:
         _covering_query(required)
         .with_only_columns(func.min(VerifyReceipt.at))
         .join(VerifyReceipt, VerifyReceipt.copy_id == Copy.id)
-        .where(
-            VerifyReceipt.measured_digest == VerifyReceipt.expected_digest,
-            VerifyReceipt.backend_ok.is_(True),
-            VerifyReceipt.failure_kind.is_(None),
-        )
+        .where(_clean_receipt())
         .scalar_subquery()
     )
     pairs = (
