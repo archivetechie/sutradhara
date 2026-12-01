@@ -701,7 +701,7 @@ def test_c1_validator_transients_propagate(engine, tmp_path, monkeypatch, stage)
         pytest.param("legacy", None, id="legacy"),
     ],
 )
-def test_c1_skipped_count_range(tmp_path, raw, expected):
+def test_c1_skipped_count_range(engine, tmp_path, raw, expected):
     """Persistable counts are ASCII unsigned decimals within signed 64-bit range."""
     from sutradhara_receive import read_bag_info, read_manifest_sha256
 
@@ -722,7 +722,10 @@ def test_c1_skipped_count_range(tmp_path, raw, expected):
         write_bagit_files(
             root, entries=read_manifest_sha256(root / "manifest-sha256.txt"), metadata=metadata
         )
-    validated = intake_module._validate_payload(intake_module._read_intake_context(root))
+    with session_scope(engine) as session:
+        validated = intake_module._validate_payload(
+            intake_module._read_intake_context(root), session=session
+        )
     assert getattr(validated, "skipped_count", None) == expected
     assert validated.valid is True
 

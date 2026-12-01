@@ -279,3 +279,155 @@ def test_t7_symlink_keeps_full_read_refusal(delivery):
     assert any("unsupported symlink: link.mov" in error for error in event["details"]["errors"])
     with session_scope(bag.engine) as session:
         assert session.get(Intake, bag.intake_id) is None
+
+
+def test_ledger_projection_preserves_complete_line_failures(tmp_path):
+    """Superseded lines are still parsed; a torn tail contributes no session."""
+    from sutradhara.grpc import evidence
+    from sutradhara.grpc.servicer import _parse_receipts
+
+    path = tmp_path / "receive-receipts.jsonl"
+    old = {
+        "relpath": "clip.mov",
+        "server_sha256": "a" * 64,
+        "bytes": "3",
+        "server_session": "first",
+    }
+    latest = {**old, "bytes": 5, "server_session": "second", "readback_sha256": "a" * 64}
+    path.write_text(json.dumps(old) + "\n" + json.dumps(latest) + '\n{"torn":')
+    records, sessions = evidence.read_ledger(tmp_path)
+    assert records == {"clip.mov": latest}
+    assert sessions == ["first", "second"]
+    assert _parse_receipts(tmp_path) == {"clip.mov": ("a" * 64, 5, "a" * 64)}
+    path.write_text(json.dumps({**old, "bytes": "invalid"}) + "\n" + json.dumps(latest) + "\n")
+    with pytest.raises(ValueError, match="invalid literal for int"):
+        evidence.read_ledger(tmp_path)
+    with pytest.raises(ValueError, match="invalid literal for int"):
+        _parse_receipts(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "fault", ["ledger-transient", "share-transient", "database", "walk-oserror", "walk-valueerror"]
+)
+def test_errors_outside_the_miss_contract_propagate(delivery, monkeypatch, fault):
+    """A retryable share fault or unexpected walk/SQL error cannot become a full read."""
+    import errno
+
+    from sqlalchemy.exc import OperationalError
+
+    from sutradhara import intake
+    from sutradhara.grpc import evidence
+
+    bag = delivery()
+    calls = _hash_probe(monkeypatch, bag.root)
+    if fault == "database":
+        injected = OperationalError("SELECT grpc_intake", {}, RuntimeError("database failure"))
+    elif fault == "walk-valueerror":
+        injected = ValueError("unexpected walk error")
+    else:
+        injected = OSError(errno.ESTALE if fault.endswith("transient") else errno.EPERM, fault)
+
+    def fail(*args, **kwargs):
+        raise injected
+
+    if fault == "ledger-transient":
+        monkeypatch.setattr(evidence, "read_ledger", fail)
+    elif fault == "share-transient":
+        monkeypatch.setenv("SUTRA_SHARE_KIND", "cifs")
+        monkeypatch.setattr(handover_fs, "share_identity", fail)
+    elif fault.startswith("walk-"):
+        monkeypatch.setattr(intake, "_validate_bag", fail)
+    expected_type = core.ShareTransientError if fault.endswith("transient") else type(injected)
+    with session_scope(bag.engine) as session:
+        if fault == "database":
+            monkeypatch.setattr(session, "get", fail)
+        with pytest.raises(expected_type) as caught:
+            register_intake(session, bag.root, cloud_backend_name="none")
+    if fault.endswith("transient"):
+        assert caught.value.__cause__ is injected
+    else:
+        assert caught.value is injected
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ledger-unicode",
+        "ledger-permission",
+        "invalid-kind",
+        "share-permission",
+        "tag-invalid",
+        "receipt-bool",
+        "counts",
+        "ledger-set",
+        "old-session",
+    ],
+)
+def test_record_and_metadata_misses_use_full_read(delivery, monkeypatch, caplog, fault):
+    """Record errors and invalid fast results fall through with one INFO member."""
+    import errno
+    import logging
+
+    from sutradhara.grpc import evidence
+
+    bag = delivery()
+    expected_member = "G5"
+    if fault == "ledger-unicode":
+        (bag.root / "receive-receipts.jsonl").write_bytes(b"\xff\n")
+    elif fault == "ledger-permission":
+
+        def fail(root):
+            raise PermissionError(errno.EACCES, "ledger inaccessible")
+
+        monkeypatch.setattr(evidence, "read_ledger", fail)
+    elif fault == "invalid-kind":
+        monkeypatch.setenv("SUTRA_SHARE_KIND", "invalid")
+        expected_member = "G9"
+    elif fault == "share-permission":
+        monkeypatch.setenv("SUTRA_SHARE_KIND", "cifs")
+
+        def fail(root):
+            raise PermissionError(errno.EACCES, "share identity inaccessible")
+
+        monkeypatch.setattr(handover_fs, "share_identity", fail)
+        expected_member = "G9"
+    elif fault == "counts":
+        with session_scope(bag.engine) as session:
+            session.get(store.GrpcIntake, bag.intake_id).readback_file_count = 1
+        expected_member = "G4"
+    elif fault in {"ledger-set", "old-session"}:
+        ledger = bag.root / "receive-receipts.jsonl"
+        lines = ledger.read_text().splitlines(keepends=True)
+        if fault == "ledger-set":
+            ledger.write_text(lines[0])
+            expected_member = "G6"
+        else:
+            old = json.loads(lines[0])
+            old["server_session"] = "different earlier server"
+            ledger.write_text(json.dumps(old) + "\n" + "".join(lines))
+    elif fault == "tag-invalid":
+        (bag.root / "bag-info.txt").write_text(
+            (bag.root / "bag-info.txt").read_text() + "Label: changed\n"
+        )
+        expected_member = "G10"
+    else:
+        ledger = bag.root / "receive-receipts.jsonl"
+        records = [json.loads(line) for line in ledger.read_text().splitlines()]
+        records[0]["ino"] = True
+        ledger.write_text("".join(json.dumps(line) + "\n" for line in records))
+    calls = _hash_probe(monkeypatch, bag.root)
+    with (
+        caplog.at_level(logging.INFO, logger="sutradhara.intake"),
+        session_scope(bag.engine) as session,
+    ):
+        outcome = register_intake(session, bag.root, cloud_backend_name="none")
+        assert outcome.status == ("quarantined" if fault == "tag-invalid" else "registered")
+        assert session.get(Intake, bag.intake_id).fixity_origin == "landed_read"
+    assert calls
+    misses = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("receive_readback miss:")
+    ]
+    assert misses == [f"receive_readback miss: intake_id={bag.intake_id} member={expected_member}"]

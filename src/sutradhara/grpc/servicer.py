@@ -33,6 +33,7 @@ from sutradhara.artifactclass_policy import ArtifactClassPolicyError, get_artifa
 from sutradhara.catalog.session import make_session_factory
 from sutradhara.grpc import assembly, readback
 from sutradhara.grpc import ca as grpc_ca
+from sutradhara.grpc import evidence as receive_evidence
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.status import intake_status
@@ -686,21 +687,15 @@ def _parse_receipts(intake_dir: Path) -> dict[str, tuple[str, int, str | None]]:
     a line that carries no read-back evidence.
     """
 
-    path = intake_dir / "receive-receipts.jsonl"
-    records: dict[str, tuple[str, int, str | None]] = {}
-    if not path.exists():
-        return records
-    data = path.read_bytes()
-    text = data[: data.rfind(b"\n") + 1].decode("utf-8")
-    for line in text.splitlines():
-        if not line:
-            continue
-        payload = json.loads(line)
-        relpath = canonicalize_manifest_path(str(payload["relpath"]))
-        digest, size = str(payload["server_sha256"]), int(payload["bytes"])
-        evidence = payload.get("readback_sha256")
-        records[relpath] = (digest, size, None if evidence is None else str(evidence))
-    return records
+    latest, _ = receive_evidence.read_ledger(intake_dir)
+    return {
+        relpath: (
+            str(payload["server_sha256"]),
+            int(payload["bytes"]),
+            None if payload.get("readback_sha256") is None else str(payload["readback_sha256"]),
+        )
+        for relpath, payload in latest.items()
+    }
 
 
 def _read_receipts(
