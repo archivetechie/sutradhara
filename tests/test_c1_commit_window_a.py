@@ -34,7 +34,7 @@ WINDOW_A_EXIT = 86
 DEVICE_ID = "mac-1"
 FINGERPRINT = "AA" * 32
 CARD_IDENTITY = "card-window-a"
-ARTIFACTCLASS = "seg-original"
+ARTIFACTCLASS = "pre-archive-backup"
 
 # The child is the server that dies: the digest transaction is replaced, in it only, by an exit.
 _CHILD = textwrap.dedent(

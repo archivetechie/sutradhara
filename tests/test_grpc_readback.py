@@ -54,7 +54,7 @@ def _insert_intake(engine: Engine, intake_id: str = "rbv-1") -> None:
             device_id="mac-1",
             idempotency_key=intake_id,
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
             source_ref=None,
             label=None,
@@ -897,7 +897,7 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callab
             intake_pb2.StartIntakeRequest(
                 idempotency_key=key,
                 source_plan_digest="a" * 64,
-                artifactclass="seg-original",
+                artifactclass="pre-archive-backup",
                 source_kind="card",
             ),
             call_context,

@@ -332,7 +332,7 @@ def _metadata(
     )
     if not operator:
         raise AdoptionRefused("operator must not be empty", code="configuration")
-    for name in ("Operator", "Artifactclass", "Label", "Source-Ref"):
+    for name in ("Operator", "Artifact-Class", "Label", "Source-Ref"):
         value = metadata[name]
         if value != value.strip() or len(value.splitlines()) != 1 or not _representable(value):
             raise AdoptionRefused(

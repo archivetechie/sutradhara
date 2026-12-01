@@ -306,7 +306,7 @@ def _deliver(
     items: dict[str, int] = {}
     sources: dict[str, Path] = {}
     with session_scope(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         intake = _add_intake(session, "delivery")
         for name, content in files.items():
             if isinstance(content, bytes):

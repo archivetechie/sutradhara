@@ -88,7 +88,7 @@ def test_items_status(
         _add_item(session, intake, "small.mov", 999_999)
         _add_item(session, intake, "note.txt", 2_000_000)
         _policy(session)
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         suppressed = _add_item(
             session,
             intake,
@@ -350,7 +350,9 @@ def _control(client: TestClient, playable: dict[str, Any]) -> None:
         assert response.headers["cache-control"] == "private, no-store"
 
 
-def _restrict(engine: Engine, *, config: Any = None, artifactclass: str = "seg-original") -> None:
+def _restrict(
+    engine: Engine, *, config: Any = None, artifactclass: str = "pre-archive-backup"
+) -> None:
     from sutradhara.catalog.models import ArtifactClassPolicyRecord
 
     with Session(engine) as session:

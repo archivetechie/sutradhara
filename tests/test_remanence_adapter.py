@@ -2912,7 +2912,7 @@ def test_c3b_refused_write_open_carries_the_torn_end_mark(case: str) -> None:
         write_session=_C3bRefusingWriteClient(error),  # type: ignore[arg-type]
     )
     with pytest.raises(BackendUnavailableError) as caught:
-        backend.open_batch("seg-tape")
+        backend.open_batch("backup-tape")
     message = str(caught.value)
     if case in {"str-key", "bytes-key"}:
         assert message == f"{base} {remanence_module.TORN_TAIL_MARK}"

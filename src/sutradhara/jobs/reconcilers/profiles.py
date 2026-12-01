@@ -39,7 +39,7 @@ class DerivationEntry:
 PROFILES: dict[tuple[str, str], tuple[DerivationEntry, ...]] = {
     # The pre-archive backup's viewing copy: one preview per received video,
     # recorded as a fact on the original, never as a derived item.
-    ("seg-original", "seg-preview"): (
+    ("pre-archive-backup", "seg-preview"): (
         DerivationEntry(
             job_kind="transcode",
             input_media_kind=MediaKind.VIDEO,

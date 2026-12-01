@@ -642,7 +642,7 @@ def test_c1_validator_transients_propagate(engine, tmp_path, monkeypatch, stage)
         landing=tmp_path / "landing",
         source_kind="card",
         operator="ada",
-        artifactclass="seg-original",
+        artifactclass="pre-archive-backup",
     )
     monkeypatch.setattr(core, "_native", None)
     fault = (
@@ -736,7 +736,7 @@ def test_c1_prepare_refuses_handover_states(tmp_path, monkeypatch, state):
     from sutradhara.jobs.reconcilers import profiles
     from tests.test_pools import _c1_migrate_catalog
 
-    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    monkeypatch.setitem(profiles.PROFILES, ("pre-archive-backup", "pab-c1-test"), ())
     engine = _c1_migrate_catalog(tmp_path, monkeypatch)
     try:
         with session_scope(engine) as session:
@@ -745,7 +745,7 @@ def test_c1_prepare_refuses_handover_states(tmp_path, monkeypatch, state):
                     intake_id="c1-prepare",
                     operator="ada",
                     source_kind="card",
-                    artifactclass="seg-original",
+                    artifactclass="pre-archive-backup",
                     status=IntakeStatus.REGISTERED,
                     retention_state=state,
                 )

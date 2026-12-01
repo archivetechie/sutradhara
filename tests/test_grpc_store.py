@@ -34,7 +34,7 @@ def test_c1_rollback_committing(engine: Engine, state: str) -> None:
                 device_id="mac-1",
                 idempotency_key="c1",
                 source_plan_digest="a" * 64,
-                artifactclass="seg-original",
+                artifactclass="pre-archive-backup",
                 source_kind="card",
                 source_ref=None,
                 label=None,

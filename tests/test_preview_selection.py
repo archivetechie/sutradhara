@@ -57,7 +57,7 @@ from sutradhara.receive_novelty import work_suppression_safe
 from tests.test_handover_gate import _cover, _witnesses
 from tests.test_retention import _add_condition, _add_pool
 
-SEG_KEY = ("seg-original", "seg-preview")
+SEG_KEY = ("pre-archive-backup", "seg-preview")
 DIGEST = "ab" * 32
 
 
@@ -73,7 +73,7 @@ def _add_intake(
     session: Session,
     intake_id: str,
     *,
-    artifactclass: str = "seg-original",
+    artifactclass: str = "pre-archive-backup",
     profile: str | None = "seg-preview",
     obligated: bool = True,
     state: RetentionState = RetentionState.HELD,
@@ -336,7 +336,7 @@ CLOSED_STATES = (
     RetentionState.TOMBSTONED,
     RetentionState.ABANDONED,
 )
-MIXED_KEY = ("seg-original", "n1-mixed")
+MIXED_KEY = ("pre-archive-backup", "n1-mixed")
 MIXED_PREVIEW = DerivationEntry(
     "transcode",
     MediaKind.VIDEO,
@@ -376,7 +376,7 @@ def _handover_attempted(session: Session, intake: Intake) -> None:
     session.flush()
 
 
-def _policy(session: Session, artifactclass: str = "seg-original") -> None:
+def _policy(session: Session, artifactclass: str = "pre-archive-backup") -> None:
     session.add(
         ArtifactClassPolicyRecord(
             artifactclass=artifactclass,
@@ -472,7 +472,7 @@ def _is_preview_mode(entry: DerivationEntry) -> bool:
 
 def test_t3_the_rule_by_table(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         intake = _add_intake(session, "delivery", profile=None)
         assert prepare_intake(session, "delivery", profile="seg-preview").profile == "seg-preview"
         items = {name: _add_item(session, intake, name, size) for name, size, _kept in T3_ITEMS}
@@ -574,7 +574,7 @@ def _durable_cases(
 def test_t4_known_durable_content(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     _clock(monkeypatch, T0 + dt.timedelta(hours=1))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         _policy(session)
         intake = _add_intake(session, "delivery")
         no_twin, with_twin, unqualified, malformed = _durable_cases(session, pool, intake)
@@ -602,7 +602,7 @@ def test_t5_other_entries_keep_todays_rule(engine: Engine, monkeypatch: pytest.M
     monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
     _clock(monkeypatch, T0 + dt.timedelta(hours=1))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         _policy(session)
         intake = _add_intake(session, "delivery", profile="n1-mixed")
         durable = _add_item(
@@ -626,7 +626,7 @@ def test_t5_other_entries_keep_todays_rule(engine: Engine, monkeypatch: pytest.M
 def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         _policy(session)
         # Every item case of T3 to T5 under the mixed profile, each original covered, one derived.
         intake, items = _t3_delivery(session, pool, profile="n1-mixed")
@@ -760,7 +760,7 @@ def test_t6_grouped_statement_count_does_not_grow(engine: Engine) -> None:
 def test_t7_window_memo(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     _clock(monkeypatch, T0 + dt.timedelta(hours=1))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         intake, items = _t3_delivery(session, pool)
         other, other_items = _t3_delivery(session, pool, "other")
         item = items["a.mov"]
@@ -802,7 +802,7 @@ def test_t9_observation_and_submission(
 ) -> None:
     _clock(monkeypatch, T0 + dt.timedelta(hours=1))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         intake, items = _t3_delivery(session, pool)
         item = items["a.mov"]
         key = make_target_key(item.id, "transcode")
@@ -950,7 +950,7 @@ def test_t8_release_check_reads_the_clock_only_when_it_can_matter(
     # The release check brings its own time: the selector's clock must not decide.
     _clock(monkeypatch, DEADLINE + dt.timedelta(days=365))
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         intake, items = _t3_delivery(session, pool)
         keys = [
             make_target_key(items[name].id, "transcode") for name, _size, kept in T3_ITEMS if kept
@@ -1236,7 +1236,7 @@ def test_t23_a_delivery_with_no_handover_is_held_only_by_wanted_previews(
 
         # An entry that is not preview-mode is counted as before this order, whether or not
         # the selector returns it: a safely known-durable item's plain entry still holds.
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         _policy(session)
         mixed = _add_intake(session, "mixed", profile="n1-mixed", obligated=False)
         durable = _add_item(
@@ -1398,7 +1398,7 @@ def test_t29_grouped_reader_with_leading_dots(
 
     _clock(monkeypatch, T0)
     with Session(engine) as session:
-        pool = _add_pool(session, artifactclass="seg-original", pool_id="tape")
+        pool = _add_pool(session, artifactclass="pre-archive-backup", pool_id="tape")
         _policy(session)
         deliveries = []
         names = {}

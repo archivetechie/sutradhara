@@ -1304,11 +1304,11 @@ def test_c1_live_payloads_keep_disk_until_handover(
 ) -> None:
     """Both live payloads keep the disk until a persisted hand-over is durable."""
 
-    seed_artifactclass(api_engine, "seg-original")
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     seeded = _C1_LIVE_KEEP_CASES[case]
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1319,7 +1319,7 @@ def test_c1_live_payloads_keep_disk_until_handover(
             device_id="mac-1",
             idempotency_key="key-c1-keep",
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
             source_ref=None,
             label="Card 1",
@@ -1334,7 +1334,7 @@ def test_c1_live_payloads_keep_disk_until_handover(
                     operator="ada",
                     source_kind=IntakeSourceKind.CARD,
                     source_ref="card-1",
-                    artifactclass="seg-original",
+                    artifactclass="pre-archive-backup",
                     label="Card 1",
                     status=IntakeStatus.REGISTERED,
                     retention_state=retention_state,
@@ -1480,11 +1480,11 @@ def test_rbvw_live_folder_receive_keeps_source(
 ) -> None:
     """A verified agent receive of one folder keeps the source in every retention state."""
 
-    seed_artifactclass(api_engine, "seg-original")
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     seeded = _C1_LIVE_KEEP_CASES[case]
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1495,7 +1495,7 @@ def test_rbvw_live_folder_receive_keeps_source(
             device_id="mac-1",
             idempotency_key="key-rbvw-folder",
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
             source_ref=_RBVW_FOLDER,
             label="Card 1",
@@ -1510,7 +1510,7 @@ def test_rbvw_live_folder_receive_keeps_source(
                     operator="ada",
                     source_kind=IntakeSourceKind.CARD,
                     source_ref="card-1",
-                    artifactclass="seg-original",
+                    artifactclass="pre-archive-backup",
                     label="Card 1",
                     status=IntakeStatus.REGISTERED,
                     retention_state=retention_state,
@@ -1632,10 +1632,10 @@ def _rbv2_seed_live_delivery(
 ) -> None:
     """Seed one committed agent receive, its catalogue row and its marker files."""
 
-    seed_artifactclass(api_engine, "seg-original")
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1646,7 +1646,7 @@ def _rbv2_seed_live_delivery(
             device_id="mac-1",
             idempotency_key="key-rbv2-live",
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
             source_ref=delivery.source_ref,
             label="Card 1",
@@ -1668,7 +1668,7 @@ def _rbv2_seed_live_delivery(
                     operator="ada",
                     source_kind=IntakeSourceKind.CARD,
                     source_ref="card-1",
-                    artifactclass="seg-original",
+                    artifactclass="pre-archive-backup",
                     label="Card 1",
                     status=delivery.status,
                     retention_state=delivery.retention_state,
