@@ -278,6 +278,8 @@ def writer_output_fixtures(work_root: Path) -> dict[str, Any]:
             "PACKAGE_PROFILE_HASH": PACKAGE_PROFILE_HASH,
             "PACKAGE_GLOBS": list(PACKAGE_GLOBS),
             "BAG_PROFILE": BAG_PROFILE,
+            "INTAKE_ID_ALPHABET": receive_core.INTAKE_ID_ALPHABET,
+            "INTAKE_ID_SUFFIX_LENGTH": receive_core.INTAKE_ID_SUFFIX_LENGTH,
         },
         "bagit_writer": {
             "bagit.txt": (bag / "bagit.txt").read_text(encoding="utf-8"),

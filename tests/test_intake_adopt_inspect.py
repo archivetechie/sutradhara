@@ -62,7 +62,7 @@ def test_inspection_adoption_refusal_parity(adopt_site, case, code):
 @pytest.mark.parametrize("identifier_bytes", [200, 201])
 def test_operator_id_length_matches_adoption(adopt_site, identifier_bytes):
     site = adopt_site
-    options = site.kwargs() | {"operator": "a" * (identifier_bytes - 42)}
+    options = site.kwargs() | {"operator": "a" * (identifier_bytes - 19)}
     before = _tree(site.share)
     if identifier_bytes == 201:
         with pytest.raises(adopt.AdoptionRefused) as inspected:

@@ -1279,7 +1279,7 @@ def test_receive_then_intake_register_accepts_nfd_source_name(
         outcomes = register_landing_root(session, landing, cache_root=tmp_path / "cache")
 
     assert outcomes[0].status == IntakeStatus.REGISTERED.value
-    assert re.fullmatch(r"\d{8}-op-name-[0-9a-f]{32}", result.intake_id)
+    assert re.fullmatch(r"\d{8}-\d{4}-op-name-[bcdfghjkmnpqrstvwxz]{4}", result.intake_id)
     assert not (result.intake_dir / "intake.quarantined.json").exists()
     with session_scope(engine) as session:
         item = session.scalars(select(IngestItem)).one()

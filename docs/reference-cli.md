@@ -81,7 +81,7 @@ sentinel is always complete.
 | `--source-ref TEXT` | | Operator-visible source identifier. |
 | `--artifactclass TEXT` | `default` | Artifactclass for items. |
 | `--label TEXT` | | Human label for this intake. |
-| `--operator TEXT` | `$USER` | Operator name included in the intake id and sentinel. |
+| `--operator TEXT` | `$USER` | Operator name in the sentinel and in the intake id, `YYYYMMDD-HHMM-<operator slug>-<4 letters>`, whose date and time are the receive's start on this computer's clock and time zone. |
 | `--resume TEXT` | | Resume a named sentinel-less intake id. |
 | `--fake-source DIRECTORY` | | CI/harness source directory used instead of a device adapter. |
 | `--confirm-timeout FLOAT` | | Poll for server confirmation before reporting source release as safe. |

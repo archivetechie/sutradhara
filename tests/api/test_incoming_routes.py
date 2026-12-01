@@ -6,11 +6,14 @@ import datetime as dt
 import errno
 import json
 import os
+import re
 import shutil
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
@@ -605,7 +608,7 @@ def test_get_does_not_apply_receive_name_rule(client, site):
 
 
 def test_get_uses_viewer_for_operator_id_admission(client, site):
-    response = client.get(detail(site.source.name), headers={"X-Authentik-Username": "a" * 159})
+    response = client.get(detail(site.source.name), headers={"X-Authentik-Username": "a" * 182})
     assert_refused(response.json()["folder"], "configuration")
 
 
@@ -741,6 +744,45 @@ def test_post_adopts_named_delivery_and_replays(client, site, app, monkeypatch, 
     assert conflict.status_code == 409
     assert conflict.json()["detail"]["error"] == "idempotency_conflict"
     assert_free(app)
+
+
+@pytest.fixture
+def computer_zone():
+    """Set this process's own time zone (`TZ`), and put it back afterwards."""
+    with pytest.MonkeyPatch.context() as patch:
+
+        def apply(name):
+            patch.setenv("TZ", name)
+            time.tzset()
+
+        yield apply
+    time.tzset()
+
+
+def test_post_dates_the_id_in_site_time(client, site, monkeypatch, computer_zone):
+    from sutradhara_receive import slug_operator
+
+    class PinnedClock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return dt.datetime(2026, 12, 1, 18, 30, tzinfo=dt.UTC)
+
+    computer_zone("UTC")
+    monkeypatch.delenv("SUTRA_WINDOW_TIMEZONE", raising=False)
+    monkeypatch.setattr(
+        adopt, "dt", SimpleNamespace(UTC=dt.UTC, datetime=PinnedClock, timedelta=dt.timedelta)
+    )
+    body = receive_body(client, site)
+    response = post(client, body)
+    assert response.status_code == 200
+    intake_id = response.json()["intake_id"]
+    operator = slug_operator(post_headers()["X-Authentik-Username"])
+    assert re.fullmatch(
+        rf"20261202-0000-{re.escape(operator)}-[bcdfghjkmnpqrstvwxz]{{4}}", intake_id
+    ), intake_id
+    assert [entry.name for entry in site.landing.iterdir()] == [intake_id]
+    assert (site.landing / intake_id / "data" / "clip.mov").read_bytes() == b"original bytes"
+    assert not site.source.exists()
 
 
 @pytest.mark.parametrize("fault", ["extra", "uuid", "missing", "type", "malformed"])
