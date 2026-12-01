@@ -424,6 +424,44 @@ the held summary.
 | `--why TEXT` | | Reason for the review decision. |
 | `--who TEXT` | | Reviewer/operator name. |
 
+### sutra archive bag-catch-up
+
+Give deliveries already on tape the BagIt tag files they lack, once per pool.
+
+A hand-over delivery is archived as a whole bag: its tag files (`bagit.txt`,
+`bag-info.txt`, `manifest-sha256.txt`, `tagmanifest-sha256.txt` and every
+other file the tagmanifest lists) are members named `<intake_id>/<file>`
+beside its originals at `<intake_id>/data/…`. An enqueue adds them to every
+batch that holds one of the delivery's originals. This command covers what
+that leaves: deliveries written before tag files were archived, and
+deliveries whose tag files a staging hold or a quarantine separated from
+their originals.
+
+It reads every registered hand-over delivery and each pool that holds a
+written copy of one of its originals. A delivery is covered in a pool when a
+batch that is neither void nor held holds its whole tag set and has a copy
+there. Covered pairs are not listed, so a pool is covered once the command
+prints nothing for it. The other pairs are printed, one line each:
+
+| Line | Meaning |
+|---|---|
+| `<intake_id> pool <pool>: uncovered: tag set joins the batch of group <group>` | The delivery's tag files, exactly as they lie in its held folder, join one new batch for that bundle group. |
+| `<intake_id> pool <pool>: pending: <bundle id>` | A batch that holds the set exists, lists the pool, and is not written yet. Nothing is planned. |
+| `<intake_id>: left: <reason>` | A tag file is absent or differs from its recorded digest. Nothing is planned for the delivery. |
+| `<intake_id> pool <pool>: left: <reason>` | The class's placement changed (`placement-changed`), or it names a pool outside the REM-OBJECT family. Nothing is planned for the pair. |
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--apply` | off | Write the plan: one new batch per bundle group, committed group by group, each reported as `batch <bundle id>: group <group>: <n> deliveries`. Without it the plan is printed and nothing is written. |
+
+A new batch is an ordinary open bundle of its group and is written to tape
+by the group's age rule. The command never deletes or rewrites a held file,
+and a rerun plans nothing for what an earlier run did. It takes the enqueue
+lock (`SUTRA_ENQUEUE_LOCK_PATH`); when a window or an enqueue pass holds it,
+it prints `skipped: a window or an enqueue pass holds the lock` and exits 0.
+The exit status is 1 when any line is `left`, with or without `--apply`,
+and 0 otherwise.
+
 <!-- code-anchor: src/sutradhara/cli/virtual.py src/sutradhara/virtual_arrangement.py @ 747b3c2 -->
 ## sutra virtual, tag, reject, unreject
 

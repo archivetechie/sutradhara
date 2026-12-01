@@ -10,7 +10,8 @@ The tag set is defined, never listed from the folder: ``bagit.txt``,
 ``bag-info.txt``, ``manifest-sha256.txt``, ``tagmanifest-sha256.txt`` and every
 other file ``tagmanifest-sha256.txt`` lists. Tag files are archived only to
 pools of the REM-OBJECT family, whose flush checks each member's bytes against
-its recorded digest.
+its recorded digest. The catch-up gives every delivery already on tape one
+complete tag set in each pool it is archived to.
 """
 
 from __future__ import annotations
@@ -25,13 +26,23 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from sqlalchemy import select
+from sqlalchemy import exists, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import _append, _as_utc
-from sutradhara.archive_enqueue import ArchiveEnqueueError
-from sutradhara.bundle_group import compute_bundle_group
-from sutradhara.catalog.models import Bundle, BundleMember, Intake, LogicalAsset
+from sutradhara.archive_bundle import _DELIVERY_TAG_KEY, _append, _as_utc, _new_bundle
+from sutradhara.archive_enqueue import ArchiveEnqueueError, _refresh_delivery
+from sutradhara.artifactclass_policy import get_artifactclass_policy
+from sutradhara.bundle_group import basis_pool_ids, compute_bundle_group, effective_group_thresholds
+from sutradhara.catalog.models import (
+    AssetDerivation,
+    Bundle,
+    BundleMember,
+    Copy,
+    IngestItem,
+    Intake,
+    LogicalAsset,
+)
+from sutradhara.catalog.types import IntakeStatus
 from sutradhara.grpc.status import RECEIPTS_NAME
 from sutradhara.intake_watch import TERMINAL_MARKERS
 from sutradhara.occurrence import _originals, _stored_name
@@ -302,3 +313,201 @@ def _append_delivery_tags(session: Session, intake: Intake) -> None:
             intake_id=intake.intake_id,
             tags=tags,
         )
+
+
+# --- the catch-up: one complete tag set per delivery and pool ----------------------
+
+
+def _original_holders(session: Session) -> dict[str, set[tuple[str, str, str]]]:
+    """Each registered obligated delivery's holders of its originals.
+
+    A holder is ``(bundle id, bundle group, member class)`` for a non-void
+    bundle with a member named by one of the delivery's obligated names.
+    """
+    holders: dict[str, set[tuple[str, str, str]]] = {}
+    for intake_id, bundle_id, group, artifactclass in session.execute(
+        select(IngestItem.intake_id, Bundle.id, Bundle.bundle_group, BundleMember.artifactclass)
+        .select_from(IngestItem)
+        .join(Intake, Intake.intake_id == IngestItem.intake_id)
+        .join(BundleMember, BundleMember.member_path == _stored_name())
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .where(
+            Intake.status == IntakeStatus.REGISTERED,
+            Intake.handover_team_root.is_not(None),
+            ~exists().where(AssetDerivation.derived_item_id == IngestItem.id),
+            Bundle.status != "void",
+        )
+        .distinct()
+    ):
+        holders.setdefault(intake_id, set()).add((bundle_id, group, artifactclass))
+    return holders
+
+
+def _live_copy_pools(session: Session) -> dict[str, set[str]]:
+    """Bundle id -> the pools holding a live copy of it."""
+    pools: dict[str, set[str]] = {}
+    for bundle_id, pool_id in session.execute(
+        select(Copy.bundle_id, Copy.pool_id).where(
+            Copy.bundle_id.is_not(None),
+            Copy.pool_id.is_not(None),
+            Copy.deleted_at.is_(None),
+        )
+    ):
+        pools.setdefault(bundle_id, set()).add(pool_id)
+    return pools
+
+
+def _tag_holders(session: Session) -> dict[str, dict[str, dict[str, bytes]]]:
+    """Delivery -> bundle id -> tag member name -> digest, over bundles that can cover.
+
+    A ``void`` bundle is not on tape and a ``held`` one is a quarantine: neither covers.
+    """
+    marker = f"$.{_DELIVERY_TAG_KEY}"
+    holders: dict[str, dict[str, dict[str, bytes]]] = {}
+    for intake_id, bundle_id, name, digest in session.execute(
+        select(
+            func.json_extract(BundleMember.source_metadata, f"{marker}.intake_id"),
+            BundleMember.bundle_id,
+            BundleMember.member_path,
+            BundleMember.file_sha256,
+        )
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .where(
+            Bundle.status.not_in(("void", "held")),
+            func.json_type(BundleMember.source_metadata, marker) == "object",
+        )
+    ):
+        holders.setdefault(intake_id, {}).setdefault(bundle_id, {})[name] = digest
+    return holders
+
+
+def _bag_catch_up(session: Session, *, apply: bool) -> tuple[list[str], int]:
+    """Plan, and with ``apply`` write, the tag sets that deliveries on tape still lack.
+
+    A delivery is covered in a pool when a bundle that is neither void nor held
+    holds its whole tag set and has a live copy there, or has no copy yet and
+    lists the pool in its group basis (reported as pending). Every other
+    delivery and pool is planned: the delivery's tag files, as they lie, join
+    one new batch per bundle group. Returns the plan's lines and how many
+    entries were left. Without ``apply`` nothing is written.
+    """
+    identifiers = list(
+        session.scalars(
+            select(Intake.intake_id)
+            .where(
+                Intake.status == IntakeStatus.REGISTERED,
+                Intake.handover_team_root.is_not(None),
+            )
+            .order_by(Intake.intake_id)
+        )
+    )
+    # The writer first, then coverage: no enqueue or flush changes it under the plan.
+    intakes = {identifier: _refresh_delivery(session, identifier) for identifier in identifiers}
+    holders = _original_holders(session)
+    live_pools = _live_copy_pools(session)
+    tag_holders = _tag_holders(session)
+    lines: list[str] = []
+    left = 0
+    batches: dict[str, dict[str, tuple[str, tuple[_DeliveryTagFile, ...]]]] = {}
+    for identifier in identifiers:
+        intake = intakes[identifier]
+        originals = holders.get(identifier, set())
+        pools = sorted(
+            {pool for bundle_id, _, _ in originals for pool in live_pools.get(bundle_id, ())}
+        )
+        if intake is None or not pools:
+            continue
+        try:
+            tags = _read_delivery_tags(intake)
+        except ArchiveEnqueueError as exc:
+            lines.append(f"{identifier}: left: {exc}")
+            left += 1
+            continue
+        wanted = {tag.member_name(identifier): tag.sha256 for tag in tags}
+        covering = sorted(
+            bundle_id
+            for bundle_id, held in tag_holders.get(identifier, {}).items()
+            if all(held.get(name) == digest for name, digest in wanted.items())
+        )
+        for pool in pools:
+            if any(pool in live_pools.get(bundle_id, ()) for bundle_id in covering):
+                continue
+            pending = [
+                bundle_id
+                for bundle_id in covering
+                if not live_pools.get(bundle_id)
+                and pool
+                in basis_pool_ids(
+                    session.scalar(select(Bundle.group_basis).where(Bundle.id == bundle_id))
+                )
+            ]
+            if pending:
+                lines.append(f"{identifier} pool {pool}: pending: {pending[0]}")
+                continue
+            placed: tuple[str, str] | None = None
+            for group in sorted(
+                {
+                    group
+                    for bundle_id, group, _ in originals
+                    if pool in live_pools.get(bundle_id, ())
+                }
+            ):
+                artifactclass = min(cls for _, held_group, cls in originals if held_group == group)
+                if compute_bundle_group(session, artifactclass)[0] == group:
+                    placed = (group, artifactclass)
+                    break
+            if placed is None:
+                lines.append(f"{identifier} pool {pool}: left: placement-changed")
+                left += 1
+                continue
+            group, artifactclass = placed
+            try:
+                _require_rem_object_pools(session, artifactclass)
+            except ArchiveEnqueueError as exc:
+                lines.append(f"{identifier} pool {pool}: left: {exc}")
+                left += 1
+                continue
+            lines.append(
+                f"{identifier} pool {pool}: uncovered: tag set joins the batch of group {group}"
+            )
+            batches.setdefault(group, {})[identifier] = (artifactclass, tags)
+    if not apply:
+        return lines, left
+    for group in sorted(batches):
+        entries = batches[group]
+        for identifier in sorted(entries):
+            _refresh_delivery(session, identifier)
+        artifactclass = min(cls for cls, _ in entries.values())
+        fingerprint, basis = compute_bundle_group(session, artifactclass)
+        target_bytes, max_age_seconds = effective_group_thresholds(
+            session,
+            artifactclass=artifactclass,
+            policy=get_artifactclass_policy(session, artifactclass),
+            fingerprint=fingerprint,
+            basis=basis,
+        )
+        # Minted as an include-alone bundle is: marked from creation, so it is never an
+        # accumulator; it flushes by its group's age rule.
+        bundle = _new_bundle(
+            fingerprint=fingerprint,
+            basis=basis,
+            target_bytes=target_bytes,
+            max_age_seconds=max_age_seconds,
+            bundle_id=None,
+            now=None,
+        )
+        bundle.archive_id = f"archive-{bundle.id}"
+        session.add(bundle)
+        session.flush()
+        for identifier in sorted(entries):
+            member_class, tags = entries[identifier]
+            _fill_bundle_with_tags(
+                session,
+                bundle=bundle,
+                artifactclass=member_class,
+                intake_id=identifier,
+                tags=tags,
+            )
+        lines.append(f"batch {bundle.id}: group {group}: {len(entries)} deliveries")
+        session.commit()
+    return lines, left

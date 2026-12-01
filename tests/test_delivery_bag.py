@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import fcntl
 import hashlib
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,7 +13,7 @@ import pytest
 from click.testing import CliRunner
 from sqlalchemy import select
 
-from sutradhara import archive_fanout
+from sutradhara import archive_fanout, delivery_bag
 from sutradhara import intake_adopt as adopt
 from sutradhara.archive_bundle import BundleStateError, _append, enqueue_artifact
 from sutradhara.archive_fanout import RemArchiveBuilder
@@ -46,6 +48,7 @@ from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import post, receive_body
 from tests.api.test_incoming_routes import site as site
 from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+from tests.test_archive_flush_map import _WriteBackend
 from tests.test_archive_window import _FixNight
 from tests.test_grpc_assembly import _entry, _facts, _row
 from tests.test_intake_adopt import adopt_site as adopt_site
@@ -539,4 +542,160 @@ def test_t4_the_window_writes_the_tag_members_and_restore_returns_them(
                 extractor=RemArchiveExtractor(rem_bin),
             )
             assert destination.read_bytes() == (held / name).read_bytes()
+    eng.dispose()
+
+
+# --- G3: the catch-up, one complete tag set per delivery and pool (R7) -------------
+
+
+def _catalogue_dump(engine) -> str:
+    with sqlite3.connect(engine.url.database) as connection:
+        return "\n".join(connection.iterdump())
+
+
+def _catch_up(tmp_path, monkeypatch, *arguments):
+    monkeypatch.setenv("SUTRA_ENQUEUE_LOCK_PATH", str(tmp_path / "run" / "enqueue-held.lock"))
+    return CliRunner().invoke(cli, ["archive", "bag-catch-up", *arguments])
+
+
+def test_t5_the_catch_up_covers_every_delivery_in_every_pool(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    with session_scope(eng) as session:
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="second-pool", backend_id=backend_id, representation="rem-object-v1"))
+        session.add(ArtifactClassPool(artifactclass="photos", pool_id="second-pool", active=True))
+    rem_bin = resolve_rem_bin()
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.cli.archive.backend_from_row", lambda row: backend)
+
+    def flush(bundle_id: str) -> None:
+        result = CliRunner().invoke(
+            cli, ["archive", "bundle", "flush", bundle_id, "--rem-bin", rem_bin]
+        )
+        assert result.exit_code == 0, result.output or repr(result.exception)
+
+    # The base's behaviour: originals enqueued with no tag member, then written to both pools;
+    # one more delivery is enqueued and not written yet.
+    with monkeypatch.context() as base:
+        base.setattr(delivery_bag, "_append_delivery_tags", lambda session, intake: None)
+        for identifier in ("alpha", "beta", "broken"):
+            _c2_register_bag(eng, tmp_path / identifier, {"one.bin": identifier.encode()})
+            assert _enqueue_intake(identifier).exit_code == 0
+        with session_scope(eng) as session:
+            (written_id,) = session.scalars(select(Bundle.id))
+            group = session.get(Bundle, written_id).bundle_group
+        flush(written_id)
+        _c2_register_bag(eng, tmp_path / "unwritten", {"one.bin": b"unwritten"})
+        assert _enqueue_intake("unwritten").exit_code == 0
+    with session_scope(eng) as session:
+        assert {copy.pool_id for copy in session.get(Bundle, written_id).copies} == {
+            "second-pool",
+            "shared-pool",
+        }
+        assert all("/data/" in name for name in session.scalars(select(BundleMember.member_path)))
+    (tmp_path / "broken" / "bagit.txt").rename(tmp_path / "broken" / "bagit.aside")
+
+    def uncovered(identifier: str) -> list[str]:
+        return [
+            f"{identifier} pool {pool}: uncovered: tag set joins the batch of group {group}"
+            for pool in ("second-pool", "shared-pool")
+        ]
+
+    def pending(identifier: str, bundle_id: str) -> list[str]:
+        return [
+            f"{identifier} pool {pool}: pending: {bundle_id}"
+            for pool in ("second-pool", "shared-pool")
+        ]
+
+    def bundle_ids() -> set[str]:
+        with session_scope(eng) as session:
+            return set(session.scalars(select(Bundle.id)))
+
+    # The dry run lists each uncovered delivery and pool, writes nothing, and exits as --apply would.
+    left = f"broken: left: bag-tag-hold: broken: bagit.txt: is absent from {tmp_path / 'broken'}"
+    planned = [*uncovered("alpha"), *uncovered("beta"), left]
+    before, bundles_before = _catalogue_dump(eng), bundle_ids()
+    plan = _catch_up(tmp_path, monkeypatch)
+    assert plan.output.splitlines() == planned
+    assert plan.exit_code == 1
+    assert _catalogue_dump(eng) == before
+
+    # --apply mints one batch for the group, holding each planned delivery's set; the broken one is left.
+    applied = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert applied.exit_code == 1
+    (first_batch,) = bundle_ids() - bundles_before
+    assert applied.output.splitlines() == [
+        *planned,
+        f"batch {first_batch}: group {group}: 2 deliveries",
+    ]
+    with session_scope(eng) as session:
+        batch = session.get(Bundle, first_batch)
+        assert (batch.status, batch.archive_id, batch.bundle_group) == (
+            "open",
+            f"archive-{first_batch}",
+            group,
+        )
+        assert batch.member_count == 8
+        for identifier in ("alpha", "beta"):
+            assert _tag_members(session, identifier).keys() == {first_batch}
+            _assert_tag_set(
+                session,
+                tmp_path / identifier,
+                identifier,
+                _tag_members(session, identifier)[first_batch],
+                _TAG_SET,
+            )
+        assert _tag_members(session, "broken") == {}
+        assert _tag_members(session, "unwritten") == {}
+
+    # With its held folder whole again the left delivery is planned; what was done is pending.
+    (tmp_path / "broken" / "bagit.aside").rename(tmp_path / "broken" / "bagit.txt")
+    bundles_before = bundle_ids()
+    completed = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert completed.exit_code == 0
+    (second_batch,) = bundle_ids() - bundles_before
+    done = [*pending("alpha", first_batch), *pending("beta", first_batch)]
+    assert completed.output.splitlines() == [
+        *done,
+        *uncovered("broken"),
+        f"batch {second_batch}: group {group}: 1 deliveries",
+    ]
+
+    # A rerun plans nothing, in either mode.
+    done += pending("broken", second_batch)
+    before, bundles_before = _catalogue_dump(eng), bundle_ids()
+    for arguments in ((), ("--apply",)):
+        rerun = _catch_up(tmp_path, monkeypatch, *arguments)
+        assert rerun.exit_code == 0
+        assert rerun.output.splitlines() == done
+        assert _catalogue_dump(eng) == before
+    assert bundle_ids() == bundles_before
+
+    # A quarantined (held) tag batch covers nothing: its deliveries are planned again.
+    with session_scope(eng) as session:
+        session.get(Bundle, first_batch).status = "held"
+    quarantined = _catch_up(tmp_path, monkeypatch)
+    assert quarantined.exit_code == 0
+    assert quarantined.output.splitlines() == [
+        *uncovered("alpha"),
+        *uncovered("beta"),
+        *pending("broken", second_batch),
+    ]
+    with session_scope(eng) as session:
+        session.get(Bundle, first_batch).status = "open"
+
+    # Another pass holds the enqueue lock: skipped, exit 0, nothing written.
+    before = _catalogue_dump(eng)
+    with (tmp_path / "run" / "enqueue-held.lock").open("a+") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        skipped = _catch_up(tmp_path, monkeypatch, "--apply")
+    assert skipped.exit_code == 0
+    assert skipped.output == "skipped: a window or an enqueue pass holds the lock\n"
+    assert _catalogue_dump(eng) == before
+
+    # Once the batches are written to both pools the command reports nothing: every pool is covered.
+    flush(first_batch)
+    flush(second_batch)
+    covered = _catch_up(tmp_path, monkeypatch)
+    assert (covered.exit_code, covered.output) == (0, "")
     eng.dispose()
