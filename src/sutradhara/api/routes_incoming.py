@@ -1,0 +1,811 @@
+"""Incoming-folder views and serialized Receives through durable adoption.
+
+Each request validates the full site configuration before resolving children.
+Synchronous GETs and threaded Receive work keep I/O off the event loop; ordered
+observations prevent slow inspections from restoring stale settle ages.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import logging
+import os
+import re
+import stat
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, NoReturn
+from uuid import UUID
+
+import anyio
+from fastapi import APIRouter, FastAPI, Request
+from fastapi.exceptions import HTTPException
+from pydantic import BaseModel, ConfigDict, StrictStr, field_validator
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
+
+from sutradhara import intake_adopt as adopt
+from sutradhara.api.identity import parse_identity
+from sutradhara.api.store import IdempotencyRecord
+from sutradhara.catalog.models import ArtifactClassPolicyRecord
+from sutradhara.catalog.session import make_read_only_engine, make_session_factory
+from sutradhara.handover_fs import safe_component
+from sutradhara.jobs.config import derivation_cache_root
+
+router = APIRouter(prefix="/api/ui")
+LOG = logging.getLogger(__name__)
+# Keep a route-local seam: adoption's lstat remains independently injectable.
+_lstat = os.lstat
+_FOLDER_REFUSALS = frozenset({"not_a_folder", "folder_contents", "location", "protected_area"})
+_REFUSALS = {
+    "folder_missing": (
+        "This folder cannot be selected from the incoming folder.",
+        "Refresh the list.",
+    ),
+    "not_a_folder": (
+        "This could not be opened as an ordinary folder.",
+        "Refresh the list; ask the archive administrator if it persists.",
+    ),
+    "protected_area": (
+        "This folder is, contains or is named like part of the archive's own working area, or the server could not confirm that it is separate from it.",
+        "Choose another folder; if this persists for an ordinary folder, ask the archive administrator.",
+    ),
+    "location": (
+        "This folder cannot be received from where it is.",
+        "Ask the archive administrator.",
+    ),
+    "adoption_residue": (
+        "The receiving area holds an entry named as a receive in progress or an unfinished one, or it could not be read.",
+        "If a receive is running, wait for it; otherwise ask the archive administrator to check the receiving area.",
+    ),
+    "folder_contents": (
+        "This folder, or some items in it, cannot be read or received, or the names they would have once received cannot be used, or it holds no files.",
+        "Fix the items listed, then check again; if none are listed or this persists, ask the archive administrator.",
+    ),
+    "metadata": (
+        "The name, the folder's location, your sign-in name or the server's settings cannot be written into the delivery's description.",
+        "Choose another name, or ask the archive administrator.",
+    ),
+    "name_invalid": (
+        "This name does not meet the archive's naming rule for folders.",
+        "Choose another name.",
+    ),
+    "still_being_written": (
+        "The server needs to see this folder unchanged for a while longer before receiving it.",
+        "Check again in {m} minutes.",
+    ),
+    "folder_changed": (
+        "The folder's revision differs from the one you chose.",
+        "Check again, then press Receive.",
+    ),
+    "busy": (
+        "Another receive from the incoming folder is running.",
+        "Wait until it finishes, then press Receive again.",
+    ),
+    "id_collision": ("Receiving could not start.", "Press Receive again."),
+    "unreadable": (
+        "This folder could not be read.",
+        "Check again; if this persists, ask the archive administrator.",
+    ),
+    "configuration": (
+        "The server could not prepare this receive.",
+        "Ask the archive administrator.",
+    ),
+    "refused": ("The folder could not be received.", "Ask the archive administrator."),
+}
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def _iso(value: dt.datetime) -> str:
+    return value.isoformat(timespec="microseconds")
+
+
+def _error(status: int, code: str, detail: str) -> NoReturn:
+    raise HTTPException(status, detail={"error": code, "detail": detail})
+
+
+def _refusal(
+    code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
+) -> dict[str, Any]:
+    if code not in _REFUSALS:
+        code = "refused"
+    reason, action = _REFUSALS[code]
+    keys = sorted(set(problems)) if code == "folder_contents" else []
+    return {
+        "code": code,
+        "reason": reason,
+        "next_action": action.format(m=max(1, (settle_seconds + 59) // 60)),
+        "problems": [
+            key.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+            for key in keys[:50]
+        ],
+        "problem_count": len(keys),
+    }
+
+
+@dataclass(frozen=True)
+class _Settled:
+    number: int
+    revision: str | None
+    first_seen: dt.datetime | None
+
+
+class _SettleStore:
+    """Publish observations in reservation order, including disappearance tombstones."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.counter = 0
+        self.entries: dict[tuple[Path, str], _Settled] = {}
+        self.inflight: dict[tuple[Path, str], set[int]] = {}
+
+    def reserve_listing(self) -> int:
+        with self.lock:
+            self.counter += 1
+            return self.counter
+
+    @contextmanager
+    def observation(self, root: Path, name: str) -> Iterator[int]:
+        key = (root, name)
+        with self.lock:
+            self.counter += 1
+            number = self.counter
+            self.inflight.setdefault(key, set()).add(number)
+        try:
+            yield number
+        finally:
+            with self.lock:
+                self.inflight[key].remove(number)
+                if not self.inflight[key]:
+                    del self.inflight[key]
+
+    def absent(self, root: Path, names: set[str], number: int) -> None:
+        """Only a complete enumeration may publish absence, including in-flight names."""
+        with self.lock:
+            for key in self.entries.keys() | self.inflight.keys():
+                if key[0] == root and key[1] not in names:
+                    self._tombstone(key, number)
+
+    def _tombstone(self, key: tuple[Path, str], number: int) -> None:
+        entry = self.entries.get(key)
+        if entry is None or number > entry.number:
+            self.entries[key] = _Settled(number, None, None)
+
+    def refused(self, root: Path, name: str, number: int, code: str, *, known: bool) -> None:
+        key = (root, name)
+        with self.lock:
+            if code in _FOLDER_REFUSALS or (
+                code == "folder_missing" and (known or key in self.entries)
+            ):
+                self._tombstone(key, number)
+
+    def inspected(
+        self, root: Path, name: str, number: int, revision: str, now: dt.datetime, seconds: int
+    ) -> bool:
+        key = (root, name)
+        with self.lock:
+            entry = self.entries.get(key)
+            if entry is None or number > entry.number:
+                first_seen = (
+                    entry.first_seen if entry is not None and entry.revision == revision else now
+                )
+                entry = _Settled(number, revision, first_seen)
+                self.entries[key] = entry
+            return (
+                entry.revision == revision
+                and entry.first_seen is not None
+                and (now - entry.first_seen).total_seconds() >= seconds
+            )
+
+
+class _IncomingState:
+    """One app's receive coordination and independently locked settle observations."""
+
+    def __init__(self) -> None:
+        self.state_lock = threading.Lock()
+        self.inflight: dict[tuple[str, str], str] = {}
+        self.completed: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+        self.current: dict[str, Any] | None = None
+        self.settle = _SettleStore()
+
+    def adoption(self) -> dict[str, Any] | None:
+        with self.state_lock:
+            if self.current is None:
+                return None
+            return {
+                key: self.current[key]
+                for key in ("folder_id", "name", "started_at", "bytes_done", "bytes_total")
+            }
+
+
+def install_default_state(app: FastAPI) -> None:
+    app.state.incoming = _IncomingState()
+
+
+@dataclass(frozen=True)
+class _Configuration:
+    incoming: Path
+    share: Path
+    landing: Path
+    team: Path
+    restored: Path
+    previews: Path
+    artifactclass: str
+    settle_seconds: int
+
+    @property
+    def protected(self) -> tuple[Path, ...]:
+        return self.landing, self.team, self.restored, self.previews
+
+
+@contextmanager
+def _read_engine(app_engine: Engine) -> Iterator[Engine]:
+    engine = make_read_only_engine(app_engine.url.render_as_string(hide_password=False))
+    try:
+        yield engine
+    finally:
+        try:
+            engine.dispose()
+        except Exception:
+            LOG.exception("Incoming read-only engine disposal failed")
+
+
+def _configuration(app_engine: Engine) -> _Configuration:
+    setting = "SUTRA_INCOMING_ROOT"
+    try:
+        paths = {}
+        for setting in (
+            "SUTRA_INCOMING_ROOT",
+            "SUTRA_SHARE_ROOT",
+            "SUTRA_RECEIVE_LANDING_ROOT",
+            "SUTRA_RESTORED_ROOT",
+        ):
+            raw = os.environ.get(setting, "")
+            if not raw.strip() or "\0" in raw:
+                raise ValueError("missing or malformed root")
+            paths[setting] = Path(raw)
+        setting = "SUTRA_INCOMING_ARTIFACTCLASS"
+        artifactclass = os.environ.get(setting, "")
+        if not artifactclass.strip() or not adopt._representable(artifactclass):
+            raise ValueError("missing or malformed class")
+        setting = "SUTRA_INCOMING_SETTLE_SECONDS"
+        raw_seconds = os.environ.get(setting, "300")
+        if re.fullmatch(r"[0-9]+", raw_seconds) is None:
+            raise ValueError("not a non-negative decimal integer")
+        seconds = int(raw_seconds)
+        setting = "SUTRADHARA_CACHE_ROOT"
+        previews = derivation_cache_root()
+        for setting, path in paths.items():
+            if not path.is_absolute():
+                raise ValueError(f"{setting} is not absolute")
+        setting = "SUTRA_INCOMING_ARTIFACTCLASS"
+        with _read_engine(app_engine) as engine, Session(engine) as session:
+            policy = session.get(ArtifactClassPolicyRecord, artifactclass)
+            if policy is None or not policy.handover_team_root:
+                raise ValueError("class has no team root")
+            team = Path(policy.handover_team_root)
+            if not team.is_absolute():
+                raise ValueError("team root is not absolute")
+        paths["SUTRA_INCOMING_ARTIFACTCLASS"] = team
+        paths["SUTRADHARA_CACHE_ROOT"] = previews
+        for setting, path in paths.items():
+            paths[setting] = adopt._real_directory(path)
+        incoming = paths["SUTRA_INCOMING_ROOT"]
+        share = paths["SUTRA_SHARE_ROOT"]
+        setting = "SUTRA_INCOMING_ROOT"
+        if incoming == share or not incoming.is_relative_to(share):
+            raise ValueError("incoming must lie strictly under share")
+        ancestors = {adopt._identity(p) for p in incoming.parents}
+        if adopt._identity(share) not in ancestors:
+            raise ValueError("incoming does not have the share as an ancestor")
+        incoming.relative_to(share).as_posix().encode("utf-8")
+        incoming_ancestors = ancestors | {adopt._identity(incoming)}
+        for setting in (
+            "SUTRA_RECEIVE_LANDING_ROOT",
+            "SUTRA_INCOMING_ARTIFACTCLASS",
+            "SUTRA_RESTORED_ROOT",
+            "SUTRADHARA_CACHE_ROOT",
+        ):
+            root = paths[setting]
+            if adopt._contains(root, incoming) or adopt._identity(root) in incoming_ancestors:
+                raise ValueError("protected root contains incoming")
+        return _Configuration(
+            incoming,
+            share,
+            paths["SUTRA_RECEIVE_LANDING_ROOT"],
+            paths["SUTRA_INCOMING_ARTIFACTCLASS"],
+            paths["SUTRA_RESTORED_ROOT"],
+            paths["SUTRADHARA_CACHE_ROOT"],
+            artifactclass,
+            seconds,
+        )
+    except Exception:
+        LOG.exception("Incoming configuration failed at %s", setting)
+        _error(503, "incoming_not_configured", f"Check {setting}.")
+
+
+def _valid_id(name: str) -> bool:
+    if not name or name.startswith(".") or any(char in name for char in "/\\\0"):
+        return False
+    try:
+        name.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _enumerate(config: _Configuration) -> set[str]:
+    try:
+        with os.scandir(config.incoming) as scan:
+            return {entry.name for entry in scan}
+    except OSError:
+        LOG.exception("Incoming enumeration failed")
+        _error(503, "incoming_unavailable", "The incoming folder could not be read.")
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    code: str | None = None
+    problems: tuple[str, ...] = ()
+    inspection: adopt.FolderInspection | None = None
+    ready: bool = False
+    hidden: bool = False
+
+
+def _vanished(child: Path) -> bool:
+    try:
+        _lstat(child)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def _resolve(
+    config: _Configuration,
+    name: str,
+    names: set[str],
+    operator: str,
+    label: str,
+    engine: Engine,
+    store: _SettleStore,
+) -> _Resolved:
+    with store.observation(config.incoming, name) as number:
+        result = _inspect_child(config, name, names, operator, label, engine)
+        if result.inspection is not None:
+            ready = store.inspected(
+                config.incoming,
+                name,
+                number,
+                result.inspection.revision,
+                _now(),
+                config.settle_seconds,
+            )
+            return _Resolved(inspection=result.inspection, ready=ready)
+        if result.code is not None:
+            store.refused(config.incoming, name, number, result.code, known=name in names)
+        return result
+
+
+def _inspect_child(
+    config: _Configuration,
+    name: str,
+    names: set[str],
+    operator: str,
+    label: str,
+    engine: Engine,
+) -> _Resolved:
+    if name not in names:
+        return _Resolved(code="folder_missing", hidden=True)
+    child = config.incoming / name
+    if any(
+        adopt._contains(root, child) or adopt._contains(child, root) for root in config.protected
+    ):
+        return _Resolved(code="protected_area", hidden=True)
+    try:
+        found = _lstat(child)
+    except FileNotFoundError:
+        return _Resolved(code="folder_missing", hidden=True)
+    except OSError:
+        LOG.exception("Incoming child stat failed")
+        return _Resolved(code="unreadable")
+    if not stat.S_ISDIR(found.st_mode):
+        return _Resolved(code="not_a_folder", hidden=True)
+    try:
+        if adopt._overlaps_protected(child, config.protected) is not None:
+            return _Resolved(code="protected_area", hidden=True)
+    except Exception:
+        LOG.exception("Incoming protection check failed")
+        return _Resolved(
+            code="folder_missing" if _vanished(child) else "protected_area", hidden=True
+        )
+    try:
+        inspection = adopt.inspect_folder(
+            child,
+            landing_root=config.landing,
+            share_root=config.share,
+            restored_root=config.restored,
+            previews_root=config.previews,
+            artifactclass=config.artifactclass,
+            operator=operator,
+            label=label,
+            engine=engine,
+        )
+        return _Resolved(inspection=inspection)
+    except Exception as exc:
+        LOG.exception("Incoming inspection refused or failed")
+        if _vanished(child):
+            return _Resolved(code="folder_missing", hidden=True)
+        if isinstance(exc, adopt.AdoptionRefused):
+            return _Resolved(code=exc.code, problems=exc.problems)
+        return _Resolved(code="unreadable" if isinstance(exc, OSError) else "refused")
+
+
+def _folder(config: _Configuration, name: str, result: _Resolved) -> dict[str, Any]:
+    inspection = result.inspection
+    state = "refused" if inspection is None else "ready" if result.ready else "still_being_written"
+    return {
+        "id": name,
+        "name": name,
+        "path": (config.incoming.relative_to(config.share) / name).as_posix(),
+        "state": state,
+        "eligible": state == "ready",
+        "size_bytes": inspection.size_bytes if inspection is not None else None,
+        "file_count": inspection.file_count if inspection is not None else None,
+        "last_changed_at": _iso(inspection.last_changed_at) if inspection is not None else None,
+        "revision": inspection.revision if inspection is not None else None,
+        "refusal": None
+        if state == "ready"
+        else _refusal(
+            result.code or "still_being_written",
+            problems=result.problems,
+            settle_seconds=config.settle_seconds,
+        ),
+    }
+
+
+def _directories(inspection: adopt.FolderInspection | None) -> list[dict[str, Any]]:
+    if inspection is None:
+        return []
+    # Accumulate each row into its directory ancestors once, without an O(D*N) scan.
+    totals = {
+        path: {"size_bytes": 0, "file_count": 0, "latest": mtime}
+        for path, kind, _, mtime in inspection.rows
+        if kind == "directory"
+    }
+    for path, kind, size, mtime in inspection.rows:
+        for parent in Path(path).parents:
+            key = parent.as_posix()
+            if key not in totals:
+                continue
+            row = totals[key]
+            if kind == "file":
+                row["size_bytes"] += size
+                row["file_count"] += 1
+            row["latest"] = max(row["latest"], mtime)
+    return [
+        {
+            "path": key,
+            "size_bytes": row["size_bytes"],
+            "file_count": row["file_count"],
+            "last_changed_at": _iso(
+                dt.datetime.fromtimestamp(row["latest"] // 1_000_000_000, dt.UTC)
+                + dt.timedelta(microseconds=(row["latest"] % 1_000_000_000) // 1000)
+            ),
+        }
+        for key, row in sorted(totals.items())
+    ]
+
+
+def _viewer(request: Request) -> str:
+    identity = parse_identity(request.headers)
+    if not identity.has_capability("can_view"):
+        _error(403, "forbidden", "You cannot view incoming folders.")
+    return identity.operator_username
+
+
+@router.get("/incoming-folders")
+def list_incoming(request: Request) -> dict[str, Any]:
+    operator = _viewer(request)
+    config = _configuration(request.app.state.engine)
+    state: _IncomingState = request.app.state.incoming
+    number = state.settle.reserve_listing()
+    names = _enumerate(config)
+    state.settle.absent(config.incoming, names, number)
+    folders = []
+    with _read_engine(request.app.state.engine) as engine:
+        for name in sorted(names, key=lambda name: (name.casefold(), name)):
+            if not _valid_id(name):
+                continue
+            result = _resolve(config, name, names, operator, name, engine, state.settle)
+            if not result.hidden:
+                folders.append(_folder(config, name, result))
+    return {
+        "as_of": _iso(_now()),
+        "settle_seconds": config.settle_seconds,
+        "adoption": state.adoption(),
+        "folders": folders,
+    }
+
+
+@router.get("/incoming-folders/{folder_id}")
+def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
+    operator = _viewer(request)
+    config = _configuration(request.app.state.engine)
+    if not _valid_id(folder_id):
+        _error(404, "not_found", "This incoming folder was not found.")
+    names = _enumerate(config)
+    state: _IncomingState = request.app.state.incoming
+    with _read_engine(request.app.state.engine) as engine:
+        result = _resolve(config, folder_id, names, operator, folder_id, engine, state.settle)
+    if result.hidden:
+        _error(404, "not_found", "This incoming folder was not found.")
+    return {
+        "folder": _folder(config, folder_id, result),
+        "directories": _directories(result.inspection),
+    }
+
+
+_ENDPOINT = "POST /api/ui/intake-adoptions"
+_WARNING = (
+    "The delivery was received, but the server could not confirm that its place in the "
+    "receiving area would survive a power loss; ask the archive administrator to check it."
+)
+
+
+class _ReceiveRequest(BaseModel):
+    """Strict transport shape; admission and naming checks run in outcome-table order."""
+
+    model_config = ConfigDict(extra="forbid")
+    folder_id: StrictStr
+    revision: StrictStr
+    name: StrictStr
+    idempotency_key: UUID
+
+    @field_validator("folder_id", "name", "revision")
+    @classmethod
+    def encodable_string(cls, value: str) -> str:
+        """Reject non-UTF-8 strings before the prescribed request hash is computed."""
+        value.encode("utf-8")
+        return value
+
+
+def _request_hash(body: _ReceiveRequest) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"folder_id": body.folder_id, "name": body.name, "revision": body.revision},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _replay(stored_hash: str, response: dict[str, Any] | None, request_hash: str) -> dict[str, Any]:
+    if stored_hash != request_hash or response is None:
+        _error(409, "idempotency_conflict", "This key was used for another request.")
+    return response
+
+
+def _read_replay(
+    app_engine: Engine, key: tuple[str, str], request_hash: str
+) -> dict[str, Any] | None:
+    try:
+        with _read_engine(app_engine) as engine, Session(engine) as session:
+            record = session.scalar(
+                select(IdempotencyRecord).where(
+                    IdempotencyRecord.operator_username == key[0],
+                    IdempotencyRecord.endpoint == _ENDPOINT,
+                    IdempotencyRecord.idempotency_key == key[1],
+                )
+            )
+            completed = (
+                (record.request_hash, record.response_json)
+                if record is not None and record.status == "completed"
+                else None
+            )
+    except Exception:
+        LOG.exception("Incoming completed-receive read failed")
+        _error(503, "unavailable", "The catalogue could not be read.")
+    return _replay(*completed, request_hash) if completed is not None else None
+
+
+def _memory_replay(
+    state: _IncomingState, key: tuple[str, str], request_hash: str
+) -> dict[str, Any] | None:
+    """Caller holds state_lock; this section performs no I/O or awaits."""
+    completed = state.completed.get(key)
+    if completed is not None:
+        return _replay(*completed, request_hash)
+    inflight = state.inflight.get(key)
+    if inflight is not None:
+        if inflight != request_hash:
+            _error(409, "idempotency_conflict", "This key was used for another request.")
+        _error(409, "already_in_progress", "This receive is already running.")
+    return None
+
+
+def _record_completed(
+    app_engine: Engine, key: tuple[str, str], request_hash: str, response: dict[str, Any]
+) -> None:
+    """Insert only a completed Receive; persistence failure cannot undo adoption."""
+    try:
+        now = _now()
+        factory = make_session_factory(app_engine)
+        with factory.begin() as session:
+            session.add(
+                IdempotencyRecord(
+                    operator_username=key[0],
+                    endpoint=_ENDPOINT,
+                    idempotency_key=key[1],
+                    request_hash=request_hash,
+                    status="completed",
+                    intake_id=response["intake_id"],
+                    response_json=response,
+                    created_at=now,
+                    updated_at=now,
+                    last_heartbeat=now,
+                )
+            )
+    except Exception:
+        LOG.exception("Incoming completed-receive record could not be stored")
+
+
+def _post_refusal(
+    code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
+) -> dict[str, Any]:
+    return {"status": "refused", **_refusal(code, problems=problems, settle_seconds=settle_seconds)}
+
+
+def _receive_worker(
+    app_engine: Engine,
+    state: _IncomingState,
+    token: object,
+    key: tuple[str, str],
+    request_hash: str,
+    config: _Configuration,
+    body: _ReceiveRequest,
+) -> dict[str, Any]:
+    """Own the slot through exposure, record insertion and read-engine disposal."""
+    with state.state_lock:
+        if state.current is None or state.current["token"] is not token:
+            return {}
+        state.current["started"] = True
+    response = None
+
+    def progress(done: int, total: int) -> None:
+        with state.state_lock:
+            if state.current is not None and state.current["token"] is token:
+                state.current["bytes_done"] = done
+                state.current["bytes_total"] = total
+
+    try:
+        with _read_engine(app_engine) as engine:
+            names = _enumerate(config)
+            result = _resolve(
+                config, body.folder_id, names, key[0], body.name, engine, state.settle
+            )
+            if result.inspection is None:
+                return _post_refusal(result.code or "refused", problems=result.problems)
+            if result.inspection.revision != body.revision:
+                return _post_refusal("folder_changed")
+            if not result.ready:
+                return _post_refusal("still_being_written", settle_seconds=config.settle_seconds)
+            try:
+                adopted = adopt.adopt_intake(
+                    config.incoming / body.folder_id,
+                    landing_root=config.landing,
+                    share_root=config.share,
+                    restored_root=config.restored,
+                    previews_root=config.previews,
+                    artifactclass=config.artifactclass,
+                    operator=key[0],
+                    engine=engine,
+                    label=body.name,
+                    expected_revision=body.revision,
+                    progress=progress,
+                )
+            except adopt.AdoptionRefused as exc:
+                LOG.exception("Incoming adoption refused")
+                with state.settle.observation(config.incoming, body.folder_id) as number:
+                    state.settle.refused(
+                        config.incoming, body.folder_id, number, exc.code, known=True
+                    )
+                return _post_refusal(exc.code, problems=exc.problems)
+            except adopt.AdoptionFailed:
+                LOG.exception("Incoming adoption failed")
+                return {
+                    "status": "failed",
+                    "code": "adoption_failed",
+                    "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+                    "next_action": "Tell the archive administrator before receiving it again.",
+                }
+            with state.settle.observation(config.incoming, body.folder_id) as number:
+                state.settle.refused(
+                    config.incoming, body.folder_id, number, "folder_missing", known=True
+                )
+            response = {
+                "status": "adopted",
+                "intake_id": adopted.intake_id,
+                "warning": _WARNING if adopted.warning is not None else None,
+            }
+            if adopted.warning is not None:
+                LOG.error("Incoming adoption warning: %s", adopted.warning)
+            _record_completed(app_engine, key, request_hash, response)
+            return response
+    finally:
+        # Independent of the engine context: disposal failure must not retain ownership.
+        with state.state_lock:
+            if response is not None:
+                state.completed[key] = (request_hash, response)
+            if state.current is not None and state.current["token"] is token:
+                state.inflight.pop(key, None)
+                state.current = None
+
+
+@router.post("/intake-adoptions")
+async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str, Any]:
+    """Replay, admit and run exactly one token-owned Receive off the event loop."""
+    identity = parse_identity(request.headers)
+    if (
+        not identity.has_capability("can_receive")
+        or not request.headers.get("x-authentik-username", "").strip()
+    ):
+        _error(403, "forbidden", "You cannot receive incoming folders.")
+    key = identity.operator_username, str(body.idempotency_key)
+    request_hash = _request_hash(body)
+    app_engine = request.app.state.engine
+    state: _IncomingState = request.app.state.incoming
+    replay = await anyio.to_thread.run_sync(_read_replay, app_engine, key, request_hash)
+    if replay is not None:
+        return replay
+    with state.state_lock:
+        replay = _memory_replay(state, key, request_hash)
+    if replay is not None:
+        return replay
+    config = await anyio.to_thread.run_sync(_configuration, app_engine)
+    if not _valid_id(body.folder_id):
+        return _post_refusal("folder_missing")
+    if not safe_component(body.name):
+        return _post_refusal("name_invalid")
+    token = object()
+    started_at = _iso(_now())
+    with state.state_lock:
+        replay = _memory_replay(state, key, request_hash)
+        if replay is not None:
+            return replay
+        if state.current is not None:
+            return _post_refusal("busy")
+        state.inflight[key] = request_hash
+        state.current = {
+            "token": token,
+            "folder_id": body.folder_id,
+            "name": body.name,
+            "started_at": started_at,
+            "started": False,
+            "bytes_done": None,
+            "bytes_total": None,
+        }
+    try:
+        return await anyio.to_thread.run_sync(
+            _receive_worker, app_engine, state, token, key, request_hash, config, body
+        )
+    finally:
+        # No await: cancellation before a worker starts releases its reservation.
+        with state.state_lock:
+            if (
+                state.current is not None
+                and state.current["token"] is token
+                and not state.current["started"]
+            ):
+                state.inflight.pop(key, None)
+                state.current = None

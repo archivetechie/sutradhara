@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import hashlib
 import json
 import os
 import stat
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +33,7 @@ from sutradhara_receive import (
     canonicalize_filesystem_path,
     canonicalize_manifest_path,
     hash_payload_tree,
+    slug_operator,
     tagmanifest_text,
 )
 from sutradhara_receive.core import BAGIT_TEXT, _is_package_boundary
@@ -47,6 +50,13 @@ class AdoptionResult:
 
 class AdoptionRefused(ValueError):
     """Read-only admission refused; source and landing were not changed."""
+
+    def __init__(
+        self, message: str, *, code: str = "refused", problems: tuple[str, ...] = ()
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.problems = problems
 
 
 class AdoptionFailed(RuntimeError):
@@ -80,14 +90,14 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _real_directory(path: Path) -> Path:
+def _real_directory(path: Path, *, code: str = "configuration") -> Path:
     """Inspect every supplied component before normalizing dot-dot spelling."""
     raw = path.absolute()
     for parent in [*reversed(raw.parents), raw]:
         try:
             _identity(parent)
         except (OSError, ValueError) as exc:
-            raise AdoptionRefused(f"invalid directory {str(parent)!r}: {exc}") from exc
+            raise AdoptionRefused(f"invalid directory {str(parent)!r}: {exc}", code=code) from exc
     return Path(os.path.abspath(raw))
 
 
@@ -108,23 +118,38 @@ def _contains(parent: Path, child: Path) -> bool:
 def _check_roots(source: Path, roots: tuple[Path, ...]) -> None:
     share, landing, *protected = roots
     if not _contains(share, source) or _path_key(source) == _path_key(share):
-        raise AdoptionRefused(f"source must be strictly under share: {str(source)!r}")
+        raise AdoptionRefused(
+            f"source must be strictly under share: {str(source)!r}", code="location"
+        )
     if _identity(source) == _identity(share):
-        raise AdoptionRefused("source aliases the share root")
+        raise AdoptionRefused("source aliases the share root", code="location")
     if _device(source) != _device(landing):
-        raise AdoptionRefused("source and landing devices differ")
+        raise AdoptionRefused("source and landing devices differ", code="location")
+    source_ancestors = {_identity(p) for p in _ancestors(source)}
+    if _identity(share) not in source_ancestors:
+        raise AdoptionRefused(
+            "source is not beneath the configured share directory", code="location"
+        )
+    overlap = _overlaps_protected(source, (landing, *protected))
+    if overlap is not None:
+        raise AdoptionRefused(
+            f"source overlaps protected root {str(overlap)!r}", code="protected_area"
+        )
+
+
+def _overlaps_protected(source: Path, roots: tuple[Path, ...]) -> Path | None:
+    """Return the first lexical or directory-identity overlap, without following links."""
     source_ancestors = {_identity(p) for p in _ancestors(source)}
     source_identity = _identity(source)
-    if _identity(share) not in source_ancestors:
-        raise AdoptionRefused("source is not beneath the configured share directory")
-    for root in (landing, *protected):
+    for root in roots:
         if (
             _contains(root, source)
             or _contains(source, root)
             or _identity(root) in source_ancestors
             or source_identity in {_identity(p) for p in _ancestors(root)}
         ):
-            raise AdoptionRefused(f"source overlaps protected root {str(root)!r}")
+            return root
+    return None
 
 
 def _kind(found: os.stat_result) -> str:
@@ -176,7 +201,9 @@ def _residue(landing: Path) -> None:
             lines.append(f"{str(path)!r}: listing error: {exc}")
         lines.append(f"  real data directory: {real_data}")
     if lines:
-        raise AdoptionRefused("\n".join([*lines, "send this listing to Lane A"]))
+        raise AdoptionRefused(
+            "\n".join([*lines, "send this listing to Lane A"]), code="adoption_residue"
+        )
 
 
 def _representable(value: str) -> bool:
@@ -269,12 +296,13 @@ def _inventory(source: Path, payload_root: Path) -> tuple[tuple[str, str, int, i
         names = sorted(errors)
         lines = [f"{name!r}: {'; '.join(sorted(errors[name]))}" for name in names[:50]]
         lines.append(f"{max(0, len(names) - 50)} additional offending paths")
-        raise AdoptionRefused("\n".join(lines))
+        raise AdoptionRefused("\n".join(lines), code="folder_contents", problems=tuple(errors))
     return tuple(sorted(rows))
 
 
 def _metadata(
     source: Path,
+    label: str,
     identifier: str,
     operator: str,
     artifactclass: str,
@@ -288,29 +316,100 @@ def _metadata(
         operator=operator,
         source_ref=str(source),
         artifactclass=artifactclass,
-        label=source.name,
+        label=label,
         started_at=now,
         file_count=count,
         total_bytes=size,
         skipped_count=0,
     )
     if not operator:
-        raise AdoptionRefused("operator must not be empty")
+        raise AdoptionRefused("operator must not be empty", code="configuration")
     for name in ("Operator", "Artifactclass", "Label", "Source-Ref"):
         value = metadata[name]
         if value != value.strip() or len(value.splitlines()) != 1 or not _representable(value):
-            raise AdoptionRefused(f"{name} cannot round-trip through bag-info normalization")
+            raise AdoptionRefused(
+                f"{name} cannot round-trip through bag-info normalization", code="metadata"
+            )
     # No file write: compare the text builder to the reader's single-line
     # key/value normalization, after rejecting continuation/line boundaries.
     parsed = {}
     for line in bag_info_text(metadata).splitlines():
         key, separator, value = line.partition(":")
         if not separator:
-            raise AdoptionRefused("bag-info normalization lost a label")
+            raise AdoptionRefused("bag-info normalization lost a label", code="metadata")
         parsed[key.strip()] = value.strip()
     if parsed != metadata:
-        raise AdoptionRefused("metadata cannot round-trip through bag-info normalization")
+        raise AdoptionRefused(
+            "metadata cannot round-trip through bag-info normalization", code="metadata"
+        )
     return metadata
+
+
+@dataclass(frozen=True)
+class FolderInspection:
+    """Read-only inventory and revision used by the incoming-folder console."""
+
+    revision: str
+    size_bytes: int
+    file_count: int
+    last_changed_at: dt.datetime
+    rows: tuple[tuple[str, str, int, int], ...]
+
+
+def inventory_revision(rows: tuple[tuple[str, str, int, int], ...]) -> str:
+    """Identify names, kinds, sizes and times; this is not a content hash."""
+    encoded = json.dumps(
+        [list(row) for row in rows], ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8", "surrogateescape")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def inspect_folder(
+    folder: Path,
+    *,
+    landing_root: Path,
+    share_root: Path,
+    restored_root: Path,
+    previews_root: Path,
+    artifactclass: str,
+    operator: str,
+    label: str,
+    engine: Engine,
+) -> FolderInspection:
+    """Run adoption's admission checks without minting, collisions, hashing or writes."""
+    now = dt.datetime.now(dt.UTC)
+    with Session(engine) as session:
+        policy = session.get(ArtifactClassPolicyRecord, artifactclass)
+        if policy is None or not policy.handover_team_root:
+            raise AdoptionRefused(
+                "artifactclass is absent or has no hand-over team root", code="configuration"
+            )
+        team_root = Path(policy.handover_team_root)
+    roots = tuple(
+        _real_directory(p)
+        for p in (share_root, landing_root, team_root, restored_root, previews_root)
+    )
+    share_root, landing_root, team_root, restored_root, previews_root = roots
+    _residue(landing_root)
+    source = _real_directory(folder, code="not_a_folder")
+    _check_roots(source, roots)
+    identifier = f"{now:%Y%m%d}-{slug_operator(operator)}-" + "0" * 32
+    if not handover_fs.safe_component(identifier):
+        raise AdoptionRefused(
+            "operator slug yields an unsafe intake id or exceeds 200 UTF-8 bytes",
+            code="configuration",
+        )
+    _metadata(source, label, identifier, operator, artifactclass, now, 0, 0)
+    rows = _inventory(source, landing_root / identifier / "data")
+    latest = max(row[3] for row in rows)
+    return FolderInspection(
+        revision=inventory_revision(rows),
+        size_bytes=sum(size for _, kind, size, _ in rows if kind == "file"),
+        file_count=sum(kind == "file" for _, kind, _, _ in rows),
+        last_changed_at=dt.datetime.fromtimestamp(latest // 1_000_000_000, dt.UTC)
+        + dt.timedelta(microseconds=(latest % 1_000_000_000) // 1000),
+        rows=rows,
+    )
 
 
 def _observe(paths: tuple[Path, ...]) -> str:
@@ -337,6 +436,9 @@ def _adopt_intake(
     artifactclass: str,
     operator: str,
     engine: Engine,
+    label: str | None = None,
+    expected_revision: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> AdoptionResult:
     """Admit and expose an ordinary folder, using a caller-supplied read-only engine."""
     now = dt.datetime.now(dt.UTC)
@@ -344,7 +446,9 @@ def _adopt_intake(
     with Session(engine) as session:
         policy = session.get(ArtifactClassPolicyRecord, artifactclass)
         if policy is None or not policy.handover_team_root:
-            raise AdoptionRefused("artifactclass is absent or has no hand-over team root")
+            raise AdoptionRefused(
+                "artifactclass is absent or has no hand-over team root", code="configuration"
+            )
         team_root = Path(policy.handover_team_root)
     roots = tuple(
         _real_directory(p)
@@ -352,14 +456,17 @@ def _adopt_intake(
     )
     share_root, landing_root, team_root, restored_root, previews_root = roots
     _residue(landing_root)
-    source = _real_directory(folder)
+    source = _real_directory(folder, code="not_a_folder")
     _check_roots(source, roots)
     try:
         identifier = _mint_intake_id(operator, now, landing_root)
     except (OSError, RuntimeError, ValueError) as exc:
-        raise AdoptionRefused(f"cannot mint intake id: {exc}") from exc
+        raise AdoptionRefused(f"cannot mint intake id: {exc}", code="configuration") from exc
     if not handover_fs.safe_component(identifier):
-        raise AdoptionRefused("operator slug yields an unsafe intake id or exceeds 200 UTF-8 bytes")
+        raise AdoptionRefused(
+            "operator slug yields an unsafe intake id or exceeds 200 UTF-8 bytes",
+            code="configuration",
+        )
     final = landing_root / identifier
     wrapper = landing_root / f".adopt-{identifier}"
     try:
@@ -367,7 +474,9 @@ def _adopt_intake(
     except FileNotFoundError:
         pass
     else:
-        raise AdoptionRefused(f"intake id already exists on disk: {identifier!r}")
+        raise AdoptionRefused(
+            f"intake id already exists on disk: {identifier!r}", code="id_collision"
+        )
     with Session(engine) as session:
         for table in (Intake, GrpcIntake):
             if (
@@ -375,14 +484,28 @@ def _adopt_intake(
                 is not None
             ):
                 raise AdoptionRefused(
-                    f"intake id already exists in {table.__tablename__}: {identifier!r}"
+                    f"intake id already exists in {table.__tablename__}: {identifier!r}",
+                    code="id_collision",
                 )
-    metadata = _metadata(source, identifier, operator, artifactclass, now, 0, 0)
+    metadata = _metadata(
+        source,
+        source.name if label is None else label,
+        identifier,
+        operator,
+        artifactclass,
+        now,
+        0,
+        0,
+    )
     before = _inventory(source, final / "data")
+    if expected_revision is not None and inventory_revision(before) != expected_revision:
+        raise AdoptionRefused(
+            "source inventory differs from the selected revision", code="folder_changed"
+        )
     identity = _identity(source)
     locations = (source, wrapper, final, wrapper / "data", final / "data")
     try:
-        receipts = hash_payload_tree(source, reject_native_packages=True)
+        receipts = hash_payload_tree(source, reject_native_packages=True, progress=progress)
         actual = [(r.relpath, r.size_bytes) for r in receipts]
         expected = [(name, size) for name, kind, size, _ in before if kind == "file"]
         if sorted(actual) != expected:
@@ -446,7 +569,7 @@ def _adopt_intake(
             raise ValueError("source inventory changed before move")
         for root in roots:
             _real_directory(root)
-        _real_directory(source)
+        _real_directory(source, code="not_a_folder")
         _check_roots(source, roots)
         if _identity(source) != identity:
             raise ValueError("source identity changed before move")
@@ -494,6 +617,9 @@ def adopt_intake(
     artifactclass: str,
     operator: str,
     engine: Engine,
+    label: str | None = None,
+    expected_revision: str | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> AdoptionResult:
     """Expose a folder or report observed locations without attempting recovery."""
     try:
@@ -506,6 +632,9 @@ def adopt_intake(
             artifactclass=artifactclass,
             operator=operator,
             engine=engine,
+            label=label,
+            expected_revision=expected_revision,
+            progress=progress,
         )
     except (AdoptionRefused, AdoptionFailed):
         raise

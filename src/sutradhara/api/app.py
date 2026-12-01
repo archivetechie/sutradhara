@@ -17,6 +17,8 @@ from sutradhara.api.routes_activity import router as activity_router
 from sutradhara.api.routes_devices import AgentBundleConfigError, parse_agent_bundle_config
 from sutradhara.api.routes_devices import install_default_state as install_device_state
 from sutradhara.api.routes_devices import router as devices_router
+from sutradhara.api.routes_incoming import install_default_state as install_incoming_state
+from sutradhara.api.routes_incoming import router as incoming_router
 from sutradhara.api.routes_intake_archive import router as intake_archive_router
 from sutradhara.api.routes_jobs import router as jobs_router
 from sutradhara.api.routes_library import router as library_router
@@ -62,6 +64,7 @@ def create_app(
         app.state.agent_bundle = agent_bundle
     install_default_state(app)
     install_device_state(app)
+    install_incoming_state(app)
 
     @app.middleware("http")
     async def _json_origin_guard(request: Request, call_next: object) -> Response:
@@ -102,7 +105,14 @@ def create_app(
         _request: Request,
         exc: RequestValidationError,
     ) -> JSONResponse:
-        return _error_response(400, "validation_error", str(exc))
+        detail = (
+            "invalid request"
+            if _request.url.path.startswith(
+                ("/api/ui/incoming-folders", "/api/ui/intake-adoptions")
+            )
+            else str(exc)
+        )
+        return _error_response(400, "validation_error", detail)
 
     app.include_router(session_router)
     app.include_router(receive_router)
@@ -114,6 +124,7 @@ def create_app(
     app.include_router(library_router)
     app.include_router(logs_router)
     app.include_router(previews_router)
+    app.include_router(incoming_router)
     return app
 
 
@@ -175,6 +186,8 @@ def _uses_nested_ui_envelope(path: str) -> bool:
         or path.startswith("/api/ui/archive")
         or path == "/api/ui/catalog/assets"
         or path.startswith("/api/ui/library")
+        or path.startswith("/api/ui/incoming-folders")
+        or path.startswith("/api/ui/intake-adoptions")
         or path == "/api/ui/logs"
     )
 
