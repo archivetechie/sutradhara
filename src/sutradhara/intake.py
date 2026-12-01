@@ -344,6 +344,9 @@ def register_intake(
     resolved_class = _resolve_artifactclass(ctx, validated.metadata, artifactclass)
     metadata = {**validated.metadata, "artifactclass": resolved_class}
     existing = session.get(Intake, validated.intake_id)
+    if existing is not None and existing.label is not None:
+        # Fixed once received: registering a delivery again never changes its label.
+        metadata["label"] = existing.label
     final_cache_root = (
         Path(cache_root).resolve() if cache_root else ctx.root.parent / ".sutradhara-cache"
     )

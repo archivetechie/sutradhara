@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import stat
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,10 +34,17 @@ from sutradhara_receive import (
     canonicalize_filesystem_path,
     canonicalize_manifest_path,
     hash_payload_tree,
+    read_bag_info,
     slug_operator,
     tagmanifest_text,
 )
 from sutradhara_receive.core import BAGIT_TEXT, _is_package_boundary
+
+# The refusal of a name another delivery already has: the reason, then the next action.
+NAME_TAKEN_REFUSAL = (
+    "Another delivery already has this name (capital letters are ignored).",
+    "Choose another name.",
+)
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,17 @@ class AdoptionRefused(ValueError):
 
 class AdoptionFailed(RuntimeError):
     """Operational failure with observed paths for an operator to send to Lane A."""
+
+
+def effective_name(label: str | None, folder_name: str) -> str:
+    """The name a delivery gets: the label without surrounding space, else the folder's own."""
+    stripped = label.strip() if label is not None else ""
+    return stripped if stripped else folder_name
+
+
+def name_key(name: str) -> str:
+    """What two names are compared by: canonical normalisation around full case folding."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
 
 
 def _lstat(path: Path) -> os.stat_result:
@@ -204,6 +223,61 @@ def _residue(landing: Path) -> None:
         raise AdoptionRefused(
             "\n".join([*lines, "send this listing to Lane A"]), code="adoption_residue"
         )
+
+
+def _landing_label(child: Path) -> str | None:
+    """The name a folder in the landing root holds: bag-info's, else its receive's label."""
+    try:
+        label = read_bag_info(child / "bag-info.txt").get("Label")
+    except (OSError, ReceiveError, ValueError):
+        label = None
+    if label:
+        return label
+    try:
+        receiving = json.loads((child / ".receiving.json").read_text(encoding="utf-8"))
+    except (OSError, ReceiveError, ValueError):
+        return None
+    label = receiving.get("label") if isinstance(receiving, dict) else None
+    # Registration strips the label it reads, so the name it will store is the stripped one.
+    return (label.strip() or None) if isinstance(label, str) else None
+
+
+def _held_name_keys(engine: Engine, landing_root: Path) -> set[str]:
+    """Keys of every name a delivery holds, compared in Python and never in SQL.
+
+    Holders: every catalogued delivery whatever its state; every desk receive that was
+    not aborted; every folder directly in the landing root, a receive still copying
+    included, except the leftover of an aborted desk receive.
+    """
+    with Session(engine) as session:
+        labels = list(session.scalars(select(Intake.label)))
+        desk = session.execute(
+            select(GrpcIntake.intake_id, GrpcIntake.state, GrpcIntake.label)
+        ).all()
+    aborted = {identifier for identifier, state, _ in desk if state == "aborted"}
+    names = [label for label in labels if label]
+    names.extend(label for _, state, label in desk if state != "aborted" and label)
+    try:
+        with os.scandir(landing_root) as scan:
+            children = list(scan)
+    except OSError as exc:
+        # The text `_residue` gives for the same failure, a moment earlier.
+        raise AdoptionRefused(
+            f"{str(landing_root)!r}: listing error: {exc}\nsend this listing to Lane A",
+            code="adoption_residue",
+        ) from exc
+    for child in children:
+        if child.name.startswith(".") or child.name in aborted:
+            continue
+        try:
+            if not child.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        label = _landing_label(landing_root / child.name)
+        if label:
+            names.append(label)
+    return {name_key(name) for name in names}
 
 
 def _representable(value: str) -> bool:
@@ -507,9 +581,12 @@ def _adopt_intake(
                     f"intake id already exists in {table.__tablename__}: {identifier!r}",
                     code="id_collision",
                 )
+    name = effective_name(label, source.name)
+    if name_key(name) in _held_name_keys(engine, landing_root):
+        raise AdoptionRefused(" ".join(NAME_TAKEN_REFUSAL), code="name_taken")
     metadata = _metadata(
         source,
-        source.name if label is None else label,
+        name,
         identifier,
         operator,
         artifactclass,
