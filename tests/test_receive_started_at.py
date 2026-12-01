@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -22,10 +23,25 @@ from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import session_scope
 from sutradhara.cli.main import cli
 from sutradhara.grpc.store import GrpcIntake
+from sutradhara.site_zone import site_zone
 from sutradhara_receive import ReceiveError, receive_source
+from sutradhara_receive.core import format_intake_id
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 from tests.test_intake_watch import c1_committed_bag as c1_committed_bag
+
+_ZONE_SETTING = "SUTRA_WINDOW_TIMEZONE"
+
+
+@pytest.fixture(autouse=True)
+def _site_in_kolkata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every case here names the site's zone, so an id's day does not follow the host."""
+    monkeypatch.setenv(_ZONE_SETTING, "Asia/Kolkata")
+
+
+def _site_minter(operator: str, now: dt.datetime, _landing_root: Path) -> str:
+    """Date an id as a server path does: the receive's start in the site's zone."""
+    return format_intake_id(operator, now, site_zone(), "kmtx")
 
 
 def _watch(landing: Path, cache: Path, *, exit_code: int = 0) -> list[dict[str, Any]]:
@@ -81,11 +97,24 @@ def _sentinel_time(root: Path) -> dt.datetime:
     return dt.datetime.fromisoformat(json.loads((root / "intake.json").read_text())["created_at"])
 
 
-def test_adopted_folder_gets_its_sentinel_time(adopt_site) -> None:
+def test_adopted_folder_gets_its_sentinel_time(adopt_site, monkeypatch) -> None:
     """(i) Adopt writes the instant its id is minted from; registration stores it."""
     site = adopt_site
+    instant = dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC)
+
+    class Pinned(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant
+
+    # Adoption reads its clock through its module's ``dt``, as ``tests/test_delivery_bag.py`` pins it.
+    monkeypatch.setattr(
+        adopt, "dt", SimpleNamespace(UTC=dt.UTC, timedelta=dt.timedelta, datetime=Pinned)
+    )
     adopted = adopt.adopt_intake(site.source, **site.kwargs())
+    assert adopted.intake_id.startswith("20261201-1130-")
     written = _sentinel_time(adopted.path)
+    assert written == instant
     assert written.utcoffset() == dt.timedelta(0)
     assert f"{written:%Y%m%d}-" == adopted.intake_id[:9]
     events = _watch(site.landing, site.previews)
@@ -139,8 +168,9 @@ def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -
             source_kind="card",
             operator="op",
             artifactclass="original",
-            now=dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC),
+            now=dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.UTC),
             after_copy_hook=crash_once,
+            intake_id_minter=_site_minter,
         )
     failed_id = next(
         path.name for path in site.landing.iterdir() if path.name.startswith("20261201-")
@@ -163,13 +193,23 @@ def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -
     assert _intake_row(site.db, failed_id) == stored
 
 
-def test_uninterrupted_receive_gets_its_start(adopt_site, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("started", "intake_id", "stored"),
+    [
+        (dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC), "20261201-1130-op-kmtx", True),
+        # From 18:30 UTC the id names the site's next day and the UTC day no longer
+        # matches it: no start is stored, and the date folder comes from the id's day.
+        (dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC), "20261202-0430-op-kmtx", False),
+    ],
+)
+def test_uninterrupted_receive_gets_its_start(
+    adopt_site, tmp_path: Path, started: dt.datetime, intake_id: str, stored: bool
+) -> None:
     """The same route with no resume: the sentinel's time is the first start and is stored."""
     site = adopt_site
     source = tmp_path / "card"
     source.mkdir()
     (source / "clip.mov").write_bytes(b"video")
-    started = dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC)
     received = receive_source(
         source,
         landing=site.landing,
@@ -177,10 +217,12 @@ def test_uninterrupted_receive_gets_its_start(adopt_site, tmp_path: Path) -> Non
         operator="op",
         artifactclass="original",
         now=started,
+        intake_id_minter=_site_minter,
     )
+    assert received.intake_id == intake_id
     events = _watch(site.landing, site.previews)
     assert [event["event"] for event in events] == ["intake-registered"]
-    assert _start(site.engine, received.intake_id) == started
+    assert _start(site.engine, received.intake_id) == (started if stored else None)
 
 
 @pytest.mark.parametrize(
@@ -250,6 +292,7 @@ def test_a_later_registration_never_overwrites_the_start(adopt_site, tmp_path: P
         operator="op",
         artifactclass="original",
         now=first,
+        intake_id_minter=_site_minter,
     )
     clip = received.intake_dir / "data" / "clip.mov"
     clip.write_bytes(b"VIDEO")

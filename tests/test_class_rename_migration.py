@@ -62,7 +62,7 @@ from sutradhara.grpc.store import GrpcIntake
 from sutradhara.hdcache.models import CacheDisk, CacheEntry, RestoreRequest, RestoreRequestItem
 from sutradhara.jobs.models import Job
 
-BASE = "e8f0a2b4c6d9"
+BASE = "f9a1b3c5d7e0"
 REVISION = "a2c4e6f8b0d1"
 OLD = "seg-original"
 NEW = "pre-archive-backup"

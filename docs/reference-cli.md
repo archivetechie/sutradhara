@@ -168,7 +168,7 @@ operational failure before confirmed exposure, including any uncertain rename.
 
 After either rename error or destination identity mismatch, nothing is cleaned
 up: the command reports endpoint and wrapper-data types/devices/inodes or absence,
-and says `send this text to Lane A`. Before the first rename call it cleans only
+and says `send this text to the archive administrator`. Before the first rename call it cleans only
 its successfully created exact metadata names and its empty wrapper. No recovery
 command or automatic residue cleanup is provided.
 
@@ -180,7 +180,7 @@ whether `data` is a real directory, and listing errors. For example:
 '/configured/landing/.adopt-example': type=directory size=<observed size>
   'manifest-sha256.txt': type=file size=7
   real data directory: False
-send this listing to Lane A
+send this listing to the archive administrator
 ```
 
 A wrapper with a real `data` directory reports `real data directory: True`;

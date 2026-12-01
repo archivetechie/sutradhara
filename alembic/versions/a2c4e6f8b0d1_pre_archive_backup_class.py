@@ -10,7 +10,7 @@ It refuses, changing nothing, when the rename would merge two classes or pass
 under work in flight; the refusal names the rows and what to do about them.
 
 Revision ID: a2c4e6f8b0d1
-Revises: e8f0a2b4c6d9
+Revises: f9a1b3c5d7e0
 Create Date: 2026-12-01
 """
 
@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "a2c4e6f8b0d1"
-down_revision: str | Sequence[str] | None = "e8f0a2b4c6d9"
+down_revision: str | Sequence[str] | None = "f9a1b3c5d7e0"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

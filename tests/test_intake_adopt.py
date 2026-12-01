@@ -607,7 +607,7 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
     monkeypatch.setattr(adopt, "_rename", rename)
     result = CliRunner().invoke(cli, _cli_args(site))
     assert result.exit_code == 1, result.output
-    assert "send this text to Lane A" in result.output
+    assert "send this text to the archive administrator" in result.output
     assert "device=" in result.output
     assert "inode=" in result.output
     for source, destination in calls:
@@ -650,7 +650,7 @@ def test_adopt_post_rename_identity_mismatch(adopt_site, monkeypatch, call):
     result = CliRunner().invoke(cli, _cli_args(site))
     assert result.exit_code == 1
     assert "identity mismatch" in result.output
-    assert "send this text to Lane A" in result.output
+    assert "send this text to the archive administrator" in result.output
     package = next(site.landing.iterdir())
     assert {*FILES, "data"} == {p.name for p in package.iterdir()}
     assert (package / "data/clip.mov").read_bytes() == b"original bytes"
@@ -682,7 +682,7 @@ def test_adopt_directory_sync_boundaries(adopt_site, monkeypatch, boundary, erro
             package = next(site.landing.iterdir())
             assert package.name.startswith(".adopt-")
             assert (package / "data/clip.mov").is_file()
-        assert "send this text to Lane A" in result.output
+        assert "send this text to the archive administrator" in result.output
     else:
         package = next(site.landing.iterdir())
         wrapper = site.landing / (".adopt-" + package.name)
@@ -719,7 +719,7 @@ def test_adopt_no_replace_occupied_empty_final(adopt_site, monkeypatch):
     assert (wrapper / "data/clip.mov").read_bytes() == b"original bytes"
 
     assert caught is not None
-    assert "Lane A" in str(caught)
+    assert "the archive administrator" in str(caught)
 
 
 @pytest.mark.parametrize(
@@ -745,7 +745,7 @@ def test_adopt_residue_is_inspection_only(adopt_site, state):
             (residue / "data").symlink_to(site.source, target_is_directory=True)
     another = site.landing / ".ADOPT-second"
     another.mkdir()
-    text = _assert_refused(site, contains="send this listing to Lane A")
+    text = _assert_refused(site, contains="send this listing to the archive administrator")
     assert repr(str(residue)) in text
     assert repr(str(another)) in text
     assert f"real data directory: {state == 'with-data'}" in text
@@ -785,7 +785,7 @@ def test_adopt_residue_reports_listing_errors(adopt_site, monkeypatch, fault):
     with pytest.raises(adopt.AdoptionRefused) as caught:
         adopt.adopt_intake(site.source, **site.kwargs())
     assert "listing error" in str(caught.value)
-    assert "send this listing to Lane A" in str(caught.value)
+    assert "send this listing to the archive administrator" in str(caught.value)
     assert child.read_bytes() == b"foreign"
     assert site.source.is_dir()
 
@@ -804,7 +804,7 @@ def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, m
         real(path)
 
     monkeypatch.setattr(adopt, "_sync_directory", plant)
-    with pytest.raises(adopt.AdoptionFailed, match="send this text to Lane A"):
+    with pytest.raises(adopt.AdoptionFailed, match="send this text to the archive administrator"):
         adopt.adopt_intake(site.source, **site.kwargs())
     assert conflict.read_bytes() == b"foreign"
     assert {p.name for p in conflict.parent.iterdir()} == {"manifest-sha256.txt"}
@@ -1044,7 +1044,7 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
     assert [event.event for event in events] == (["intake-registered"] if exposed else [])
     if not exposed and package is not None:
         text = _assert_refused(site)
-        assert "send this listing to Lane A" in text
+        assert "send this listing to the archive administrator" in text
 
 
 def test_adopt_hidden_visibility_before_exposure(adopt_site, monkeypatch):
@@ -1104,7 +1104,7 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
 
     monkeypatch.setattr(Path, "open", opened)
     monkeypatch.setattr(os, "fsync", fsync)
-    with pytest.raises(adopt.AdoptionFailed, match="send this text to Lane A"):
+    with pytest.raises(adopt.AdoptionFailed, match="send this text to the archive administrator"):
         adopt.adopt_intake(site.source, **site.kwargs())
     assert _tree(site.source) == before
     assert list(site.landing.iterdir()) == []

@@ -17,6 +17,7 @@ import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -2386,9 +2387,26 @@ def test_reservation_rereads_the_mount_after_the_source_lookup(
     assert calls == [1]
 
 
+def _pin_adoption_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Adoption's clock at 11:30 site time, so the id's day and the sentinel's UTC day are one."""
+    from sutradhara import intake_adopt
+
+    instant = dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC)
+
+    class Pinned(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant
+
+    monkeypatch.setattr(
+        intake_adopt, "dt", SimpleNamespace(UTC=dt.UTC, timedelta=dt.timedelta, datetime=Pinned)
+    )
+
+
 @pytest.mark.parametrize("case", ["label", "collision", "unsafe-id-boundary"])
-def test_adopt_real_handover_preserves_original_folder(site, tmp_path, case):
+def test_adopt_real_handover_preserves_original_folder(site, tmp_path, monkeypatch, case):
     """T11 fixture coverage witnesses exercise hand-over, not a real tape read-back."""
+    _pin_adoption_clock(monkeypatch)
     from sutradhara.catalog.session import make_read_only_engine
     from sutradhara.intake_adopt import adopt_intake
     from sutradhara.intake_watch import process_landing_once
@@ -3144,6 +3162,7 @@ def test_an_adopted_folder_received_with_an_empty_label_keeps_its_name(
     site: Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Addendum 2: the route of the owner's case, from adopt to the team's folder."""
+    _pin_adoption_clock(monkeypatch)
     from sutradhara.catalog.session import make_read_only_engine
     from sutradhara.intake_adopt import adopt_intake
     from sutradhara.intake_watch import process_landing_once

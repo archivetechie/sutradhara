@@ -140,14 +140,15 @@ def test_t1_zone_less_start_is_utc(tmp_path, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("zone", "expected"),
+    ("zone", "id_start", "expected"),
     [
-        (None, ("2026-12-02", "Asia/Kolkata", "2026-12-02T01:30:00+05:30")),
-        ("UTC", ("2026-12-01", "UTC", "2026-12-01T20:00:00+00:00")),
-        ("Nowhere/Zone", ("2026-12-01", None, None)),
+        (None, "20261202-0130-", ("2026-12-02", "Asia/Kolkata", "2026-12-02T01:30:00+05:30")),
+        ("UTC", "20261201-2000-", ("2026-12-01", "UTC", "2026-12-01T20:00:00+00:00")),
     ],
 )
-def test_t1_adopt_writes_the_same_labels_from_its_now(client, site, monkeypatch, zone, expected):
+def test_t1_adopt_writes_the_same_labels_from_its_now(
+    client, site, monkeypatch, zone, id_start, expected
+):
     if zone is None:
         monkeypatch.delenv(_ZONE_SETTING, raising=False)
     else:
@@ -166,8 +167,8 @@ def test_t1_adopt_writes_the_same_labels_from_its_now(client, site, monkeypatch,
     response = post(client, body)
     assert response.status_code == 200, response.text
     intake_id = response.json()["intake_id"]
-    # The id's day stays the UTC day of the same instant.
-    assert intake_id.startswith("20261201-")
+    # The id names the site's day and time of the same instant.
+    assert intake_id.startswith(id_start)
     package = site.landing / intake_id
     assert validate_bag(package).valid
     labels = read_bag_info(package / "bag-info.txt")
@@ -176,6 +177,17 @@ def test_t1_adopt_writes_the_same_labels_from_its_now(client, site, monkeypatch,
         labels.get("Bagging-Timezone"),
         labels.get("Receive-Started"),
     ) == expected
+
+
+def test_t1_adopt_under_an_invalid_zone_is_refused_before_any_write(client, site, monkeypatch):
+    """The id is minted first, in the site's zone: a bad setting refuses, so no label is written."""
+    monkeypatch.setenv(_ZONE_SETTING, "Nowhere/Zone")
+    body = receive_body(client, site)
+    before = sorted(path.name for path in site.landing.iterdir())
+    response = post(client, body)
+    assert response.status_code == 200, response.text
+    assert (response.json()["status"], response.json()["code"]) == ("refused", "configuration")
+    assert sorted(path.name for path in site.landing.iterdir()) == before
 
 
 # --- G2: the tag set in every batch (R3-R6) ---------------------------------------

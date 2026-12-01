@@ -74,7 +74,7 @@ class AdoptionRefused(ValueError):
 
 
 class AdoptionFailed(RuntimeError):
-    """Operational failure with observed paths for an operator to send to Lane A."""
+    """Operational failure, with observed paths for the archive administrator."""
 
 
 def effective_name(label: str | None, folder_name: str) -> str:
@@ -227,7 +227,8 @@ def _residue(landing: Path) -> None:
         lines.append(f"  real data directory: {real_data}")
     if lines:
         raise AdoptionRefused(
-            "\n".join([*lines, "send this listing to Lane A"]), code="adoption_residue"
+            "\n".join([*lines, "send this listing to the archive administrator"]),
+            code="adoption_residue",
         )
 
 
@@ -280,7 +281,7 @@ def _held_name_keys(engine: Engine, landing_root: Path) -> set[str]:
     except OSError as exc:
         # The text `_residue` gives for the same failure, a moment earlier.
         raise AdoptionRefused(
-            f"{str(landing_root)!r}: listing error: {exc}\nsend this listing to Lane A",
+            f"{str(landing_root)!r}: listing error: {exc}\nsend this listing to the archive administrator",
             code="adoption_residue",
         ) from exc
     for child in children:
@@ -540,7 +541,7 @@ def _observe(paths: tuple[Path, ...]) -> str:
         except OSError as exc:
             state = f"lstat error: {exc}"
         lines.append(f"{str(path)!r}: {state}")
-    return "\n".join([*lines, "send this text to Lane A"])
+    return "\n".join([*lines, "send this text to the archive administrator"])
 
 
 def _adopt_intake(
