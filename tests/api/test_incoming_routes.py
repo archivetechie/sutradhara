@@ -92,7 +92,8 @@ def test_list_ready_and_hidden_children(client, site):
     response = client.get(LIST)
     assert response.status_code == 200
     payload = response.json()
-    assert set(payload) == {"as_of", "settle_seconds", "adoption", "folders"}
+    assert set(payload) == {"as_of", "settle_seconds", "adoption", "parent", "folders"}
+    assert payload["parent"] is None
     assert payload["settle_seconds"] == 0
     assert payload["adoption"] is None
     assert dt.datetime.fromisoformat(payload["as_of"]).tzinfo == dt.UTC
@@ -106,6 +107,7 @@ def test_list_ready_and_hidden_children(client, site):
         "eligible",
         "size_bytes",
         "file_count",
+        "subfolder_count",
         "last_changed_at",
         "revision",
         "refusal",
@@ -123,8 +125,10 @@ def test_list_ready_and_hidden_children(client, site):
         response = client.get(detail(name))
         assert response.status_code == 404
         assert response.json()["detail"]["error"] == "not_found"
-    assert client.get(LIST + "/one/two").json() == {"detail": "Not Found"}
-    assert client.get(LIST + "/", follow_redirects=False).status_code == 307
+    for path in ("/one/two", "/"):
+        response = client.get(LIST + path, follow_redirects=False)
+        assert response.status_code == 404
+        assert response.json()["detail"]["error"] == "not_found"
 
 
 def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
@@ -1393,3 +1397,544 @@ def test_post_surrogate_validation_precedence(client, site, app, monkeypatch, fa
         assert response.json() == {"error": "validation_error", "detail": "invalid request"}
     assert records(site) == []
     assert_free(app)
+
+
+# CLA-2D: a folder id is a path beneath the incoming root (W1-W3, S1-S5).
+
+
+def batch(site):
+    """incoming/Batch/{Disk1/day1/a, Disk2/b, note.txt}: a batch of disk folders."""
+    root = site.source.parent / "Batch"
+    (root / "Disk1" / "day1").mkdir(parents=True)
+    (root / "Disk1" / "day1" / "a").write_bytes(b"day one")
+    (root / "Disk2").mkdir()
+    (root / "Disk2" / "b").write_bytes(b"disk two")
+    (root / "note.txt").write_bytes(b"note")
+    return root
+
+
+def nested(folder_id):
+    """The client's form: each segment percent-encoded, the segments joined with "/"."""
+    return LIST + "/" + "/".join(quote(part, safe="") for part in folder_id.split("/"))
+
+
+def escaped(folder_id):
+    """Every byte percent-encoded, so the test client cannot normalise dots or slashes."""
+    return LIST + "/" + "".join(f"%{byte:02X}" for byte in folder_id.encode())
+
+
+def children(client, parent=None):
+    response = client.get(LIST, params=None if parent is None else {"parent": parent})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["parent"] == parent
+    return {row["id"]: row for row in payload["folders"]}
+
+
+def nested_body(folder_id, revision, **changes):
+    return {
+        "folder_id": folder_id,
+        "revision": revision,
+        "name": "Named delivery",
+        "idempotency_key": str(uuid.uuid4()),
+        **changes,
+    }
+
+
+def intakes(site):
+    with Session(site.engine) as session:
+        return list(session.scalars(select(Intake)))
+
+
+def pin_clock(monkeypatch, settle=300):
+    """Pin the route's clock; the returned function moves it on."""
+    monkeypatch.setenv("SUTRA_INCOMING_SETTLE_SECONDS", str(settle))
+    now = [dt.datetime(2026, 1, 1, tzinfo=dt.UTC)]
+    monkeypatch.setattr(incoming, "_now", lambda: now[0])
+
+    def advance(seconds):
+        now[0] += dt.timedelta(seconds=seconds)
+
+    return advance
+
+
+def test_nested_listing_fields_and_scoped_absence(client, site, app, monkeypatch):
+    batch(site)
+    advance = pin_clock(monkeypatch)
+    inside = children(client, "Batch")
+    assert list(inside) == ["Batch/Disk1", "Batch/Disk2"]
+    one, two = inside.values()
+    assert (one["name"], one["path"], one["subfolder_count"]) == (
+        "Disk1",
+        "incoming/Batch/Disk1",
+        1,
+    )
+    assert (two["name"], two["path"], two["subfolder_count"]) == (
+        "Disk2",
+        "incoming/Batch/Disk2",
+        0,
+    )
+    assert (one["size_bytes"], one["file_count"]) == (7, 1)
+    assert one["state"] == two["state"] == "still_being_written"
+    # Both spellings of one nested id reach the same folder.
+    for url in (nested("Batch/Disk1"), LIST + "/" + quote("Batch/Disk1", safe="")):
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.json()["folder"] == one
+        assert [row["path"] for row in response.json()["directories"]] == ["day1"]
+    advance(10)
+    top = children(client)
+    assert set(top) == {"Batch", site.source.name}
+    assert (top["Batch"]["name"], top["Batch"]["path"]) == ("Batch", "incoming/Batch")
+    assert top["Batch"]["subfolder_count"] == 2
+    assert top[site.source.name]["subfolder_count"] == 1
+    # S2: the root's listing said nothing about the folders inside Batch.
+    advance(291)
+    later = children(client, "Batch")
+    assert [row["state"] for row in later.values()] == ["ready", "ready"]
+    assert [row["revision"] for row in later.values()] == [one["revision"], two["revision"]]
+    assert top["Batch"]["state"] == "still_being_written"
+    assert app.state.incoming.settle.inflight == {}
+
+
+def test_nested_listing_stops_at_eight_levels(client, site, app):
+    names = [f"level{depth}" for depth in range(1, 10)]
+    deepest = site.source.parent.joinpath(*names)
+    deepest.mkdir(parents=True)
+    (deepest / "file").write_bytes(b"deep")
+    eight, nine = "/".join(names[:8]), "/".join(names)
+    row = client.get(nested(eight)).json()["folder"]
+    assert (row["id"], row["name"], row["state"]) == (eight, "level8", "ready")
+    assert row["subfolder_count"] == 1
+    assert list(children(client, "/".join(names[:7]))) == [eight]
+    # A ninth level is row 6 on every route: omitted, not found, not selectable.
+    assert children(client, eight) == {}
+    for response in (client.get(LIST, params={"parent": nine}), client.get(nested(nine))):
+        assert response.status_code == 404
+        assert response.json()["detail"]["error"] == "not_found"
+    assert post(client, nested_body(nine, row["revision"])).json() == {
+        "status": "refused",
+        **incoming._refusal("folder_missing"),
+    }
+    assert deepest.exists()
+    assert (site.source.parent, nine) not in app.state.incoming.settle.entries
+
+
+ESCAPES = {
+    "dot_dot": ("..", "folder_missing"),
+    "dot_dot_last": ("Batch/..", "folder_missing"),
+    "dot_dot_inner": ("Batch/../Finished Folder", "folder_missing"),
+    "leading_slash": ("/Batch", "folder_missing"),
+    "doubled_slash": ("Batch//Disk1", "folder_missing"),
+    "trailing_slash": ("Batch/", "folder_missing"),
+    "backslash": ("Batch\\Disk1", "folder_missing"),
+    "nul": ("Batch/Disk1\0", "folder_missing"),
+    "hidden_name": ("Batch/.adopt-x", "folder_missing"),
+    "nine_segments": ("Batch/Disk1/day1/4/5/6/7/8/9", "folder_missing"),
+    "other_case": ("batch/Disk1", "folder_missing"),
+    "file_level": ("Batch/note.txt/x", "not_a_folder"),
+    "link_itself": ("Batch/link", "not_a_folder"),
+    "link_inside": ("Batch/link/day1", "not_a_folder"),
+    "link_outside": ("Batch/out/inner", "not_a_folder"),
+    "landing_level": ("landing/x", "protected_area"),
+    "protected_nested": ("Deep/Other", "protected_area"),
+}
+
+
+@pytest.mark.parametrize("case", list(ESCAPES))
+def test_nested_escape_refused_at_every_level(client, site, app, monkeypatch, case):
+    folder_id, code = ESCAPES[case]
+    incoming_root = site.source.parent
+    root = batch(site)
+    (root / ".adopt-x").mkdir()
+    (root / ".adopt-x" / "f").write_bytes(b"hidden")
+    (root / "link").symlink_to(root / "Disk1", target_is_directory=True)
+    outside = site.base / "outside"
+    (outside / "inner").mkdir(parents=True)
+    (outside / "inner" / "f").write_bytes(b"outside the share")
+    (root / "out").symlink_to(outside, target_is_directory=True)
+    (site.landing / "x").mkdir()
+    (site.landing / "x" / "f").write_bytes(b"in the receiving area")
+    # Levels at or beneath which nothing may be enumerated for this id.
+    barrier = {
+        "file_level": root / "note.txt",
+        "link_itself": root / "link",
+        "link_inside": root / "link",
+        "link_outside": root / "out",
+        "landing_level": site.landing,
+        "protected_nested": incoming_root / "Deep",
+    }.get(case)
+    if case == "other_case":
+        # A case-folding share: the other spelling opens, but is not among the names.
+        (incoming_root / "batch" / "Disk1").mkdir(parents=True)
+        (incoming_root / "batch" / "Disk1" / "f").write_bytes(b"alias")
+        barrier = incoming_root / "batch"
+    if case == "protected_nested":
+        restored = incoming_root / "Deep" / "restored"
+        restored.mkdir(parents=True)
+        (incoming_root / "Deep" / "Other").mkdir()
+        (incoming_root / "Deep" / "Other" / "f").write_bytes(b"beside a protected root")
+        monkeypatch.setenv("SUTRA_RESTORED_ROOT", str(restored))
+    real_scan = os.scandir
+    scanned = []
+
+    class Scan:
+        def __init__(self, path):
+            self.path = Path(path)
+            self.scan = real_scan(path)
+
+        def __enter__(self):
+            self.scan.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.scan.__exit__(*args)
+
+        def __iter__(self):
+            hide = case == "other_case" and self.path == incoming_root
+            return (entry for entry in self.scan if not (hide and entry.name == "batch"))
+
+        def close(self):
+            self.scan.close()
+
+    def scan(path):
+        scanned.append(Path(path))
+        return Scan(path)
+
+    calls = []
+    monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+    before = _tree(site.share), _tree(outside), sorted(os.listdir(site.landing))
+    monkeypatch.setattr(incoming.os, "scandir", scan)
+    scanned.clear()
+    listing = client.get(LIST, params={"parent": folder_id})
+    found = client.get(escaped(folder_id))
+    received = post(client, nested_body(folder_id, "revision"))
+    seen = list(scanned)
+    monkeypatch.setattr(incoming.os, "scandir", real_scan)
+    for response in (listing, found):
+        assert response.status_code == 404, response.text
+        assert response.json()["detail"]["error"] == "not_found"
+    assert received.status_code == 200
+    assert received.json() == {"status": "refused", **incoming._refusal(code)}
+    if barrier is not None:
+        assert [path for path in seen if path == barrier or barrier in path.parents] == []
+    if case == "protected_nested":
+        assert set(children(client)) == {"Batch", site.source.name}
+        for response in (client.get(LIST, params={"parent": "Deep"}), client.get(nested("Deep"))):
+            assert response.status_code == 404
+        assert post(client, nested_body("Deep", "revision")).json()["code"] == "protected_area"
+    else:
+        # The hidden name, the file and both links are omitted from the folder's listing.
+        assert list(children(client, "Batch")) == ["Batch/Disk1", "Batch/Disk2"]
+    assert (_tree(site.share), _tree(outside), sorted(os.listdir(site.landing))) == before
+    assert calls == []
+    assert intakes(site) == []
+    assert records(site) == []
+    store = app.state.incoming.settle
+    if case == "link_itself":
+        # It names a real entry, so it is remembered as not a folder, never as settled.
+        assert store.entries[(incoming_root, folder_id)].revision is None
+    else:
+        # An id that names no folder is never stored.
+        assert (incoming_root, folder_id) not in store.entries
+    assert store.inflight == {}
+    assert str(site.base) not in listing.text + found.text + received.text
+    assert_free(app)
+
+
+@pytest.mark.parametrize("endpoint", ["list", "detail", "post"])
+def test_nested_inner_level_unreadable(client, site, app, monkeypatch, endpoint):
+    root = batch(site)
+    revision = children(client, "Batch")["Batch/Disk1"]["revision"]
+    real = os.scandir
+
+    def fail_inner(path):
+        if Path(path) == root:
+            raise OSError(errno.EIO, "private inner path", str(path))
+        return real(path)
+
+    monkeypatch.setattr(incoming.os, "scandir", fail_inner)
+    if endpoint == "list":
+        response = client.get(LIST, params={"parent": "Batch/Disk1"})
+        assert response.status_code == 503
+        assert response.json()["detail"]["error"] == "incoming_unavailable"
+    elif endpoint == "detail":
+        response = client.get(nested("Batch/Disk1"))
+        assert response.status_code == 200
+        row = response.json()["folder"]
+        assert_refused(row, "unreadable")
+        assert (row["id"], row["subfolder_count"]) == ("Batch/Disk1", None)
+        assert response.json()["directories"] == []
+    else:
+        response = post(client, nested_body("Batch/Disk1", revision))
+        assert response.json() == {"status": "refused", **incoming._refusal("unreadable")}
+    assert str(site.base) not in response.text
+    # A level that could not be read keeps what was known of the folders inside it.
+    entry = app.state.incoming.settle.entries[(site.source.parent, "Batch/Disk1")]
+    assert entry.revision == revision
+    assert (root / "Disk1" / "day1" / "a").exists()
+    assert_free(app)
+
+
+def test_nested_receive_in_either_order(client, site, app, monkeypatch):
+    from sutradhara_receive import read_bag_info
+
+    root = batch(site)
+    inode = root.stat().st_ino
+    incoming_root = site.source.parent
+    store = app.state.incoming.settle
+    advance = pin_clock(monkeypatch)
+    whole = children(client)["Batch"]
+    children(client, "Batch")
+    advance(300)
+    disks = children(client, "Batch")
+    assert [row["state"] for row in disks.values()] == ["ready", "ready"]
+    first = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"], name="Kailash disk one")
+    response = post(client, first).json()
+    assert response["status"] == "adopted", response
+    package = site.landing / response["intake_id"]
+    assert (package / "data" / "day1" / "a").read_bytes() == b"day one"
+    assert read_bag_info(package / "bag-info.txt")["Label"] == "Kailash disk one"
+    assert root.stat().st_ino == inode
+    assert sorted(os.listdir(root)) == ["Disk2", "note.txt"]
+    # The folder that left is forgotten; the one beside it keeps its age.
+    assert store.entries[(incoming_root, "Batch/Disk1")].revision is None
+    rest = children(client, "Batch")
+    assert list(rest) == ["Batch/Disk2"]
+    assert rest["Batch/Disk2"]["state"] == "ready"
+    # Parent after child: the parent holds what is left, under a new revision.
+    left = children(client)["Batch"]
+    assert left["revision"] != whole["revision"]
+    assert left["state"] == "still_being_written"
+    second = nested_body("Batch", whole["revision"], name="Kailash the rest")
+    assert post(client, second).json() == {
+        "status": "refused",
+        **incoming._refusal("folder_changed"),
+    }
+    assert post(client, second | {"revision": left["revision"]}).json()["code"] == (
+        "still_being_written"
+    )
+    advance(300)
+    response = post(client, second | {"revision": left["revision"]}).json()
+    assert response["status"] == "adopted", response
+    package = site.landing / response["intake_id"]
+    assert (package / "data" / "Disk2" / "b").read_bytes() == b"disk two"
+    assert (package / "data" / "note.txt").read_bytes() == b"note"
+    assert not (package / "data" / "Disk1").exists()
+    assert not root.exists()
+    # Child after parent: the child is gone, and so is everything known beneath the parent.
+    assert store.entries[(incoming_root, "Batch")].revision is None
+    assert store.entries[(incoming_root, "Batch/Disk2")].revision is None
+    late = nested_body("Batch/Disk2", disks["Batch/Disk2"]["revision"])
+    assert post(client, late).json() == {"status": "refused", **incoming._refusal("folder_missing")}
+    assert len(intakes(site)) == 0  # adoption exposes; the watcher registers
+    assert len(records(site)) == 2
+    assert_free(app)
+
+
+def test_nested_folder_receivable_beside_a_refused_one(client, site, app, monkeypatch):
+    root = batch(site)
+    (root / "Disk3").mkdir()
+    (root / "Disk3" / "c").write_bytes(b"disk three")
+    os.mkfifo(root / "Disk3" / "pipe")
+    advance = pin_clock(monkeypatch)
+    first = children(client, "Batch")
+    assert_refused(first["Batch/Disk3"], "folder_contents")
+    assert first["Batch/Disk3"]["refusal"]["problems"] == ["pipe"]
+    assert first["Batch/Disk3"]["subfolder_count"] is None
+    advance(300)
+    # The batch is refused for one item in Disk 3; that does not reset Disk 1's age.
+    whole = children(client)["Batch"]
+    assert_refused(whole, "folder_contents")
+    assert whole["refusal"]["problems"] == ["Disk3/pipe"]
+    disks = children(client, "Batch")
+    assert disks["Batch/Disk1"]["state"] == "ready"
+    body = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"])
+    response = post(client, body).json()
+    assert response["status"] == "adopted", response
+    assert (site.landing / response["intake_id"] / "data" / "day1" / "a").exists()
+    assert sorted(os.listdir(root)) == ["Disk2", "Disk3", "note.txt"]
+    assert_free(app)
+
+
+def test_nested_revision_guards_at_depth(client, site, app, monkeypatch):
+    root = batch(site)
+
+    def revisions():
+        inside = children(client, "Batch")
+        return (
+            children(client)["Batch"]["revision"],
+            inside["Batch/Disk1"]["revision"],
+            inside["Batch/Disk2"]["revision"],
+        )
+
+    before = revisions()
+    (root / "Disk1" / "day1" / "a").write_bytes(b"day one, with more")
+    after = revisions()
+    assert after[0] != before[0]
+    assert after[1] != before[1]
+    assert after[2] == before[2]
+    real_adopt = adopt.adopt_intake
+    calls = []
+
+    def receive(*args, **kwargs):
+        calls.append(kwargs)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "adopt_intake", receive)
+    changed = {"status": "refused", **incoming._refusal("folder_changed")}
+    # The route's guard: the revision seen before the change.
+    assert post(client, nested_body("Batch/Disk1", before[1])).json() == changed
+    assert calls == []
+    # Adoption's guard: the folder changes after the route's inspection of it.
+    real_inventory = adopt._inventory
+    inspected = []
+
+    def inventory(source, payload_root):
+        rows = real_inventory(source, payload_root)
+        if source == root / "Disk1" and not inspected:
+            inspected.append(source)
+            (source / "day1" / "late").write_bytes(b"late")
+        return rows
+
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    assert post(client, nested_body("Batch/Disk1", after[1])).json() == changed
+    assert len(calls) == 1
+    assert calls[0]["expected_revision"] == after[1]
+    assert (root / "Disk1" / "day1" / "late").exists()
+    assert sorted(os.listdir(site.landing)) == []
+    assert records(site) == []
+    assert_free(app)
+
+
+def test_store_unknown_nested_detail_racing_a_listing_leaves_no_entry(
+    client, site, app, monkeypatch
+):
+    batch(site)
+    store = app.state.incoming.settle
+    key = site.source.parent, "Batch/ghost"
+    entered, release = threading.Event(), threading.Event()
+    real = store.refused
+
+    def held(root, name, number, code, *, known):
+        if name == key[1]:
+            entered.set()
+            assert release.wait(12)
+        return real(root, name, number, code, known=known)
+
+    monkeypatch.setattr(store, "refused", held)
+    with call_thread(lambda: client.get(nested(key[1]))) as response:
+        try:
+            assert entered.wait(10)
+            # The detail has answered membership; a listing now enumerates without the id.
+            assert list(children(client, "Batch")) == ["Batch/Disk1", "Batch/Disk2"]
+        finally:
+            release.set()
+    assert response[0].status_code == 404
+    assert key not in store.entries
+    assert store.inflight == {}
+
+
+def test_store_detail_enumerated_before_folder_appeared_keeps_newer_inspection(
+    client, site, app, monkeypatch
+):
+    root = batch(site)
+    store = app.state.incoming.settle
+    key = site.source.parent, "Batch/late"
+    entered, release = threading.Event(), threading.Event()
+    real = incoming._enumerate
+    first = []
+
+    def held(config, parent=()):
+        names = real(config, parent)
+        if parent == ("Batch",) and not first:
+            first.append(names)
+            entered.set()
+            assert release.wait(12)
+        return names
+
+    monkeypatch.setattr(incoming, "_enumerate", held)
+    with call_thread(lambda: client.get(nested(key[1]))) as response:
+        try:
+            assert entered.wait(10)
+            (root / "late").mkdir()
+            (root / "late" / "f").write_bytes(b"arrived")
+            row = client.get(nested(key[1])).json()["folder"]
+            assert row["state"] == "ready"
+            published = store.entries[key]
+        finally:
+            release.set()
+    assert response[0].status_code == 404
+    assert "late" not in first[0]
+    assert store.entries[key] == published
+    assert published.revision == row["revision"]
+    assert store.inflight == {}
+
+
+def test_store_adoption_refusal_keeps_inspection_published_meanwhile(
+    client, site, app, monkeypatch
+):
+    batch(site)
+    store = app.state.incoming.settle
+    key = site.source.parent, "Batch/Disk1"
+    revision = children(client, "Batch")[key[1]]["revision"]
+    entered, release = threading.Event(), threading.Event()
+
+    def refuse(*args, **kwargs):
+        entered.set()
+        assert release.wait(12)
+        raise adopt.AdoptionRefused("injected refusal", code="folder_contents")
+
+    monkeypatch.setattr(adopt, "adopt_intake", refuse)
+    with call_thread(lambda: post(client, nested_body(key[1], revision))) as response:
+        try:
+            assert entered.wait(10)
+            assert client.get(nested(key[1])).json()["folder"]["state"] == "ready"
+            published = store.entries[key]
+        finally:
+            release.set()
+    assert response[0].json() == {"status": "refused", **incoming._refusal("folder_contents")}
+    assert published.revision == revision
+    assert store.entries[key] == published
+    assert store.inflight == {}
+    assert_free(app)
+
+
+def test_store_scopes_absence_and_vanishing_to_the_subtree():
+    store = incoming._SettleStore()
+    root = Path("/incoming")
+    now = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    ids = ["Batch", "Batch/Disk1", "Batch/Disk1/day1", "Batch/Disk2", "Batchelor", "Other/Disk1"]
+    for name in ids:
+        with store.observation(root, name) as number:
+            store.inspected(root, name, number, "revision", now, 300)
+    settled = dict(store.entries)
+
+    def tombstones():
+        return {key[1] for key, entry in store.entries.items() if entry.revision is None}
+
+    # A listing speaks only for the folders directly inside the parent it listed.
+    store.absent(root, {"Batch", "Batchelor", "Other"}, store.reserve_listing())
+    store.absent(root, {"Disk1", "Disk2"}, store.reserve_listing(), "Batch")
+    store.absent(root, {"day1"}, store.reserve_listing(), "Batch/Disk1")
+    assert store.entries == settled
+    # A refusal about the folder itself covers its id only.
+    with store.observation(root, "Batch") as number:
+        store.refused(root, "Batch", number, "folder_contents", known=True)
+    assert tombstones() == {"Batch"}
+    # A folder absent from its parent's listing has vanished, with all beneath it.
+    store.absent(root, {"Disk2"}, store.reserve_listing(), "Batch")
+    assert tombstones() == {"Batch", "Batch/Disk1", "Batch/Disk1/day1"}
+    # So has one that was adopted or found missing, whether or not it was itself known.
+    store.refused(root, "Other", store.reserve_listing(), "folder_missing", known=False)
+    assert tombstones() == {"Batch", "Batch/Disk1", "Batch/Disk1/day1", "Other/Disk1"}
+    assert (root, "Other") not in store.entries
+    assert store.entries[(root, "Batch/Disk2")] == settled[(root, "Batch/Disk2")]
+    assert store.entries[(root, "Batchelor")] == settled[(root, "Batchelor")]
+    # An older number never replaces a newer observation.
+    with store.observation(root, "Batch/Disk2") as number:
+        store.inspected(root, "Batch/Disk2", number, "newer", now, 300)
+    store.absent(root, set(), 1, "Batch")
+    store.refused(root, "Batch", 1, "folder_missing", known=True)
+    assert store.entries[(root, "Batch/Disk2")].revision == "newer"
+    assert store.inflight == {}
