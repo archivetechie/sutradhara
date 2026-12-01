@@ -1,6 +1,8 @@
 """Incoming-folder views and serialized Receives through durable adoption.
 
 Each request validates the full site configuration before resolving children.
+A folder id is its path beneath the incoming root; every level of it is checked
+from the root down before anything beneath that level is read.
 Synchronous GETs and threaded Receive work keep I/O off the event loop; ordered
 observations prevent slow inspections from restoring stale settle ages.
 """
@@ -42,6 +44,8 @@ LOG = logging.getLogger(__name__)
 # Keep a route-local seam: adoption's lstat remains independently injectable.
 _lstat = os.lstat
 _FOLDER_REFUSALS = frozenset({"not_a_folder", "folder_contents", "location", "protected_area"})
+# A folder id names at most this many levels beneath the incoming root.
+_MAX_DEPTH = 8
 _REFUSALS = {
     "folder_missing": (
         "This folder cannot be selected from the incoming folder.",
@@ -139,7 +143,10 @@ class _Settled:
 
 
 class _SettleStore:
-    """Publish observations in reservation order, including disappearance tombstones."""
+    """Publish observations in reservation order, including disappearance tombstones.
+
+    A key is (incoming root, folder id); the id is the folder's path beneath the root.
+    """
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -148,6 +155,7 @@ class _SettleStore:
         self.inflight: dict[tuple[Path, str], set[int]] = {}
 
     def reserve_listing(self) -> int:
+        """Reserve a number before an enumeration: a listing's, a detail's or a Receive's."""
         with self.lock:
             self.counter += 1
             return self.counter
@@ -167,11 +175,19 @@ class _SettleStore:
                 if not self.inflight[key]:
                     del self.inflight[key]
 
-    def absent(self, root: Path, names: set[str], number: int) -> None:
-        """Only a complete enumeration may publish absence, including in-flight names."""
+    def absent(self, root: Path, names: set[str], number: int, parent: str | None = None) -> None:
+        """Only a complete enumeration may publish absence, including in-flight names.
+
+        The enumeration speaks for the folders directly inside `parent` (None: the root).
+        One of them that is absent has vanished, with every key beneath it; a key beneath
+        one that is present, or outside `parent`, is left alone.
+        """
+        prefix = "" if parent is None else parent + "/"
         with self.lock:
             for key in self.entries.keys() | self.inflight.keys():
-                if key[0] == root and key[1] not in names:
+                if key[0] != root or not key[1].startswith(prefix):
+                    continue
+                if key[1][len(prefix) :].split("/", 1)[0] not in names:
                     self._tombstone(key, number)
 
     def _tombstone(self, key: tuple[Path, str], number: int) -> None:
@@ -180,12 +196,19 @@ class _SettleStore:
             self.entries[key] = _Settled(number, None, None)
 
     def refused(self, root: Path, name: str, number: int, code: str, *, known: bool) -> None:
+        """A refusal about the folder itself covers its id only; a vanished or adopted
+        folder (`folder_missing`) covers its id and every key beneath it."""
         key = (root, name)
         with self.lock:
-            if code in _FOLDER_REFUSALS or (
-                code == "folder_missing" and (known or key in self.entries)
-            ):
+            if code in _FOLDER_REFUSALS:
                 self._tombstone(key, number)
+            elif code == "folder_missing":
+                if known or key in self.entries:
+                    self._tombstone(key, number)
+                prefix = name + "/"
+                for other in self.entries.keys() | self.inflight.keys():
+                    if other[0] == root and other[1].startswith(prefix):
+                        self._tombstone(other, number)
 
     def inspected(
         self, root: Path, name: str, number: int, revision: str, now: dt.datetime, seconds: int
@@ -342,12 +365,28 @@ def _valid_id(name: str) -> bool:
     return True
 
 
-def _enumerate(config: _Configuration) -> set[str]:
+def _parse_id(text: str) -> tuple[str, ...] | None:
+    """Split a folder id into its 1 to 8 names, joined by "/" beneath the incoming root.
+
+    An empty name (a doubled, leading or trailing "/"), "." or "..", a hidden name and
+    one holding a backslash or NUL fail `_valid_id`, wherever in the id they stand.
+    """
+    segments = tuple(text.split("/"))
+    if len(segments) > _MAX_DEPTH or not all(_valid_id(segment) for segment in segments):
+        return None
+    return segments
+
+
+def _enumerate(config: _Configuration, parent: tuple[str, ...] = ()) -> set[str] | None:
+    """Row 9: the names in the incoming root (503 when unreadable) or in a folder beneath
+    it (None when unreadable; the caller gives that route's outcome)."""
     try:
-        with os.scandir(config.incoming) as scan:
+        with os.scandir(config.incoming.joinpath(*parent)) as scan:
             return {entry.name for entry in scan}
     except OSError:
         LOG.exception("Incoming enumeration failed")
+        if parent:
+            return None
         _error(503, "incoming_unavailable", "The incoming folder could not be read.")
 
 
@@ -370,43 +409,108 @@ def _vanished(child: Path) -> bool:
     return False
 
 
+def _member(
+    config: _Configuration,
+    level: tuple[str, ...],
+    names: set[str],
+    store: _SettleStore,
+    number: int,
+) -> _Resolved | None:
+    """Row 10's membership for one level: its name among its parent's, spelled exactly.
+
+    Answered before any observation is taken, under the number the request reserved
+    before it enumerated, so an id that names no folder is never stored or in flight.
+    """
+    if level[-1] in names:
+        return None
+    store.refused(config.incoming, "/".join(level), number, "folder_missing", known=False)
+    return _Resolved(code="folder_missing", hidden=True)
+
+
+def _locate(
+    config: _Configuration, segments: tuple[str, ...], store: _SettleStore, number: int
+) -> _Resolved | None:
+    """Walk `segments` from the incoming root: rows 9-13 at every level, in order.
+
+    A level is enumerated only after the level above it has passed, so nothing beneath
+    a link, a protected root or a name spelled otherwise is read. Returns the outcome of
+    the first level that fails (published under `number`, reserved by the caller before
+    this walk, for the level it is about), or None when every level may be entered.
+    """
+    for depth in range(1, len(segments) + 1):
+        level = segments[:depth]
+        names = _enumerate(config, level[:-1])
+        if names is None:
+            return _Resolved(code="unreadable")
+        failure = _member(config, level, names, store, number)
+        if failure is not None:
+            return failure
+        failure = _check_level(config, config.incoming.joinpath(*level))
+        if failure is not None:
+            if failure.code is not None:
+                store.refused(config.incoming, "/".join(level), number, failure.code, known=True)
+            return failure
+    return None
+
+
 def _resolve(
     config: _Configuration,
-    name: str,
+    segments: tuple[str, ...],
     names: set[str],
     operator: str,
     label: str,
     engine: Engine,
     store: _SettleStore,
+    number: int,
 ) -> _Resolved:
-    with store.observation(config.incoming, name) as number:
-        result = _inspect_child(config, name, names, operator, label, engine)
+    """Resolve the folder `segments`, whose parent has passed the walk and holds `names`."""
+    failure = _member(config, segments, names, store, number)
+    if failure is not None:
+        return failure
+    folder_id = "/".join(segments)
+    with store.observation(config.incoming, folder_id) as observed:
+        result = _inspect_child(
+            config, config.incoming.joinpath(*segments), operator, label, engine
+        )
         if result.inspection is not None:
             ready = store.inspected(
                 config.incoming,
-                name,
-                number,
+                folder_id,
+                observed,
                 result.inspection.revision,
                 _now(),
                 config.settle_seconds,
             )
             return _Resolved(inspection=result.inspection, ready=ready)
         if result.code is not None:
-            store.refused(config.incoming, name, number, result.code, known=name in names)
+            store.refused(config.incoming, folder_id, observed, result.code, known=True)
         return result
 
 
-def _inspect_child(
+def _find(
     config: _Configuration,
-    name: str,
-    names: set[str],
+    segments: tuple[str, ...],
     operator: str,
     label: str,
     engine: Engine,
+    store: _SettleStore,
 ) -> _Resolved:
-    if name not in names:
-        return _Resolved(code="folder_missing", hidden=True)
-    child = config.incoming / name
+    """One folder for the detail and the Receive: reserve, walk to its parent, resolve it."""
+    number = store.reserve_listing()
+    failure = _locate(config, segments[:-1], store, number)
+    if failure is not None:
+        return failure
+    names = _enumerate(config, segments[:-1])
+    if names is None:
+        return _Resolved(code="unreadable")
+    return _resolve(config, segments, names, operator, label, engine, store, number)
+
+
+def _check_level(config: _Configuration, child: Path) -> _Resolved | None:
+    """Rows 10 (protected roots, lexically) to 13 for one level, never following a link.
+
+    None when the level is an ordinary directory, separate from every protected root.
+    """
     if any(
         adopt._contains(root, child) or adopt._contains(child, root) for root in config.protected
     ):
@@ -428,6 +532,16 @@ def _inspect_child(
         return _Resolved(
             code="folder_missing" if _vanished(child) else "protected_area", hidden=True
         )
+    return None
+
+
+def _inspect_child(
+    config: _Configuration, child: Path, operator: str, label: str, engine: Engine
+) -> _Resolved:
+    """The folder's own level (rows 10-13), then row 14: adoption's inspection."""
+    failure = _check_level(config, child)
+    if failure is not None:
+        return failure
     try:
         inspection = adopt.inspect_folder(
             child,
@@ -450,17 +564,23 @@ def _inspect_child(
         return _Resolved(code="unreadable" if isinstance(exc, OSError) else "refused")
 
 
-def _folder(config: _Configuration, name: str, result: _Resolved) -> dict[str, Any]:
+def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved) -> dict[str, Any]:
     inspection = result.inspection
     state = "refused" if inspection is None else "ready" if result.ready else "still_being_written"
     return {
-        "id": name,
-        "name": name,
-        "path": (config.incoming.relative_to(config.share) / name).as_posix(),
+        "id": "/".join(segments),
+        "name": segments[-1],
+        "path": config.incoming.relative_to(config.share).joinpath(*segments).as_posix(),
         "state": state,
         "eligible": state == "ready",
         "size_bytes": inspection.size_bytes if inspection is not None else None,
         "file_count": inspection.file_count if inspection is not None else None,
+        # Directories directly inside: the screen offers to open a folder that has some.
+        "subfolder_count": sum(
+            kind == "directory" and "/" not in path for path, kind, _, _ in inspection.rows
+        )
+        if inspection is not None
+        else None,
         "last_changed_at": _iso(inspection.last_changed_at) if inspection is not None else None,
         "revision": inspection.revision if inspection is not None else None,
         "refusal": None
@@ -514,43 +634,60 @@ def _viewer(request: Request) -> str:
 
 
 @router.get("/incoming-folders")
-def list_incoming(request: Request) -> dict[str, Any]:
+def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]:
+    """The folders directly inside `parent`, or inside the incoming root without one."""
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
     state: _IncomingState = request.app.state.incoming
+    above: tuple[str, ...] = ()
+    if parent is not None:
+        parsed = _parse_id(parent)
+        if parsed is None:
+            _error(404, "not_found", "This incoming folder was not found.")
+        above = parsed
+        failure = _locate(config, above, state.settle, state.settle.reserve_listing())
+        if failure is not None:
+            if failure.hidden:
+                _error(404, "not_found", "This incoming folder was not found.")
+            _error(503, "incoming_unavailable", "The incoming folder could not be read.")
     number = state.settle.reserve_listing()
-    names = _enumerate(config)
-    state.settle.absent(config.incoming, names, number)
+    names = _enumerate(config, above)
+    if names is None:
+        _error(503, "incoming_unavailable", "The incoming folder could not be read.")
+    state.settle.absent(config.incoming, names, number, parent)
     folders = []
     with _read_engine(request.app.state.engine) as engine:
         for name in sorted(names, key=lambda name: (name.casefold(), name)):
-            if not _valid_id(name):
+            # Row 6: a name that cannot be an id, or one a level too deep, is omitted.
+            if not _valid_id(name) or len(above) == _MAX_DEPTH:
                 continue
-            result = _resolve(config, name, names, operator, name, engine, state.settle)
+            child = (*above, name)
+            result = _resolve(config, child, names, operator, name, engine, state.settle, number)
             if not result.hidden:
-                folders.append(_folder(config, name, result))
+                folders.append(_folder(config, child, result))
     return {
         "as_of": _iso(_now()),
         "settle_seconds": config.settle_seconds,
         "adoption": state.adoption(),
+        "parent": parent,
         "folders": folders,
     }
 
 
-@router.get("/incoming-folders/{folder_id}")
+@router.get("/incoming-folders/{folder_id:path}")
 def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
-    if not _valid_id(folder_id):
+    segments = _parse_id(folder_id)
+    if segments is None:
         _error(404, "not_found", "This incoming folder was not found.")
-    names = _enumerate(config)
     state: _IncomingState = request.app.state.incoming
     with _read_engine(request.app.state.engine) as engine:
-        result = _resolve(config, folder_id, names, operator, folder_id, engine, state.settle)
+        result = _find(config, segments, operator, segments[-1], engine, state.settle)
     if result.hidden:
         _error(404, "not_found", "This incoming folder was not found.")
     return {
-        "folder": _folder(config, folder_id, result),
+        "folder": _folder(config, segments, result),
         "directories": _directories(result.inspection),
     }
 
@@ -674,6 +811,7 @@ def _receive_worker(
     request_hash: str,
     config: _Configuration,
     body: _ReceiveRequest,
+    segments: tuple[str, ...],
 ) -> dict[str, Any]:
     """Own the slot through exposure, record insertion and read-engine disposal."""
     with state.state_lock:
@@ -690,45 +828,45 @@ def _receive_worker(
 
     try:
         with _read_engine(app_engine) as engine:
-            names = _enumerate(config)
-            result = _resolve(
-                config, body.folder_id, names, key[0], body.name, engine, state.settle
-            )
+            result = _find(config, segments, key[0], body.name, engine, state.settle)
             if result.inspection is None:
                 return _post_refusal(result.code or "refused", problems=result.problems)
             if result.inspection.revision != body.revision:
                 return _post_refusal("folder_changed")
             if not result.ready:
                 return _post_refusal("still_being_written", settle_seconds=config.settle_seconds)
-            try:
-                adopted = adopt.adopt_intake(
-                    config.incoming / body.folder_id,
-                    landing_root=config.landing,
-                    share_root=config.share,
-                    restored_root=config.restored,
-                    previews_root=config.previews,
-                    artifactclass=config.artifactclass,
-                    operator=key[0],
-                    engine=engine,
-                    label=body.name,
-                    expected_revision=body.revision,
-                    progress=progress,
-                )
-            except adopt.AdoptionRefused as exc:
-                LOG.exception("Incoming adoption refused")
-                with state.settle.observation(config.incoming, body.folder_id) as number:
+            # Reserved before adoption reads the folder: a refusal must not outrank an
+            # inspection published while adoption ran.
+            with state.settle.observation(config.incoming, body.folder_id) as number:
+                try:
+                    adopted = adopt.adopt_intake(
+                        config.incoming.joinpath(*segments),
+                        landing_root=config.landing,
+                        share_root=config.share,
+                        restored_root=config.restored,
+                        previews_root=config.previews,
+                        artifactclass=config.artifactclass,
+                        operator=key[0],
+                        engine=engine,
+                        label=body.name,
+                        expected_revision=body.revision,
+                        progress=progress,
+                    )
+                except adopt.AdoptionRefused as exc:
+                    LOG.exception("Incoming adoption refused")
                     state.settle.refused(
                         config.incoming, body.folder_id, number, exc.code, known=True
                     )
-                return _post_refusal(exc.code, problems=exc.problems)
-            except adopt.AdoptionFailed:
-                LOG.exception("Incoming adoption failed")
-                return {
-                    "status": "failed",
-                    "code": "adoption_failed",
-                    "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-                    "next_action": "Tell the archive administrator before receiving it again.",
-                }
+                    return _post_refusal(exc.code, problems=exc.problems)
+                except adopt.AdoptionFailed:
+                    LOG.exception("Incoming adoption failed")
+                    return {
+                        "status": "failed",
+                        "code": "adoption_failed",
+                        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+                        "next_action": "Tell the archive administrator before receiving it again.",
+                    }
+            # A fresh number once adoption has returned: the folder, and all beneath it, left.
             with state.settle.observation(config.incoming, body.folder_id) as number:
                 state.settle.refused(
                     config.incoming, body.folder_id, number, "folder_missing", known=True
@@ -773,7 +911,8 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
     if replay is not None:
         return replay
     config = await anyio.to_thread.run_sync(_configuration, app_engine)
-    if not _valid_id(body.folder_id):
+    segments = _parse_id(body.folder_id)
+    if segments is None:
         return _post_refusal("folder_missing")
     if not safe_component(body.name):
         return _post_refusal("name_invalid")
@@ -797,7 +936,7 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
         }
     try:
         return await anyio.to_thread.run_sync(
-            _receive_worker, app_engine, state, token, key, request_hash, config, body
+            _receive_worker, app_engine, state, token, key, request_hash, config, body, segments
         )
     finally:
         # No await: cancellation before a worker starts releases its reservation.
