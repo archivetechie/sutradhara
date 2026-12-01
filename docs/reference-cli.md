@@ -150,6 +150,14 @@ distinct offending paths and the exact remainder. Original basename becomes
 `Label`; the absolute original path becomes `Source-Ref`; `Source-Kind` is `share`.
 The minted id must remain a safe hand-over fallback of at most 200 UTF-8 bytes.
 
+`sutra intake adopt` refuses (exit 2) a basename that another delivery already
+holds as its name: any catalogued delivery whatever its state, a desk receive that
+was not aborted, or a folder directly in the landing root whose `bag-info.txt`
+`Label` or `.receiving.json` `label` names it, a receive still copying in included.
+Names are compared after Unicode canonical normalisation and case folding (NFD,
+casefold, NFC), so capitals do not count and, for example, "ß" matches "ss". The
+command has no label option: rename the folder and adopt it again.
+
 Exit 0 prints the exposed id and path, awaiting watcher registration. It does not
 mean registration or tape work has completed. The watcher independently validates
 the bytes; successful stable adoption and registration require two full reads.

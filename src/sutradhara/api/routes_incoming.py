@@ -79,6 +79,7 @@ _REFUSALS = {
         "This name does not meet the archive's naming rule for folders.",
         "Choose another name.",
     ),
+    "name_taken": adopt.NAME_TAKEN_REFUSAL,
     "still_being_written": (
         "The server needs to see this folder unchanged for a while longer before receiving it.",
         "Check again in {m} minutes.",
@@ -831,8 +832,12 @@ def _receive_worker(
     config: _Configuration,
     body: _ReceiveRequest,
     segments: tuple[str, ...],
+    name: str,
 ) -> dict[str, Any]:
-    """Own the slot through exposure, record insertion and read-engine disposal."""
+    """Own the slot through exposure, record insertion and read-engine disposal.
+
+    `name` is the delivery's effective name; `body.name` stays as it was sent.
+    """
     with state.state_lock:
         if state.current is None or state.current["token"] is not token:
             return {}
@@ -847,7 +852,7 @@ def _receive_worker(
 
     try:
         with _read_engine(app_engine) as engine:
-            result = _find(config, segments, key[0], body.name, engine, state.settle)
+            result = _find(config, segments, key[0], name, engine, state.settle)
             if result.inspection is None:
                 return _post_refusal(result.code or "refused", problems=result.problems)
             if result.inspection.revision != body.revision:
@@ -867,7 +872,7 @@ def _receive_worker(
                         artifactclass=config.artifactclass,
                         operator=key[0],
                         engine=engine,
-                        label=body.name,
+                        label=name,
                         expected_revision=body.revision,
                         progress=progress,
                     )
@@ -933,7 +938,9 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
     segments = _parse_id(body.folder_id)
     if segments is None:
         return _post_refusal("folder_missing")
-    if not safe_component(body.name):
+    # The name sent, without surrounding space; left empty, the folder's own name.
+    name = adopt.effective_name(body.name, segments[-1])
+    if not safe_component(name):
         return _post_refusal("name_invalid")
     token = object()
     started_at = _iso(_now())
@@ -947,7 +954,7 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
         state.current = {
             "token": token,
             "folder_id": body.folder_id,
-            "name": body.name,
+            "name": name,
             "started_at": started_at,
             "started": False,
             "bytes_done": None,
@@ -955,7 +962,16 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
         }
     try:
         return await anyio.to_thread.run_sync(
-            _receive_worker, app_engine, state, token, key, request_hash, config, body, segments
+            _receive_worker,
+            app_engine,
+            state,
+            token,
+            key,
+            request_hash,
+            config,
+            body,
+            segments,
+            name,
         )
     finally:
         # No await: cancellation before a worker starts releases its reservation.
