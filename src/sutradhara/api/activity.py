@@ -14,8 +14,10 @@ from pathlib import Path
 
 from sqlalchemy import Engine, select
 
+from sutradhara.api.routes_devices import _receive_progress_payload
 from sutradhara.catalog.session import make_session_factory
 from sutradhara.grpc import store as grpc_store
+from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.status import intake_status
 
 MAX_ACTIVITY_ROWS = 200
@@ -24,6 +26,12 @@ MAX_ACTIVITY_DAYS = 30
 BAD_TERMINAL_STATUSES = {"quarantined", "discrepancy"}
 TERMINAL_STATUSES = {"verified", "quarantined", "discrepancy", "aborted"}
 _PATH_SEPARATORS = {"/", "\\"}
+_PROGRESS_KEYS = (
+    "bytesReceived",
+    "bytesTotal",
+    "verificationBytesVerified",
+    "verificationBytesTotal",
+)
 logger = logging.getLogger(__name__)
 
 
@@ -32,6 +40,7 @@ def read_activity(
     *,
     days: int = 7,
     now: dt.datetime | None = None,
+    progress_registry: ReceiveProgressRegistry | None = None,
 ) -> dict[str, object]:
     """Return the ``GET /api/activity`` read model from durable receive state."""
 
@@ -60,6 +69,23 @@ def read_activity(
     )
     modeled_rows = [_activity_row(row) for row, _started in ordered_window]
     intakes = modeled_rows[:MAX_ACTIVITY_ROWS]
+    registry = progress_registry if progress_registry is not None else ReceiveProgressRegistry()
+    # Use the status already observed for this row, and read progress only after
+    # the cap. The existing helper owns all ledger/live/sidecar counter semantics.
+    for (row, _started), item in zip(ordered_window[:MAX_ACTIVITY_ROWS], intakes, strict=True):
+        status = str(item["status"])
+        stage = (
+            "copying_in"
+            if status in {"streaming", "committing"}
+            else "checking"
+            if status == "verifying"
+            else None
+        )
+        item["journeyStage"] = stage
+        item["progress"] = None
+        if stage is not None:
+            progress = _receive_progress_payload(row, status, registry)
+            item["progress"] = {key: progress[key] for key in _PROGRESS_KEYS}
     verified_today = [
         _activity_row(row) for row, _started in today_rows if _status_for(row)[0] == "verified"
     ]

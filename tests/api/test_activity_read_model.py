@@ -125,6 +125,8 @@ def test_activity_read_model_materializes_contract_fields_and_aggregates(
         "bytesTotal",
         "bytesReceived",
         "errors",
+        "journeyStage",
+        "progress",
     }
     assert intakes[0]["sourceLabel"] == "mac-2"
     assert intakes[0]["operator"] == "other"
@@ -144,6 +146,8 @@ def test_activity_read_model_materializes_contract_fields_and_aggregates(
         "bytesTotal": 12,
         "bytesReceived": 12,
         "errors": [],
+        "journeyStage": None,
+        "progress": None,
     }
 
 
@@ -331,3 +335,26 @@ def _write_marker(
     intake_dir = landing_root / intake_id
     intake_dir.mkdir(parents=True, exist_ok=True)
     (intake_dir / marker_name).write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_activity_progress_without_registry_and_default_window(
+    api_engine: Engine, tmp_path: Path
+) -> None:
+    """An absent registry keeps durable progress and the existing seven-day default."""
+    from sutradhara.grpc.progress import ReceiveProgressRegistry
+
+    now = dt.datetime(2026, 12, 1, 12, tzinfo=dt.UTC)
+    _insert_intake(api_engine, tmp_path, intake_id="checking", state="committed", created_at=now)
+    _write_receipts(tmp_path, "checking", [9])
+    without = read_activity(api_engine, now=now)
+    explicit = read_activity(
+        api_engine, days=7, now=now, progress_registry=ReceiveProgressRegistry()
+    )
+    assert without == explicit
+    assert without["intakes"][0]["journeyStage"] == "checking"
+    assert without["intakes"][0]["progress"] == {
+        "bytesReceived": 9,
+        "bytesTotal": 9,
+        "verificationBytesVerified": None,
+        "verificationBytesTotal": None,
+    }

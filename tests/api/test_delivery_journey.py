@@ -108,7 +108,7 @@ def _both(client: TestClient, intake_id: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "case,stage,code,cover,clean",
+    ("case", "stage", "code", "cover", "clean"),
     [
         ("plain", None, None, False, False),
         ("waiting", "waiting_for_tape", None, False, False),
@@ -281,7 +281,7 @@ def test_completion_paths(api_engine: Engine, outcome: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "root,destination",
+    ("root", "destination"),
     [
         ("/team", "/team/../secret"),
         ("/", "/delivery"),
@@ -328,7 +328,7 @@ def _intent(
 
 
 @pytest.mark.parametrize(
-    "case,label,source_ref,expected_label,expected_paths",
+    ("case", "label", "source_ref", "expected_label", "expected_paths"),
     [
         ("absolute", "/private/card", "/private/card/DCIM", None, None),
         ("backslash", "card\\label", "safe/nested", None, ["safe/nested"]),
@@ -430,3 +430,79 @@ def test_media_ids_partial_cover_and_malformed_copies(api_engine: Engine) -> Non
     assert after["tape_media_ids"] == ["a:tape.1", "z-tape"]
     assert after["tape_written_at"] == before["tape_written_at"]
     assert after["tape_checked_at"] == before["tape_checked_at"]
+
+
+def test_page_batches_preserve_delivery_evidence(api_engine: Engine) -> None:
+    """The page's aggregate queries cannot mix evidence between deliveries."""
+    from sqlalchemy import event
+
+    app = make_api_app(api_engine)
+    with session_scope(api_engine) as session:
+        pool = _add_pool(
+            session, artifactclass="original", pool_id="tape", kind=BackendKind.REM_TAPE
+        )
+        for index in range(50):
+            intake = _intake(session, f"batch-{index:02}")
+            intake.created_at = BASE + dt.timedelta(minutes=index)
+            intake.registered_at = TIMES[1]
+            item = _item(session, intake, "shared-name.mov")
+            # Same hash and received name: only the delivery-qualified member covers.
+            if index % 2 == 0:
+                copy = _tape_copy(session, _member(session, item), pool, f"tape-{index:02}")
+                _receipt(session, copy, TIMES[3])
+    statements: list[str] = []
+
+    def count(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    counts = []
+    event.listen(api_engine, "before_cursor_execute", count)
+    try:
+        client = TestClient(app)
+        for limit in (10, 50):
+            statements.clear()
+            response = client.get(f"/api/ui/intakes?limit={limit}", headers=auth_headers("viewer"))
+            assert response.status_code == 200
+            counts.append(len(statements))
+            rows = response.json()["intakes"]
+            assert len(rows) == limit
+            for row in rows:
+                index = int(row["intake_id"].split("-")[1])
+                covered = index % 2 == 0
+                assert row["journey_stage"] == ("tape_checked" if covered else "waiting_for_tape")
+                assert row["tape_media_ids"] == ([f"tape-{index:02}"] if covered else [])
+                assert row["tape_written_at"] == (TIMES[2].isoformat() if covered else None)
+                assert row["tape_checked_at"] == (TIMES[3].isoformat() if covered else None)
+    finally:
+        event.remove(api_engine, "before_cursor_execute", count)
+    # A page may need an extra ORM select-in chunk, but not a query per delivery.
+    assert abs(counts[1] - counts[0]) <= 2, counts
+
+
+def test_history_ties_follow_contract_kind_order(api_engine: Engine, tmp_path: Path) -> None:
+    app = make_api_app(api_engine)
+    with session_scope(api_engine) as session:
+        intake = _intake(session)
+        intake.registered_at = BASE
+        intake.quarantined_at = BASE
+        intake.retention_state = "handed_over"
+        pool = _add_pool(
+            session, artifactclass="original", pool_id="tape", kind=BackendKind.REM_TAPE
+        )
+        copy = _tape_copy(session, _member(session, _item(session, intake, "clip.mov")), pool)
+        copy.first_observed_at = BASE
+        _receipt(session, copy, BASE)
+        _event(session, intake, at=BASE, detail={"destination_path": "/team/Delivery"})
+    _insert_intake(api_engine, tmp_path, intake_id="delivery", source_ref=None, created_at=BASE)
+    row = _both(TestClient(app), "delivery")
+    assert row["history"] == [
+        {"kind": kind, "at": BASE.isoformat()}
+        for kind in (
+            "copy_in_started",
+            "check_failed",
+            "checked",
+            "tape_written",
+            "tape_checked",
+            "handed_over",
+        )
+    ]

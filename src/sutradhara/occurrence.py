@@ -64,8 +64,13 @@ class CoverageTimes:
 
 
 def _original_predicate(intake: Intake) -> Any:
+    return _originals((intake.intake_id,))
+
+
+def _originals(intake_ids: Sequence[str]) -> Any:
+    """The original-occurrence predicate for one or more deliveries."""
     return and_(
-        IngestItem.intake_id == intake.intake_id,
+        IngestItem.intake_id.in_(intake_ids),
         ~select(AssetDerivation.id)
         .where(AssetDerivation.derived_item_id == IngestItem.id)
         .correlate(IngestItem)
@@ -98,11 +103,18 @@ def _stored_name() -> Any:
 
 
 def _required_pools(session: Session, intake: Intake) -> Any:
-    if intake.handover_team_root is None:
+    return _required_pools_for_intakes(session, (intake,))
+
+
+def _required_pools_for_intakes(session: Session, intakes: Sequence[Intake]) -> Any:
+    """Resolve each distinct original class once for the supplied obligated deliveries."""
+    if any(intake.handover_team_root is None for intake in intakes):
         raise ValueError("occurrence coverage requires a handover obligation")
     rows: list[tuple[str, str, int]] = []
     classes = session.scalars(
-        select(IngestItem.artifactclass).where(_original_predicate(intake)).distinct()
+        select(IngestItem.artifactclass)
+        .where(_originals([intake.intake_id for intake in intakes]))
+        .distinct()
     )
     for artifactclass in classes:
         try:
@@ -156,7 +168,14 @@ def _covering_query(required: Any) -> Any:
 
 def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
     """Count each original once, using one aggregate coverage statement."""
-    required = _required_pools(session, intake)
+    return _occurrence_coverages(session, (intake,))[intake.intake_id]
+
+
+def _occurrence_coverages(
+    session: Session, intakes: Sequence[Intake]
+) -> dict[str, OccurrenceCoverage]:
+    """Count original coverage for a page using the same classification for single reads."""
+    required = _required_pools_for_intakes(session, intakes)
     name = _stored_name()
     members = (
         select(BundleMember.id)
@@ -200,29 +219,38 @@ def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
         else_="not_enqueued",
     )
     classified = (
-        select(IngestItem.size_bytes.label("size_bytes"), bucket.label("bucket"))
-        .where(_original_predicate(intake))
+        select(
+            IngestItem.intake_id.label("intake_id"),
+            IngestItem.size_bytes.label("size_bytes"),
+            bucket.label("bucket"),
+        )
+        .where(_originals([intake.intake_id for intake in intakes]))
         .subquery()
     )
-    counts = {
-        str(kind): CoverageCount(int(files), int(size))
-        for kind, files, size in session.execute(
-            select(classified.c.bucket, func.count(), func.sum(classified.c.size_bytes)).group_by(
-                classified.c.bucket
-            )
-        )
-    }
+    counts: dict[str, dict[str, CoverageCount]] = {intake.intake_id: {} for intake in intakes}
+    for intake_id, kind, files, size in session.execute(
+        select(
+            classified.c.intake_id,
+            classified.c.bucket,
+            func.count(),
+            func.sum(classified.c.size_bytes),
+        ).group_by(classified.c.intake_id, classified.c.bucket)
+    ):
+        counts[intake_id][kind] = CoverageCount(int(files), int(size))
     zero = CoverageCount(0, 0)
-    return OccurrenceCoverage(
-        total=CoverageCount(
-            sum(count.files for count in counts.values()),
-            sum(count.bytes for count in counts.values()),
-        ),
-        not_enqueued=counts.get("not_enqueued", zero),
-        enqueued=counts.get("enqueued", zero),
-        quarantined=counts.get("quarantined", zero),
-        verified=counts.get("verified", zero),
-    )
+    return {
+        intake_id: OccurrenceCoverage(
+            total=CoverageCount(
+                sum(count.files for count in buckets.values()),
+                sum(count.bytes for count in buckets.values()),
+            ),
+            not_enqueued=buckets.get("not_enqueued", zero),
+            enqueued=buckets.get("enqueued", zero),
+            quarantined=buckets.get("quarantined", zero),
+            verified=buckets.get("verified", zero),
+        )
+        for intake_id, buckets in counts.items()
+    }
 
 
 def occurrence_coverage_holds(session: Session, intake: Intake) -> list[str]:
@@ -251,26 +279,50 @@ def _covering_copy_figures(
     sum of their item ids, and the sum of the squares of those ids' remainders
     modulo ``_FIGURE_MODULUS``. The hand-over binds a prepared receipt by these.
     """
-    required = _required_pools(session, intake)
+    return _covering_copy_figures_for_intakes(session, (intake,))[intake.intake_id]
+
+
+def _covering_copy_figures_for_intakes(
+    session: Session, intakes: Sequence[Intake]
+) -> dict[str, tuple[tuple[int, int, int, int], ...]]:
+    """The covering-copy funnel, grouped by delivery as well as copy."""
+    required = _required_pools_for_intakes(session, intakes)
     remainder = IngestItem.id % _FIGURE_MODULUS
     query = (
         _covering_query(required)
-        .add_columns(func.count(), func.sum(IngestItem.id), func.sum(remainder * remainder))
+        .add_columns(
+            IngestItem.intake_id,
+            func.count(),
+            func.sum(IngestItem.id),
+            func.sum(remainder * remainder),
+        )
         .select_from(IngestItem)
         .join(required, required.c.artifactclass == IngestItem.artifactclass)
-        .where(_original_predicate(intake))
-        .group_by(Copy.id)
-        .order_by(Copy.id)
+        .where(_originals([intake.intake_id for intake in intakes]))
+        .group_by(IngestItem.intake_id, Copy.id)
+        .order_by(IngestItem.intake_id, Copy.id)
     )
-    return tuple(
-        (int(copy_id), int(count), int(id_sum), int(square_sum))
-        for copy_id, count, id_sum, square_sum in session.execute(query)
-    )
+    figures: dict[str, list[tuple[int, int, int, int]]] = {
+        intake.intake_id: [] for intake in intakes
+    }
+    for copy_id, intake_id, count, id_sum, square_sum in session.execute(query):
+        figures[intake_id].append((int(copy_id), int(count), int(id_sum), int(square_sum)))
+    return {intake_id: tuple(rows) for intake_id, rows in figures.items()}
 
 
 def _covering_copy_ids(session: Session, intake: Intake) -> tuple[int, ...]:
     """Return distinct covering copies, even when other pools remain uncovered."""
-    return tuple(entry[0] for entry in _covering_copy_figures(session, intake))
+    return _covering_copy_ids_for_intakes(session, (intake,))[intake.intake_id]
+
+
+def _covering_copy_ids_for_intakes(
+    session: Session, intakes: Sequence[Intake]
+) -> dict[str, tuple[int, ...]]:
+    """Project copy ids from the shared per-delivery covering-copy figures."""
+    return {
+        intake_id: tuple(entry[0] for entry in figures)
+        for intake_id, figures in _covering_copy_figures_for_intakes(session, intakes).items()
+    }
 
 
 def _receipt_rows(session: Session, intake: Intake) -> Sequence[Row[Any]]:
@@ -322,7 +374,14 @@ def coverage_times(session: Session, intake: Intake) -> CoverageTimes:
     The outer join leaves a missing-pool class incomplete. Written coverage is
     independent of receipts; clean coverage uses the same predicate as preview.
     """
-    required = _required_pools(session, intake)
+    return _coverage_times_for_intakes(session, (intake,))[intake.intake_id]
+
+
+def _coverage_times_for_intakes(
+    session: Session, intakes: Sequence[Intake]
+) -> dict[str, CoverageTimes]:
+    """Compute both coverage clocks per delivery in one final aggregate statement."""
+    required = _required_pools_for_intakes(session, intakes)
     written = (
         _covering_query(required)
         .with_only_columns(func.min(Copy.first_observed_at))
@@ -336,30 +395,42 @@ def coverage_times(session: Session, intake: Intake) -> CoverageTimes:
         .scalar_subquery()
     )
     pairs = (
-        select(written.label("written"), checked.label("checked"))
+        select(
+            IngestItem.intake_id.label("intake_id"),
+            written.label("written"),
+            checked.label("checked"),
+        )
         .select_from(IngestItem)
         .outerjoin(required, required.c.artifactclass == IngestItem.artifactclass)
-        .where(_original_predicate(intake))
+        .where(_originals([intake.intake_id for intake in intakes]))
         .subquery()
     )
-    total, written_count, written_at, checked_count, checked_at = session.execute(
+    rows = session.execute(
         select(
+            pairs.c.intake_id,
             func.count(),
             func.count(pairs.c.written),
             func.max(pairs.c.written),
             func.count(pairs.c.checked),
             func.max(pairs.c.checked),
-        ).select_from(pairs)
-    ).one()
+        )
+        .select_from(pairs)
+        .group_by(pairs.c.intake_id)
+    )
 
-    def complete(count: int, value: dt.datetime | None) -> dt.datetime | None:
+    def complete(total: int, count: int, value: dt.datetime | None) -> dt.datetime | None:
         if not total or count != total or value is None:
             return None
         if value.tzinfo is None:
             value = value.replace(tzinfo=dt.UTC)
         return value.astimezone(dt.UTC)
 
-    return CoverageTimes(complete(written_count, written_at), complete(checked_count, checked_at))
+    result = {intake.intake_id: CoverageTimes(None, None) for intake in intakes}
+    for intake_id, total, written_count, written_at, checked_count, checked_at in rows:
+        result[intake_id] = CoverageTimes(
+            complete(total, written_count, written_at), complete(total, checked_count, checked_at)
+        )
+    return result
 
 
 def preview_deadline(session: Session, intake: Intake) -> dt.datetime | None:
