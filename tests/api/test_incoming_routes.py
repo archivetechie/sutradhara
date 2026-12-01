@@ -1938,3 +1938,82 @@ def test_store_scopes_absence_and_vanishing_to_the_subtree():
     store.refused(root, "Batch", 1, "folder_missing", known=True)
     assert store.entries[(root, "Batch/Disk2")].revision == "newer"
     assert store.inflight == {}
+
+
+# CLA-2D-S1: the listing leaves out the per-file open probe; the detail and a Receive keep it.
+
+
+def spy_opens(monkeypatch, site, deny=None):
+    """Record every `os.open` inside the incoming folder; `deny` cannot be opened."""
+    real = os.open
+    opened = []
+
+    def spy(path, *args, **kwargs):
+        if site.source.parent in Path(path).parents:
+            opened.append(Path(path))
+            if Path(path) == deny:
+                raise PermissionError(errno.EACCES, "private open denial", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(adopt.os, "open", spy)
+    return opened
+
+
+def test_listing_opens_no_file_and_detail_still_does(client, site, monkeypatch):
+    root = batch(site)
+    opened = spy_opens(monkeypatch, site)
+    top = children(client)
+    inside = children(client, "Batch")
+    assert opened == []
+    assert set(top) == {"Batch", site.source.name}
+    assert (top["Batch"]["state"], top["Batch"]["file_count"], top["Batch"]["size_bytes"]) == (
+        "ready",
+        3,
+        19,
+    )
+    assert [row["state"] for row in inside.values()] == ["ready", "ready"]
+    # The detail of the same folder probes its file and reports the same row.
+    found = client.get(nested("Batch/Disk1")).json()
+    assert opened == [root / "Disk1" / "day1" / "a"]
+    assert found["folder"] == inside["Batch/Disk1"]
+
+
+def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, app, monkeypatch):
+    root = batch(site)
+    advance = pin_clock(monkeypatch)
+    spy_opens(monkeypatch, site, deny=root / "Disk1" / "day1" / "a")
+    children(client)
+    children(client, "Batch")
+    advance(300)
+    assert children(client)["Batch"]["state"] == "ready"
+    listed = children(client, "Batch")["Batch/Disk1"]
+    assert listed["state"] == "ready"
+    found = client.get(nested("Batch/Disk1"))
+    assert found.status_code == 200
+    assert_refused(found.json()["folder"], "folder_contents")
+    assert found.json()["folder"]["refusal"]["problems"] == ["day1/a"]
+    assert "private open denial" not in found.text
+    # Accepted: that refusal resets the folder's settle age for the listing.
+    again = children(client, "Batch")["Batch/Disk1"]
+    assert (again["state"], again["revision"]) == ("still_being_written", listed["revision"])
+    advance(300)
+    assert children(client, "Batch")["Batch/Disk1"]["state"] == "ready"
+    real_adopt = adopt.adopt_intake
+    calls = []
+
+    def receive(*args, **kwargs):
+        calls.append(kwargs)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "adopt_intake", receive)
+    before = _tree(site.share)
+    response = post(client, nested_body("Batch/Disk1", listed["revision"]))
+    assert response.json() == {
+        "status": "refused",
+        **incoming._refusal("folder_contents", problems=("day1/a",)),
+    }
+    assert calls == []
+    assert _tree(site.share) == before
+    assert sorted(os.listdir(site.landing)) == []
+    assert records(site) == []
+    assert_free(app)
