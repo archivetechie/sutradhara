@@ -10,7 +10,6 @@ import os
 import shutil
 import sqlite3
 import stat
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +23,6 @@ from sutradhara import intake_adopt as adopt
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from sutradhara.catalog.session import make_engine, make_read_only_engine, session_scope
 from sutradhara.cli.main import cli
-from sutradhara.grpc import servicer
 from sutradhara.grpc.store import GrpcIntake
 from sutradhara.intake_watch import process_landing_once
 from sutradhara_receive import core
@@ -486,20 +484,20 @@ def pinned_id(monkeypatch):
     monkeypatch.setattr(
         adopt, "dt", SimpleNamespace(UTC=dt.UTC, datetime=SimpleNamespace(now=lambda tz: now))
     )
-    monkeypatch.setattr(
-        servicer.uuid, "uuid4", lambda: uuid.UUID("12345678123456781234567812345678")
-    )
-    return "20261129-ada-human-12345678123456781234567812345678"
+    monkeypatch.setattr(core, "_draw_intake_id_suffix", lambda: "kmtx")
+    monkeypatch.delenv("SUTRA_WINDOW_TIMEZONE", raising=False)
+    return "20261129-0632-ada-human-kmtx"
 
 
 @pytest.mark.parametrize("collision", ["disk", "dangling", "intake", "grpc"])
 def test_adopt_id_collisions(adopt_site, pinned_id, monkeypatch, collision):
     site = adopt_site
+    # Separate from generator exhaustion: the minter now skips each of these
+    # plants, so force the returned candidate to reach adoption's own
+    # admission guards (lstat, then the two catalogue reads).
+    monkeypatch.setattr(adopt, "_mint_intake_id", lambda *args: pinned_id)
     if collision == "disk":
         (site.landing / pinned_id).mkdir()
-        # Separate from generator exhaustion: force the returned candidate's
-        # ordinary disk collision to reach adoption's own lstat admission guard.
-        monkeypatch.setattr(adopt, "_mint_intake_id", lambda *args: pinned_id)
     elif collision == "dangling":
         (site.landing / pinned_id).symlink_to("absent")
     else:
@@ -539,13 +537,13 @@ def test_adopt_generator_exhaustion(adopt_site, pinned_id):
 @pytest.mark.parametrize("length", [200, 201])
 def test_adopt_id_byte_boundary(adopt_site, pinned_id, length):
     site = adopt_site
-    options = site.kwargs() | {"operator": "a" * (length - 42)}
+    options = site.kwargs() | {"operator": "a" * (length - 19)}
     if length == 201:
         _assert_refused(site, options=options, contains="200 UTF-8 bytes")
     else:
         result = adopt.adopt_intake(site.source, **options)
         assert len(result.intake_id.encode()) == 200
-        assert result.intake_id == "20261129-" + "a" * 158 + "-12345678123456781234567812345678"
+        assert result.intake_id == "20261129-0632-" + "a" * 181 + "-kmtx"
 
 
 def test_adopt_pinned_generator_and_human(adopt_site, pinned_id):

@@ -24,25 +24,28 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import grpc
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
+from sqlalchemy.orm import Session
 
 from sutradhara._proto import intake_pb2, intake_pb2_grpc
 from sutradhara.api import store as api_store
 from sutradhara.artifactclass_policy import ArtifactClassPolicyError, get_artifactclass_policy
+from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import make_session_factory
 from sutradhara.grpc import assembly, readback
 from sutradhara.grpc import ca as grpc_ca
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.status import intake_status
+from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
     CANONICALIZATION_VERSION,
     DATA_DIR_NAME,
     ReceiveError,
     canonicalize_manifest_path,
     safe_payload_path,
-    slug_operator,
 )
+from sutradhara_receive.core import _landing_entry_exists, mint_intake_id
 
 LOG = logging.getLogger(__name__)
 LEASE_LOST_DETAIL = "source lease lost during upload"
@@ -90,8 +93,15 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         identity = self._identity(context)
         self._validate_start_request(request, context)
         now = dt.datetime.now(dt.UTC)
-        intake_id = _mint_intake_id(identity.operator, now, self.config.landing_root)
+        try:
+            intake_id = _mint_intake_id(
+                identity.operator, now, self.config.landing_root, self.config.engine
+            )
+        except ValueError as exc:
+            # A bad site zone setting: refuse before anything is written.
+            _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
         intake_dir = self.config.landing_root / intake_id
+        made_intake_dir = False
         try:
             factory = make_session_factory(self.config.engine)
             with factory.begin() as session:
@@ -113,6 +123,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     )
                 elif decision.state == "claimed":
                     intake_dir.mkdir(parents=True, mode=0o755)
+                    made_intake_dir = True
                     (intake_dir / DATA_DIR_NAME).mkdir()
                     (intake_dir / ".incoming").mkdir()
                     _write_json(
@@ -165,7 +176,8 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 planned_bytes_total=_planned_bytes_total(request),
             )
         except Exception:
-            if intake_dir.exists():
+            # Remove only the folder this call made: one already there is someone else's.
+            if made_intake_dir and intake_dir.exists():
                 shutil.rmtree(intake_dir)
             raise
         return intake_pb2.StartIntakeResponse(intake_id=intake_id)
@@ -797,13 +809,28 @@ def _planned_bytes_total(request: Any) -> int | None:
     return value if value > 0 else None
 
 
-def _mint_intake_id(operator: str, now: dt.datetime, landing_root: Path) -> str:
-    prefix = f"{now:%Y%m%d}-{slug_operator(operator)}"
-    for _ in range(100):
-        candidate = f"{prefix}-{uuid.uuid4().hex}"
-        if not (landing_root / candidate).exists():
-            return candidate
-    raise RuntimeError("could not mint unique intake id")
+def _mint_intake_id(operator: str, now: dt.datetime, landing_root: Path, engine: Engine) -> str:
+    """Mint a delivery id in site time that neither the landing folder nor the catalogue holds.
+
+    Every path that runs with a catalogue mints here. A bad site zone setting is
+    `site_zone()`'s `ValueError`, raised before anything is read or written.
+    """
+    zone = site_zone()
+    with Session(engine) as session:
+
+        def taken(candidate: str) -> bool:
+            if _landing_entry_exists(landing_root, candidate):
+                return True
+            for table in (Intake, grpc_store.GrpcIntake):
+                held = session.scalar(select(table.intake_id).where(table.intake_id == candidate))
+                if held is not None:
+                    return True
+            return False
+
+        try:
+            return mint_intake_id(operator, now, zone, taken)
+        except ReceiveError as exc:
+            raise RuntimeError("could not mint unique intake id") from exc
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:

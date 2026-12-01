@@ -36,10 +36,15 @@ from sutradhara_receive import (
     canonicalize_manifest_path,
     hash_payload_tree,
     read_bag_info,
-    slug_operator,
     tagmanifest_text,
 )
-from sutradhara_receive.core import BAGIT_TEXT, _is_package_boundary
+from sutradhara_receive.core import (
+    BAGIT_TEXT,
+    INTAKE_ID_ALPHABET,
+    INTAKE_ID_SUFFIX_LENGTH,
+    _is_package_boundary,
+    format_intake_id,
+)
 
 # The refusal of a name another delivery already has: the reason, then the next action.
 NAME_TAKEN_REFUSAL = (
@@ -497,7 +502,9 @@ def inspect_folder(
     _residue(landing_root)
     source = _real_directory(folder, code="not_a_folder")
     _check_roots(source, roots)
-    identifier = f"{now:%Y%m%d}-{slug_operator(operator)}-" + "0" * 32
+    identifier = format_intake_id(
+        operator, now, dt.UTC, INTAKE_ID_ALPHABET[0] * INTAKE_ID_SUFFIX_LENGTH
+    )
     if not handover_fs.safe_component(identifier):
         raise AdoptionRefused(
             "operator slug yields an unsafe intake id or exceeds 200 UTF-8 bytes",
@@ -569,7 +576,7 @@ def _adopt_intake(
     source = _real_directory(folder, code="not_a_folder")
     _check_roots(source, roots)
     try:
-        identifier = _mint_intake_id(operator, now, landing_root)
+        identifier = _mint_intake_id(operator, now, landing_root, engine)
     except (OSError, RuntimeError, ValueError) as exc:
         raise AdoptionRefused(f"cannot mint intake id: {exc}", code="configuration") from exc
     if not handover_fs.safe_component(identifier):

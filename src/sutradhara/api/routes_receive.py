@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime as dt
 import hashlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -25,6 +27,7 @@ from sutradhara.api.sources import resolve_source as default_resolve_source
 from sutradhara.artifactclass_policy import ArtifactClassPolicyError, get_artifactclass_policy
 from sutradhara.catalog.models import ArtifactClassPolicyRecord
 from sutradhara.catalog.session import make_session_factory, session_scope
+from sutradhara.grpc import servicer
 from sutradhara.intake import register_intake
 from sutradhara_receive import ReceiveError, ReceiveResult, receive_source
 
@@ -237,10 +240,24 @@ def _receive_and_register(
         source_ref=source.source_id,
         artifactclass=body.artifactclass,
         label=body.label,
+        intake_id_minter=_catalogue_minter(request.app.state.engine),
     )
     with session_scope(request.app.state.engine) as session:
         register_impl(session, result.intake_dir, artifactclass=body.artifactclass)
     return {"intakeId": result.intake_id, "status": "received"}
+
+
+def _catalogue_minter(engine: Any) -> Callable[[str, dt.datetime, Path], str]:
+    """Return the server's minter (site time, landing folder and catalogue) for a receive."""
+
+    def mint(operator: str, now: dt.datetime, landing_root: Path) -> str:
+        try:
+            return servicer._mint_intake_id(operator, now, landing_root, engine)
+        except RuntimeError as exc:
+            # Exhaustion: the receive's own error, so the route answers 400 and frees the key.
+            raise ReceiveError(str(exc)) from exc
+
+    return mint
 
 
 def _artifactclasses(engine: Any) -> list[dict[str, str]]:

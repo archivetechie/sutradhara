@@ -8,6 +8,8 @@
   "constants": {
     "BAG_PROFILE": "bagit-1.0",
     "CANONICALIZATION_VERSION": "receive-bagit-path-v2",
+    "INTAKE_ID_ALPHABET": "bcdfghjkmnpqrstvwxz",
+    "INTAKE_ID_SUFFIX_LENGTH": 4,
     "PACKAGE_GLOBS": [
       "*.fcpbundle",
       "*.photoslibrary",

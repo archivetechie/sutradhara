@@ -16,6 +16,7 @@ import os
 import posixpath
 import queue
 import re
+import secrets
 import shutil
 import stat
 import tarfile
@@ -68,6 +69,8 @@ TAGMANIFEST_NAME = "tagmanifest-sha256.txt"
 PACKAGE_INDEX_NAME = "package-index.json"
 VERIFY_SIDECAR_NAME = "verify.json"
 MAX_DEVICE_REL_PATH = 1024
+INTAKE_ID_ALPHABET = "bcdfghjkmnpqrstvwxz"
+INTAKE_ID_SUFFIX_LENGTH = 4
 _DEVICE_DRIVE_PREFIX = re.compile(r"^[A-Za-z]:")
 _BAG_TAG_FILES = (BAGIT_NAME, BAG_INFO_NAME, MANIFEST_NAME)
 _COPY_BUFFER_BYTES = 1024 * 1024
@@ -402,13 +405,17 @@ def receive_source(
     verify: str = "staged",
     atomic_observer: AtomicWriteObserver | None = None,
     after_copy_hook: Callable[[Path, tuple[FileReceipt, ...]], None] | None = None,
+    intake_id_minter: Callable[[str, dt.datetime, Path], str] | None = None,
 ) -> ReceiveResult:
     """Receive one source tree into a contract-compliant landing intake.
 
-    Bare receives always mint a new intake id. Resume is explicit and must name a
-    prior sentinel-less intake whose `.receiving.json` records the original
-    source and parameters. Sources are treated as read-only and must be quiescent:
-    each regular file is stat-guarded before and after the read.
+    Bare receives always mint a new intake id: from `intake_id_minter(operator,
+    started_at, landing_root)` when a caller with a catalogue passes one, otherwise
+    in this computer's time zone against the landing folder alone. Resume is
+    explicit and must name a prior sentinel-less intake whose `.receiving.json`
+    records the original source and parameters. Sources are treated as read-only
+    and must be quiescent: each regular file is stat-guarded before and after the
+    read.
     """
 
     verify = _normalize_verify_mode(verify)
@@ -427,6 +434,7 @@ def receive_source(
             verify=verify,
             atomic_observer=atomic_observer,
             after_copy_hook=after_copy_hook,
+            intake_id_minter=intake_id_minter,
         )
 
     started_at = now or _utcnow()
@@ -441,7 +449,7 @@ def receive_source(
         source_root = Path(source).resolve()
         _validate_source_root(source_root)
         _validate_landing_relationship(source_root, landing_root)
-        intake_id = _mint_intake_id(operator, started_at, landing_root)
+        intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)
         intake_dir = landing_root / intake_id
         intake_dir.mkdir(mode=0o755)
         receiving = _receiving_payload(
@@ -589,6 +597,7 @@ def _receive_source_native(
     verify: str,
     atomic_observer: AtomicWriteObserver | None,
     after_copy_hook: Callable[[Path, tuple[FileReceipt, ...]], None] | None,
+    intake_id_minter: Callable[[str, dt.datetime, Path], str] | None,
 ) -> ReceiveResult:
     started_at = now or _utcnow()
     landing_root = Path(landing).resolve()
@@ -598,7 +607,7 @@ def _receive_source_native(
         if source is None:
             raise ReceiveError("receive requires SOURCE unless --resume is used")
         source_arg: Path | None = Path(source).resolve()
-        intake_id = _mint_intake_id(operator, started_at, landing_root)
+        intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)
     else:
         source_arg = None
         intake_id = resume
@@ -2811,13 +2820,56 @@ def _receiving_payload(
     }
 
 
-def _mint_intake_id(operator: str, now: dt.datetime, landing_root: Path) -> str:
-    prefix = f"{now:%Y%m%d}-{slug_operator(operator)}"
+def _draw_intake_id_suffix() -> str:
+    return "".join(secrets.choice(INTAKE_ID_ALPHABET) for _ in range(INTAKE_ID_SUFFIX_LENGTH))
+
+
+def format_intake_id(
+    operator: str, started_at: dt.datetime, zone: dt.tzinfo | None, suffix: str
+) -> str:
+    """Return `YYYYMMDD-HHMM-<operator slug>-<suffix>` for a receive's first start.
+
+    The date and time are `started_at` read in `zone`; `None` is this computer's
+    zone. A `started_at` without a zone is refused: Python would take it as
+    local time and date the id from the wrong instant.
+    """
+
+    if started_at.tzinfo is None or started_at.utcoffset() is None:
+        raise ValueError("an intake id needs a start time that carries its time zone")
+    return f"{started_at.astimezone(zone):%Y%m%d-%H%M}-{slug_operator(operator)}-{suffix}"
+
+
+def mint_intake_id(
+    operator: str,
+    started_at: dt.datetime,
+    zone: dt.tzinfo | None,
+    taken: Callable[[str], bool],
+) -> str:
+    """Return the first of up to 100 drawn intake ids that `taken` does not hold."""
+
     for _ in range(100):
-        candidate = f"{prefix}-{uuid.uuid4().hex}"
-        if not (landing_root / candidate).exists():
+        candidate = format_intake_id(operator, started_at, zone, _draw_intake_id_suffix())
+        if not taken(candidate):
             return candidate
     raise ReceiveError("could not mint a unique intake id")
+
+
+def _landing_entry_exists(landing_root: Path, name: str) -> bool:
+    """Whether the landing folder holds any entry of this name, a dangling link included."""
+
+    try:
+        os.lstat(landing_root / name)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _mint_intake_id(operator: str, now: dt.datetime, landing_root: Path) -> str:
+    """Mint for an edge program: this computer's zone, the landing folder alone."""
+
+    return mint_intake_id(
+        operator, now, None, lambda candidate: _landing_entry_exists(landing_root, candidate)
+    )
 
 
 def _validate_source_root(source: Path) -> None:

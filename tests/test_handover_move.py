@@ -2427,7 +2427,7 @@ def test_adopt_real_handover_preserves_original_folder(site, tmp_path, case):
             restored_root=restored,
             previews_root=previews,
             artifactclass="original",
-            operator="a" * 158 if case == "unsafe-id-boundary" else "human",
+            operator="a" * 181 if case == "unsafe-id-boundary" else "human",
             engine=ro,
         )
     finally:

@@ -8,16 +8,17 @@
 use serde_json::{Value, json};
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use sutradhara_receive::{
-    BAG_PROFILE, ReceiveOptions, ReceiveSourceResult, VerifyMode, resume_receive_source,
-    slug_operator, sweep_orphans, verify_destination, verify_pending,
+    BAG_PROFILE, INTAKE_ID_ALPHABET, INTAKE_ID_SUFFIX_LENGTH, ReceiveOptions, ReceiveSourceResult,
+    VerifyMode, resume_receive_source, slug_operator, sweep_orphans, verify_destination,
+    verify_pending,
 };
-use time::OffsetDateTime;
-use uuid::Uuid;
+use time::{OffsetDateTime, UtcOffset};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -156,8 +157,18 @@ fn run_receive(args: &[String]) -> Result<u8, String> {
 
     let now = OffsetDateTime::now_utc();
     let operator = operator.unwrap_or_else(default_operator);
+    // A resume keeps its own id. A new receive dates its id on this computer's
+    // clock and zone, and refuses before any write when the zone is unknown.
+    let intake_id = match &resume {
+        Some(resume) => resume.clone(),
+        None => {
+            let offset = UtcOffset::local_offset_at(now)
+                .map_err(|_| "this computer's UTC offset cannot be determined".to_string())?;
+            mint_intake_id(&operator, now.to_offset(offset), &landing)?
+        }
+    };
     let options = ReceiveOptions {
-        intake_id: mint_intake_id(&operator, now),
+        intake_id,
         created_at: iso_utc(now),
         bagging_date: bagging_date(now),
         source_kind,
@@ -424,15 +435,56 @@ fn print_json(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn mint_intake_id(operator: &str, now: OffsetDateTime) -> String {
-    format!(
-        "{:04}{:02}{:02}-{}-{}",
-        now.year(),
-        u8::from(now.month()),
-        now.day(),
-        slug_operator(operator),
-        Uuid::new_v4().simple()
-    )
+/// Mint `YYYYMMDD-HHMM-<operator slug>-<4 letters>` from the receive's start in
+/// local time, taking the first of up to 100 candidates the landing folder does
+/// not hold.
+fn mint_intake_id(operator: &str, local: OffsetDateTime, landing: &Path) -> Result<String, String> {
+    mint_intake_id_with(operator, local, landing, draw_intake_id_suffix)
+}
+
+fn mint_intake_id_with(
+    operator: &str,
+    local: OffsetDateTime,
+    landing: &Path,
+    mut draw: impl FnMut() -> Result<String, String>,
+) -> Result<String, String> {
+    let prefix = format!(
+        "{:04}{:02}{:02}-{:02}{:02}-{}",
+        local.year(),
+        u8::from(local.month()),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        slug_operator(operator)
+    );
+    for _ in 0..100 {
+        let candidate = format!("{prefix}-{}", draw()?);
+        // Any entry of that name is taken, a dangling link included.
+        match fs::symlink_metadata(landing.join(&candidate)) {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("could not mint a unique intake id".to_string())
+}
+
+/// Draw the id's letters uniformly: a random byte below 247 (13 x 19) maps to
+/// `ALPHABET[byte % 19]`; the nine bytes above it are skipped, not folded in.
+fn draw_intake_id_suffix() -> Result<String, String> {
+    let alphabet = INTAKE_ID_ALPHABET.as_bytes();
+    let limit = (256 / alphabet.len()) * alphabet.len();
+    let mut suffix = String::with_capacity(INTAKE_ID_SUFFIX_LENGTH);
+    while suffix.len() < INTAKE_ID_SUFFIX_LENGTH {
+        let mut bytes = [0_u8; 16];
+        getrandom::fill(&mut bytes).map_err(|error| error.to_string())?;
+        for byte in bytes.map(usize::from) {
+            if byte < limit && suffix.len() < INTAKE_ID_SUFFIX_LENGTH {
+                suffix.push(char::from(alphabet[byte % alphabet.len()]));
+            }
+        }
+    }
+    Ok(suffix)
 }
 
 fn iso_utc(now: OffsetDateTime) -> String {
@@ -468,4 +520,104 @@ fn print_help() {
     eprintln!("usage: sutra-receive [run] [SOURCE] --landing LANDING --source-kind KIND [--json]");
     eprintln!("       sutra-receive sweep --landing LANDING [--json]");
     eprintln!("       sutra-receive verify-pending --landing LANDING [--json]");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::{Date, Month};
+
+    const ALPHABET: &str = "bcdfghjkmnpqrstvwxz";
+
+    fn local_start() -> OffsetDateTime {
+        Date::from_calendar_date(2026, Month::December, 1)
+            .unwrap()
+            .with_hms(12, 0, 59)
+            .unwrap()
+            .assume_offset(UtcOffset::from_hms(5, 30, 0).unwrap())
+    }
+
+    fn two_draws() -> (
+        std::rc::Rc<std::cell::Cell<usize>>,
+        impl FnMut() -> Result<String, String>,
+    ) {
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = count.clone();
+        let draw = move || {
+            seen.set(seen.get() + 1);
+            Ok(if seen.get() == 1 { "bbbb" } else { "cccc" }.to_string())
+        };
+        (count, draw)
+    }
+
+    #[test]
+    fn suffix_draws_cover_the_alphabet_at_every_position() {
+        let mut seen = vec![std::collections::BTreeSet::new(); 4];
+        for _ in 0..10_000 {
+            let suffix = draw_intake_id_suffix().unwrap();
+            assert_eq!(suffix.len(), 4, "{suffix}");
+            for (position, letter) in suffix.chars().enumerate() {
+                assert!(ALPHABET.contains(letter), "{suffix}");
+                seen[position].insert(letter);
+            }
+        }
+        let every_letter: std::collections::BTreeSet<char> = ALPHABET.chars().collect();
+        for letters in seen {
+            assert_eq!(letters, every_letter);
+        }
+    }
+
+    #[test]
+    fn mint_skips_a_directory_at_the_first_candidate() {
+        let landing = tempfile::tempdir().unwrap();
+        let planted = landing.path().join("20261201-1200-op-name-bbbb");
+        fs::create_dir(&planted).unwrap();
+        fs::write(planted.join("kept.mov"), b"someone else's delivery").unwrap();
+        let (count, draw) = two_draws();
+
+        let minted = mint_intake_id_with("Op/../Name", local_start(), landing.path(), draw);
+
+        assert_eq!(minted.unwrap(), "20261201-1200-op-name-cccc");
+        assert_eq!(count.get(), 2);
+        assert_eq!(
+            fs::read(planted.join("kept.mov")).unwrap(),
+            b"someone else's delivery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mint_skips_a_dangling_link_at_the_first_candidate() {
+        let landing = tempfile::tempdir().unwrap();
+        let planted = landing.path().join("20261201-1200-op-name-bbbb");
+        std::os::unix::fs::symlink("absent", &planted).unwrap();
+        let (count, draw) = two_draws();
+
+        let minted = mint_intake_id_with("Op/../Name", local_start(), landing.path(), draw);
+
+        assert_eq!(minted.unwrap(), "20261201-1200-op-name-cccc");
+        assert_eq!(count.get(), 2);
+        assert!(
+            fs::symlink_metadata(&planted)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!planted.exists());
+    }
+
+    #[test]
+    fn mint_gives_up_after_a_hundred_taken_candidates() {
+        let landing = tempfile::tempdir().unwrap();
+        fs::create_dir(landing.path().join("20261201-1200-op-name-bbbb")).unwrap();
+        let mut draws = 0;
+
+        let minted = mint_intake_id_with("Op/../Name", local_start(), landing.path(), || {
+            draws += 1;
+            Ok("bbbb".to_string())
+        });
+
+        assert_eq!(minted.unwrap_err(), "could not mint a unique intake id");
+        assert_eq!(draws, 100);
+    }
 }
