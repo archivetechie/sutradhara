@@ -4,17 +4,49 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from click.testing import CliRunner
+from sqlalchemy import select
 
+from sutradhara import archive_fanout
 from sutradhara import intake_adopt as adopt
+from sutradhara.archive_bundle import BundleStateError, _append, enqueue_artifact
+from sutradhara.archive_fanout import RemArchiveBuilder
+from sutradhara.archive_restore import (
+    RemArchiveExtractor,
+    resolve_member_asset_hash,
+    restore_asset,
+)
+from sutradhara.catalog.models import (
+    ArtifactClassPolicyRecord,
+    ArtifactClassPool,
+    Backend,
+    Bundle,
+    BundleMember,
+    Intake,
+    Pool,
+)
+from sutradhara.catalog.session import session_scope
+from sutradhara.cli.main import cli
 from sutradhara.grpc.assembly import assemble_committed_bag
-from sutradhara_receive import bag_info_metadata, read_bag_info, validate_bag
+from sutradhara.intake import register_intake
+from sutradhara.rem_archive_cli import resolve_rem_bin
+from sutradhara_receive import (
+    PACKAGE_INDEX_NAME,
+    bag_info_metadata,
+    read_bag_info,
+    receive_source,
+    validate_bag,
+)
 from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import post, receive_body
 from tests.api.test_incoming_routes import site as site
+from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+from tests.test_archive_window import _FixNight
 from tests.test_grpc_assembly import _entry, _facts, _row
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
@@ -138,3 +170,373 @@ def test_t1_adopt_writes_the_same_labels_from_its_now(client, site, monkeypatch,
         labels.get("Bagging-Timezone"),
         labels.get("Receive-Started"),
     ) == expected
+
+
+# --- G2: the tag set in every batch (R3-R6) ---------------------------------------
+
+_TAG_SET = ("bag-info.txt", "bagit.txt", "manifest-sha256.txt", "tagmanifest-sha256.txt")
+_SPANNING_FILES = {
+    "a.bin": b"a" * 120,
+    "b.bin": b"b" * 120,  # crosses the 200-byte target: the accumulator rolls
+    "c.bin": b"c" * 20,  # opens the next accumulator
+    "z-alone.bin": b"z" * 250,  # at least the target: a bundle of its own
+}
+
+
+def _tag_members(session, intake_id: str) -> dict[str, dict[str, BundleMember]]:
+    """Bundle id -> tag file name -> member, for one delivery's tag members."""
+    rows: dict[str, dict[str, BundleMember]] = {}
+    for member in session.scalars(select(BundleMember)):
+        tag = (member.source_metadata or {}).get("delivery_tag")
+        if tag is not None and tag["intake_id"] == intake_id:
+            assert tag["file"] not in rows.get(member.bundle_id, {})
+            rows.setdefault(member.bundle_id, {})[tag["file"]] = member
+    return rows
+
+
+def _delivery_members(session, intake_id: str) -> list[str]:
+    prefix = f"{intake_id}/"
+    return sorted(
+        name
+        for name in session.scalars(select(BundleMember.member_path))
+        if name[: len(prefix)] == prefix
+    )
+
+
+def _enqueue_held(tmp_path, monkeypatch):
+    monkeypatch.setenv("SUTRA_ENQUEUE_LOCK_PATH", str(tmp_path / "run" / "enqueue-held.lock"))
+    return CliRunner().invoke(cli, ["archive", "enqueue-held"])
+
+
+def _enqueue_intake(intake_id: str):
+    return CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", intake_id])
+
+
+def _assert_tag_set(session, held: Path, intake_id: str, rows, names) -> None:
+    """One bundle's tag members: exact names, the held files' bytes, the marker and no lineage."""
+    assert set(rows) == set(names)
+    for name, member in rows.items():
+        data = (held / name).read_bytes()
+        assert member.member_path == f"{intake_id}/{name}"
+        assert Path(member.source_path) == held / name
+        assert member.file_sha256 == member.logical_asset_hash == hashlib.sha256(data).digest()
+        assert member.size_bytes == len(data)
+        assert member.source_metadata == {"delivery_tag": {"intake_id": intake_id, "file": name}}
+        assert member.transforms == []
+
+
+def test_t2_every_batch_of_a_delivery_holds_its_tag_set(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch)
+    held = tmp_path / "whole"
+    _c2_register_bag(eng, held, _SPANNING_FILES)
+    result = _enqueue_held(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    assert result.output.splitlines() == ["whole"]
+    with session_scope(eng) as session:
+        bundles = {bundle.id: bundle for bundle in session.scalars(select(Bundle))}
+        originals = {
+            name: bundle_id
+            for name, bundle_id in session.execute(
+                select(BundleMember.member_path, BundleMember.bundle_id)
+            )
+            if "/data/" in name
+        }
+        assert set(originals) == {f"whole/data/{name}" for name in _SPANNING_FILES}
+        rolled = bundles[originals["whole/data/a.bin"]]
+        tail = bundles[originals["whole/data/c.bin"]]
+        alone = bundles[originals["whole/data/z-alone.bin"]]
+        assert originals["whole/data/b.bin"] == rolled.id
+        assert len({rolled.id, tail.id, alone.id}) == len(bundles) == 3
+        assert {bundle.status for bundle in bundles.values()} == {"open"}
+        # Marked at its target by an original; opened marked; and a tag append never marks.
+        assert rolled.archive_id == f"archive-{rolled.id}"
+        assert alone.archive_id == f"archive-{alone.id}"
+        assert tail.archive_id is None
+        tags = _tag_members(session, "whole")
+        assert set(tags) == set(bundles)
+        for bundle_id, rows in tags.items():
+            _assert_tag_set(session, held, "whole", rows, _TAG_SET)
+            assert {member.artifactclass for member in rows.values()} == {"photos"}
+            assert bundles[bundle_id].member_count == len(
+                [name for name, holder in originals.items() if holder == bundle_id]
+            ) + len(_TAG_SET)
+        tag_bytes = sum((held / name).stat().st_size for name in _TAG_SET)
+        assert tail.total_bytes == 20 + tag_bytes
+        before = _delivery_members(session, "whole")
+        assert len(before) == len(_SPANNING_FILES) + 3 * len(_TAG_SET)
+
+    # A package delivery's tag set is five files: package-index.json is listed in its tagmanifest.
+    source = tmp_path / "package-source"
+    (source / "A001.fcpbundle" / "Event").mkdir(parents=True)
+    (source / "A001.fcpbundle" / "Event" / "clip.mov").write_bytes(b"clip")
+    received = receive_source(
+        source,
+        landing=tmp_path / "packages",
+        source_kind="card",
+        operator="C2",
+        artifactclass="photos",
+    )
+    with session_scope(eng) as session:
+        outcome = register_intake(session, received.intake_dir, cloud_backend_name="none")
+        assert outcome.status == "registered", outcome
+        package_id = outcome.intake_id
+        session.get(Intake, package_id).handover_team_root = "/team"
+    result = _enqueue_held(tmp_path, monkeypatch)
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    assert result.output.splitlines() == [package_id]
+    with session_scope(eng) as session:
+        (rows,) = _tag_members(session, package_id).values()
+        _assert_tag_set(
+            session, Path(received.intake_dir), package_id, rows, (*_TAG_SET, PACKAGE_INDEX_NAME)
+        )
+
+    # A direct enqueue of the same delivery adds nothing; a second held pass selects nothing.
+    again = _enqueue_intake("whole")
+    assert again.exit_code == 0, again.output or repr(again.exception)
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "whole") == before
+        assert sum(len(rows) for rows in _tag_members(session, "whole").values()) == 12
+    second = _enqueue_held(tmp_path, monkeypatch)
+    assert second.exit_code == 0, second.output or repr(second.exception)
+    assert second.output == ""
+    eng.dispose()
+
+
+def test_t2b_only_the_funnel_writes_the_delivery_tag_marker(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch)
+    for identifier, size in (("one", 250), ("two", 260)):
+        _c2_register_bag(eng, tmp_path / identifier, {"alone.bin": identifier.encode() * size})
+    _c2_register_bag(eng, tmp_path / "small", {"small.bin": b"small"})
+    for identifier in ("one", "two", "small"):
+        result = _enqueue_intake(identifier)
+        assert result.exit_code == 0, result.output or repr(result.exception)
+    marker = {"delivery_tag": {"intake_id": "one", "file": "bag-info.txt"}}
+    source = tmp_path / "one" / "bag-info.txt"
+    digest = hashlib.sha256(source.read_bytes()).digest()
+    size = source.stat().st_size
+
+    def append(session, bundle, **changes):
+        arguments = dict(
+            bundle=bundle,
+            artifactclass="photos",
+            logical_asset_hash=digest,
+            member_path="one/bag-info.txt",
+            source_path=str(source),
+            size_bytes=size,
+            file_sha256=digest,
+            source=source,
+            metadata={},
+        )
+        return _append(session, **{**arguments, **changes})
+
+    def bundle_of(session, name):
+        return session.get(
+            Bundle,
+            session.scalar(select(BundleMember.bundle_id).where(BundleMember.member_path == name)),
+        )
+
+    with session_scope(eng) as session:
+        policy = session.get(ArtifactClassPolicyRecord, "photos")
+        count = len(list(session.scalars(select(BundleMember))))
+        # The public entry refuses the reserved key, and adds nothing.
+        with pytest.raises(BundleStateError, match="reserved"):
+            enqueue_artifact(
+                session,
+                artifactclass="photos",
+                policy=policy,
+                logical_asset_hash=digest,
+                source_path=source,
+                member_path="plain.txt",
+                source_metadata=marker,
+            )
+        assert len(list(session.scalars(select(BundleMember)))) == count
+
+        # The funnel refuses the key without its own argument, in an open unmarked bundle
+        # that accepts the same member without the key.
+        unmarked = bundle_of(session, "small/data/small.bin")
+        assert (unmarked.status, unmarked.archive_id) == ("open", None)
+        with pytest.raises(BundleStateError, match="reserved"):
+            append(session, unmarked, member_path="plain.txt", metadata=dict(marker))
+        _, plain, created = append(session, unmarked, member_path="plain.txt")
+        assert created
+        assert plain.source_metadata is None
+
+        # A marked open bundle holding an original of the delivery accepts its tag member.
+        marked = bundle_of(session, "one/data/alone.bin")
+        assert (marked.status, marked.archive_id) == ("open", f"archive-{marked.id}")
+        session.delete(
+            session.scalars(
+                select(BundleMember).where(
+                    BundleMember.bundle_id == marked.id,
+                    BundleMember.member_path == "one/bag-info.txt",
+                )
+            ).one()
+        )
+        marked.member_count -= 1
+        marked.total_bytes -= size
+        session.flush()
+        with pytest.raises(BundleStateError, match="already marked"):
+            append(session, marked)
+        _, member, created = append(session, marked, delivery_tag=("one", "bag-info.txt"))
+        assert created
+        assert (member.bundle_id, member.member_path) == (marked.id, "one/bag-info.txt")
+        assert member.source_metadata == marker
+
+        # A marked open bundle holding another delivery's original, and none of this one's, refuses it.
+        other = bundle_of(session, "two/data/alone.bin")
+        assert (other.status, other.archive_id) == ("open", f"archive-{other.id}")
+        with pytest.raises(BundleStateError, match="holds no original of delivery 'one'"):
+            append(session, other, delivery_tag=("one", "bag-info.txt"))
+        # The name is the delivery's own, one component, never under data/.
+        for name, tag in (
+            ("two/bag-info.txt", ("one", "bag-info.txt")),
+            ("one/data", ("one", "data")),
+            ("one/sub/bag-info.txt", ("one", "sub/bag-info.txt")),
+        ):
+            with pytest.raises(BundleStateError, match="is not named"):
+                append(session, marked, member_path=name, delivery_tag=tag)
+        assert _tag_members(session, "one").keys() == {marked.id}
+    eng.dispose()
+
+
+def test_t2c_a_pool_outside_the_rem_object_family_refuses_the_delivery(
+    tmp_path, monkeypatch
+) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    with session_scope(eng) as session:
+        backend_id = session.scalar(select(Backend.id))
+        session.add(Pool(id="shelf-pool", backend_id=backend_id, representation="d2tar-raw"))
+        session.add(ArtifactClassPool(artifactclass="photos", pool_id="shelf-pool", active=True))
+    _c2_register_bag(eng, tmp_path / "two-pools", {"one.bin": b"one"})
+    result = _enqueue_intake("two-pools")
+    assert result.exit_code == 1
+    assert result.output == (
+        "Error: bag-tag-config: class photos targets pool shelf-pool (d2tar-raw); "
+        "tag files go only to REM-OBJECT pools\n"
+    )
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "two-pools") == []
+        assert list(session.scalars(select(Bundle))) == []
+    eng.dispose()
+
+
+@pytest.mark.parametrize("fault", ["bag-info", "manifest", "listed-absent", "link"])
+def test_t3_a_changed_tag_file_holds_the_whole_delivery(tmp_path, monkeypatch, fault) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    held = tmp_path / "changed"
+    _c2_register_bag(eng, held, {"one.bin": b"one"})
+    if fault == "bag-info":
+        with (held / "bag-info.txt").open("a") as stream:
+            stream.write("Label: changed after registration\n")
+        refusal = (
+            "bag-tag-hold: changed: bag-info.txt: differs from its digest in tagmanifest-sha256.txt"
+        )
+    elif fault == "manifest":
+        with (held / "manifest-sha256.txt").open("a") as stream:
+            stream.write(f"{'0' * 64}  data/added.bin\n")
+        refusal = "bag-tag-hold: changed: manifest-sha256.txt: differs from the registered manifest digest"
+    elif fault == "listed-absent":
+        with (held / "tagmanifest-sha256.txt").open("a") as stream:
+            stream.write(f"{'0' * 64}  package-index.json\n")
+        refusal = f"bag-tag-hold: changed: package-index.json: is absent from {held}"
+    else:
+        (held / "bagit.txt").rename(held / "bagit.real")
+        (held / "bagit.txt").symlink_to(held / "bagit.real")
+        refusal = "bag-tag-hold: changed: bagit.txt: is a link, not a regular file"
+    result = _enqueue_intake("changed")
+    assert result.exit_code == 1
+    assert result.output == f"Error: {refusal}\n"
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "changed") == []
+    # The held pass refuses it with the same text, which is what the window lists.
+    held_pass = _enqueue_held(tmp_path, monkeypatch)
+    assert held_pass.exit_code == 1
+    assert f"'changed': {refusal}" in held_pass.output
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "changed") == []
+        assert session.get(Intake, "changed").retention_state == "held"
+    eng.dispose()
+
+
+def test_t3_files_outside_the_tag_set_change_nothing(tmp_path, monkeypatch) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    held = tmp_path / "beside"
+    _c2_register_bag(eng, held, {"one.bin": b"one"})
+    (held / "intake.json").write_text('{"rewritten": true}\n')
+    (held / "handed-over.json").write_text("{}\n")
+    (held / "notes.txt").write_text("not listed\n")
+    result = _enqueue_intake("beside")
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "beside") == sorted(
+            ["beside/data/one.bin", *(f"beside/{name}" for name in _TAG_SET)]
+        )
+    eng.dispose()
+
+
+@pytest.mark.parametrize(
+    "name", ["intake.json", "handed-over.json", ".receiving.json", "verify.json"]
+)
+def test_t3_a_never_tag_name_in_the_tagmanifest_is_refused(tmp_path, monkeypatch, name) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
+    held = tmp_path / "listed"
+    _c2_register_bag(eng, held, {"one.bin": b"one"})
+    (held / name).write_text("{}\n")
+    digest = hashlib.sha256((held / name).read_bytes()).hexdigest()
+    with (held / "tagmanifest-sha256.txt").open("a") as stream:
+        stream.write(f"{digest}  {name}\n")
+    result = _enqueue_intake("listed")
+    assert result.exit_code == 1
+    assert result.output.startswith(f"Error: bag-tag-hold: listed: {name}: ")
+    with session_scope(eng) as session:
+        assert _delivery_members(session, "listed") == []
+    eng.dispose()
+
+
+def test_t4_the_window_writes_the_tag_members_and_restore_returns_them(
+    tmp_path, monkeypatch
+) -> None:
+    eng = _c2_cli_catalog(tmp_path, monkeypatch)
+    held = tmp_path / "whole"
+    _c2_register_bag(eng, held, _SPANNING_FILES)
+    rem_bin = resolve_rem_bin()
+    night = _FixNight(eng, tmp_path, monkeypatch, real_enqueue=True)
+    night.builder = lambda: RemArchiveBuilder(rem_bin=rem_bin)
+    validated: list[set[str]] = []
+    real_validate = archive_fanout.validate_built_members
+
+    def validate(target, artifact, members):
+        real_validate(target, artifact, members)
+        validated.append({member.member_path for member in members})
+
+    monkeypatch.setattr(archive_fanout, "validate_built_members", validate)
+    result = night.run(seconds=600)
+    assert result.line["enqueue_errors"] == []
+    with session_scope(eng) as session:
+        bundles = {bundle.id: bundle.status for bundle in session.scalars(select(Bundle))}
+        assert len(bundles) == 3
+        assert set(bundles.values()) == {"sealed"}
+        assert sorted(result.line["flushed"]) == sorted(bundles)
+        tags = _tag_members(session, "whole")
+        assert set(tags) == set(bundles)
+        # Every build was checked member by member against the catalogue, tag members included.
+        assert len(validated) == 3
+        for members in validated:
+            assert {f"whole/{name}" for name in _TAG_SET} <= members
+        assert set().union(*validated) == set(_delivery_members(session, "whole"))
+        backend_id = session.scalar(select(Backend.id))
+        for name in _TAG_SET:
+            digest = resolve_member_asset_hash(
+                session, artifactclass="photos", member_name=f"whole/{name}"
+            )
+            destination = tmp_path / f"restored-{name}"
+            restore_asset(
+                session,
+                asset_hash=digest,
+                artifactclass="photos",
+                destination=destination,
+                backends={backend_id: night.backend},
+                extractor=RemArchiveExtractor(rem_bin),
+            )
+            assert destination.read_bytes() == (held / name).read_bytes()
+    eng.dispose()

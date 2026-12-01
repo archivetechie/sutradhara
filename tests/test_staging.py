@@ -69,7 +69,28 @@ def test_c2_registered_no_transform_reads(engine, tmp_path, monkeypatch):
     payload = b"registered payload" * 10
     source.write_bytes(payload)
     digest = hashlib.sha256(payload).digest()
-    (root / "manifest-sha256.txt").write_text("registered fixture\n")
+    import datetime as dt
+
+    from sutradhara_receive import bag_info_metadata, write_bagit_files
+
+    # Real tag files over the payload: the enqueue archives them beside the original.
+    write_bagit_files(
+        root,
+        entries={"member.bin": digest.hex()},
+        metadata=bag_info_metadata(
+            intake_id="registered",
+            source_kind="card",
+            operator="C2",
+            source_ref=None,
+            artifactclass="photo",
+            label="registered",
+            started_at=dt.datetime(2026, 11, 24, tzinfo=dt.UTC),
+            file_count=1,
+            total_bytes=len(payload),
+            skipped_count=0,
+        ),
+    )
+    manifest_digest = hashlib.sha256((root / "manifest-sha256.txt").read_bytes()).hexdigest()
     with session_scope(engine) as session:
         policy = ArtifactClassPolicyRecord(
             artifactclass="photo",
@@ -92,6 +113,7 @@ def test_c2_registered_no_transform_reads(engine, tmp_path, monkeypatch):
                 artifactclass="photo",
                 status=IntakeStatus.REGISTERED,
                 manifest_path=str(root / "manifest-sha256.txt"),
+                manifest_digest=manifest_digest,
                 handover_team_root="/team",
             )
         )

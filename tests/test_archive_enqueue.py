@@ -594,6 +594,44 @@ def _c2_cli_catalog(tmp_path, monkeypatch, *, target=200):
     return eng
 
 
+_C2_TAG_FILES = ("bag-info.txt", "bagit.txt", "manifest-sha256.txt", "tagmanifest-sha256.txt")
+
+
+def _c2_tag_names(*identifiers):
+    """The tag members each obligated delivery gains beside its originals."""
+    return {f"{identifier}/{name}" for identifier in identifiers for name in _C2_TAG_FILES}
+
+
+def _c2_tag_bytes(root):
+    """The bytes a delivery's tag set adds to each bundle that holds it."""
+    return sum((root / name).stat().st_size for name in _C2_TAG_FILES)
+
+
+def _c2_direct_row_tags(root, entries):
+    """Give a directly inserted obligated delivery real tag files; return its manifest digest."""
+    import datetime as dt
+
+    from sutradhara_receive import bag_info_metadata, write_bagit_files
+
+    write_bagit_files(
+        root,
+        entries=entries,
+        metadata=bag_info_metadata(
+            intake_id=root.name,
+            source_kind="card",
+            operator="C2",
+            source_ref=None,
+            artifactclass="photos",
+            label=root.name,
+            started_at=dt.datetime(2026, 11, 24, tzinfo=dt.UTC),
+            file_count=len(entries),
+            total_bytes=0,
+            skipped_count=0,
+        ),
+    )
+    return hashlib.sha256((root / "manifest-sha256.txt").read_bytes()).hexdigest()
+
+
 def test_old_shape_member_is_reenqueued(tmp_path, monkeypatch):
     """A held original with only its former name still needs its canonical member."""
     from sutradhara.archive_enqueue import _held_delivery_selection, enqueue_held_deliveries
@@ -602,7 +640,11 @@ def test_old_shape_member_is_reenqueued(tmp_path, monkeypatch):
     _c2_register_bag(eng, tmp_path / "olddel", {"a.bin": b"alpha"})
     with session_scope(eng) as session:
         enqueue_intake_batch(session, intake_id="olddel")
-        member = session.scalars(select(BundleMember)).one()
+        member = session.scalars(
+            select(BundleMember).where(
+                BundleMember.member_path == obligated_member_name("olddel", "a.bin")
+            )
+        ).one()
         old_id, old_bundle = member.id, member.bundle_id
         member.member_path = "olddel/a.bin"
         member.source_metadata = {
@@ -614,7 +656,11 @@ def test_old_shape_member_is_reenqueued(tmp_path, monkeypatch):
         assert enqueue_held_deliveries(session) == ["olddel"]
     with session_scope(eng) as session:
         names = set(session.scalars(select(BundleMember.member_path)))
-        assert names == {"olddel/a.bin", obligated_member_name("olddel", "a.bin")}
+        assert names == {
+            "olddel/a.bin",
+            obligated_member_name("olddel", "a.bin"),
+            *_c2_tag_names("olddel"),
+        }
         old = session.get(BundleMember, old_id)
         assert old is not None
         assert (old.id, old.member_path, old.bundle_id) == (old_id, "olddel/a.bin", old_bundle)
@@ -628,8 +674,10 @@ def test_payload_tag_name_stays_under_data(tmp_path, monkeypatch):
     with session_scope(eng) as session:
         enqueue_intake_batch(session, intake_id="bagdel")
         names = sorted(session.scalars(select(BundleMember.member_path)))
-        assert names == ["bagdel/data/bag-info.txt", "bagdel/data/x/y.bin"]
-        assert all(name.startswith("bagdel/data/") for name in names)
+        assert names == sorted(
+            ["bagdel/data/bag-info.txt", "bagdel/data/x/y.bin", *_c2_tag_names("bagdel")]
+        )
+        assert all(name.startswith("bagdel/data/") for name in names if "/data/" in name)
     eng.dispose()
 
 
@@ -746,7 +794,11 @@ def test_fr3_recorded_alias_with_target_source(tmp_path, monkeypatch):
     assert paths == ["epub.css", "epub.css"]
     with session_scope(engine) as session:
         rows = {row.member_path: row for row in session.scalars(select(BundleMember))}
-        assert set(rows) == {"a-first/data/epub.css", "z-next/data/epub.css"}
+        assert set(rows) == {
+            "a-first/data/epub.css",
+            "z-next/data/epub.css",
+            *_c2_tag_names("a-first", "z-next"),
+        }
         assert rows["a-first/data/epub.css"].source_path == source
     engine.dispose()
 
@@ -777,7 +829,9 @@ def test_fr3_relative_recorded_root_map(tmp_path, monkeypatch, traversal):
         }
         enqueue.enqueue_intake_batch(session, intake_id="relative")
     with session_scope(engine) as session:
-        row = session.scalars(select(BundleMember)).one()
+        row = session.scalars(
+            select(BundleMember).where(BundleMember.member_path == "relative/data/epub.css")
+        ).one()
         assert Path(row.source_path).is_absolute()
         assert row.source_path == str(tmp_path / raw_root / "epub.css")
         assert Path(row.source_path).resolve(strict=True) == bag / "data" / "epub.css"
@@ -849,7 +903,11 @@ def test_fr2_recorded_alias_held_rule_path(tmp_path, monkeypatch, source_form):
         assert enqueue.enqueue_held_deliveries(session) == ["alias-bag"]
     assert paths == [physical]
     with session_scope(engine) as session:
-        member = session.scalars(select(BundleMember)).one()
+        member = session.scalars(
+            select(BundleMember).where(
+                BundleMember.member_path == "alias-bag/data/folder/caf\u00e9\\\\name.bin"
+            )
+        ).one()
         assert member.source_path == str(alias / physical)
         assert member.member_path == "alias-bag/data/folder/caf\u00e9\\\\name.bin"
     engine.dispose()
@@ -917,9 +975,12 @@ def test_c2_rollover_sparse_cli(tmp_path, monkeypatch):
     root = tmp_path / "sparse"
     data = root / "data"
     data.mkdir(parents=True)
-    (root / "manifest-sha256.txt").write_text("registered sparse fixture\n")
     payloads = {f"{index:03d}.bin": 10 * gib for index in range(102)}
     payloads["zzz-tail.bin"] = 4 * gib
+    manifest_digest = _c2_direct_row_tags(
+        root, {name: _digest(name.encode()).hex() for name in payloads}
+    )
+    tag_bytes = _c2_tag_bytes(root)
     with session_scope(eng) as session:
         session.add(
             Intake(
@@ -930,6 +991,7 @@ def test_c2_rollover_sparse_cli(tmp_path, monkeypatch):
                 status=IntakeStatus.REGISTERED,
                 handover_team_root="/team",
                 manifest_path=str(root / "manifest-sha256.txt"),
+                manifest_digest=manifest_digest,
             )
         )
         session.flush()
@@ -979,8 +1041,8 @@ def test_c2_rollover_sparse_cli(tmp_path, monkeypatch):
         assert len(bundles) == 6
         tail = next(bundle for bundle in bundles if bundle.archive_id is None)
         tail_id = tail.id
-        assert (tail.total_bytes, tail.member_count) == (24 * gib, 3)
-        assert sum(bundle.total_bytes for bundle in bundles) == 1 << 40
+        assert (tail.total_bytes, tail.member_count) == (24 * gib + tag_bytes, 3 + 4)
+        assert sum(bundle.total_bytes for bundle in bundles) == (1 << 40) + 6 * tag_bytes
         for bundle in bundles:
             bundle.opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(hours=2)
 
@@ -1039,20 +1101,21 @@ def test_c2_rollover_size_cli(tmp_path, monkeypatch):
         assert sum(row.archive_id is not None for row in bundles) == 5
         assert len(bundles) == 6
         tail = next(row for row in bundles if row.archive_id is None)
-        assert (tail.total_bytes, tail.member_count) == (24, 3)
-        assert sorted(row.total_bytes for row in bundles if row.archive_id) == [200] * 5
+        tag_bytes = _c2_tag_bytes(tmp_path / "tiny")
+        assert (tail.total_bytes, tail.member_count) == (24 + tag_bytes, 3 + 4)
+        assert sorted(row.total_bytes for row in bundles if row.archive_id) == [200 + tag_bytes] * 5
         original_tail_id = tail.id
     _c2_register_bag(eng, tmp_path / "oversized", {"big.bin": b"B" * 250})
     large = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "oversized"])
     assert large.exit_code == 0, large.output or repr(large.exception)
     with session_scope(eng) as session:
-        assert session.get(Bundle, original_tail_id).total_bytes == 24
+        assert session.get(Bundle, original_tail_id).total_bytes == 24 + tag_bytes
         large_member = session.scalar(
             select(BundleMember).where(BundleMember.member_path == "oversized/data/big.bin")
         )
         alone = session.get(Bundle, large_member.bundle_id)
         assert alone.archive_id == f"archive-{alone.id}"
-        assert alone.member_count == 1
+        assert alone.member_count == 1 + 4
 
     # A higher live target changes routing and the next accumulator, not the
     # opening witness of the current 200-byte accumulator.
@@ -1063,7 +1126,10 @@ def test_c2_rollover_size_cli(tmp_path, monkeypatch):
     assert raised.exit_code == 0, raised.output or repr(raised.exception)
     with session_scope(eng) as session:
         tail = session.get(Bundle, original_tail_id)
-        assert (tail.total_bytes, tail.target_bytes) == (214, 200)
+        assert (tail.total_bytes, tail.target_bytes) == (
+            214 + tag_bytes + _c2_tag_bytes(tmp_path / "raised"),
+            200,
+        )
         assert tail.archive_id == f"archive-{tail.id}"
         next_member = session.scalar(
             select(BundleMember).where(BundleMember.member_path == "raised/data/next.bin")
@@ -1234,9 +1300,14 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output or repr(result.exception)
     with session_scope(eng) as session:
         rows = list(session.scalars(select(BundleMember)))
-        assert {row.member_path for row in rows} == {f"names/data/{r.relpath}" for r in receipts}
+        assert {row.member_path for row in rows} == {
+            *(f"names/data/{r.relpath}" for r in receipts),
+            *_c2_tag_names("names"),
+        }
         originals = {item.id: item for item in session.scalars(select(IngestItem))}
         for row in rows:
+            if "/data/" not in row.member_path:
+                continue
             metadata = row.source_metadata
             original = originals[metadata["ingest_item_id"]]
             assert metadata["as_received_path"] == original.as_received_path
@@ -1260,6 +1331,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
         assert {row.member_path for row in session.scalars(select(BundleMember))} == {
             *(f"names/data/{entry.relpath}" for entry in receipts),
             *(f"awkward/data/{entry.relpath}" for entry in awkward_receipts),
+            *_c2_tag_names("names", "awkward"),
         }
     for identifier in bundle_ids:
         built = CliRunner().invoke(
@@ -1270,6 +1342,8 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
         expected = {
             **{f"names/data/{r.relpath}": r.source_path.read_bytes() for r in receipts},
             **{f"awkward/data/{r.relpath}": r.source_path.read_bytes() for r in awkward_receipts},
+            # Each tag member is the held file of the same name, byte for byte.
+            **{name: (tmp_path / name).read_bytes() for name in _c2_tag_names("names", "awkward")},
         }
         restored_names = set()
         for bundle in session.scalars(select(Bundle)):
@@ -1296,7 +1370,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
         assert len(list(session.scalars(select(Bundle)))) == len(bundle_ids)
         assert len(list(session.scalars(select(BundleMember)))) == len(receipts) + len(
             awkward_receipts
-        )
+        ) + len(_c2_tag_names("names", "awkward"))
         missing = session.scalar(
             select(BundleMember).where(BundleMember.member_path == "names/data/nested/plain.bin")
         )
@@ -1760,9 +1834,15 @@ def test_c2_enqueue_held_selection_lock(tmp_path, monkeypatch):
         members = list(
             session.scalars(select(BundleMember).where(BundleMember.member_path.like("race/%")))
         )
-        assert len(members) == 103
-        assert len({member.member_path for member in members}) == 103
-        assert len({member.bundle_id for member in members}) >= 6
+        originals = [member for member in members if "/data/" in member.member_path]
+        assert len(originals) == 103
+        assert len({member.member_path for member in originals}) == 103
+        assert len({member.bundle_id for member in originals}) >= 6
+        # Beside them, the delivery's tag set once in each bundle that holds an original.
+        assert len(members) == 103 + 4 * len({member.bundle_id for member in originals})
+        assert {member.member_path for member in members if member not in originals} == (
+            _c2_tag_names("race")
+        )
         assert enqueue_module.enqueue_held_deliveries(session) == []
     eng.dispose()
 
@@ -1804,7 +1884,9 @@ def test_fr1_physical_rule_paths(tmp_path, monkeypatch):
             for entry in receipts
             if entry.relpath.endswith("/keep.bin")
         }
-        assert {row.member_path for row in session.scalars(select(BundleMember))} == expected
+        assert {row.member_path for row in session.scalars(select(BundleMember))} == (
+            expected | _c2_tag_names("rules")
+        )
         assert {member.member_path for batch in result for member in batch.enqueued} == expected
     eng.dispose()
 
@@ -1817,6 +1899,8 @@ def _fr1_seed_completed(session, root, count, *, missing=False):
 
     digest = _digest(b"x")
     session.add(LogicalAsset(content_sha256=digest, size_bytes=1))
+    # Only the missing case enqueues, and an enqueue archives the delivery's tag files.
+    manifest_digest = _c2_direct_row_tags(root, {"source": digest.hex()}) if missing else None
     session.add(
         Intake(
             intake_id="completed",
@@ -1825,6 +1909,7 @@ def _fr1_seed_completed(session, root, count, *, missing=False):
             artifactclass="photos",
             status=IntakeStatus.REGISTERED,
             manifest_path=str(root / "manifest-sha256.txt"),
+            manifest_digest=manifest_digest,
             handover_team_root="/team",
         )
     )
@@ -1925,13 +2010,18 @@ def _fr1_malformed_delivery(engine, tmp_path, *, identifier, duplicate=False):
                 artifactclass=old.artifactclass,
                 status=old.status,
                 manifest_path=old.manifest_path,
+                manifest_digest=old.manifest_digest,
                 handover_team_root=old.handover_team_root,
             )
         )
         session.flush()
         item = session.scalars(select(IngestItem).where(IngestItem.intake_id == "historical")).one()
         item.intake_id = identifier
-        member = session.scalars(select(BundleMember)).one()
+        member = session.scalars(
+            select(BundleMember).where(
+                BundleMember.member_path == obligated_member_name("historical", "same.bin")
+            )
+        ).one()
         member.member_path = obligated_member_name(identifier, "same.bin")
         member.source_metadata = {
             **member.source_metadata,
@@ -1987,7 +2077,11 @@ def test_fr1_invalid_delivery_id(tmp_path, monkeypatch, identifier, route):
     ):
         enqueue(session)
     with session_scope(engine) as session:
-        assert [row.id for row in session.scalars(select(BundleMember))] == [member_id]
+        rows = list(session.scalars(select(BundleMember)))
+        assert [row.id for row in rows if "/data/" in row.member_path] == [member_id]
+        assert {row.member_path for row in rows if row.id != member_id} == (
+            _c2_tag_names("historical")
+        )
         assert session.get(Intake, identifier).retention_state == "held"
     engine.dispose()
 
@@ -2022,7 +2116,9 @@ def test_fr1_malformed_delivery_atomicity(tmp_path, monkeypatch, duplicate, rout
         members = list(session.scalars(select(BundleMember)))
         assert {m.member_path for m in members} == {
             f"{identifier}/data/same.bin",
+            *_c2_tag_names("historical"),
             *(["a-first/data/one", "z-last/data/one"] if route == "held" else []),
+            *(_c2_tag_names("a-first", "z-last") if route == "held" else []),
         }
         assert session.get(BundleMember, member_id) is not None
         assert session.get(Intake, identifier).retention_state == "held"
@@ -2168,7 +2264,7 @@ def test_fr2_held_pass_refusals(tmp_path, monkeypatch, fault):
     with session_scope(engine) as session:
         names = {row.member_path for row in session.scalars(select(BundleMember))}
         if fault == "share":
-            assert names == {"a-first/data/one"}
+            assert names == {"a-first/data/one", *_c2_tag_names("a-first")}
             assert visits == ["a-first", "b-second"]
             assert isinstance(result.exception, ShareTransientError)
         else:
@@ -2180,7 +2276,12 @@ def test_fr2_held_pass_refusals(tmp_path, monkeypatch, fault):
             ) in result.output
             assert session.get(Intake, "a-first").retention_state == "held"
             if occupant is not None:
-                assert names == {"a-first/data/same.bin", "b-second/data/one", "c-third/data/one"}
+                assert names == {
+                    "a-first/data/same.bin",
+                    "b-second/data/one",
+                    "c-third/data/one",
+                    *_c2_tag_names("historical", "b-second", "c-third"),
+                }
                 assert session.get(BundleMember, occupant).member_path == "a-first/data/same.bin"
     assert result.exit_code != 0
     engine.dispose()

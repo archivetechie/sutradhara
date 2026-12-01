@@ -337,6 +337,12 @@ def enqueue_intake_batch(
                 rem_bin=rem_bin,
             )
         )
+    if obligated:
+        # Every open bundle holding one of the delivery's originals also holds
+        # its BagIt tag files. Imported here: delivery_bag imports this module.
+        from sutradhara.delivery_bag import _append_delivery_tags
+
+        _append_delivery_tags(session, intake)
     return results
 
 
