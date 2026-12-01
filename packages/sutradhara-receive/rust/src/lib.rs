@@ -56,7 +56,7 @@ const BAG_INFO_ORDER: &[&str] = &[
     "Operator",
     "Source-Kind",
     "Source-Ref",
-    "Artifactclass",
+    "Artifact-Class",
     "Label",
     "Canonicalization-Version",
     "Package-Profile-Version",
@@ -2481,7 +2481,7 @@ fn bag_info_metadata(
             "Source-Ref".to_string(),
             options.source_ref.clone().unwrap_or_default(),
         ),
-        ("Artifactclass".to_string(), options.artifactclass.clone()),
+        ("Artifact-Class".to_string(), options.artifactclass.clone()),
         (
             "Label".to_string(),
             options.label.clone().unwrap_or_default(),

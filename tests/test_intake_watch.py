@@ -232,7 +232,7 @@ def c1_committed_bag(tmp_path, monkeypatch):
         intake_pb2.StartIntakeRequest(
             idempotency_key="c1-watch",
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
         ),
         context,
@@ -304,7 +304,7 @@ def test_c1_watch_share_faults_leave_no_verdict(c1_committed_bag, monkeypatch, f
     from tests.test_receive_front_door import _c1_scandir_fault
 
     bag = c1_committed_bag
-    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    monkeypatch.setitem(profiles.PROFILES, ("pre-archive-backup", "pab-c1-test"), ())
     command = _c1_watch_command(bag, prepare=fault == "register")
     failures = []
     remember = watch._remember_error
@@ -505,7 +505,7 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
 
     engine = _c1_migrate_catalog(tmp_path, monkeypatch)
     runner = CliRunner()
-    monkeypatch.setitem(profiles.PROFILES, ("seg-original", "pab-c1-test"), ())
+    monkeypatch.setitem(profiles.PROFILES, ("pre-archive-backup", "pab-c1-test"), ())
     landing = tmp_path / "landing"
     cache = tmp_path / "cache"
     try:
@@ -517,7 +517,7 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
                 [
                     "pools",
                     "add",
-                    "seg-tape",
+                    "backup-tape",
                     "--backend",
                     "seg-rem",
                     "--representation",
@@ -529,12 +529,12 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
             with session_scope(engine) as session:
                 backend_id = session.scalar(select(Backend.id).where(Backend.name == "seg-rem"))
                 session.add(
-                    Pool(id="seg-tape", backend_id=backend_id, representation="rem-object-v1")
+                    Pool(id="backup-tape", backend_id=backend_id, representation="rem-object-v1")
                 )
-        policy = tmp_path / "seg-original.toml"
+        policy = tmp_path / "pre-archive-backup.toml"
         policy.write_text(_c1_policy_text())
         applied = runner.invoke(
-            cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+            cli, ["archive", "artifactclass", "apply", "pre-archive-backup", str(policy)]
         )
         assert applied.exit_code == 0, applied.output
         bags = []
@@ -549,7 +549,7 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
                 landing=landing,
                 source_kind="card",
                 operator="ada",
-                artifactclass="plain" if kind == "plain" else "seg-original",
+                artifactclass="plain" if kind == "plain" else "pre-archive-backup",
             )
             if kind == "unknown":
                 metadata = read_bag_info(bag.intake_dir / "bag-info.txt")
@@ -567,7 +567,7 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
             first = bags[0]
             policy.write_text(_c1_policy_text("/srv/changed-team"))
             changed = runner.invoke(
-                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+                cli, ["archive", "artifactclass", "apply", "pre-archive-backup", str(policy)]
             )
             assert changed.exit_code == 0, changed.output
             manifest_before = (first.intake_dir / "manifest-sha256.txt").read_bytes()

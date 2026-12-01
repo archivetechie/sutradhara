@@ -864,7 +864,7 @@ def _intake_metadata_from_labels(
         "operator": labels.get("Operator") or sentinel.get("operator"),
         "source_kind": labels.get("Source-Kind") or sentinel.get("source_kind"),
         "source_ref": labels.get("Source-Ref") or sentinel.get("source_ref"),
-        "artifactclass": labels.get("Artifactclass") or sentinel.get("artifactclass"),
+        "artifactclass": labels.get("Artifact-Class") or sentinel.get("artifactclass"),
         "label": labels.get("Label") or sentinel.get("label"),
     }
 

@@ -1343,11 +1343,11 @@ def test_c1_read_model_release_and_keep(api_engine: Engine, route: str, case: st
     """An obligated intake may be wiped only once durably handed over."""
 
     source_kind, retention_state, skipped_count, obligated, expected = _C1_READ_MODEL_CASES[case]
-    artifactclass = "seg-original" if obligated else "s-masters"
-    seed_artifactclass(api_engine, "seg-original")
+    artifactclass = "pre-archive-backup" if obligated else "s-masters"
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1413,11 +1413,11 @@ def test_rbvw_read_model_folder_receive_is_never_wipe_safe(
     """An agent receive of one folder is partial: never wipe-safe, always kept."""
 
     source_kind, retention_state, skipped_count, obligated, expected = _C1_READ_MODEL_CASES[case]
-    artifactclass = "seg-original" if obligated else "s-masters"
-    seed_artifactclass(api_engine, "seg-original")
+    artifactclass = "pre-archive-backup" if obligated else "s-masters"
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1553,10 +1553,10 @@ def _rbv2_seed_read_delivery(
 ) -> None:
     """Seed one catalogue row, its committed agent receive and its marker files."""
 
-    seed_artifactclass(api_engine, "seg-original")
+    seed_artifactclass(api_engine, "pre-archive-backup")
     registered_at = dt.datetime(2026, 11, 24, 6, 0, tzinfo=dt.UTC)
     with session_scope(api_engine) as session:
-        policy = session.get(ArtifactClassPolicyRecord, "seg-original")
+        policy = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
         assert policy is not None
         policy.handover_team_root = "/srv/seg-team"
         policy.handover_name_rule = "label-or-id"
@@ -1568,7 +1568,7 @@ def _rbv2_seed_read_delivery(
                 device_id="mac-1",
                 idempotency_key="key-rbv2-read",
                 source_plan_digest="a" * 64,
-                artifactclass="seg-original",
+                artifactclass="pre-archive-backup",
                 source_kind="card",
                 source_ref=delivery.source_ref,
                 label="Source 1",
@@ -1589,7 +1589,7 @@ def _rbv2_seed_read_delivery(
                 operator="ada",
                 source_kind=IntakeSourceKind.CARD,
                 source_ref="source-1",
-                artifactclass="seg-original",
+                artifactclass="pre-archive-backup",
                 label="Source 1",
                 status=delivery.status,
                 retention_state=delivery.retention_state,

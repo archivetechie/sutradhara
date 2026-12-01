@@ -745,7 +745,7 @@ def c1_receive(tmp_path: Path):
         intake_pb2.StartIntakeRequest(
             idempotency_key="c1",
             source_plan_digest="a" * 64,
-            artifactclass="seg-original",
+            artifactclass="pre-archive-backup",
             source_kind="card",
         ),
         context,
@@ -1252,7 +1252,7 @@ def test_c1_serve_assembly_commit_recovery(tmp_path: Path, monkeypatch, case):
 
     engine = make_engine(f"sqlite:///{tmp_path / 'socket.db'}")
     create_all(engine)
-    seed_artifactclass(engine, "seg-original")
+    seed_artifactclass(engine, "pre-archive-backup")
     pki = tmp_path / "pki"
     material = ca.generate_device_csr(tmp_path / "client", device_id="c1-socket")
     with session_scope(engine) as session:
@@ -1303,7 +1303,7 @@ def test_c1_serve_assembly_commit_recovery(tmp_path: Path, monkeypatch, case):
                 result = stub.StartIntake(
                     intake_pb2.StartIntakeRequest(
                         idempotency_key=kwargs["idempotency_key"],
-                        artifactclass="seg-original",
+                        artifactclass="pre-archive-backup",
                         source_kind="card",
                         source_ref="card-c1",
                         source_plan_digest="a" * 64,
@@ -1330,7 +1330,7 @@ def test_c1_serve_assembly_commit_recovery(tmp_path: Path, monkeypatch, case):
                     headers=post_headers(),
                     json={
                         "card_id": "card-c1",
-                        "artifactclass": "seg-original",
+                        "artifactclass": "pre-archive-backup",
                         "idempotencyKey": "00000000-0000-4000-8000-000000000001",
                     },
                 )

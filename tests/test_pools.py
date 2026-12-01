@@ -231,13 +231,13 @@ def _c1_policy_text(team_root="/srv/seg-team"):
     text = """ruleset = "seg-keep-all.rules"
 expect = "messy"
 [[placements]]
-pool = "seg-tape"
+pool = "backup-tape"
 role = "plain"
 [bundling]
 target_gb = 32
 max_age = "48h"
 [restore]
-preference = ["seg-tape"]
+preference = ["backup-tape"]
 [durability]
 min_copies = 1
 min_impl_families = 1
@@ -274,12 +274,12 @@ def test_c1_pools_add_cli(tmp_path, monkeypatch, case):
             backend_id = session.scalar(select(Backend.id).where(Backend.name == "seg-rem"))
             if case.startswith("duplicate-"):
                 session.add(
-                    Pool(id="seg-tape", backend_id=backend_id, representation="rem-object-v1")
+                    Pool(id="backup-tape", backend_id=backend_id, representation="rem-object-v1")
                 )
         command = [
             "pools",
             "add",
-            "seg-tape",
+            "backup-tape",
             "--backend",
             "seg-rem",
             "--representation",
@@ -294,7 +294,7 @@ def test_c1_pools_add_cli(tmp_path, monkeypatch, case):
         elif case == "negative-minimum":
             command += ["--min-object-bytes", "-1"]
         elif case == "options":
-            command[2] = "seg-tape-options"
+            command[2] = "backup-tape-options"
             command += [
                 "--location",
                 "rack 2",
@@ -309,7 +309,7 @@ def test_c1_pools_add_cli(tmp_path, monkeypatch, case):
         result = runner.invoke(cli, command)
         if case.startswith("duplicate-"):
             assert result.exit_code == 1
-            assert result.output == "Error: pool 'seg-tape' already exists\n"
+            assert result.output == "Error: pool 'backup-tape' already exists\n"
         elif case == "unknown-backend":
             assert result.exit_code == 1
             assert result.output == "Error: no Backend named 'nope'\n"
@@ -343,15 +343,15 @@ def test_c1_pools_add_cli(tmp_path, monkeypatch, case):
                 assert row.accepts_writes is True
                 assert row.retired is False
         if case == "defaults":
-            policy = tmp_path / "seg-original.toml"
+            policy = tmp_path / "pre-archive-backup.toml"
             policy.write_text(_c1_policy_text())
             applied = runner.invoke(
-                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy)]
+                cli, ["archive", "artifactclass", "apply", "pre-archive-backup", str(policy)]
             )
             assert applied.exit_code == 0, applied.output
             with session_scope(engine) as session:
                 assert (
-                    session.get(ArtifactClassPolicyRecord, "seg-original").handover_team_root
+                    session.get(ArtifactClassPolicyRecord, "pre-archive-backup").handover_team_root
                     == "/srv/seg-team"
                 )
     finally:

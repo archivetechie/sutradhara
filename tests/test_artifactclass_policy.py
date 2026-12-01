@@ -452,17 +452,17 @@ def test_handover_apply_cli_roundtrip(tmp_path, monkeypatch: pytest.MonkeyPatch)
     )
     assert migrated.returncode == 0, migrated.stderr
     eng = make_engine()
-    policy_path = tmp_path / "seg-original.toml"
+    policy_path = tmp_path / "pre-archive-backup.toml"
     plain = """ruleset = "keep-all.rules"
 expect = "messy"
 [[placements]]
-pool = "seg-tape"
+pool = "backup-tape"
 role = "plain"
 [bundling]
 target_gb = 32
 max_age = "48h"
 [restore]
-preference = ["seg-tape"]
+preference = ["backup-tape"]
 [durability]
 min_copies = 1
 min_impl_families = 1
@@ -480,7 +480,7 @@ min_impl_families = 1
             session.flush()
             session.add(
                 Pool(
-                    id="seg-tape",
+                    id="backup-tape",
                     backend_id=backend.id,
                     representation=Representation.RAW_BYTES.value,
                     accepts_writes=True,
@@ -488,18 +488,18 @@ min_impl_families = 1
             )
             session.flush()
             membership = ArtifactClassPool(
-                artifactclass="seg-original", pool_id="seg-tape", role="plain", active=True
+                artifactclass="pre-archive-backup", pool_id="backup-tape", role="plain", active=True
             )
             session.add(membership)
             session.flush()
             original_membership_id = membership.id
         policy_path.write_text(plain + handover)
         result = CliRunner().invoke(
-            cli, ["archive", "artifactclass", "apply", "seg-original", str(policy_path)]
+            cli, ["archive", "artifactclass", "apply", "pre-archive-backup", str(policy_path)]
         )
         assert result.exit_code == 0, str(result.exception)
         with session_scope(eng) as session:
-            row = session.get(ArtifactClassPolicyRecord, "seg-original")
+            row = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
             assert (row.handover_team_root, row.handover_name_rule) == (
                 "/team/delivery",
                 "label-or-id",
@@ -507,7 +507,7 @@ min_impl_families = 1
             policy_sha = row.policy_sha256
             fingerprint = row.bundle_group
             report = build_policy_apply_report(
-                session, applied_artifactclass="seg-original"
+                session, applied_artifactclass="pre-archive-backup"
             ).to_json()
             memberships = list(
                 session.execute(
@@ -524,17 +524,17 @@ min_impl_families = 1
             # Seed only after the first real apply has exercised pair persistence.
             session.execute(
                 text(
-                    "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at, handover_team_root) VALUES ('delivery', 'op', 'card', 'seg-original', 'registered', '2026-11-24', '2026-11-24', '/team/delivery')"
+                    "INSERT INTO intake (intake_id, operator, source_kind, artifactclass, status, created_at, updated_at, handover_team_root) VALUES ('delivery', 'op', 'card', 'pre-archive-backup', 'registered', '2026-11-24', '2026-11-24', '/team/delivery')"
                 )
             )
         for document in (plain + handover, plain):
             policy_path.write_text(document)
             result = CliRunner().invoke(
-                cli, ["archive", "artifactclass", "apply", "seg-original", str(policy_path)]
+                cli, ["archive", "artifactclass", "apply", "pre-archive-backup", str(policy_path)]
             )
             assert result.exit_code == 0, str(result.exception)
             with session_scope(eng) as session:
-                row = session.get(ArtifactClassPolicyRecord, "seg-original")
+                row = session.get(ArtifactClassPolicyRecord, "pre-archive-backup")
                 expected = (None, None) if document == plain else ("/team/delivery", "label-or-id")
                 assert (row.handover_team_root, row.handover_name_rule) == expected
                 assert row.bundle_group == fingerprint
@@ -554,7 +554,7 @@ min_impl_families = 1
                 )
                 assert (
                     build_policy_apply_report(
-                        session, applied_artifactclass="seg-original"
+                        session, applied_artifactclass="pre-archive-backup"
                     ).to_json()
                     == report
                 )

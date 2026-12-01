@@ -200,7 +200,7 @@ exposure returns exit 0 with id/path and a warning, including for EIO.
 #### Datamover operator sheet
 
 ```sh
-/opt/sutradhara/site/sutra-site intake adopt '<folder>' --operator '<human>' --artifactclass seg-original
+/opt/sutradhara/site/sutra-site intake adopt '<folder>' --operator '<human>' --artifactclass pre-archive-backup
 ```
 
 The carrying kit supplies share root `/mnt/seg-share`, landing
@@ -208,9 +208,9 @@ The carrying kit supplies share root `/mnt/seg-share`, landing
 `/mnt/seg-share/restored-from-backup`, and previews `/mnt/seg-previews`.
 The installed class supplies team root `/mnt/seg-share/02-backupdone`.
 These are operator-site values, not product defaults. The supervisor verifies
-that all roots exist and that `seg-original` requests the site's one copy.
+that all roots exist and that `pre-archive-backup` requests the site's one copy.
 
-Do not change seg-original while adoptions run, through watcher registration:
+Do not change pre-archive-backup while adoptions run, through watcher registration:
 the watcher reads the installed policy again at that boundary. Operating
 assumptions: one adoption at a time on datamover; nobody changes the source or
 its parent during the command; only system writers use receiving; no bind mount

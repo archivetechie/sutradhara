@@ -1152,7 +1152,7 @@ fn bag_info_metadata() -> BTreeMap<String, String> {
         ("Operator".to_string(), "op".to_string()),
         ("Source-Kind".to_string(), "card".to_string()),
         ("Source-Ref".to_string(), "A001".to_string()),
-        ("Artifactclass".to_string(), "camera-original".to_string()),
+        ("Artifact-Class".to_string(), "camera-original".to_string()),
         ("Label".to_string(), "shoot".to_string()),
         (
             "Canonicalization-Version".to_string(),

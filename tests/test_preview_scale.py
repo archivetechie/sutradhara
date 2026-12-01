@@ -39,7 +39,7 @@ def _sizes() -> tuple[int, int]:
 @pytest.fixture
 def real_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(
-        profiles.PROFILES, N1_SCALE_KEY, profiles.PROFILES[("seg-original", "seg-preview")]
+        profiles.PROFILES, N1_SCALE_KEY, profiles.PROFILES[("pre-archive-backup", "seg-preview")]
     )
     assert all(entry.params.get("mode") == "preview" for entry in profiles.PROFILES[N1_SCALE_KEY])
 

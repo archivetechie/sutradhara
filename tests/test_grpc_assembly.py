@@ -41,7 +41,7 @@ def test_assembly_writes_valid_non_package_bag_from_stored_intent(tmp_path) -> N
     assert validation.valid
     metadata = read_bag_info(intake_dir / "bag-info.txt")
     assert metadata["Operator"] == "ada"
-    assert metadata["Artifactclass"] == "video-master"
+    assert metadata["Artifact-Class"] == "video-master"
     assert metadata["Package-Profile-Version"] == PACKAGE_PROFILE_VERSION
     assert metadata["Canonicalization-Version"] == CANONICALIZATION_VERSION
 

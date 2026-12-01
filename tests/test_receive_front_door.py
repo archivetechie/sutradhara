@@ -117,7 +117,7 @@ def _c1_nested_bag(tmp_path, name="source"):
         landing=tmp_path / "landing",
         source_kind="card",
         operator="ada",
-        artifactclass="seg-original",
+        artifactclass="pre-archive-backup",
     )
 
 
@@ -236,7 +236,7 @@ def test_c1f1_validation_walk_is_not_bounded_by_recursion(tmp_path):
         landing=tmp_path / "landing",
         source_kind="card",
         operator="ada",
-        artifactclass="seg-original",
+        artifactclass="pre-archive-backup",
     )
     default_limit = sys.getrecursionlimit()
     sys.setrecursionlimit(lowered_limit)
@@ -290,7 +290,10 @@ def test_c1_shared_hash_consumers_unchanged(engine, tmp_path, monkeypatch, consu
     elif consumer == "legacy-register":
         with session_scope(engine) as session:
             outcome = register_intake(
-                session, target_root.parent, artifactclass="seg-original", cloud_backend_name="none"
+                session,
+                target_root.parent,
+                artifactclass="pre-archive-backup",
+                cloud_backend_name="none",
             )
         assert outcome.status == "registered"
         assert outcome.item_count == 1

@@ -103,7 +103,7 @@ def test_t1_a_commit_of_200000_files_passes_the_production_server(tmp_path: Path
                 intake_pb2.StartIntakeRequest(
                     idempotency_key="rbvc",
                     source_plan_digest="a" * 64,
-                    artifactclass="seg-original",
+                    artifactclass="pre-archive-backup",
                     source_kind="card",
                 ),
                 timeout=10,
