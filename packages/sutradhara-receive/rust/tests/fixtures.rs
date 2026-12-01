@@ -11,15 +11,16 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 use sutradhara_receive::{
-    BAG_PROFILE, BAGIT_TEXT, CANONICALIZATION_VERSION, PACKAGE_GLOBS, PACKAGE_PROFILE_HASH,
-    PACKAGE_PROFILE_VERSION, PackageIndexPackage, RECEIVE_PACKAGE, RECEIVE_VERSION, ReceiveOptions,
-    SourcePlanDigestEntry, VerifyMode, bag_info_text, bagit_manifest_text, build_package_index,
-    build_package_tar, canonical_device_rel_path, canonicalize_manifest_path,
-    canonicalize_raw_path_components, derive_card_id, escape_member_name, hash_payload_tree,
-    hash_payload_tree_with_policy, manifest_digest, manifest_mismatch, plan_payload_units,
-    read_manifest_sha256, receive_source, resume_receive_source, sha256_file, source_plan_digest,
-    sweep_orphans, tagmanifest_text, unescape_member_name, validate_bag, verify_destination,
-    verify_pending, write_bagit_files_with_observer,
+    BAG_PROFILE, BAGIT_TEXT, CANONICALIZATION_VERSION, INTAKE_ID_ALPHABET, INTAKE_ID_SUFFIX_LENGTH,
+    PACKAGE_GLOBS, PACKAGE_PROFILE_HASH, PACKAGE_PROFILE_VERSION, PackageIndexPackage,
+    RECEIVE_PACKAGE, RECEIVE_VERSION, ReceiveOptions, SourcePlanDigestEntry, VerifyMode,
+    bag_info_text, bagit_manifest_text, build_package_index, build_package_tar,
+    canonical_device_rel_path, canonicalize_manifest_path, canonicalize_raw_path_components,
+    derive_card_id, escape_member_name, hash_payload_tree, hash_payload_tree_with_policy,
+    manifest_digest, manifest_mismatch, plan_payload_units, read_manifest_sha256, receive_source,
+    resume_receive_source, sha256_file, source_plan_digest, sweep_orphans, tagmanifest_text,
+    unescape_member_name, validate_bag, verify_destination, verify_pending,
+    write_bagit_files_with_observer,
 };
 
 #[test]
@@ -104,6 +105,14 @@ fn writer_text_fixtures_match_python_contract() {
             .map(|item| item.as_str().unwrap())
             .collect::<Vec<_>>()
             .as_slice()
+    );
+    assert_eq!(
+        INTAKE_ID_ALPHABET,
+        constants["INTAKE_ID_ALPHABET"].as_str().unwrap()
+    );
+    assert_eq!(
+        INTAKE_ID_SUFFIX_LENGTH as u64,
+        constants["INTAKE_ID_SUFFIX_LENGTH"].as_u64().unwrap()
     );
 
     let writer = &fixture["bagit_writer"];
@@ -497,6 +506,74 @@ fn cli_resume_uses_existing_receiving_intake() {
     assert_eq!(payload["intake_id"], intake_id);
     assert_eq!(payload["file_count"], 1);
     assert!(validate_bag(&intake_dir).valid());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_new_receive_dates_its_id_in_the_computers_zone() {
+    for (zone, hours, minutes) in [("Asia/Kolkata", 5, 30), ("UTC", 0, 0)] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let landing = temp.path().join("landing");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("clip.mov"), b"video").unwrap();
+        let offset = time::UtcOffset::from_hms(hours, minutes, 0).unwrap();
+        let stamp = || {
+            let local = time::OffsetDateTime::now_utc().to_offset(offset);
+            format!(
+                "{:04}{:02}{:02}-{:02}{:02}",
+                local.year(),
+                u8::from(local.month()),
+                local.day(),
+                local.hour(),
+                local.minute()
+            )
+        };
+
+        let before = stamp();
+        let output = Command::new(env!("CARGO_BIN_EXE_sutra-receive"))
+            .env("TZ", zone)
+            .args([
+                "run",
+                source.to_str().unwrap(),
+                "--landing",
+                landing.to_str().unwrap(),
+                "--source-kind",
+                "card",
+                "--operator",
+                "Op/../Name",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let after = stamp();
+
+        assert_eq!(output.status.code(), Some(0), "{zone}");
+        let intake_id = json_intake_id(&String::from_utf8(output.stdout).unwrap()).unwrap();
+        let bytes = intake_id.as_bytes();
+        assert_eq!(bytes.len(), 8 + 1 + 4 + 9 + 4, "{zone} {intake_id}");
+        assert!(
+            bytes[..8].iter().all(u8::is_ascii_digit),
+            "{zone} {intake_id}"
+        );
+        assert_eq!(bytes[8], b'-', "{zone} {intake_id}");
+        assert!(
+            bytes[9..13].iter().all(u8::is_ascii_digit),
+            "{zone} {intake_id}"
+        );
+        assert_eq!(&intake_id[13..22], "-op-name-", "{zone} {intake_id}");
+        assert!(
+            intake_id[22..]
+                .chars()
+                .all(|letter| "bcdfghjkmnpqrstvwxz".contains(letter)),
+            "{zone} {intake_id}"
+        );
+        assert!(
+            intake_id[..13] == before || intake_id[..13] == after,
+            "{zone}: {intake_id} is neither {before} nor {after}"
+        );
+        assert!(landing.join(&intake_id).join("intake.json").is_file());
+    }
 }
 
 #[cfg(unix)]

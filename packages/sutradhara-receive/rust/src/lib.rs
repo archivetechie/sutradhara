@@ -44,6 +44,8 @@ pub const PACKAGE_MTIME: u64 = 0;
 pub const TAR_BLOCK_BYTES: u64 = 512;
 pub const TAR_RECORD_BYTES: u64 = 10240;
 pub const MAX_DEVICE_REL_PATH: usize = 1024;
+pub const INTAKE_ID_ALPHABET: &str = "bcdfghjkmnpqrstvwxz";
+pub const INTAKE_ID_SUFFIX_LENGTH: usize = 4;
 
 const BAG_INFO_ORDER: &[&str] = &[
     "Bagging-Date",
