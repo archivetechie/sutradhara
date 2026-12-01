@@ -17,6 +17,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from sutradhara.delivery_bag import _receive_start_labels
 from sutradhara.grpc.store import GrpcIntake
 from sutradhara_receive import (
     BAG_PROFILE,
@@ -71,21 +72,25 @@ def assemble_committed_bag(
     total_bytes = sum(int(item.bytes) for item in files)
     file_count = len(manifest_entries)
     started_at = _aware(row.created_at)
+    # The stream's first start, in site time: Bagging-Date is the site date.
+    started_at, site_labels = _receive_start_labels(started_at)
+    metadata = bag_info_metadata(
+        intake_id=row.intake_id,
+        source_kind=row.source_kind,
+        operator=row.operator,
+        source_ref=row.source_ref,
+        artifactclass=row.artifactclass,
+        label=row.label,
+        started_at=started_at,
+        file_count=file_count,
+        total_bytes=total_bytes,
+        skipped_count=int(receive_facts.skipped_count),
+    )
+    metadata.update(site_labels)
     write_bagit_files(
         intake_dir,
         entries=manifest_entries,
-        metadata=bag_info_metadata(
-            intake_id=row.intake_id,
-            source_kind=row.source_kind,
-            operator=row.operator,
-            source_ref=row.source_ref,
-            artifactclass=row.artifactclass,
-            label=row.label,
-            started_at=started_at,
-            file_count=file_count,
-            total_bytes=total_bytes,
-            skipped_count=int(receive_facts.skipped_count),
-        ),
+        metadata=metadata,
         extra_tag_files=extra_tags,
     )
 

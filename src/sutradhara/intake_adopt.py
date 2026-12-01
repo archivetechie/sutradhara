@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from sutradhara import handover_fs
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
+from sutradhara.delivery_bag import _receive_start_labels
 from sutradhara.grpc.servicer import _mint_intake_id
 from sutradhara.grpc.store import GrpcIntake
 from sutradhara_receive import (
@@ -318,6 +319,9 @@ def _metadata(
     count: int,
     size: int,
 ) -> dict[str, str]:
+    # Adoption's start, in site time: Bagging-Date is the site date. The labels
+    # join before the round-trip check below, so that guard covers them.
+    started_at, site_labels = _receive_start_labels(now)
     metadata = bag_info_metadata(
         intake_id=identifier,
         source_kind="share",
@@ -325,11 +329,12 @@ def _metadata(
         source_ref=str(source),
         artifactclass=artifactclass,
         label=label,
-        started_at=now,
+        started_at=started_at,
         file_count=count,
         total_bytes=size,
         skipped_count=0,
     )
+    metadata.update(site_labels)
     if not operator:
         raise AdoptionRefused("operator must not be empty", code="configuration")
     for name in ("Operator", "Artifactclass", "Label", "Source-Ref"):
