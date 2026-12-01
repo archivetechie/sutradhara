@@ -225,21 +225,30 @@ def _residue(landing: Path) -> None:
         )
 
 
+def _registered_form(label: str) -> str:
+    """A receive's label as it will be registered: as the bag stores it and reads it back.
+
+    The bag writers put one space for each line break of a value; the readers strip it.
+    """
+    return label.replace("\r", " ").replace("\n", " ").strip()
+
+
 def _landing_label(child: Path) -> str | None:
     """The name a folder in the landing root holds: bag-info's, else its receive's label."""
+    # The marker is read first. Every producer publishes bag-info before it removes the
+    # marker, so a marker absent at this read means bag-info is already there for the next.
+    try:
+        receiving = json.loads((child / ".receiving.json").read_text(encoding="utf-8"))
+    except (OSError, ReceiveError, ValueError, RecursionError):
+        # RecursionError: a marker nested too deep to decode gives no label.
+        receiving = None
+    marked = receiving.get("label") if isinstance(receiving, dict) else None
+    marked = _registered_form(marked) if isinstance(marked, str) else None
     try:
         label = read_bag_info(child / "bag-info.txt").get("Label")
     except (OSError, ReceiveError, ValueError):
         label = None
-    if label:
-        return label
-    try:
-        receiving = json.loads((child / ".receiving.json").read_text(encoding="utf-8"))
-    except (OSError, ReceiveError, ValueError):
-        return None
-    label = receiving.get("label") if isinstance(receiving, dict) else None
-    # Registration strips the label it reads, so the name it will store is the stripped one.
-    return (label.strip() or None) if isinstance(label, str) else None
+    return label or marked or None
 
 
 def _held_name_keys(engine: Engine, landing_root: Path) -> set[str]:
@@ -256,7 +265,9 @@ def _held_name_keys(engine: Engine, landing_root: Path) -> set[str]:
         ).all()
     aborted = {identifier for identifier, state, _ in desk if state == "aborted"}
     names = [label for label in labels if label]
-    names.extend(label for _, state, label in desk if state != "aborted" and label)
+    # A desk row stores its label as it was sent; the name it holds is the registered form.
+    held = (_registered_form(label) for _, state, label in desk if state != "aborted" and label)
+    names.extend(name for name in held if name)
     try:
         with os.scandir(landing_root) as scan:
             children = list(scan)

@@ -9,6 +9,7 @@ import uuid
 import pytest
 from sqlalchemy.orm import Session
 
+from sutradhara import intake_adopt as adopt
 from sutradhara.api import routes_incoming as incoming
 from sutradhara.catalog.models import Intake
 from sutradhara.grpc import store as grpc_store
@@ -124,9 +125,9 @@ def test_catalogued_delivery_holds_its_name_whatever_its_state(client, site, app
 @pytest.mark.parametrize(
     ("first", "second"),
     [
-        ("Café Night", "Café night"),
-        ("Café night", "Café Night"),
-        ("Ĥ̱", "ẖ̂"),
+        ("Cafe\u0301 Night", "Caf\u00e9 night"),
+        ("Caf\u00e9 night", "Cafe\u0301 Night"),
+        ("H\u0302\u0331", "h\u0302\u0331"),
     ],
     ids=["decomposed-first", "composed-first", "two-marks"],
 )
@@ -245,3 +246,51 @@ def test_name_taken_keeps_the_folders_settle_age(client, site, app, monkeypatch)
     assert folder(client, site)["state"] == "ready"
     _assert_name_taken(client, site, app, receive_body(client, site, name="taken name"))
     assert folder(client, site)["state"] == "ready"
+
+
+def test_desk_receive_holds_its_label_in_the_form_it_is_registered_under(client, site, app):
+    """T11 (FR1-1): a desk row stores its label as sent; the bag stores it stripped."""
+    _desk(site, " Desk Card 9 ", "committed")
+    assert _landed(site) == []
+    _assert_name_taken(client, site, app, receive_body(client, site, name="desk card 9"))
+
+
+def test_receive_still_copying_holds_a_line_break_as_the_space_the_bag_stores(client, site, app):
+    """T12 (FR1-1): the bag writers store each line break of a label as one space."""
+    child = site.landing / f"20260101-copying-{uuid.uuid4().hex}"
+    child.mkdir()
+    (child / ".receiving.json").write_text(json.dumps({"label": "Disk\nTen"}), encoding="utf-8")
+    _assert_name_taken(client, site, app, receive_body(client, site, name="disk ten"))
+
+
+def test_receive_finishing_between_the_two_reads_holds_its_name(client, site, app, monkeypatch):
+    """T13 (FR1-2): bag-info is published before the marker goes, so the marker is read first."""
+    child = site.landing / f"20260101-finishing-{uuid.uuid4().hex}"
+    child.mkdir()
+    marker = child / ".receiving.json"
+    marker.write_text(json.dumps({"label": "Tape Eleven"}), encoding="utf-8")
+    body = receive_body(client, site, name="tape eleven")
+    real = adopt.read_bag_info
+    finished = []
+
+    def finishing(path):
+        try:
+            return real(path)
+        finally:
+            if path.parent.name == child.name and marker.exists():
+                (child / "bag-info.txt").write_text("Label: Tape Eleven\n", encoding="utf-8")
+                marker.unlink()
+                finished.append(path)
+
+    monkeypatch.setattr(adopt, "read_bag_info", finishing)
+    _assert_name_taken(client, site, app, body)
+    assert finished == [child / "bag-info.txt"]
+
+
+def test_marker_that_cannot_be_decoded_holds_no_name(client, site, app):
+    """T14 (FR1-3): a marker nested too deep to decode gives no label and fails no Receive."""
+    child = site.landing / "deep"
+    child.mkdir()
+    (child / ".receiving.json").write_text("[" * 200_000, encoding="utf-8")
+    _adopt(client, receive_body(client, site, name="Unrelated name"))
+    assert_free(app)
