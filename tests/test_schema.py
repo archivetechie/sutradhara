@@ -2232,6 +2232,9 @@ def test_adopt_source_origin_contract(tmp_path, monkeypatch, schema):
                 conn.execute("UPDATE intake SET fixity_origin=?", (value,))
             for value in ["card", "drive", "upload", "handoff", "download", "other", "share"]:
                 conn.execute("UPDATE intake SET source_kind=?", (value,))
+        if schema != "model":
+            # The ORM names every mapped column, so it needs the head's schema.
+            command.upgrade(config, "head")
         with session_scope(engine) as session:
             row = Intake(
                 intake_id="orm-default",

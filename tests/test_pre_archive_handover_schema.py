@@ -53,6 +53,18 @@ CHECKS = {
         "ck_retention_event_subject": "(subject_type = 'intake' AND intake_id IS NOT NULL AND intake_id = subject_id AND action IN ('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', 'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', 'correction_recorded', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')) OR (subject_type = 'media' AND intake_id IS NULL AND action IN ('offsite_confirmed', 'correction_recorded')) OR (subject_type = 'batch' AND intake_id IS NULL AND action IN ('batch_invoked', 'batch_refused', 'grace_overridden')) OR (subject_type = 'receipt' AND intake_id IS NULL AND action = 'correction_recorded')",
     },
 }
+# The model follows the head: C0's text plus 'handover_relocated' in both
+# intake-action lists (HANDOVER-DATED-1). A database at C0's revision keeps C0's.
+_RELOCATED = ("'skipped_entries_accepted')", "'skipped_entries_accepted', 'handover_relocated')")
+HEAD_CHECKS = {
+    **CHECKS,
+    "retention_event": {
+        name: sql.replace(*_RELOCATED) for name, sql in CHECKS["retention_event"].items()
+    },
+}
+assert all(
+    sql.count("'handover_relocated'") == 1 for sql in HEAD_CHECKS["retention_event"].values()
+)
 ONCE = "action IN ('release_attempted', 'cloud_blob_deleted', 'released', 'purge_attempted', 'staging_tombstoned', 'staging_deleted', 'handover_attempted', 'staging_handed_over', 'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')"
 INDEX = "uq_retention_event_action_operation_once"
 DIAGNOSTIC = "cannot downgrade pre-archive handover: data uses the new contract"
@@ -148,7 +160,8 @@ def _snapshot(db: Path) -> tuple[object, ...]:
     return schema, rows
 
 
-def _contract(db: Path) -> None:
+def _contract(db: Path, *, at_head: bool = False) -> None:
+    """``at_head``: the database was made from the model, not migrated to C0's revision."""
     engine = sa.create_engine(f"sqlite:///{db}")
     try:
         inspector = sa.inspect(engine)
@@ -174,8 +187,9 @@ def _contract(db: Path) -> None:
                 if isinstance(c, sa.CheckConstraint)
             }
             for name, sql in expected.items():
-                assert actual_checks[name] == sql
-                assert mapped_checks[name] == sql
+                head_sql = HEAD_CHECKS[table][name]
+                assert actual_checks[name] == (head_sql if at_head else sql)
+                assert mapped_checks[name] == head_sql
         with sqlite3.connect(db) as conn:
             sql = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (INDEX,)).fetchone()[0]
             assert sql.split(" WHERE ")[1] == ONCE
@@ -289,8 +303,8 @@ def test_upgrade_fk_on_entry_preserves_ids(tmp_path: Path, historical: Path) -> 
         engine.dispose()
 
 
-def test_contract_metadata(database: Path) -> None:
-    _contract(database)
+def test_contract_metadata(database: Path, request: pytest.FixtureRequest) -> None:
+    _contract(database, at_head=request.node.callspec.params["database"] == "metadata")
 
 
 def test_retention_state_enum() -> None:

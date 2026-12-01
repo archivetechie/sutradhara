@@ -160,6 +160,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
     media_ids = _media_ids_for_intakes(session, eligible) if eligible else {}
     coverage = _occurrence_coverages(session, eligible) if eligible else {}
     completions: dict[str, RetentionEvent] = {}
+    relocations: dict[str, RetentionEvent] = {}
     holds: dict[str, RetentionEvent] = {}
     events = session.scalars(
         select(RetentionEvent)
@@ -167,7 +168,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
         .where(
             Intake.intake_id.in_(ids),
             or_(
-                RetentionEvent.action == "staging_handed_over",
+                RetentionEvent.action.in_(("staging_handed_over", "handover_relocated")),
                 and_(
                     RetentionEvent.action == "staging_purge_held",
                     RetentionEvent.operation_id == "handover:" + Intake.intake_id,
@@ -179,7 +180,10 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
     )
     for event in events:
         if event.intake_id is not None:
-            target = completions if event.action == "staging_handed_over" else holds
+            # Newest first: the first relocation seen is the current location.
+            target = {"staging_handed_over": completions, "handover_relocated": relocations}.get(
+                event.action, holds
+            )
             target.setdefault(event.intake_id, event)
     intents: dict[str, IdempotencyRecord] = {}
     for intent in session.scalars(
@@ -239,6 +243,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
                 media_ids=media_ids.get(intake_id, []),
                 quarantined=intake_id in coverage and coverage[intake_id].quarantined.files > 0,
                 completion=completions.get(intake_id),
+                relocation=relocations.get(intake_id),
                 hold=holds.get(intake_id),
                 delivery=deliveries.get(intake_id),
                 intent=intents.get(intake_id),
@@ -259,6 +264,7 @@ def _render_journey(
     media_ids: list[str],
     quarantined: bool,
     completion: RetentionEvent | None,
+    relocation: RetentionEvent | None,
     hold: RetentionEvent | None,
     delivery: grpc_store.GrpcIntake | None,
     intent: IdempotencyRecord | None,
@@ -320,7 +326,11 @@ def _render_journey(
         "tape_checked_at": _iso(times.checked_at),
         "tape_media_ids": media_ids,
         "handed_over_at": _iso(handed_over_at),
-        "handover_path": _handover_path(intake.handover_team_root, completion),
+        # Where the delivery is now: its newest relocation, else where it was handed over.
+        "handover_path": _handover_path(
+            intake.handover_team_root,
+            relocation if completion is not None and relocation is not None else completion,
+        ),
         "source_label": _source_label(intake, intent),
         "source_paths": source_paths,
         "attention": attention,

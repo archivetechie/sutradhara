@@ -19,7 +19,7 @@ import uuid
 from collections import Counter
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Generic, Literal, TypeVar
 
 from sqlalchemy import func, inspect, select
@@ -54,7 +54,7 @@ from sutradhara.catalog.types import (
     RetentionState,
 )
 from sutradhara.durability import AssetTarget, durable_placements
-from sutradhara.intake import media_kind_for_path
+from sutradhara.intake import _intake_id_day, _receive_start, media_kind_for_path
 from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from sutradhara.jobs.reconcilers.conditions import CONDITION_SATISFIED
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
@@ -91,6 +91,8 @@ POLICY_FINGERPRINT_VERSION = "v1"
 TOMBSTONE_BASENAME_VERSION = "v1"
 TERMINAL_DERIVATION_CONDITIONS = {CONDITION_SATISFIED}
 HANDOVER_RECEIPT_NAME = "handed-over.json"
+# The console's incoming root: a delivery received from below it may sit in a dated folder.
+_INCOMING_ROOT_VARIABLE = "SUTRA_INCOMING_ROOT"
 
 _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "released": frozenset({"copy_ids"}),
@@ -113,6 +115,7 @@ _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "staging_handed_over": frozenset({"source_path", "destination_path", "outcome"}),
     "handover_unresolved": frozenset({"source_path", "destination_path"}),
     "handover_resolved": frozenset({"resolution", "reason"}),
+    "handover_relocated": frozenset({"source_path", "destination_path"}),
 }
 _HANDOVER_OUTCOMES = frozenset({"moved", "recovered", "moved-by-team"})
 _HANDOVER_RESOLUTION = "moved-by-team"
@@ -1228,7 +1231,7 @@ class _HandoverMove(_Move[HandoverResult]):
                 _, source_hold = _lstat_source(staging_root / "data")
                 if source_hold is not None:
                     own.append(source_hold)
-                _, destination_hold = _handover_destination(row, team_root)
+                _, destination_hold = _handover_destination(session, row, team_root)
                 if destination_hold is not None:
                     own.append(destination_hold)
             elif self.plan_hold is not None:
@@ -1269,7 +1272,7 @@ class _HandoverMove(_Move[HandoverResult]):
         if found is None:
             return [source_hold or "handover-source:not-a-directory"]
         team_root = Path(str(row.handover_team_root))
-        destination, destination_hold = _handover_destination(row, team_root)
+        destination, destination_hold = _handover_destination(session, row, team_root)
         if destination is None:
             return [destination_hold or "handover-destination:taken"]
         # The number recorded below is the server's only if the mount still gives them.
@@ -1329,6 +1332,18 @@ class _HandoverMove(_Move[HandoverResult]):
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
         attempt = self._recorded_attempt()
         staging_root = self._held_folder()
+        team_root = Path(str(row.handover_team_root))
+        # A destination recorded directly in the team root has no date folder.
+        date_folder = (
+            attempt.destination.parent if attempt.destination.parent != team_root else None
+        )
+        if date_folder is not None:
+            # A retry makes the date folder; a recovered move only checks it again.
+            date_hold = _ready_date_folder(
+                session, team_root, date_folder, make=self.plan == _PLAN_RETRY
+            )
+            if date_hold is not None:
+                return [date_hold]
         if self.plan == _PLAN_RETRY:
             try:
                 handover_fs.rename_noreplace(attempt.source, attempt.destination)
@@ -1661,12 +1676,25 @@ def _handover_attempt(session: Session, intake_id: str) -> _HandoverAttempt | No
 def _attempt_mismatch_holds(
     row: Intake, staging_root: Path | None, attempt: _HandoverAttempt
 ) -> list[str]:
-    """A recorded attempt must point at the folders the share checks just covered."""
+    """A recorded attempt must point at the folders the share checks just covered.
+
+    Its destination stands as recorded: directly in the team root, or one level
+    below it in a date folder that is absent or a real directory on the team
+    root's device. A recorded attempt never gets a new date.
+    """
     holds: list[str] = []
     if staging_root is None or attempt.source != staging_root / "data":
         holds.append("staging-path:the recorded attempt names another source")
-    if attempt.destination.parent != Path(str(row.handover_team_root)):
+    team_root = Path(str(row.handover_team_root))
+    parent = attempt.destination.parent
+    if parent == team_root:
+        return holds
+    if parent.parent != team_root:
         holds.append("handover-destination:team-root")
+        return holds
+    _, date_hold = _date_folder_on_share(team_root, parent)
+    if date_hold is not None:
+        holds.append(date_hold)
     return holds
 
 
@@ -1691,26 +1719,201 @@ def _lstat_source(source: Path) -> tuple[os.stat_result | None, str | None]:
     return found, None
 
 
-def _handover_destination(row: Intake, team_root: Path) -> tuple[Path | None, str | None]:
-    """Choose the destination of a first move: the label or the id, then one more."""
-    name = (
-        row.label
-        if row.label is not None and handover_fs.safe_component(row.label)
-        else row.intake_id
+def _incoming_root() -> PurePosixPath | None:
+    """The console's incoming root as the console normalises it, or none when unset."""
+    raw = os.environ.get(_INCOMING_ROOT_VARIABLE)
+    if raw is None or not raw.strip():
+        return None
+    if "\0" in raw or not os.path.isabs(raw):
+        raise ValueError(f"{_INCOMING_ROOT_VARIABLE} must be an absolute path; got {raw!r}")
+    return PurePosixPath(os.path.abspath(raw))
+
+
+def _dated_ancestor(source_ref: str | None) -> str | None:
+    """The nearest folder above the received one, below the incoming root, named as a date.
+
+    The comparison is lexical: nothing on the share is read. A delivery received
+    from outside the incoming root (a desk or a device) has no such ancestor.
+    """
+    root = _incoming_root()
+    if root is None or not source_ref:
+        return None
+    received = PurePosixPath(source_ref)
+    if ".." in received.parts:
+        return None
+    try:
+        above = received.relative_to(root).parts[:-1]
+    except ValueError:
+        return None
+    for name in reversed(above):
+        if handover_fs._names_its_date(name):
+            return name
+    return None
+
+
+def _delivery_date_folder(row: Intake, *, started: dt.datetime | None = None) -> str | None:
+    """The name of a delivery's date folder; the one place it is decided.
+
+    First the dated folder the delivery was received from below; with none, the
+    site's day of the receive's first start; with no start, the day its id names.
+    Nothing else is a date: no day is guessed. ``started`` is the start the
+    catch-up's dry run would fill, used only while the row has none.
+    """
+    ancestor = _dated_ancestor(row.source_ref)
+    if ancestor is not None:
+        return ancestor
+    if row.receive_started_at is not None:
+        started = row.receive_started_at
+    if started is not None:
+        return handover_fs.date_folder(started)
+    day = _intake_id_day(row.intake_id)
+    return handover_fs.date_folder(day) if day is not None else None
+
+
+def _check_date_folder_settings() -> None:
+    """Read the zone, the format and the incoming root once: a wrong one is a ``ValueError``."""
+    handover_fs.date_folder(_utcnow())
+    _incoming_root()
+
+
+def _handover_locations(session: Session) -> tuple[frozenset[str], frozenset[str]]:
+    """Every recorded attempt's destination, and every delivery's current location.
+
+    A delivery's current location is the destination of its newest relocation,
+    else of its completion. Both sets are compared under ``str.casefold``.
+    """
+    attempted: set[str] = set()
+    completed: dict[str, str] = {}
+    relocated: dict[str, str] = {}
+    events = session.execute(
+        select(RetentionEvent.intake_id, RetentionEvent.action, RetentionEvent.detail)
+        .where(
+            RetentionEvent.action.in_(
+                ("handover_attempted", "staging_handed_over", "handover_relocated")
+            )
+        )
+        .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
     )
+    for intake_id, action, detail in events:
+        destination = (detail or {}).get("destination_path")
+        if not isinstance(destination, str) or intake_id is None:
+            continue
+        if action == "handover_attempted":
+            attempted.add(destination.casefold())
+        else:
+            (relocated if action == "handover_relocated" else completed).setdefault(
+                intake_id, destination.casefold()
+            )
+    return frozenset(attempted), frozenset({**completed, **relocated}.values())
+
+
+def _date_folder_on_share(
+    team_root: Path, date_folder: Path
+) -> tuple[os.stat_result | None, str | None]:
+    """A date folder is absent, or a real directory by ``lstat`` on the team root's device."""
+    found, hold = _lstat_or_absent(date_folder, "handover-date-folder:")
+    if hold is not None or found is None:
+        return None, hold
+    root, hold = _lstat_or_absent(team_root, "handover-destination:team-root")
+    if root is None:
+        return None, hold or "handover-destination:team-root"
+    if not stat.S_ISDIR(found.st_mode) or found.st_dev != root.st_dev:
+        return None, "handover-destination:date-folder"
+    return found, None
+
+
+def _date_folder_holds(
+    session: Session, team_root: Path, date_folder: Path
+) -> tuple[os.stat_result | None, str | None]:
+    """The date-folder checks: what is on the share, then what the catalogue records.
+
+    The path of a date folder is never a delivery's own folder: it is neither any
+    delivery's current location nor the destination of any recorded attempt.
+    """
+    found, hold = _date_folder_on_share(team_root, date_folder)
+    if hold is not None:
+        return None, hold
+    key = str(date_folder).casefold()
+    attempted, located = _handover_locations(session)
+    if key in attempted or key in located:
+        return None, "handover-destination:date-folder"
+    return found, None
+
+
+def _ready_date_folder(
+    session: Session, team_root: Path, date_folder: Path, *, make: bool
+) -> str | None:
+    """Under the lock that renames: make the date folder durable, then check it afresh."""
+    if make:
+        try:
+            os.mkdir(date_folder)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            return _share_hold(exc, "handover-date-folder")
+        try:
+            _fsync_directory(team_root)
+        except OSError as exc:
+            return _share_hold(exc, "handover-fsync")
+    _, hold = _date_folder_holds(session, team_root, date_folder)
+    return hold
+
+
+def _name_taken(candidate: Path, listing: frozenset[str]) -> tuple[bool, str | None]:
+    """A name is taken when ``lstat`` finds it or the folder lists it under ``casefold``."""
+    found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
+    if hold is not None:
+        return True, hold
+    return found is not None or candidate.name.casefold() in listing, None
+
+
+def _folded_listing(folder: Path) -> tuple[frozenset[str], str | None]:
+    """The names in a date folder, folded for comparison; an error is the folder's hold."""
+    try:
+        return frozenset(entry.casefold() for entry in os.listdir(folder)), None
+    except OSError as exc:
+        return frozenset(), _share_hold(exc, "handover-date-folder")
+
+
+def _handover_destination(
+    session: Session, row: Intake, team_root: Path
+) -> tuple[Path | None, str | None]:
+    """Choose the destination of a first move: the date folder, then a name in it.
+
+    The name is the label or the id, then one more; a folder received from the
+    share with no label keeps its own name. The date folder is checked before any
+    name is tried.
+    """
+    label = row.label
+    if not label and row.source_kind == "share" and row.source_ref:
+        # Only a share delivery's source is the received folder; its last component is its name.
+        label = PurePosixPath(row.source_ref).name
+    name = label if label and handover_fs.safe_component(label) else row.intake_id
     if not handover_fs.safe_component(name):
         return None, "handover-destination:unsafe-name"
+    dated = _delivery_date_folder(row)
+    if dated is None:
+        return None, "handover-destination:no-receive-start"
+    date_folder = team_root / dated
+    found, hold = _date_folder_holds(session, team_root, date_folder)
+    if hold is not None:
+        return None, hold
+    listing: frozenset[str] = frozenset()
+    if found is not None:
+        listing, hold = _folded_listing(date_folder)
+        if hold is not None:
+            return None, hold
     candidates = [name]
     # The second name is one more component on the same server: it is tried
     # only when it is safe there too (D-C3a2-2).
     second = f"{name} ({row.intake_id})"
     if handover_fs.safe_component(second):
         candidates.append(second)
-    for candidate in (team_root / choice for choice in candidates):
-        found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
+    for candidate in (date_folder / choice for choice in candidates):
+        taken, hold = _name_taken(candidate, listing)
         if hold is not None:
             return None, hold
-        if found is None:
+        if not taken:
             return candidate, None
     return None, "handover-destination:taken"
 
@@ -1888,6 +2091,312 @@ def _publish_handover(
     except OSError as exc:
         return _share_hold(exc, step)
     return None
+
+
+@dataclass(frozen=True)
+class _RelocationLine:
+    """One line of the catch-up's plan or outcome; ``left`` when the delivery stays where it is."""
+
+    intake_id: str
+    text: str
+    left: bool = False
+
+
+@dataclass(frozen=True)
+class _Relocations:
+    """What the catch-up found: its lines in order, and where a share fault ended it."""
+
+    share_available: bool
+    share_fault: str | None
+    lines: tuple[_RelocationLine, ...]
+
+    @property
+    def left(self) -> int:
+        return sum(1 for line in self.lines if line.left)
+
+
+def relocate_flat_handovers(session: Session, *, actor: str, apply: bool = False) -> _Relocations:
+    """Move hand-overs that lie directly in the team root into their date folders.
+
+    Run by the owner with the timers stopped. Without ``apply`` it only says what
+    it would do and writes nothing. Folders move and keep their names; only a
+    directory with the inode the hand-over recorded is moved. It never deletes
+    or replaces, tries each delivery once, and is safe to run again.
+    """
+    if not actor:
+        raise ValueError("actor must be non-empty")
+    try:
+        share = _share_setting()
+        _check_date_folder_settings()
+        if not share.sentinels or not share_probe.probe_share(share.sentinels, share.probe_timeout):
+            return _Relocations(False, None, ())
+        intake_ids = list(
+            session.scalars(
+                select(Intake.intake_id)
+                .where(Intake.handover_team_root.is_not(None))
+                .order_by(Intake.intake_id)
+            )
+        )
+        lines: list[_RelocationLine] = []
+        # A dry run moves nothing, so it remembers the names it would have taken.
+        planned: set[str] = set()
+        for intake_id in intake_ids:
+            try:
+                lines.extend(
+                    _relocate_delivery(
+                        session, intake_id, share, actor=actor, apply=apply, planned=planned
+                    )
+                )
+            except _ShareFault:
+                # Never a verdict: the run ends here and a rerun goes on.
+                session.rollback()
+                return _Relocations(True, intake_id, tuple(lines))
+            except OSError as exc:
+                session.rollback()
+                if share_probe.is_transient_share_error(exc):
+                    return _Relocations(True, intake_id, tuple(lines))
+                raise RetentionError(
+                    f"date folder of {intake_id!r} met a file-system error: {exc}"
+                ) from exc
+        return _Relocations(True, None, tuple(lines))
+    except BaseException:
+        session.rollback()
+        raise
+
+
+def _held_sentinel(row: Intake) -> dict[str, Any]:
+    """The held folder's ``intake.json``, read only after its identity check passes."""
+    staging_root = _staging_root_for_intake(row)
+    if staging_root is None:
+        return {}
+    try:
+        _validate_sentinel(staging_root, row.intake_id)
+        payload = json.loads((staging_root / "intake.json").read_text(encoding="utf-8"))
+    except (RetentionError, OSError, ValueError) as exc:
+        _raise_if_transient(exc)
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _current_location(session: Session, intake_id: str) -> Path | None:
+    """Where a handed-over delivery is recorded now: its newest relocation, else its completion."""
+    relocated: str | None = None
+    completed: str | None = None
+    events = session.execute(
+        select(RetentionEvent.action, RetentionEvent.detail)
+        .where(
+            RetentionEvent.intake_id == intake_id,
+            RetentionEvent.action.in_(("staging_handed_over", "handover_relocated")),
+        )
+        .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
+    )
+    for action, detail in events:
+        destination = (detail or {}).get("destination_path")
+        if not isinstance(destination, str):
+            continue
+        if action == "handover_relocated":
+            relocated = relocated or destination
+        else:
+            completed = completed or destination
+    found = relocated or completed
+    return Path(found) if found is not None else None
+
+
+def _team_share_hold(team_root: Path, share: _ShareSetting) -> str | None:
+    """The team root's half of the hand-over's share checks, for a move inside it."""
+    try:
+        team_ok = team_root.is_absolute()
+        if team_ok:
+            _assert_no_symlink_components(team_root)
+            team_ok = stat.S_ISDIR(os.lstat(team_root).st_mode)
+    except (RetentionError, OSError) as exc:
+        _raise_if_transient(exc)
+        team_ok = False
+    if not team_ok:
+        return "handover-destination:team-root"
+    try:
+        team = handover_fs.share_identity(team_root)
+    except OSError as exc:
+        _raise_if_transient(exc)
+        return "handover-destination:team-root"
+    admitted = handover_fs.CIFS_MAGICS if share.kind == "cifs" else handover_fs.LOCAL_MAGICS
+    if team.magic not in admitted:
+        return "handover-share:wrong-filesystem"
+    if share.kind == "cifs" and not team.server_inodes:
+        return "no-server-inodes"
+    if not _sentinel_on_device(share.sentinels, team.device):
+        return "handover-share:no-sentinel-on-this-share"
+    return None
+
+
+def _relocate_delivery(
+    session: Session,
+    intake_id: str,
+    share: _ShareSetting,
+    *,
+    actor: str,
+    apply: bool,
+    planned: set[str],
+) -> list[_RelocationLine]:
+    """The catch-up for one obligated delivery: its start, then its folder."""
+    lines: list[_RelocationLine] = []
+    row = _require_intake(session, intake_id)
+    started = row.receive_started_at
+    if started is None:
+        started = _receive_start(session, intake_id, _held_sentinel(row))
+        if started is not None:
+            if apply:
+                _begin_immediate(session)
+                row = _require_intake(session, intake_id)
+                if row.receive_started_at is None:
+                    row.receive_started_at = started
+                session.commit()
+                row = _require_intake(session, intake_id)
+            verb = "start filled" if apply else "would fill start"
+            lines.append(_RelocationLine(intake_id, f"{verb} {started.isoformat()}"))
+    team_root = Path(str(row.handover_team_root))
+    if row.retention_state == RetentionState.HANDED_OVER:
+        try:
+            if apply:
+                # Everything below is read again under the lock that moves.
+                _begin_immediate(session)
+                row = _require_intake(session, intake_id)
+            location = _current_location(session, intake_id)
+            if (
+                row.retention_state == RetentionState.HANDED_OVER
+                and location is not None
+                and location.parent == team_root
+            ):
+                lines.append(
+                    _relocate_flat(
+                        session,
+                        row,
+                        location,
+                        started,
+                        share,
+                        actor=actor,
+                        apply=apply,
+                        planned=planned,
+                    )
+                )
+        finally:
+            # A move that was recorded has committed; anything else leaves no write.
+            session.rollback()
+    elif row.retention_state in {
+        RetentionState.HELD,
+        RetentionState.RELEASED,
+        RetentionState.HANDOVER_UNRESOLVED,
+    }:
+        attempt = _handover_attempt(session, intake_id)
+        if attempt is not None:
+            if attempt.destination.parent == team_root:
+                # Its recorded attempt stands: the hand-over completes it flat first.
+                lines.append(_RelocationLine(intake_id, "left: pending", True))
+        elif _delivery_date_folder(row, started=started) is None:
+            lines.append(_RelocationLine(intake_id, "left: no-receive-start", True))
+    return lines
+
+
+def _relocate_flat(
+    session: Session,
+    row: Intake,
+    location: Path,
+    started: dt.datetime | None,
+    share: _ShareSetting,
+    *,
+    actor: str,
+    apply: bool,
+    planned: set[str],
+) -> _RelocationLine:
+    """Move one flat hand-over into its date folder, or say why it is left."""
+    intake_id = row.intake_id
+    team_root = Path(str(row.handover_team_root))
+
+    def left(reason: str) -> _RelocationLine:
+        return _RelocationLine(intake_id, f"left: {reason}", True)
+
+    dated = _delivery_date_folder(row, started=started)
+    if dated is None:
+        return left("no-receive-start")
+    date_folder = team_root / dated
+    destination = date_folder / location.name
+    if str(date_folder).casefold() == str(location).casefold():
+        return left("named-like-its-date-folder")
+    hold = _team_share_hold(team_root, share)
+    if hold is not None:
+        return left(hold)
+    attempt = _handover_attempt(session, intake_id)
+    found, hold = _lstat_or_absent(location, "handover-destination:team-root")
+    if hold is not None:
+        return left(hold)
+    moved_already = found is None
+    folder_found, hold = _date_folder_holds(session, team_root, date_folder)
+    if hold is not None:
+        return left(hold)
+    if moved_already:
+        # A run that renamed and then stopped: the folder may be in its date folder.
+        if folder_found is not None:
+            found, hold = _lstat_or_absent(destination, "handover-destination:team-root")
+            if hold is not None:
+                return left(hold)
+        if found is None:
+            return left("absent")
+    # The number compared below is the server's only if the mount still gives them.
+    if share.kind == "cifs":
+        try:
+            if not handover_fs.share_identity(team_root).server_inodes:
+                return left("no-server-inodes")
+        except OSError as exc:
+            _raise_if_transient(exc)
+            return left("handover-destination:team-root")
+    if found is None or attempt is None:
+        return left("other-inode")
+    if not stat.S_ISDIR(found.st_mode) or found.st_ino != attempt.inode:
+        return left("absent" if moved_already else "other-inode")
+    if not moved_already:
+        listing: frozenset[str] = frozenset()
+        if folder_found is not None:
+            listing, hold = _folded_listing(date_folder)
+            if hold is not None:
+                return left(hold)
+        taken, hold = _name_taken(destination, listing)
+        if hold is not None:
+            return left(hold)
+        if taken or str(destination).casefold() in planned:
+            return left("taken")
+    if not apply:
+        planned.add(str(destination).casefold())
+        verb = "would record at" if moved_already else "would move to"
+        return _RelocationLine(intake_id, f"{verb} {destination}")
+    if not moved_already:
+        hold = _ready_date_folder(session, team_root, date_folder, make=True)
+        if hold is not None:
+            return left(hold)
+        try:
+            handover_fs.rename_noreplace(location, destination)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                return left("taken")
+            _raise_if_transient(exc)
+            return left(f"busy {_errno_name(exc)}")
+    try:
+        _fsync_directory(date_folder)
+        _fsync_directory(team_root)
+    except OSError as exc:
+        return left(_share_hold(exc, "handover-fsync"))
+    _add_event(
+        session,
+        intake_id=intake_id,
+        subject_type="intake",
+        subject_id=intake_id,
+        action="handover_relocated",
+        operation_id=f"handover-relocate:{intake_id}:{uuid.uuid4()}",
+        actor=actor,
+        detail={"source_path": str(location), "destination_path": str(destination)},
+    )
+    session.commit()
+    verb = "recorded at" if moved_already else "moved to"
+    return _RelocationLine(intake_id, f"{verb} {destination}")
 
 
 def _record_handover_hold(session: Session, row: Intake, *, actor: str, reasons: list[str]) -> None:
@@ -3409,7 +3918,12 @@ def _validate_event_detail(action: str, detail: dict[str, object]) -> None:
         "already-absent",
     }:
         raise ValueError("cloud_blob_deleted outcome must be deleted or already-absent")
-    if action in {"handover_attempted", "staging_handed_over", "handover_unresolved"}:
+    if action in {
+        "handover_attempted",
+        "staging_handed_over",
+        "handover_unresolved",
+        "handover_relocated",
+    }:
         for key in ("source_path", "destination_path"):
             path = detail[key]
             if not isinstance(path, str) or not path or not os.path.isabs(path):

@@ -199,6 +199,11 @@ class Intake(Base):
     quarantined_at: Mapped[dt.datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # When this delivery's receive first started, in UTC; NULL when no source
+    # of it could be counted. Written once, by registration or the catch-up.
+    receive_started_at: Mapped[dt.datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     retention_state: Mapped[RetentionState] = mapped_column(
         String(32), nullable=False, default=RetentionState.HELD, server_default="held"
     )
@@ -801,7 +806,8 @@ class RetentionEvent(Base):
             "'staging_purge_held', 'batch_invoked', 'batch_refused', "
             "'grace_overridden', 'abandoned', 'correction_recorded', "
             "'offsite_confirmed', 'handover_attempted', 'staging_handed_over', "
-            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')",
+            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted', "
+            "'handover_relocated')",
             name="ck_retention_event_action",
         ),
         CheckConstraint(
@@ -810,7 +816,8 @@ class RetentionEvent(Base):
             "('released', 'cloud_blob_deleted', 'staging_deleted', 'release_attempted', "
             "'purge_attempted', 'staging_tombstoned', 'staging_purge_held', 'abandoned', "
             "'correction_recorded', 'handover_attempted', 'staging_handed_over', "
-            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted')) OR "
+            "'handover_unresolved', 'handover_resolved', 'skipped_entries_accepted', "
+            "'handover_relocated')) OR "
             "(subject_type = 'media' AND intake_id IS NULL AND action IN "
             "('offsite_confirmed', 'correction_recorded')) OR "
             "(subject_type = 'batch' AND intake_id IS NULL AND action IN "

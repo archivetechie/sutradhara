@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -372,6 +372,7 @@ def register_intake(
             manifest_path=ctx.manifest_path,
             status=IntakeStatus.QUARANTINED,
             fixity_origin=IntakeFixityOrigin.LANDED_READ,
+            sentinel=ctx.sentinel,
         )
         intake.manifest_digest = validated.manifest_digest
         session.flush()
@@ -401,6 +402,7 @@ def register_intake(
         manifest_path=ctx.manifest_path,
         status=IntakeStatus.VERIFYING,
         fixity_origin=IntakeFixityOrigin.LANDED_READ,
+        sentinel=ctx.sentinel,
     )
     for record in validated.records:
         _register_payload_record(session, intake, ctx.payload_root, record)
@@ -883,6 +885,7 @@ def _upsert_intake(
     manifest_path: Path | None,
     status: IntakeStatus,
     fixity_origin: IntakeFixityOrigin,
+    sentinel: Mapping[str, Any],
 ) -> Intake:
     source_kind = _source_kind(str(metadata.get("source_kind") or IntakeSourceKind.OTHER.value))
     artifactclass = _optional_str(metadata.get("artifactclass"))
@@ -918,7 +921,64 @@ def _upsert_intake(
         intake.quarantined_at = now
         intake.registered_at = None
     _copy_grpc_identity(session, intake)
+    if intake.receive_started_at is None:
+        # Written once: a later registration of the same delivery never changes it.
+        intake.receive_started_at = _receive_start(session, intake_id, sentinel)
     return intake
+
+
+def _intake_id_day(intake_id: str) -> dt.date | None:
+    """The day an intake id names: eight digits forming a valid date, then a hyphen.
+
+    Every minter dates its id from the receive's first start in UTC and every
+    resume keeps the id. Only the prefix is read: the rest of the id is not checked.
+    """
+    head = intake_id[:8]
+    if len(intake_id) < 9 or intake_id[8] != "-" or not (head.isascii() and head.isdigit()):
+        return None
+    try:
+        return dt.date(int(head[:4]), int(head[4:6]), int(head[6:8]))
+    except ValueError:
+        return None
+
+
+def _sentinel_receive_start(intake_id: str, sentinel: Mapping[str, Any]) -> dt.datetime | None:
+    """``intake.json``'s ``created_at``, counted only in UTC and on the id's day.
+
+    A resume rewrites that time with its own start, so a value that left the day
+    the id names is not the first start, and neither is one the id cannot vouch for.
+    """
+    day = _intake_id_day(intake_id)
+    written = sentinel.get("created_at")
+    if day is None or not isinstance(written, str):
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(written)
+    except ValueError:
+        return None
+    if parsed.utcoffset() != dt.timedelta(0) or parsed.date() != day:
+        return None
+    return parsed.astimezone(dt.UTC)
+
+
+def _receive_start(
+    session: Session, intake_id: str, sentinel: Mapping[str, Any]
+) -> dt.datetime | None:
+    """When this delivery's receive first started, in UTC, or nothing.
+
+    The gRPC row is written once, at the stream's first start, so its time stands
+    whenever a row with this id exists (a value with no zone is UTC). Otherwise
+    the sentinel's time, if it can be counted. Nothing else is a start.
+    """
+    from sutradhara.grpc.store import GrpcIntake
+
+    grpc_intake = session.get(GrpcIntake, intake_id)
+    if grpc_intake is not None:
+        created = grpc_intake.created_at
+        if created.tzinfo is None:
+            return created.replace(tzinfo=dt.UTC)
+        return created.astimezone(dt.UTC)
+    return _sentinel_receive_start(intake_id, sentinel)
 
 
 def _copy_grpc_identity(session: Session, intake: Intake) -> None:

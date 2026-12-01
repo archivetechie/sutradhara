@@ -506,3 +506,61 @@ def test_history_ties_follow_contract_kind_order(api_engine: Engine, tmp_path: P
             "handed_over",
         )
     ]
+
+
+@pytest.mark.parametrize("relocations", [1, 2])
+def test_relocation_is_the_current_handover_path(api_engine: Engine, relocations: int) -> None:
+    """T8: the console shows where the delivery is now; the hand-over's time does not move."""
+    app = make_api_app(api_engine)
+    flat = "/private/share/Team/Delivery"
+    dated = "/private/share/Team/2026-Dec-01/Delivery"
+    with session_scope(api_engine) as session:
+        intake = _intake(session)
+        intake.retention_state = "handed_over"
+        intake.handover_team_root = "/private/share/Team"
+        _event(session, intake, detail={"destination_path": flat, "outcome": "moved"})
+        # Recorded newest first, so that insertion order alone cannot pick the answer.
+        if relocations == 2:
+            _event(
+                session,
+                intake,
+                action="handover_relocated",
+                at=TIMES[7],
+                operation="handover-relocate:delivery:second",
+                detail={"source_path": dated, "destination_path": dated + " (again)"},
+            )
+        _event(
+            session,
+            intake,
+            action="handover_relocated",
+            at=TIMES[6],
+            operation="handover-relocate:delivery:first",
+            detail={"source_path": flat, "destination_path": dated},
+        )
+    row = _both(TestClient(app), "delivery")
+    expected = "Team/2026-Dec-01/Delivery" + (" (again)" if relocations == 2 else "")
+    assert row["handover_path"] == expected
+    assert row["handed_over_at"] == TIMES[5].isoformat()
+    assert row["journey_stage"] == "done"
+    assert [item["kind"] for item in row["history"]].count("handed_over") == 1
+
+
+def test_relocation_without_a_completion_shows_no_path(api_engine: Engine) -> None:
+    """A relocation alone is no hand-over: the path follows the completion's existence."""
+    app = make_api_app(api_engine)
+    with session_scope(api_engine) as session:
+        intake = _intake(session)
+        intake.handover_team_root = "/private/share/Team"
+        _event(
+            session,
+            intake,
+            action="handover_relocated",
+            operation="handover-relocate:delivery:first",
+            detail={
+                "source_path": "/private/share/Team/Delivery",
+                "destination_path": "/private/share/Team/2026-Dec-01/Delivery",
+            },
+        )
+    row = _both(TestClient(app), "delivery")
+    assert row["handover_path"] is None
+    assert row["handed_over_at"] is None

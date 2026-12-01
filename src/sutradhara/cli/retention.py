@@ -24,10 +24,12 @@ from sutradhara.retention import (
     HandoverBatchResult,
     RetentionBatchResult,
     RetentionError,
+    _check_date_folder_settings,
     abandon_retention,
     accept_skipped_entries,
     confirm_offsite,
     handover_staging_batch,
+    relocate_flat_handovers,
     resolve_handover,
     retention_status,
     revoke_offsite,
@@ -326,6 +328,7 @@ def handover_run_cmd(limit: int) -> None:
         # A wrong setting is an error before the release step writes anything.
         handover_fs.storage_kind()
         share_probe.probe_configuration()
+        _check_date_folder_settings()
         engine = make_engine()
         with session_scope(engine) as session:
             actor = _actor(None)
@@ -368,6 +371,45 @@ def handover_run_cmd(limit: int) -> None:
             f"the limit {handover.limit}; {retry} {handover.candidate_count}"
         )
         raise click.exceptions.Exit(2)
+
+
+@handover_group.command("date-folders")
+@click.option(
+    "--apply",
+    "apply_changes",
+    is_flag=True,
+    default=False,
+    help="Carry the plan out. Without it the plan is printed and nothing is written.",
+)
+def handover_date_folders_cmd(apply_changes: bool) -> None:
+    """Move hand-overs lying directly in the team's folder into their date folders.
+
+    Run it with the hand-over timers stopped: first without --apply to read the
+    plan, then with it, and again until nothing is left.
+    """
+    try:
+        # A wrong setting is an error before anything is read or written.
+        handover_fs.storage_kind()
+        share_probe.probe_configuration()
+        _check_date_folder_settings()
+        engine = make_engine()
+        with session_scope(engine) as session:
+            result = relocate_flat_handovers(session, actor=_actor(None), apply=apply_changes)
+        if apply_changes:
+            _export_after_mutation(engine)
+    except (RetentionError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if not result.share_available:
+        click.echo("share unavailable: nothing read, nothing moved")
+        raise click.exceptions.Exit(1)
+    for line in result.lines:
+        click.echo(f"{line.intake_id}: {line.text}")
+    if result.share_fault is not None:
+        click.echo(f"{result.share_fault}: share fault, run ended")
+        raise click.exceptions.Exit(1)
+    if result.left:
+        click.echo(f"left: {result.left}")
+        raise click.exceptions.Exit(1)
 
 
 @handover_group.command("resolve")

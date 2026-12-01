@@ -73,6 +73,22 @@ a protected directory inside incoming is allowed and hidden, but a protected
 root cannot contain incoming. Invalid configuration refuses the whole request,
 even when incoming is empty.
 
+### Hand-over
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUTRA_WINDOW_TIMEZONE` | `Asia/Kolkata` | The site's IANA time zone. The archive window and its report read their clock in it, and the hand-over names a delivery's date folder by the day its receive started in this zone. (`site_zone.py`) |
+| `SUTRA_HANDOVER_DATE_FORMAT` | `%Y-%b-%d` | Name of the date folder a backed-up delivery is moved into: `<team root>/<date folder>/<name>`. Only `%Y`, `%m`, `%d`, `%b`, `%%` and literal text are allowed; `%b` is the English three-letter month in every locale; the result must be a folder name the share stores as written. (`handover_fs.py`) |
+
+A delivery received from below `SUTRA_INCOMING_ROOT` takes its date folder
+from the nearest folder above it, below that root, whose name is a date in
+this format; otherwise from the site's day of its receive's start, or from the
+day its intake id names. `sutra retention handover run` and `sutra retention
+handover date-folders` refuse an invalid zone, format or incoming root before
+they write anything. `sutra retention handover date-folders` prints its plan;
+with `--apply` it moves hand-overs that lie directly in the team root into
+their date folders, keeping each folder's name.
+
 A listing's `ready` applies to the viewer and the folder's own name. It does
 not apply the share's naming rule. Receive inspects again with the operator
 and chosen name and applies the naming rule to that chosen name. Readiness

@@ -68,6 +68,7 @@ from sutradhara.hdcache.manager import (
 from sutradhara.jobs.handlers.bundle_sweep import sweep_backends
 from sutradhara.replication import WritableStorageBackend
 from sutradhara.share_probe import probe_configuration
+from sutradhara.site_zone import _SITE_ZONE_VARIABLE, site_zone
 from sutradhara.staging import StagingHeld
 
 # Site settings (what can differ between sites is configuration): each is an
@@ -75,11 +76,11 @@ from sutradhara.staging import StagingHeld
 # ``_site_setting`` by the window, ``enqueue-held`` and the report alike.
 _ENQUEUE_LOCK_SETTING = "SUTRA_ENQUEUE_LOCK_PATH"
 _WINDOW_LOG_SETTING = "SUTRA_WINDOW_LOG_PATH"
-_WINDOW_TIMEZONE_SETTING = "SUTRA_WINDOW_TIMEZONE"
+# The zone's name and default live with its one reader, ``site_zone``.
+_WINDOW_TIMEZONE_SETTING = _SITE_ZONE_VARIABLE
 _SITE_SETTING_DEFAULTS = {
     _ENQUEUE_LOCK_SETTING: "/run/sutradhara/enqueue-held.lock",
     _WINDOW_LOG_SETTING: "/var/lib/sutradhara/window.jsonl",
-    _WINDOW_TIMEZONE_SETTING: "Asia/Kolkata",
 }
 
 # The window tries the enqueue lock every 5 s for up to 1,800 s (contract W4).
@@ -362,21 +363,15 @@ def _enqueue_error_text(exc: Exception) -> str:
 
 def _site_setting(name: str) -> str:
     """Read one site setting, or its default; an invalid value is a configuration error."""
+    if name == _WINDOW_TIMEZONE_SETTING:
+        try:
+            return site_zone().key
+        except ValueError as exc:
+            raise click.ClickException(str(exc)) from exc
     value = os.environ.get(name)
     if value is None:
         value = _SITE_SETTING_DEFAULTS[name]
-    if name == _WINDOW_TIMEZONE_SETTING:
-        try:
-            if not value:
-                raise ValueError("empty")
-            ZoneInfo(value)
-        except (KeyError, ValueError, OSError) as exc:
-            # An unknown name is ZoneInfoNotFoundError (a KeyError), a malformed
-            # one ValueError, a directory's name OSError.
-            raise click.ClickException(
-                f"{name} must be an IANA time zone name; got {value!r}"
-            ) from exc
-    elif not os.path.isabs(value):
+    if not os.path.isabs(value):
         raise click.ClickException(f"{name} must be an absolute path; got {value!r}")
     return value
 

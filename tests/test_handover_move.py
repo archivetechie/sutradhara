@@ -42,7 +42,7 @@ from sutradhara.catalog.types import CopyHealth, CopySource, RetentionState
 from sutradhara.cli.main import cli
 from sutradhara.occurrence import obligated_member_name
 from sutradhara.retention import HandoverResult
-from tests.test_handover_gate import _cover, _seed, _witnesses
+from tests.test_handover_gate import DAY, _cover, _seed, _witnesses
 from tests.test_retention import _add_cloud_copy, _add_pool
 
 CIFS_MAGIC = 0xFE534D42
@@ -81,6 +81,7 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog_template: Path
     monkeypatch.setenv("SUTRA_SHARE_KIND", "local")
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
     monkeypatch.setenv("SUTRADHARA_RETENTION_LANDING_ROOTS", str(held))
+    _default_date_settings(monkeypatch)
     if handover_fs.share_identity(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
         print("tmp_path is neither xfs nor ext4: share_identity reports ext4 for these tests")
         _replace_identity(monkeypatch, magic=0xEF53)
@@ -88,6 +89,12 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog_template: Path
     engine = _catalog(catalog_template, tmp_path)
     yield Site(engine, held, team, sentinel)
     engine.dispose()
+
+
+def _default_date_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The zone and the date format at their defaults, and no incoming root, whatever the host sets."""
+    for name in ("SUTRA_WINDOW_TIMEZONE", "SUTRA_HANDOVER_DATE_FORMAT", "SUTRA_INCOMING_ROOT"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _replace_identity(
@@ -303,7 +310,7 @@ def _check_first_move(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     inode = (staging_root / "data").stat().st_ino
     result = _run_cli(site, monkeypatch, "handover", "run")
     assert not (staging_root / "data").exists(), "S is gone"
-    destination = site.team / "Wedding 12"
+    destination = site.team / DAY / "Wedding 12"
     assert destination.stat().st_ino == inode
     assert (destination / "clip.mov").read_bytes() == b"delivery"
     assert sorted(os.listdir(staging_root)) == [
@@ -347,7 +354,7 @@ def test_attempt_is_durable_before_the_rename(site: Site, monkeypatch: pytest.Mo
     assert _actions(site) == ["handover_attempted"], "a new session sees handover_attempted"
     assert _state(site) == RetentionState.RELEASED
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
-    assert not (site.team / "delivery").exists()
+    assert not (site.team / DAY / "delivery").exists()
     assert result == HandoverResult("delivery", False, None, "share-transient")
 
 
@@ -376,7 +383,7 @@ def test_receipt_is_durable_before_completion(
     monkeypatch.setattr(os, "replace", real_replace)
     assert _state(site) == RetentionState.RELEASED, "state RELEASED"
     assert "staging_handed_over" not in _actions(site)
-    assert (site.team / "delivery" / "clip.mov").exists(), "data at D"
+    assert (site.team / DAY / "delivery" / "clip.mov").exists(), "data at D"
     assert not (staging_root / "handed-over.json").exists()
     if failure == "EACCES":
         assert result.reasons == ("handover-receipt:EACCES",)
@@ -388,11 +395,13 @@ def test_receipt_is_durable_before_completion(
         assert result.reason == "share-transient"
         assert _actions(site) == ["handover_attempted"]
     completed = _handover(site)
-    assert completed == HandoverResult("delivery", True, str(site.team / "delivery"), "recovered")
+    assert completed == HandoverResult(
+        "delivery", True, str(site.team / DAY / "delivery"), "recovered"
+    )
     assert _state(site) == RetentionState.HANDED_OVER
     assert _events(site)[-1][0] == "staging_handed_over"
     assert _events(site)[-1][1]["outcome"] == "recovered"
-    assert _receipt(site)["destination_path"] == str(site.team / "delivery")
+    assert _receipt(site)["destination_path"] == str(site.team / DAY / "delivery")
     assert _actions(site).count("handover_attempted") == 1
 
 
@@ -404,7 +413,7 @@ def test_no_replace(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
 def _check_no_replace(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     _deliver(site)
     source = site.held / "delivery" / "data"
-    foreign = site.team / "delivery"
+    foreign = site.team / DAY / "delivery"
     inode = source.stat().st_ino
     real = handover_fs.rename_noreplace
 
@@ -441,7 +450,7 @@ def test_the_renaming_lock_rederives_the_gate(site: Site, monkeypatch: pytest.Mo
     calls = _before_lock(monkeypatch, {2: second_writer})
     result = _handover(site)
     assert (staging_root / "data" / "clip.mov").exists(), "no rename"
-    assert not (site.team / "delivery").exists(), "no rename"
+    assert not (site.team / DAY / "delivery").exists(), "no rename"
     assert prepared == [True]
     assert calls == [1, 2]
     assert result.reasons == ("skipped-entries:7",)
@@ -499,7 +508,7 @@ def test_share_identity_refusals(
     result = _handover(site)
     assert "handover_attempted" not in _actions(site), "writes no attempt"
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
-    assert not (site.team / "delivery").exists()
+    assert not (site.team / DAY / "delivery").exists()
     assert result.reasons == (_SHARE_HOLDS[hold],), case
     assert _actions(site) == ["staging_purge_held"]
     assert _state(site) == RetentionState.RELEASED
@@ -511,7 +520,7 @@ def test_local_kind_needs_no_server_inodes(site: Site, monkeypatch: pytest.Monke
     _deliver(site)
     result = _handover(site)
     assert result.handed_over, "kind local with server_inodes=False moves"
-    assert (site.team / "delivery" / "clip.mov").exists()
+    assert (site.team / DAY / "delivery" / "clip.mov").exists()
 
 
 def test_no_sentinel_means_no_handover(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -563,10 +572,10 @@ def test_path_errors_are_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -> N
         [
             *[f"{identifier}: held: handover-destination:team-root" for identifier in roots],
             "no-folder: held: staging-path:ENOENT",
-            f"fine: handed over to {site.team / 'fine'}",
+            f"fine: handed over to {site.team / DAY / 'fine'}",
         ]
     )
-    assert (site.team / "fine" / "clip.mov").exists()
+    assert (site.team / DAY / "fine" / "clip.mov").exists()
     for identifier in roots:
         assert (site.held / identifier / "data" / "clip.mov").exists()
         assert _actions(site, identifier) == ["staging_purge_held"]
@@ -592,7 +601,7 @@ def test_a_sentinel_that_cannot_be_read_does_not_count(
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([missing, str(site.sentinel)]))
     result = _handover(site, _share_probed=True)
     assert result.handed_over, "hands the delivery over"
-    assert (site.team / "delivery" / "clip.mov").exists()
+    assert (site.team / DAY / "delivery" / "clip.mov").exists()
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([missing]))
     held = _handover(site, "second", _share_probed=True)
     assert held.reasons == ("handover-share:no-sentinel-on-this-share",)
@@ -611,17 +620,20 @@ def test_names(site: Site) -> None:
         ("third", "Wedding 12"),
     ):
         _deliver(site, identifier, label=label)
-    assert _handover(site, "labelled").destination_path == str(site.team / "Wedding 12")
-    assert _handover(site, "unsafe").destination_path == str(site.team / "unsafe")
-    assert _handover(site, "dotted").destination_path == str(site.team / "dotted")
-    assert _handover(site, "second").destination_path == str(site.team / "Wedding 12 (second)")
-    (site.team / "Wedding 12 (third)").write_bytes(b"theirs")
+    assert _handover(site, "labelled").destination_path == str(site.team / DAY / "Wedding 12")
+    assert _handover(site, "unsafe").destination_path == str(site.team / DAY / "unsafe")
+    assert _handover(site, "dotted").destination_path == str(site.team / DAY / "dotted")
+    assert _handover(site, "second").destination_path == str(
+        site.team / DAY / "Wedding 12 (second)"
+    )
+    (site.team / DAY).mkdir(exist_ok=True)
+    (site.team / DAY / "Wedding 12 (third)").write_bytes(b"theirs")
     held = _handover(site, "third")
     assert held.reasons == ("handover-destination:taken",)
     assert "handover_attempted" not in _actions(site, "third")
     assert (site.held / "third" / "data" / "clip.mov").exists()
-    assert (site.team / "Wedding 12 (third)").read_bytes() == b"theirs"
-    assert sorted(os.listdir(site.team)) == [
+    assert (site.team / DAY / "Wedding 12 (third)").read_bytes() == b"theirs"
+    assert sorted(os.listdir(site.team / DAY)) == [
         "Wedding 12",
         "Wedding 12 (second)",
         "Wedding 12 (third)",
@@ -634,14 +646,15 @@ def test_the_second_name_must_be_safe_too(site: Site) -> None:
     """D-C3a2-2: a taken name whose second choice the server would not store holds."""
     label = "L" * 195
     _deliver(site, "long-label", label=label)
-    (site.team / label).mkdir()
+    (site.team / DAY).mkdir(exist_ok=True)
+    (site.team / DAY / label).mkdir()
     assert handover_fs.safe_component(label)
     assert not handover_fs.safe_component(f"{label} (long-label)")
     result = _handover(site, "long-label")
     assert "handover_attempted" not in _actions(site, "long-label"), "no attempt row"
     assert (site.held / "long-label" / "data" / "clip.mov").exists(), "nothing renamed"
-    assert os.listdir(site.team) == [label]
-    assert os.listdir(site.team / label) == []
+    assert os.listdir(site.team / DAY) == [label]
+    assert os.listdir(site.team / DAY / label) == []
     assert result.reasons == ("handover-destination:taken",)
     assert _state(site, "long-label") == RetentionState.RELEASED
 
@@ -657,7 +670,7 @@ def test_rename_errors_hold(site: Site, monkeypatch: pytest.MonkeyPatch, name: s
     monkeypatch.setattr(handover_fs, "rename_noreplace", refused)
     result = _handover(site)
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
-    assert not (site.team / "delivery").exists()
+    assert not (site.team / DAY / "delivery").exists()
     assert result.reasons == (f"handover-rename:{name}",)
     assert _state(site) == RetentionState.RELEASED
     assert _actions(site) == ["handover_attempted", "staging_purge_held"]
@@ -761,7 +774,9 @@ def test_receipt(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     assert [list(entry) for entry in receipt["files"]] == [list(expected[0])] * 2
     assert receipt["version"] == 1
     assert receipt["intake_id"] == "delivery"
-    assert receipt["destination_path"] == str(site.team / "delivery") == result.destination_path
+    assert (
+        receipt["destination_path"] == str(site.team / DAY / "delivery") == result.destination_path
+    )
     assert not list(staging_root.glob("handed-over.json.*.tmp"))
     assert (staging_root / "handed-over.json.tmp").read_bytes() == b"{half a receipt"
     with Session(site.engine) as session:
@@ -809,7 +824,7 @@ def test_a_second_stale_receipt_holds(site: Site, monkeypatch: pytest.MonkeyPatc
     calls = _before_lock(monkeypatch, writers)
     result = _handover(site)
     assert (site.held / "delivery" / "data" / "clip.mov").exists(), "nothing moved"
-    assert not (site.team / "delivery").exists()
+    assert not (site.team / DAY / "delivery").exists()
     assert result.reasons == ("handover-receipt:stale",)
     assert calls == [1, 2, 3]
     assert _state(site) == RetentionState.RELEASED
@@ -879,7 +894,7 @@ def test_a_second_staleness_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(retention, "WITNESS_MAX_AGE", dt.timedelta(0))
     result = _handover(site)
     assert (site.held / "delivery" / "data" / "clip.mov").exists(), "moves nothing"
-    assert not (site.team / "delivery").exists()
+    assert not (site.team / DAY / "delivery").exists()
     assert result.reasons == ("rem-unconfirmed",)
     assert _state(site) == RetentionState.RELEASED
     assert _actions(site) == ["handover_attempted", "staging_purge_held"]
@@ -904,6 +919,7 @@ def cifs_site(
     monkeypatch.delenv("SUTRA_SHARE_KIND", raising=False)
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
     monkeypatch.setenv("SUTRADHARA_RETENTION_LANDING_ROOTS", str(held))
+    _default_date_settings(monkeypatch)
     _witnesses(monkeypatch)
     engine = _catalog(catalog_template, tmp_path)
     yield Site(engine, held, team, sentinel)
@@ -968,10 +984,10 @@ def test_recovery_retries_the_recorded_destination(
         row.label = "Another name"
         other.commit()
     result = _handover(site)
-    destination = site.team / "Wedding 12"
+    destination = site.team / DAY / "Wedding 12"
     assert result == HandoverResult("delivery", True, str(destination), "handed-over")
     assert destination.stat().st_ino == inode
-    assert os.listdir(site.team) == ["Wedding 12"]
+    assert os.listdir(site.team / DAY) == ["Wedding 12"]
     assert _events(site)[-1][1]["outcome"] == "moved"
 
 
@@ -981,7 +997,7 @@ def test_recovery_completes_a_move_already_made(
     """H8: the source is absent when the pass starts; the attempt's values are read."""
     _deliver(site)
     inode = _attempted(site, monkeypatch)
-    source, destination = site.held / "delivery" / "data", site.team / "delivery"
+    source, destination = site.held / "delivery" / "data", site.team / DAY / "delivery"
     os.rename(source, destination)
     renames = _renames(monkeypatch)
     _hold(site)
@@ -1010,7 +1026,7 @@ def test_recovery_holds_on_a_taken_destination(
     """H8: with the source intact nothing is ambiguous, whatever sits at D."""
     _deliver(site)
     inode = _attempted(site, monkeypatch)
-    destination = site.team / "delivery"
+    destination = site.team / DAY / "delivery"
     if occupant == "directory":
         destination.mkdir()
     else:
@@ -1039,7 +1055,8 @@ def _remove_source(site: Site) -> None:
 
 def _foreign_destination(site: Site) -> None:
     _remove_source(site)
-    (site.team / "delivery").mkdir()
+    (site.team / DAY).mkdir(exist_ok=True)
+    (site.team / DAY / "delivery").mkdir()
 
 
 def _file_source(site: Site) -> None:
@@ -1079,7 +1096,7 @@ def test_recovery_records_an_unresolved_move(
     assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
     paths = {
         "source_path": str(site.held / "delivery" / "data"),
-        "destination_path": str(site.team / "delivery"),
+        "destination_path": str(site.team / DAY / "delivery"),
     }
     assert _events(site)[-1] == ("handover_unresolved", paths)
     # No later pass touches an unresolved intake.
@@ -1167,7 +1184,8 @@ def test_a_flip_under_the_locked_confirmation_records_no_unresolved_move(
     assert os.listdir(source) == ["other.mov"]
     assert (source / "other.mov").read_bytes() == b"another directory"
     assert (original / "clip.mov").read_bytes() == b"delivery"
-    assert os.listdir(site.team) == []
+    assert os.listdir(site.team) == [DAY]
+    assert os.listdir(site.team / DAY) == []
 
 
 def test_a_flip_in_the_lock_that_renames_renames_nothing(
@@ -1189,7 +1207,8 @@ def test_a_flip_in_the_lock_that_renames_renames_nothing(
     result = _handover(site)
     assert renames == [], "nothing is renamed"
     assert source.stat().st_ino == inode, "S in place"
-    assert os.listdir(site.team) == []
+    assert os.listdir(site.team) == [DAY]
+    assert os.listdir(site.team / DAY) == []
     assert "staging_handed_over" not in _actions(site)
     assert _state(site) == RetentionState.RELEASED
     assert result.reasons == _NO_SERVER_INODES
@@ -1208,7 +1227,7 @@ def test_a_flip_in_the_lock_that_renames_completes_nothing(
     arm = _flipping_mount(monkeypatch, site)
     _deliver(site)
     inode = _attempted(site, monkeypatch)
-    source, destination = site.held / "delivery" / "data", site.team / "delivery"
+    source, destination = site.held / "delivery" / "data", site.team / DAY / "delivery"
     os.rename(source, destination)
     renames = _renames(monkeypatch)
     calls = _before_lock(monkeypatch, {2: arm})
@@ -1325,7 +1344,7 @@ def test_resolve_completes_an_unresolved_move(site: Site, monkeypatch: pytest.Mo
     assert "--moved-by-team" in usage.output
     assert _event_count(site) == count
     result = _run_cli(site, monkeypatch, *resolve, "--moved-by-team")
-    destination = site.team / "delivery"
+    destination = site.team / DAY / "delivery"
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == ["delivery: resolved (moved-by-team)"]
     assert _state(site) == RetentionState.HANDED_OVER
@@ -1472,10 +1491,10 @@ def test_the_brake(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     moved = _run_cli(site, monkeypatch, "handover", "run", "--limit", "2")
     assert moved.exit_code == 0, moved.output
     assert moved.output.splitlines() == [
-        f"first: handed over to {site.team / 'first'}",
-        f"second: handed over to {site.team / 'second'}",
+        f"first: handed over to {site.team / DAY / 'first'}",
+        f"second: handed over to {site.team / DAY / 'second'}",
     ]
-    assert sorted(os.listdir(site.team)) == ["first", "second"]
+    assert sorted(os.listdir(site.team / DAY)) == ["first", "second"]
     assert _batch_events(site)[-1] == (
         "batch_invoked",
         {**detail, "limit": 2, "refused": False},
@@ -1522,7 +1541,7 @@ def test_release_and_handover_in_one_pass(site: Site, monkeypatch: pytest.Monkey
     assert result.exit_code == 0, result.output
     assert result.output.splitlines() == [
         "delivery: released",
-        f"delivery: handed over to {site.team / 'delivery'}",
+        f"delivery: handed over to {site.team / DAY / 'delivery'}",
     ]
     assert [detail["action"] for _, detail in _batch_events(site)] == ["release", "handover"]
     assert _state(site) == RetentionState.HANDED_OVER
@@ -1639,7 +1658,7 @@ def test_the_renaming_lock_reads_the_catalogue_not_the_session(
         assert not result.handed_over, "not handed over"
         assert kept.offsite_gate is True, "the kept instance was read again under the lock"
     assert (site.held / "delivery" / "data" / "clip.mov").exists(), "S in place"
-    assert not (site.team / "delivery").exists(), "D absent"
+    assert not (site.team / DAY / "delivery").exists(), "D absent"
     assert result.reasons == ("offsite-unconfirmed", "policy-changed")
     assert _state(site) == RetentionState.RELEASED
     assert calls == [1, 2]
@@ -1932,7 +1951,7 @@ def test_the_publisher_publishes_its_own_bytes(site: Site, monkeypatch: pytest.M
             row = other.get(Intake, "delivery")
             assert row is not None
             receipt, stopped = retention._prepare_receipt(
-                other, row, site.held / "delivery", destination=site.team / "delivery"
+                other, row, site.held / "delivery", destination=site.team / DAY / "delivery"
             )
             assert stopped is None
             theirs.append(receipt)
@@ -2335,7 +2354,7 @@ def _flip_after_lookup(
 def test_retry_rereads_the_mount_after_the_destination_lookup(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    arm = _flip_after_lookup(monkeypatch, "_lstat_or_absent", site.team / "delivery")
+    arm = _flip_after_lookup(monkeypatch, "_lstat_or_absent", site.team / DAY / "delivery")
     _deliver(site)
     inode = _attempted(site, monkeypatch)
     source = site.held / "delivery" / "data"
@@ -2344,7 +2363,8 @@ def test_retry_rereads_the_mount_after_the_destination_lookup(
     result = _handover(site)
     assert renames == [], "nothing is renamed"
     assert source.stat().st_ino == inode
-    assert os.listdir(site.team) == []
+    assert os.listdir(site.team) == [DAY]
+    assert os.listdir(site.team / DAY) == []
     assert result.reasons == _NO_SERVER_INODES
     assert _state(site) == RetentionState.RELEASED
     assert calls == [1, 2]
@@ -2428,21 +2448,23 @@ def test_adopt_real_handover_preserves_original_folder(site, tmp_path, case):
         assert intake.source_kind == "share"
         assert intake.fixity_origin == "landed_read"
         assert intake.label == label
+        assert intake.receive_started_at is not None
+        folder = handover_fs.date_folder(intake.receive_started_at)
         item = session.scalars(
             select(IngestItem).where(IngestItem.intake_id == result.intake_id)
         ).one()
         _cover(session, item, _pool(session, "a"), suffix="adopt")
         _release(session, intake)
     if case == "collision":
-        occupied = site.team / label
-        occupied.mkdir()
+        occupied = site.team / folder / label
+        occupied.mkdir(parents=True)
         (occupied / "foreign").write_bytes(b"foreign")
-        expected = site.team / f"{label} ({result.intake_id})"
+        expected = site.team / folder / f"{label} ({result.intake_id})"
     elif case == "unsafe-id-boundary":
         assert len(result.intake_id.encode()) == 200
-        expected = site.team / result.intake_id
+        expected = site.team / folder / result.intake_id
     else:
-        expected = site.team / label
+        expected = site.team / folder / label
     moved = _handover(site, result.intake_id)
     assert moved.handed_over, moved
     assert moved.destination_path == str(expected)
@@ -2451,4 +2473,1102 @@ def test_adopt_real_handover_preserves_original_folder(site, tmp_path, case):
     assert {path.name for path in expected.iterdir()} == {"clip.mov", "empty"}
     assert not (result.path / "data").exists()
     if case == "collision":
-        assert (site.team / label / "foreign").read_bytes() == b"foreign"
+        assert (site.team / folder / label / "foreign").read_bytes() == b"foreign"
+
+
+# --- Dated backup-done folders (HANDOVER-DATED-1) -------------------------------------
+
+
+def _set_start(site: Site, identifier: str, started: dt.datetime | None) -> None:
+    with Session(site.engine) as session:
+        row = session.get(Intake, identifier)
+        assert row is not None
+        row.receive_started_at = started
+        session.commit()
+
+
+def _set_source(site: Site, identifier: str, source_ref: str) -> None:
+    with Session(site.engine) as session:
+        row = session.get(Intake, identifier)
+        assert row is not None
+        row.source_ref = source_ref
+        session.commit()
+
+
+@pytest.fixture
+def process_zone(monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], None]]:
+    """Set the process's own zone (``TZ``), which the date folder must never follow."""
+    import time
+
+    def use(name: str) -> None:
+        monkeypatch.setenv("TZ", name)
+        time.tzset()
+
+    yield use
+    monkeypatch.undo()
+    time.tzset()
+
+
+_ZONE_CASES: list[tuple[str, str | None, str | None, tuple[str, str]]] = [
+    ("the default zone", None, None, ("2026-Dec-01", "2026-Dec-02")),
+    ("the site in UTC", "UTC", None, ("2026-Dec-01", "2026-Dec-01")),
+    ("a process in Kolkata", None, "Asia/Kolkata", ("2026-Dec-01", "2026-Dec-02")),
+    ("a process in New York", None, "America/New_York", ("2026-Dec-01", "2026-Dec-02")),
+    ("the site in UTC, a process in Kolkata", "UTC", "Asia/Kolkata", ("2026-Dec-01",) * 2),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "site_zone", "process", "folders"), _ZONE_CASES, ids=[c[0] for c in _ZONE_CASES]
+)
+def test_date_folder_is_the_site_day_of_the_start(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    process_zone: Callable[[str], None],
+    case: str,
+    site_zone: str | None,
+    process: str | None,
+    folders: tuple[str, str],
+) -> None:
+    """T3: 13:30Z and 20:00Z are 19:00 and 01:30 the next day at the site's default zone."""
+    if site_zone is not None:
+        monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", site_zone)
+    if process is not None:
+        process_zone(process)
+    _deliver(site, "afternoon")
+    _deliver(site, "night")
+    _set_start(site, "afternoon", dt.datetime(2026, 12, 1, 13, 30, tzinfo=dt.UTC))
+    _set_start(site, "night", dt.datetime(2026, 12, 1, 20, 0, tzinfo=dt.UTC))
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    expected = [site.team / folders[0] / "afternoon", site.team / folders[1] / "night"]
+    assert result.output.splitlines() == [
+        f"afternoon: handed over to {expected[0]}",
+        f"night: handed over to {expected[1]}",
+    ]
+    for destination in expected:
+        assert (destination / "clip.mov").exists(), case
+    assert sorted(os.listdir(site.team)) == sorted(set(folders))
+    assert _events(site, "night")[0][1]["destination_path"] == str(expected[1])
+
+
+def test_no_start_dates_by_the_ids_day_or_holds(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3: the day an id names is formatted as it is; with no day nothing is guessed."""
+    minted = "20261201-ops-" + "ab" * 16
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "America/New_York")
+    for identifier in (minted, "delivery"):
+        _deliver(site, identifier)
+        _set_start(site, identifier, None)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert sorted(result.output.splitlines()) == sorted(
+        [
+            f"{minted}: handed over to {site.team / '2026-Dec-01' / minted}",
+            "delivery: held: handover-destination:no-receive-start",
+        ]
+    )
+    assert os.listdir(site.team) == ["2026-Dec-01"]
+    assert os.listdir(site.team / "2026-Dec-01") == [minted]
+    assert _actions(site) == ["staging_purge_held"], "no attempt is recorded"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+
+
+def test_date_format_setting(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T3: the format is the site's; a directive outside the five is refused before any write."""
+    _deliver(site)
+    before = _event_count(site)
+    for wrong in ("%a", "%Y/%m", "", "%Y-%b-%d."):
+        monkeypatch.setenv("SUTRA_HANDOVER_DATE_FORMAT", wrong)
+        refused = _run_cli(site, monkeypatch, "handover", "run")
+        assert refused.exit_code == 1, refused.output
+        assert "SUTRA_HANDOVER_DATE_FORMAT" in refused.output
+        assert _event_count(site) == before, "no event"
+        assert os.listdir(site.team) == []
+        with pytest.raises(ValueError, match="SUTRA_HANDOVER_DATE_FORMAT"):
+            _handover(site)
+    monkeypatch.delenv("SUTRA_HANDOVER_DATE_FORMAT")
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Mars/Phobos")
+    refused = _run_cli(site, monkeypatch, "handover", "run")
+    assert refused.exit_code == 1, refused.output
+    assert "SUTRA_WINDOW_TIMEZONE must be an IANA time zone name; got 'Mars/Phobos'" in (
+        refused.output
+    )
+    assert _event_count(site) == before
+    assert _state(site) == RetentionState.RELEASED
+    monkeypatch.delenv("SUTRA_WINDOW_TIMEZONE")
+    monkeypatch.setenv("SUTRA_HANDOVER_DATE_FORMAT", "%d.%m.%Y")
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        f"delivery: handed over to {site.team / '01.12.2026' / 'delivery'}"
+    ]
+    assert os.listdir(site.team) == ["01.12.2026"]
+
+
+def test_month_names_are_english_whatever_the_locale(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T3: all twelve ``%b`` names, pinned; a literal percent sign and text pass through."""
+    names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    monkeypatch.setenv("SUTRA_HANDOVER_DATE_FORMAT", "%b %Y 100%% done")
+    for month in range(1, 13):
+        _deliver(site, f"m{month:02d}")
+        _set_start(site, f"m{month:02d}", dt.datetime(2026, month, 15, 6, 0, tzinfo=dt.UTC))
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        f"m{month:02d}: handed over to {site.team / f'{name} 2026 100% done' / f'm{month:02d}'}"
+        for month, name in enumerate(names, 1)
+    ]
+    assert sorted(os.listdir(site.team)) == sorted(f"{name} 2026 100% done" for name in names)
+
+
+def test_a_name_differing_only_in_capitals_is_taken(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T4: the team's server compares names without case; the local kind must as well."""
+    (site.team / DAY).mkdir()
+    (site.team / DAY / "wedding 12").mkdir()
+    _deliver(site, label="Wedding 12")
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    destination = site.team / DAY / "Wedding 12 (delivery)"
+    assert result.output.splitlines() == [f"delivery: handed over to {destination}"]
+    assert sorted(os.listdir(site.team / DAY)) == ["Wedding 12 (delivery)", "wedding 12"]
+    assert os.listdir(site.team / DAY / "wedding 12") == []
+    # Both names taken under other capitals: nothing is chosen.
+    (site.team / DAY / "WEDDING 12 (SECOND)").mkdir()
+    _deliver(site, "second", label="Wedding 12")
+    held = _handover(site, "second")
+    assert held.reasons == ("handover-destination:taken",)
+    assert "handover_attempted" not in _actions(site, "second")
+
+
+def _record_elsewhere(site: Site, action: str, destination: Path) -> None:
+    """Another delivery's hand-over event naming ``destination``."""
+    _deliver(site, "other")
+    detail: dict[str, object] = {
+        "source_path": str(site.held / "other" / "data"),
+        "destination_path": str(destination),
+    }
+    if action == "handover_attempted":
+        detail["source_inode"] = (site.held / "other" / "data").stat().st_ino
+    else:
+        detail["outcome"] = "moved"
+    with Session(site.engine) as session:
+        retention._add_once_event(
+            session,
+            intake_id="other",
+            action=action,
+            operation_id="handover:other",
+            actor="ops",
+            detail=detail,
+        )
+        row = session.get(Intake, "other")
+        assert row is not None
+        if action == "staging_handed_over":
+            row.retention_state = RetentionState.HANDED_OVER
+        else:
+            # Kept out of this pass: only its recorded destination matters here.
+            row.retention_state = RetentionState.HANDOVER_UNRESOLVED
+        session.commit()
+
+
+_DATE_FOLDER_REFUSALS = [
+    "link",
+    "file",
+    "another delivery's folder",
+    "another delivery's folder in other capitals",
+    "another delivery's recorded attempt",
+    "another delivery's recorded attempt in other capitals",
+]
+
+
+@pytest.mark.parametrize("occupant", _DATE_FOLDER_REFUSALS)
+def test_a_date_folder_that_is_something_else_holds(
+    site: Site, monkeypatch: pytest.MonkeyPatch, occupant: str
+) -> None:
+    """T5: a date folder is absent or a real directory, and never a delivery's own folder."""
+    elsewhere = site.team.parent / "elsewhere"
+    elsewhere.mkdir()
+    spelled = site.team / (DAY.lower() if "capitals" in occupant else DAY)
+    if occupant == "link":
+        (site.team / DAY).symlink_to(elsewhere)
+    elif occupant == "file":
+        (site.team / DAY).write_bytes(b"theirs")
+    else:
+        spelled.mkdir()
+        (spelled / "theirs.mov").write_bytes(b"another delivery")
+        action = "handover_attempted" if "attempt" in occupant else "staging_handed_over"
+        _record_elsewhere(site, action, spelled)
+    _deliver(site)
+    before = sorted(os.listdir(site.team))
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == ["delivery: held: handover-destination:date-folder"]
+    assert _actions(site) == ["staging_purge_held"], "no attempt is recorded"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert os.listdir(elsewhere) == [], "nothing in the link's target"
+    assert sorted(os.listdir(site.team)) == before
+    assert _state(site) == RetentionState.RELEASED
+
+
+def test_a_date_folder_on_another_device_holds(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T5: a mount point inside the team root is not the team's share."""
+    (site.team / DAY).mkdir()
+    real = os.lstat
+
+    def elsewhere(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        found = real(path, *args, **kwargs)
+        if Path(path) != site.team / DAY:
+            return found
+        fields = list(found)
+        fields[stat.ST_DEV] = found.st_dev + 1
+        return os.stat_result(fields)
+
+    _deliver(site)
+    monkeypatch.setattr(os, "lstat", elsewhere)
+    result = _handover(site)
+    monkeypatch.setattr(os, "lstat", real)
+    assert result.reasons == ("handover-destination:date-folder",)
+    assert "handover_attempted" not in _actions(site)
+    assert os.listdir(site.team / DAY) == []
+
+
+def test_a_link_planted_after_the_reservation_holds(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T5: the lock that renames checks the recorded date folder again; nothing is renamed."""
+    elsewhere = site.team.parent / "elsewhere"
+    elsewhere.mkdir()
+    _deliver(site)
+    renames = _renames(monkeypatch)
+    calls = _before_lock(monkeypatch, {2: lambda: (site.team / DAY).symlink_to(elsewhere)})
+    result = _handover(site)
+    assert calls == [1, 2]
+    assert renames == [], "nothing is renamed"
+    assert os.listdir(elsewhere) == [], "nothing in the target"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert result.reasons == ("handover-destination:date-folder",)
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert _state(site) == RetentionState.RELEASED
+    # The attempt stands: once the link is gone the same destination is retried.
+    (site.team / DAY).unlink()
+    assert _handover(site) == HandoverResult(
+        "delivery", True, str(site.team / DAY / "delivery"), "handed-over"
+    )
+
+
+def test_a_link_that_wins_the_race_for_the_date_folder_holds(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T5 (R6): after the ``mkdir`` the date folder is checked with a fresh ``lstat``."""
+    elsewhere = site.team.parent / "elsewhere"
+    elsewhere.mkdir()
+    _deliver(site)
+    renames = _renames(monkeypatch)
+    real = os.mkdir
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == site.team / DAY:
+            os.symlink(elsewhere, path)
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", racing)
+    result = _handover(site)
+    monkeypatch.setattr(os, "mkdir", real)
+    assert renames == [], "nothing is renamed"
+    assert os.listdir(elsewhere) == [], "nothing in the target"
+    assert result.reasons == ("handover-destination:date-folder",)
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert _state(site) == RetentionState.RELEASED
+
+
+def test_resolve_refuses_a_date_folder_that_became_a_link(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T5 (R7): resolve checks a dated recorded attempt's date folder as the move does."""
+    elsewhere = site.team.parent / "elsewhere"
+    elsewhere.mkdir()
+    _deliver(site)
+    _attempted(site, monkeypatch)
+    _remove_source(site)
+    assert _handover(site).reason == "unresolved"
+    os.rmdir(site.team / DAY)
+    (site.team / DAY).symlink_to(elsewhere)
+    count = _event_count(site)
+    with pytest.raises(retention.RetentionError, match="handover-destination:date-folder"):
+        _resolve(site)
+    assert _event_count(site) == count
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert not (site.held / "delivery" / "handed-over.json").exists()
+    (site.team / DAY).unlink()
+    assert _resolve(site).handed_over, "an absent date folder is no refusal"
+
+
+@pytest.mark.parametrize(
+    ("name", "reasons"),
+    [
+        ("EACCES", ("handover-date-folder:EACCES",)),
+        ("ENOSPC", ("handover-date-folder:ENOSPC",)),
+        ("EIO", None),
+        ("ETIMEDOUT", None),
+    ],
+)
+def test_a_date_folder_that_cannot_be_made(
+    site: Site, monkeypatch: pytest.MonkeyPatch, name: str, reasons: tuple[str, ...] | None
+) -> None:
+    """T5 (R6): a refused ``mkdir`` is the date folder's hold; a transient one is a share fault."""
+    _deliver(site)
+    renames = _renames(monkeypatch)
+    real = os.mkdir
+
+    def refused(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == site.team / DAY:
+            raise OSError(getattr(errno, name), "simulated")
+        real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", refused)
+    result = _handover(site)
+    monkeypatch.setattr(os, "mkdir", real)
+    assert renames == []
+    assert os.listdir(site.team) == []
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+    if reasons is None:
+        assert result == HandoverResult("delivery", False, None, "share-transient")
+        assert _actions(site) == ["handover_attempted"]
+    else:
+        assert result.reasons == reasons
+        assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+
+
+def test_a_date_folder_that_cannot_be_listed_or_read(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T5 (R5): an error of the date folder's listing or ``lstat`` names the date folder."""
+    (site.team / DAY).mkdir()
+    _deliver(site)
+    real_listdir, real_lstat = os.listdir, os.lstat
+
+    def unlistable(path: Any = ".") -> list[str]:
+        if Path(path) == site.team / DAY:
+            raise OSError(errno.EACCES, "simulated")
+        return real_listdir(path)
+
+    monkeypatch.setattr(os, "listdir", unlistable)
+    listed = _handover(site)
+    monkeypatch.setattr(os, "listdir", real_listdir)
+    assert listed.reasons == ("handover-date-folder:EACCES",)
+
+    def unreadable(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(path) == site.team / DAY:
+            raise OSError(errno.ELOOP, "simulated")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", unreadable)
+    read = _handover(site)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert read.reasons == ("handover-date-folder:ELOOP",)
+    assert "handover_attempted" not in _actions(site)
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert real_listdir(site.team / DAY) == []
+
+
+@pytest.mark.parametrize(("name", "reason"), [("EACCES", "handover-fsync:EACCES"), ("EIO", None)])
+def test_a_team_root_that_cannot_be_synced_after_the_mkdir(
+    site: Site, monkeypatch: pytest.MonkeyPatch, name: str, reason: str | None
+) -> None:
+    """T5 (R6): the date folder's entry is made durable before anything is renamed into it."""
+    _deliver(site)
+    renames = _renames(monkeypatch)
+    real_mkdir, real_fsync = os.mkdir, retention._fsync_directory
+    made: list[Path] = []
+
+    def mkdir(path: Any, *args: Any, **kwargs: Any) -> None:
+        real_mkdir(path, *args, **kwargs)
+        made.append(Path(path))
+
+    def fsync(path: Path) -> None:
+        if made and Path(path) == site.team:
+            raise OSError(getattr(errno, name), "simulated")
+        real_fsync(path)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(retention, "_fsync_directory", fsync)
+    result = _handover(site)
+    monkeypatch.setattr(os, "mkdir", real_mkdir)
+    monkeypatch.setattr(retention, "_fsync_directory", real_fsync)
+    assert made == [site.team / DAY]
+    assert renames == [], "nothing is renamed"
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert _state(site) == RetentionState.RELEASED
+    if reason is None:
+        assert result == HandoverResult("delivery", False, None, "share-transient")
+    else:
+        assert result.reasons == (reason,)
+
+
+def _flat_attempt(site: Site, identifier: str = "delivery", name: str | None = None) -> int:
+    """A hand-over attempt recorded before date folders: its destination is in the team root."""
+    source = site.held / identifier / "data"
+    inode = source.stat().st_ino
+    with Session(site.engine) as session:
+        retention._add_once_event(
+            session,
+            intake_id=identifier,
+            action="handover_attempted",
+            operation_id=f"handover:{identifier}",
+            actor="ops",
+            detail={
+                "source_path": str(source),
+                "destination_path": str(site.team / (name or identifier)),
+                "source_inode": inode,
+            },
+        )
+        session.commit()
+    return inode
+
+
+@pytest.mark.parametrize("plan", ["retry", "recovered"])
+def test_a_flat_recorded_attempt_is_completed_flat(
+    site: Site, monkeypatch: pytest.MonkeyPatch, plan: str
+) -> None:
+    """T6 (R7): a recorded attempt stands; it never gets a date."""
+    _deliver(site)
+    inode = _flat_attempt(site)
+    destination = site.team / "delivery"
+    if plan == "recovered":
+        os.rename(site.held / "delivery" / "data", destination)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    verb = "handed over to" if plan == "retry" else "recovered at"
+    assert result.output.splitlines() == [f"delivery: {verb} {destination}"]
+    assert os.listdir(site.team) == ["delivery"]
+    assert destination.stat().st_ino == inode
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert _events(site)[-1] == (
+        "staging_handed_over",
+        {
+            "source_path": str(site.held / "delivery" / "data"),
+            "destination_path": str(destination),
+            "outcome": "moved" if plan == "retry" else "recovered",
+        },
+    )
+    assert _receipt(site)["destination_path"] == str(destination)
+
+
+def test_a_flat_recorded_attempt_is_resolved_flat(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T6 (R7): unresolved and resolved exactly as recorded, creating no directory."""
+    _deliver(site)
+    _flat_attempt(site)
+    _remove_source(site)
+    assert _handover(site).reason == "unresolved"
+    assert _events(site)[-1] == (
+        "handover_unresolved",
+        {
+            "source_path": str(site.held / "delivery" / "data"),
+            "destination_path": str(site.team / "delivery"),
+        },
+    )
+    assert _resolve(site).destination_path == str(site.team / "delivery")
+    assert os.listdir(site.team) == []
+
+
+@pytest.mark.parametrize("below", ["two levels", "outside"])
+def test_a_recorded_destination_deeper_than_a_date_folder_holds(
+    site: Site, monkeypatch: pytest.MonkeyPatch, below: str
+) -> None:
+    """R7: every other recorded path keeps the team root's hold."""
+    _deliver(site)
+    inode = (site.held / "delivery" / "data").stat().st_ino
+    destination = (
+        site.team / DAY / "deeper" / "delivery"
+        if below == "two levels"
+        else site.team.parent / "elsewhere" / DAY / "delivery"
+    )
+    with Session(site.engine) as session:
+        retention._add_once_event(
+            session,
+            intake_id="delivery",
+            action="handover_attempted",
+            operation_id="handover:delivery",
+            actor="ops",
+            detail={
+                "source_path": str(site.held / "delivery" / "data"),
+                "destination_path": str(destination),
+                "source_inode": inode,
+            },
+        )
+        session.commit()
+    result = _handover(site)
+    assert result.reasons == ("handover-destination:team-root",)
+    assert os.listdir(site.team) == []
+    assert (site.held / "delivery" / "data").stat().st_ino == inode
+
+
+_ANCESTOR_CASES: list[tuple[str, str | None, str]] = [
+    ("a dated parent", "{root}/2026-Nov-22/eve prog", "2026-Nov-22"),
+    ("a dated grandparent", "{root}/2026-Nov-22/Kailash 2026/day 3", "2026-Nov-22"),
+    (
+        "the nearest of two dated ancestors",
+        "{root}/2026-Nov-20/2026-Nov-22/eve prog",
+        "2026-Nov-22",
+    ),
+    ("a name that is no date", "{root}/Kailash 2026/day 3", DAY),
+    ("a date in another format", "{root}/2026-11-22/eve prog", DAY),
+    ("a date in other capitals", "{root}/2026-nov-22/eve prog", DAY),
+    ("a date that does not exist", "{root}/2026-Feb-30/eve prog", DAY),
+    ("a source outside the root", "{outside}/2026-Nov-22/eve prog", DAY),
+    ("a root that is only a prefix of the path", "{root}-old/2026-Nov-22/eve prog", DAY),
+    ("no ancestor below the root", "{root}/eve prog", DAY),
+    ("a received folder that is itself named as a date", "{root}/2026-Nov-22", DAY),
+    ("no source", None, DAY),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "source", "folder"), _ANCESTOR_CASES, ids=[c[0] for c in _ANCESTOR_CASES]
+)
+def test_a_dated_ancestor_of_the_received_folder_is_the_date_folder(
+    site: Site, monkeypatch: pytest.MonkeyPatch, case: str, source: str | None, folder: str
+) -> None:
+    """Addendum 2: first the dated folder the delivery came from, else the day of its start."""
+    root = site.team.parent / "01-incoming"
+    monkeypatch.setenv("SUTRA_INCOMING_ROOT", f"{root}/")
+    _deliver(site)
+    if source is None:
+        with Session(site.engine) as session:
+            row = session.get(Intake, "delivery")
+            assert row is not None
+            row.source_ref = None
+            session.commit()
+    else:
+        _set_source(site, "delivery", source.format(root=root, outside=site.team.parent / "desk"))
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    destination = site.team / folder / "delivery"
+    assert result.output.splitlines() == [f"delivery: handed over to {destination}"], case
+    assert (destination / "clip.mov").exists()
+    assert os.listdir(site.team) == [folder]
+
+
+def test_a_dated_ancestor_follows_the_site_format_and_needs_the_root(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Addendum 2: the ancestor's name is a date in the site's own format, below a set root."""
+    root = site.team.parent / "01-incoming"
+    for identifier in ("iso", "unset"):
+        _deliver(site, identifier)
+        _set_source(site, identifier, f"{root}/22.11.2026/eve prog")
+    monkeypatch.setenv("SUTRA_HANDOVER_DATE_FORMAT", "%d.%m.%Y")
+    # With no incoming root set there is no ancestor rule: the start decides.
+    assert _handover(site, "unset").destination_path == str(site.team / "01.12.2026" / "unset")
+    monkeypatch.setenv("SUTRA_INCOMING_ROOT", str(root))
+    assert _handover(site, "iso").destination_path == str(site.team / "22.11.2026" / "iso")
+    # A root that is set but is no absolute path is refused before anything is written.
+    _deliver(site, "later")
+    before = _event_count(site)
+    monkeypatch.setenv("SUTRA_INCOMING_ROOT", "01-incoming")
+    refused = _run_cli(site, monkeypatch, "handover", "run")
+    assert refused.exit_code == 1, refused.output
+    assert "SUTRA_INCOMING_ROOT must be an absolute path" in refused.output
+    assert _event_count(site) == before
+    assert (site.held / "later" / "data" / "clip.mov").exists()
+
+
+_NAME_CASES: list[tuple[str, str, str | None, str | None, str]] = [
+    ("a share delivery with no label", "share", "/share/01-incoming/eve prog", None, "eve prog"),
+    (
+        "a share delivery with an empty label",
+        "share",
+        "/share/01-incoming/eve prog",
+        "",
+        "eve prog",
+    ),
+    (
+        "a share delivery with a label",
+        "share",
+        "/share/01-incoming/eve prog",
+        "Wedding 12",
+        "Wedding 12",
+    ),
+    (
+        "a share delivery with an unsafe label",
+        "share",
+        "/share/01-incoming/eve prog",
+        "a:b",
+        "delivery",
+    ),
+    ("an unsafe folder name", "share", "/share/01-incoming/a:b", None, "delivery"),
+    ("a folder name ending in a dot", "share", "/share/01-incoming/eve prog.", None, "delivery"),
+    ("a card delivery with a source", "card", "/Volumes/CARD/eve prog", None, "delivery"),
+    ("a share delivery with no source", "share", None, None, "delivery"),
+]
+
+
+@pytest.mark.parametrize(
+    ("case", "kind", "source", "label", "name"), _NAME_CASES, ids=[c[0] for c in _NAME_CASES]
+)
+def test_a_received_folder_with_no_label_keeps_its_own_name(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    kind: str,
+    source: str | None,
+    label: str | None,
+    name: str,
+) -> None:
+    """Addendum 2: only a share delivery's source is a folder; every other route keeps the id."""
+    _deliver(site)
+    with Session(site.engine) as session:
+        row = session.get(Intake, "delivery")
+        assert row is not None
+        row.source_kind = kind
+        row.source_ref = source
+        row.label = label
+        session.commit()
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    destination = site.team / DAY / name
+    assert result.output.splitlines() == [f"delivery: handed over to {destination}"], case
+    assert os.listdir(site.team / DAY) == [name]
+
+
+def test_an_adopted_folder_received_with_an_empty_label_keeps_its_name(
+    site: Site, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Addendum 2: the route of the owner's case, from adopt to the team's folder."""
+    from sutradhara.catalog.session import make_read_only_engine
+    from sutradhara.intake_adopt import adopt_intake
+    from sutradhara.intake_watch import process_landing_once
+
+    source = tmp_path / "eve prog"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"adopt hand-over")
+    inode = source.stat().st_ino
+    restored, previews = tmp_path / "restored", tmp_path / "previews"
+    restored.mkdir()
+    previews.mkdir()
+    with session_scope(site.engine) as session:
+        _pool(session, "a")
+        session.add(
+            ArtifactClassPolicyRecord(
+                artifactclass="original",
+                ruleset="keep-all",
+                expect="messy",
+                target_bytes=1000,
+                max_age_seconds=3600,
+                restore_preference=[],
+                min_copies=1,
+                min_impl_families=1,
+                handover_team_root=str(site.team),
+                handover_name_rule="label-or-id",
+            )
+        )
+    ro = make_read_only_engine(str(site.engine.url))
+    try:
+        adopted = adopt_intake(
+            source,
+            landing_root=site.held,
+            share_root=tmp_path,
+            restored_root=restored,
+            previews_root=previews,
+            artifactclass="original",
+            operator="human",
+            engine=ro,
+        )
+    finally:
+        ro.dispose()
+    events = process_landing_once(
+        site.held,
+        engine=site.engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        cache_root=previews,
+        cloud_backend_name="none",
+        use_lock=False,
+    )
+    assert [event.event for event in events] == ["intake-registered"]
+    with session_scope(site.engine) as session:
+        intake = session.get(Intake, adopted.intake_id)
+        assert intake.source_kind == "share"
+        assert intake.source_ref == str(source)
+        # The console's Receive may leave the name empty: the catalogue then holds no label.
+        intake.label = None
+        folder = handover_fs.date_folder(intake.receive_started_at)
+        item = session.scalars(
+            select(IngestItem).where(IngestItem.intake_id == adopted.intake_id)
+        ).one()
+        _cover(session, item, _pool(session, "a"), suffix="adopt")
+        _release(session, intake)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    destination = site.team / folder / "eve prog"
+    assert result.output.splitlines() == [f"{adopted.intake_id}: handed over to {destination}"]
+    assert destination.stat().st_ino == inode
+
+
+# --- The catch-up: flat hand-overs into their date folders (R8) ------------------------
+
+
+def _handed_over_flat(
+    site: Site,
+    monkeypatch: pytest.MonkeyPatch,
+    identifier: str = "delivery",
+    name: str | None = None,
+) -> Path:
+    """A delivery handed over before date folders: its folder lies in the team root."""
+    _deliver(site, identifier)
+    _flat_attempt(site, identifier, name)
+    result = _run_cli(site, monkeypatch, "handover", "run")
+    assert result.exit_code == 0, result.output
+    assert _state(site, identifier) == RetentionState.HANDED_OVER
+    return site.team / (name or identifier)
+
+
+def _catch_up(site: Site, monkeypatch: pytest.MonkeyPatch, *options: str) -> Any:
+    return _run_cli(site, monkeypatch, "handover", "date-folders", *options)
+
+
+def _catalogue(site: Site) -> list[str]:
+    import sqlite3
+
+    with sqlite3.connect(str(site.engine.url.database)) as conn:
+        return list(conn.iterdump())
+
+
+def _team_tree(site: Site) -> dict[str, int]:
+    """Every name under the team root with its inode."""
+    return {str(path.relative_to(site.team)): path.lstat().st_ino for path in site.team.rglob("*")}
+
+
+def _completion_time(site: Site, identifier: str = "delivery") -> dt.datetime:
+    with Session(site.engine) as session:
+        return session.scalars(
+            select(RetentionEvent.at).where(
+                RetentionEvent.intake_id == identifier,
+                RetentionEvent.action == "staging_handed_over",
+            )
+        ).one()
+
+
+def test_catch_up_plans_without_writing_then_moves(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T7: the dry run changes nothing; ``--apply`` moves each folder under its own name."""
+    flat = _handed_over_flat(site, monkeypatch)
+    named = _handed_over_flat(site, monkeypatch, "second", "Wedding 12 (second)")
+    inodes = (flat.stat().st_ino, named.stat().st_ino)
+    # A label given after the hand-over renames nothing.
+    with Session(site.engine) as session:
+        row = session.get(Intake, "second")
+        assert row is not None
+        row.label = "Another name"
+        session.commit()
+    handed_over_at = _completion_time(site)
+    receipt = _receipt(site)
+    before = (_catalogue(site), _team_tree(site))
+    planned = _catch_up(site, monkeypatch)
+    assert planned.exit_code == 0, planned.output
+    assert planned.output.splitlines() == [
+        f"delivery: would move to {site.team / DAY / 'delivery'}",
+        f"second: would move to {site.team / DAY / 'Wedding 12 (second)'}",
+    ]
+    assert (_catalogue(site), _team_tree(site)) == before, "the dry run wrote something"
+
+    renames = _renames(monkeypatch)
+    applied = _catch_up(site, monkeypatch, "--apply")
+    assert applied.exit_code == 0, applied.output
+    assert applied.output.splitlines() == [
+        f"delivery: moved to {site.team / DAY / 'delivery'}",
+        f"second: moved to {site.team / DAY / 'Wedding 12 (second)'}",
+    ]
+    assert renames == [
+        (str(flat), str(site.team / DAY / "delivery")),
+        (str(named), str(site.team / DAY / "Wedding 12 (second)")),
+    ]
+    assert os.listdir(site.team) == [DAY]
+    assert sorted(os.listdir(site.team / DAY)) == ["Wedding 12 (second)", "delivery"]
+    assert (site.team / DAY / "delivery").stat().st_ino == inodes[0]
+    assert (site.team / DAY / "Wedding 12 (second)").stat().st_ino == inodes[1]
+    assert (site.team / DAY / "delivery" / "clip.mov").read_bytes() == b"delivery"
+    assert _events(site)[-1] == (
+        "handover_relocated",
+        {"source_path": str(flat), "destination_path": str(site.team / DAY / "delivery")},
+    )
+    with Session(site.engine) as session:
+        relocation = session.scalars(
+            select(RetentionEvent).where(
+                RetentionEvent.intake_id == "delivery",
+                RetentionEvent.action == "handover_relocated",
+            )
+        ).one()
+        assert relocation.subject_type == "intake"
+        assert relocation.subject_id == "delivery"
+        prefix, identifier, token = relocation.operation_id.split(":")
+        assert (prefix, identifier, len(token)) == ("handover-relocate", "delivery", 36)
+    assert _completion_time(site) == handed_over_at, "the hand-over's time is unchanged"
+    assert _receipt(site) == receipt, "the receipt keeps the hand-over's path"
+    assert _state(site) == RetentionState.HANDED_OVER
+    # Safe to run again: nothing is left to do, and nothing more is written.
+    count = _event_count(site)
+    again = _catch_up(site, monkeypatch, "--apply")
+    assert again.exit_code == 0, again.output
+    assert again.output == ""
+    assert renames[2:] == []
+    assert _event_count(site) == count
+
+
+_LEFT_CASES = [
+    ("renamed away", "absent"),
+    ("another inode", "other-inode"),
+    ("named like its date folder", "named-like-its-date-folder"),
+    ("name taken", "taken"),
+    ("name taken in other capitals", "taken"),
+    ("date folder is a file", "handover-destination:date-folder"),
+    ("no start and no day in the id", "no-receive-start"),
+]
+
+
+@pytest.mark.parametrize(("case", "reason"), _LEFT_CASES, ids=[c[0] for c in _LEFT_CASES])
+def test_catch_up_leaves_what_it_cannot_move(
+    site: Site, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
+) -> None:
+    """T7: a delivery that is left is listed, nothing is touched, and the run exits 1."""
+    name = DAY if case == "named like its date folder" else None
+    flat = _handed_over_flat(site, monkeypatch, name=name)
+    if case == "renamed away":
+        os.rename(flat, site.team / "renamed by the team")
+    elif case == "another inode":
+        os.rename(flat, site.team.parent / "the-original-folder")
+        flat.mkdir()
+        (flat / "other.mov").write_bytes(b"another folder")
+    elif case.startswith("name taken"):
+        (site.team / DAY).mkdir()
+        (site.team / DAY / ("DELIVERY" if "capitals" in case else "delivery")).mkdir()
+    elif case == "date folder is a file":
+        (site.team / DAY).write_bytes(b"theirs")
+    elif case.startswith("no start"):
+        _set_start(site, "delivery", None)
+    renames = _renames(monkeypatch)
+    before = (_catalogue(site), _team_tree(site))
+    for options in ((), ("--apply",)):
+        result = _catch_up(site, monkeypatch, *options)
+        assert result.exit_code == 1, result.output
+        assert result.output.splitlines() == [f"delivery: left: {reason}", "left: 1"]
+        assert (_catalogue(site), _team_tree(site)) == before, options
+    assert renames == []
+
+
+def test_catch_up_completes_a_move_whose_record_was_lost(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T7: a crash after the rename is completed by the next run without a rename."""
+    flat = _handed_over_flat(site, monkeypatch)
+    inode = flat.stat().st_ino
+    real = retention._add_event
+    crashed: list[str] = []
+
+    def crashing(session: Session, **fields: Any) -> RetentionEvent:
+        if fields["action"] == "handover_relocated" and not crashed:
+            crashed.append(fields["action"])
+            raise RuntimeError("simulated crash at the relocation's event")
+        return real(session, **fields)
+
+    monkeypatch.setattr(retention, "_add_event", crashing)
+    first = _catch_up(site, monkeypatch, "--apply")
+    assert isinstance(first.exception, RuntimeError), first.output
+    destination = site.team / DAY / "delivery"
+    assert destination.stat().st_ino == inode, "the folder was renamed"
+    assert "handover_relocated" not in _actions(site)
+    renames = _renames(monkeypatch)
+    planned = _catch_up(site, monkeypatch)
+    assert planned.exit_code == 0, planned.output
+    assert planned.output.splitlines() == [f"delivery: would record at {destination}"]
+    assert "handover_relocated" not in _actions(site)
+    second = _catch_up(site, monkeypatch, "--apply")
+    assert second.exit_code == 0, second.output
+    assert second.output.splitlines() == [f"delivery: recorded at {destination}"]
+    assert renames == [], "no rename"
+    assert _events(site)[-1] == (
+        "handover_relocated",
+        {"source_path": str(flat), "destination_path": str(destination)},
+    )
+    assert destination.stat().st_ino == inode
+
+
+def _write_sentinel(site: Site, identifier: str, created_at: str) -> None:
+    (site.held / identifier / "intake.json").write_text(
+        json.dumps({"intake_id": identifier, "created_at": created_at})
+    )
+
+
+def test_catch_up_fills_a_missing_start_by_registrations_rule(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T7: a start is filled from ``intake.json``; one that left the id's day is not counted."""
+    counted, resumed, pending = (f"20261201-ops-{letter * 32}" for letter in "abc")
+    for identifier in (counted, resumed):
+        _handed_over_flat(site, monkeypatch, identifier)
+    _deliver(site, pending, released=False)
+    for identifier in (counted, resumed, pending):
+        _set_start(site, identifier, None)
+    _write_sentinel(site, counted, "2026-12-01T20:00:00+00:00")
+    _write_sentinel(site, resumed, "2026-12-02T01:00:00+00:00")
+    _write_sentinel(site, pending, "2026-12-01T06:00:00+00:00")
+    moves = [
+        (counted, site.team / "2026-Dec-02" / counted),
+        (resumed, site.team / "2026-Dec-01" / resumed),
+    ]
+    before = (_catalogue(site), _team_tree(site))
+    planned = _catch_up(site, monkeypatch)
+    assert planned.exit_code == 0, planned.output
+    assert planned.output.splitlines() == [
+        f"{counted}: would fill start 2026-12-01T20:00:00+00:00",
+        f"{counted}: would move to {moves[0][1]}",
+        f"{resumed}: would move to {moves[1][1]}",
+        f"{pending}: would fill start 2026-12-01T06:00:00+00:00",
+    ]
+    assert (_catalogue(site), _team_tree(site)) == before
+    applied = _catch_up(site, monkeypatch, "--apply")
+    assert applied.exit_code == 0, applied.output
+    assert applied.output.splitlines() == [
+        f"{counted}: start filled 2026-12-01T20:00:00+00:00",
+        f"{counted}: moved to {moves[0][1]}",
+        f"{resumed}: moved to {moves[1][1]}",
+        f"{pending}: start filled 2026-12-01T06:00:00+00:00",
+    ]
+    for _, destination in moves:
+        assert (destination / "clip.mov").exists()
+    with Session(site.engine) as session:
+        starts = {
+            identifier: session.get(Intake, identifier).receive_started_at
+            for identifier in (counted, resumed, pending)
+        }
+    assert starts == {
+        counted: dt.datetime(2026, 12, 1, 20, 0),
+        resumed: None,
+        pending: dt.datetime(2026, 12, 1, 6, 0),
+    }
+    assert (site.held / pending / "data" / "clip.mov").exists(), "a pending delivery stays held"
+    again = _catch_up(site, monkeypatch, "--apply")
+    assert (again.exit_code, again.output) == (0, "")
+
+
+def test_catch_up_leaves_a_flat_attempt_to_the_hand_over(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T7: a recorded flat attempt is completed flat by the hand-over, then moved."""
+    _deliver(site)
+    _flat_attempt(site)
+    for options in ((), ("--apply",)):
+        left = _catch_up(site, monkeypatch, *options)
+        assert left.exit_code == 1, left.output
+        assert left.output.splitlines() == ["delivery: left: pending", "left: 1"]
+    assert (site.held / "delivery" / "data" / "clip.mov").exists()
+    assert os.listdir(site.team) == []
+    assert _run_cli(site, monkeypatch, "handover", "run").exit_code == 0
+    assert os.listdir(site.team) == ["delivery"]
+    moved = _catch_up(site, monkeypatch, "--apply")
+    assert moved.exit_code == 0, moved.output
+    assert moved.output.splitlines() == [f"delivery: moved to {site.team / DAY / 'delivery'}"]
+    assert os.listdir(site.team) == [DAY]
+
+
+@pytest.mark.parametrize("name", ["EBUSY", "EACCES"])
+def test_catch_up_goes_on_past_a_folder_in_use(
+    site: Site, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """T7: a rename the server refuses leaves that folder; the next one still moves."""
+    _handed_over_flat(site, monkeypatch, "busy")
+    _handed_over_flat(site, monkeypatch, "fine")
+    real = handover_fs.rename_noreplace
+
+    def in_use(source: Path, destination: Path) -> None:
+        if Path(source).name == "busy":
+            raise OSError(getattr(errno, name), "simulated")
+        real(source, destination)
+
+    monkeypatch.setattr(handover_fs, "rename_noreplace", in_use)
+    result = _catch_up(site, monkeypatch, "--apply")
+    assert result.exit_code == 1, result.output
+    assert result.output.splitlines() == [
+        f"busy: left: busy {name}",
+        f"fine: moved to {site.team / DAY / 'fine'}",
+        "left: 1",
+    ]
+    assert sorted(os.listdir(site.team)) == sorted([DAY, "busy"])
+    assert _actions(site, "busy")[-1] == "staging_handed_over"
+    monkeypatch.setattr(handover_fs, "rename_noreplace", real)
+    last = _catch_up(site, monkeypatch, "--apply")
+    assert last.exit_code == 0, last.output
+    assert last.output.splitlines() == [f"busy: moved to {site.team / DAY / 'busy'}"]
+    assert os.listdir(site.team) == [DAY]
+
+
+def test_catch_up_ends_at_a_share_fault(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """T7: a transient share error is no verdict: the run ends and a rerun goes on."""
+    _handed_over_flat(site, monkeypatch, "first")
+    _handed_over_flat(site, monkeypatch, "second")
+    real = handover_fs.rename_noreplace
+
+    def timed_out(source: Path, destination: Path) -> None:
+        raise OSError(errno.ETIMEDOUT, "simulated")
+
+    monkeypatch.setattr(handover_fs, "rename_noreplace", timed_out)
+    result = _catch_up(site, monkeypatch, "--apply")
+    assert result.exit_code == 1, result.output
+    assert result.output.splitlines() == ["first: share fault, run ended"]
+    assert "handover_relocated" not in _actions(site, "first") + _actions(site, "second")
+    monkeypatch.setattr(handover_fs, "rename_noreplace", real)
+    again = _catch_up(site, monkeypatch, "--apply")
+    assert again.exit_code == 0, again.output
+    assert sorted(os.listdir(site.team / DAY)) == ["first", "second"]
+
+
+def test_catch_up_checks_its_settings_and_the_share_first(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R8: a wrong setting or an unavailable share ends the run before anything is written."""
+    _handed_over_flat(site, monkeypatch)
+    before = (_catalogue(site), _team_tree(site))
+    wrong = [
+        ("SUTRA_SHARE_KIND", "smb"),
+        ("SUTRA_HANDOVER_DATE_FORMAT", "%a"),
+        ("SUTRA_WINDOW_TIMEZONE", "Mars/Phobos"),
+        ("SUTRA_INCOMING_ROOT", "01-incoming"),
+    ]
+    for variable, value in wrong:
+        with monkeypatch.context() as patch:
+            patch.setenv(variable, value)
+            refused = _catch_up(site, patch, "--apply")
+        assert refused.exit_code == 1, refused.output
+        assert variable in refused.output
+        assert (_catalogue(site), _team_tree(site)) == before
+    with monkeypatch.context() as patch:
+        patch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(site.held / "absent")]))
+        unavailable = _catch_up(site, patch, "--apply")
+    assert unavailable.exit_code == 1, unavailable.output
+    assert unavailable.output.splitlines() == ["share unavailable: nothing read, nothing moved"]
+    assert (_catalogue(site), _team_tree(site)) == before
+
+
+def test_catch_up_uses_the_dated_ancestor_too(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Addendum 2: the catch-up dates a delivery by the same rule as the hand-over."""
+    root = site.team.parent / "01-incoming"
+    monkeypatch.setenv("SUTRA_INCOMING_ROOT", str(root))
+    flat = _handed_over_flat(site, monkeypatch)
+    _set_source(site, "delivery", f"{root}/2026-Nov-22/eve prog")
+    inode = flat.stat().st_ino
+    applied = _catch_up(site, monkeypatch, "--apply")
+    assert applied.exit_code == 0, applied.output
+    destination = site.team / "2026-Nov-22" / "delivery"
+    assert applied.output.splitlines() == [f"delivery: moved to {destination}"]
+    assert destination.stat().st_ino == inode

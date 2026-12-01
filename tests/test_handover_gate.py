@@ -48,6 +48,11 @@ from sutradhara.occurrence import obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.test_retention import _add_condition, _add_intake_with_item, _add_pool, _DeleteBackend
 
+# Every seeded delivery's receive started here: 11:30 at the site's default zone and
+# 06:00 in UTC, so its date folder is ``DAY`` in both.
+START = dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC)
+DAY = "2026-Dec-01"
+
 
 @pytest.fixture
 def engine() -> Iterator[Engine]:
@@ -72,6 +77,7 @@ def _seed(
     assert intake is not None
     intake.handover_team_root = "/team" if obligated else None
     intake.skipped_count = 0
+    intake.receive_started_at = START
     session.flush()
     return intake, item
 

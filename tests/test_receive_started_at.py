@@ -1,0 +1,272 @@
+"""Registration records when a delivery's receive first started, once.
+
+Each case registers through ``sutra intake watch --once``, the command the
+landing watcher runs, on a catalogue the real migrations built.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+from sqlalchemy import Engine
+
+from sutradhara import intake as intake_module
+from sutradhara import intake_adopt as adopt
+from sutradhara.catalog.models import Intake
+from sutradhara.catalog.session import session_scope
+from sutradhara.cli.main import cli
+from sutradhara.grpc.store import GrpcIntake
+from sutradhara_receive import ReceiveError, receive_source
+from tests.test_intake_adopt import adopt_site as adopt_site
+from tests.test_intake_adopt import adopt_template as adopt_template
+from tests.test_intake_watch import c1_committed_bag as c1_committed_bag
+
+
+def _watch(landing: Path, cache: Path, *, exit_code: int = 0) -> list[dict[str, Any]]:
+    """One pass of the watcher's own command; its JSON lines. It exits 1 when it quarantines."""
+    result = CliRunner().invoke(
+        cli,
+        [
+            "intake",
+            "watch",
+            "--once",
+            "--landing-root",
+            str(landing),
+            "--cache-root",
+            str(cache),
+            "--settle-seconds",
+            "0",
+            "--stable-polls",
+            "1",
+            "--validation-attempts",
+            "1",
+            "--json-lines",
+            "--cloud-backend",
+            "none",
+        ],
+    )
+    assert result.exit_code == exit_code, result.output
+    return [json.loads(line) for line in result.output.splitlines()]
+
+
+def _utc(value: dt.datetime | None) -> dt.datetime | None:
+    """SQLite returns a stored UTC time without its zone."""
+    if value is None or value.tzinfo is not None:
+        return value
+    return value.replace(tzinfo=dt.UTC)
+
+
+def _start(engine: Engine, intake_id: str) -> dt.datetime | None:
+    with session_scope(engine) as session:
+        row = session.get(Intake, intake_id)
+        assert row is not None
+        assert row.status == "registered"
+        return _utc(row.receive_started_at)
+
+
+def _intake_row(db: Path, intake_id: str) -> tuple[Any, ...]:
+    with sqlite3.connect(db) as conn:
+        row = conn.execute("SELECT * FROM intake WHERE intake_id=?", (intake_id,)).fetchone()
+    assert row is not None
+    return tuple(row)
+
+
+def _sentinel_time(root: Path) -> dt.datetime:
+    return dt.datetime.fromisoformat(json.loads((root / "intake.json").read_text())["created_at"])
+
+
+def test_adopted_folder_gets_its_sentinel_time(adopt_site) -> None:
+    """(i) Adopt writes the instant its id is minted from; registration stores it."""
+    site = adopt_site
+    adopted = adopt.adopt_intake(site.source, **site.kwargs())
+    written = _sentinel_time(adopted.path)
+    assert written.utcoffset() == dt.timedelta(0)
+    assert f"{written:%Y%m%d}-" == adopted.intake_id[:9]
+    events = _watch(site.landing, site.previews)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(site.engine, adopted.intake_id) == written
+    stored = _intake_row(site.db, adopted.intake_id)
+    # A second pass changes nothing.
+    _watch(site.landing, site.previews)
+    assert _intake_row(site.db, adopted.intake_id) == stored
+    assert _start(site.engine, adopted.intake_id) == written
+
+
+def test_grpc_delivery_gets_the_stream_start_not_the_sentinel(c1_committed_bag) -> None:
+    """(ii) The gRPC row holds the stream's first start; the sentinel holds the assembly time."""
+    bag = c1_committed_bag
+    with session_scope(bag.engine) as session:
+        delivery = session.get(GrpcIntake, bag.intake_id)
+        assert delivery is not None
+        stream_start = _utc(delivery.created_at)
+    assembled = _sentinel_time(bag.root)
+    assert stream_start is not None
+    assert assembled > stream_start, "the sentinel is written after the stream started"
+    events = _watch(bag.landing, bag.cache)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(bag.engine, bag.intake_id) == stream_start
+    assert _start(bag.engine, bag.intake_id) != assembled
+    with session_scope(bag.engine) as session:
+        before = session.get(Intake, bag.intake_id).receive_started_at
+    _watch(bag.landing, bag.cache)
+    with session_scope(bag.engine) as session:
+        assert session.get(Intake, bag.intake_id).receive_started_at == before
+
+
+def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -> None:
+    """(iii) A resume rewrites the sentinel's time: one that left the id's day is not counted."""
+    site = adopt_site
+    source = tmp_path / "card"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"video")
+    crashed = []
+
+    def crash_once(_payload: Path, _receipts: tuple[Any, ...]) -> None:
+        if not crashed:
+            crashed.append(True)
+            raise ReceiveError("simulated crash")
+
+    with pytest.raises(ReceiveError):
+        receive_source(
+            source,
+            landing=site.landing,
+            source_kind="card",
+            operator="op",
+            artifactclass="original",
+            now=dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC),
+            after_copy_hook=crash_once,
+        )
+    failed_id = next(
+        path.name for path in site.landing.iterdir() if path.name.startswith("20261201-")
+    )
+    resumed = receive_source(
+        None,
+        landing=site.landing,
+        source_kind="card",
+        operator="ignored",
+        resume=failed_id,
+        now=dt.datetime(2026, 12, 2, 1, 0, tzinfo=dt.UTC),
+    )
+    assert resumed.intake_id == failed_id
+    assert _sentinel_time(resumed.intake_dir) == dt.datetime(2026, 12, 2, 1, 0, tzinfo=dt.UTC)
+    events = _watch(site.landing, site.previews)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(site.engine, failed_id) is None
+    stored = _intake_row(site.db, failed_id)
+    _watch(site.landing, site.previews)
+    assert _intake_row(site.db, failed_id) == stored
+
+
+def test_uninterrupted_receive_gets_its_start(adopt_site, tmp_path: Path) -> None:
+    """The same route with no resume: the sentinel's time is the first start and is stored."""
+    site = adopt_site
+    source = tmp_path / "card"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"video")
+    started = dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC)
+    received = receive_source(
+        source,
+        landing=site.landing,
+        source_kind="card",
+        operator="op",
+        artifactclass="original",
+        now=started,
+    )
+    events = _watch(site.landing, site.previews)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(site.engine, received.intake_id) == started
+
+
+@pytest.mark.parametrize(
+    ("intake_id", "expected"),
+    [
+        ("20261201-ops-0123456789abcdef0123456789abcdef", dt.date(2026, 12, 1)),
+        ("20240229-x", dt.date(2024, 2, 29)),
+        ("20261201-", dt.date(2026, 12, 1)),
+        ("20261301-ops", None),
+        ("20260230-ops", None),
+        ("20261201_ops", None),
+        ("20261201", None),
+        ("2026120-ops", None),
+        ("2026\uff11201-ops", None),
+        ("+0261201-ops", None),
+        ("delivery", None),
+        ("", None),
+    ],
+)
+def test_the_day_an_id_names(intake_id: str, expected: dt.date | None) -> None:
+    """R1b: eight digits forming a valid date, then a hyphen; nothing else is a day."""
+    assert intake_module._intake_id_day(intake_id) == expected
+
+
+@pytest.mark.parametrize(
+    ("written", "counted"),
+    [
+        ("2026-12-01T06:00:00+00:00", True),
+        ("2026-12-01T23:59:59.999999+00:00", True),
+        ("2026-12-01T06:00:00Z", True),
+        ("2026-12-02T00:00:00+00:00", False),
+        ("2026-11-30T23:59:59+00:00", False),
+        ("2026-12-01T06:00:00", False),
+        ("2026-12-01T06:00:00+05:30", False),
+        ("2026-12-01", False),
+        ("yesterday", False),
+        (None, False),
+        (20261201, False),
+    ],
+)
+def test_the_sentinel_time_counts_only_in_utc_on_the_ids_day(written: Any, counted: bool) -> None:
+    found = intake_module._sentinel_receive_start("20261201-ops-abc", {"created_at": written})
+    if counted:
+        assert found == dt.datetime.fromisoformat(written)
+        assert found.utcoffset() == dt.timedelta(0)
+    else:
+        assert found is None
+    assert intake_module._sentinel_receive_start("delivery", {"created_at": written}) is None
+
+
+def test_a_later_registration_never_overwrites_the_start(adopt_site, tmp_path: Path) -> None:
+    """The start is written once: a quarantined delivery, repaired and registered, keeps it.
+
+    A resume rewrites the sentinel's time with its own start, on the same UTC day
+    here, so registration's rule would count the later time if it were asked again.
+    """
+    site = adopt_site
+    source = tmp_path / "card"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"video")
+    first = dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC)
+    later = dt.datetime(2026, 12, 1, 9, 0, tzinfo=dt.UTC)
+    received = receive_source(
+        source,
+        landing=site.landing,
+        source_kind="card",
+        operator="op",
+        artifactclass="original",
+        now=first,
+    )
+    clip = received.intake_dir / "data" / "clip.mov"
+    clip.write_bytes(b"VIDEO")
+    events = _watch(site.landing, site.previews, exit_code=1)
+    assert [event["event"] for event in events] == ["intake-quarantined"]
+    with session_scope(site.engine) as session:
+        row = session.get(Intake, received.intake_id)
+        assert row.status == "quarantined"
+        assert _utc(row.receive_started_at) == first
+    # The repair: the payload as received, no marker, and a sentinel a resume rewrote.
+    clip.write_bytes(b"video")
+    (received.intake_dir / "intake.quarantined.json").unlink()
+    sentinel_path = received.intake_dir / "intake.json"
+    sentinel = json.loads(sentinel_path.read_text())
+    sentinel["created_at"] = later.isoformat()
+    sentinel_path.write_text(json.dumps(sentinel))
+    assert intake_module._sentinel_receive_start(received.intake_id, sentinel) == later
+    events = _watch(site.landing, site.previews)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(site.engine, received.intake_id) == first

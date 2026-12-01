@@ -49,6 +49,7 @@ from sutradhara.jobs.reconcilers.derivation import make_target_key
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, FactSpec
 from sutradhara.occurrence import obligated_member_name
 from tests.bundle_group_helpers import bundle_kwargs
+from tests.test_handover_gate import DAY, START
 from tests.test_retention import _DeleteBackend
 
 
@@ -473,7 +474,9 @@ def test_handover_lock_at_scale(
         team.mkdir()
         engine = make_engine(url)
         with engine.begin() as conn:
-            conn.execute(update(Intake).values(handover_team_root=str(team)))
+            conn.execute(
+                update(Intake).values(handover_team_root=str(team), receive_started_at=START)
+            )
         begins: list[tuple[int, float]] = []
         commits: list[tuple[int, float]] = []
         commit_ends: list[float] = []
@@ -554,7 +557,7 @@ def test_handover_lock_at_scale(
         assert result.handed_over, result
         receipt = json.loads((root / "handed-over.json").read_text())
         assert len(receipt["files"]) == size
-        assert (team / "scale").is_dir()
+        assert (team / DAY / "scale").is_dir()
         # The loop pass that renames is the last lock taken; its commit is the next one.
         lock_index, lock_started = begins[-1]
         commit_index, _ = next(mark for mark in commits if mark[1] > lock_started)

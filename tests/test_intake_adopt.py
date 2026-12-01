@@ -72,7 +72,7 @@ def adopt_template(tmp_path_factory):
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).resolve().parents[1] / "alembic"))
     try:
-        command.upgrade(config, "e8f0a2b4c6d9")
+        command.upgrade(config, "f9a1b3c5d7e0")
     finally:
         if previous is None:
             os.environ.pop("SUTRADHARA_DB_URL")
