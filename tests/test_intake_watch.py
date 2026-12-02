@@ -1777,3 +1777,73 @@ def test_retry_r8a_held_verdict_expires_after_600_seconds(
         ]
         assert len(retry_r8a_inspections) == expected_calls
         assert result.path in state.held_verdicts
+
+
+def test_retry_y_alias_terminal_catalog_row_bypasses_memo(adopt_site, retry_r8a_inspections):
+    """A differently named child symlink must recover the target's committed quarantine."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    landing = site.base / "alias-landing"
+    landing.mkdir()
+    alias = landing / "delivery-alias"
+    alias.symlink_to(result.path, target_is_directory=True)
+    assert alias.name != result.path.name
+    state = watch.WatchState()
+    first = watch.process_landing_once(landing, state=state, **_retry_a2_watch_settings(site))
+    assert [(event.event, event.intake_id, event.reason) for event in first] == [
+        ("intake-validation-retry", result.intake_id, "bag-incomplete")
+    ]
+    assert alias in state.held_verdicts
+    assert len(retry_r8a_inspections) == 1
+    with session_scope(site.engine) as session:
+        outcome = register_intake(
+            session, result.path, cache_root=site.previews, cloud_backend_name="none"
+        )
+        assert outcome.status == "quarantined"
+    marker = result.path / "intake.quarantined.json"
+    assert not marker.exists()
+    reconciled = watch.process_landing_once(landing, state=state, **_retry_a2_watch_settings(site))
+    assert len(retry_r8a_inspections) == 2
+    assert [(event.event, event.intake_id) for event in reconciled] == [
+        ("intake-quarantined", result.intake_id)
+    ]
+    assert marker.exists()
+    assert state.held_verdicts == {}
+
+
+def test_retry_y_terminal_status_does_not_load_items(adopt_site):
+    """The identity-check session needs terminal status without ORM relationship loads."""
+    from sqlalchemy import event
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    with session_scope(site.engine) as session:
+        outcome = register_intake(
+            session, result.path, cache_root=site.previews, cloud_backend_name="none"
+        )
+        assert outcome.status == "quarantined"
+    factory = make_session_factory(site.engine)
+    relationship_loads = []
+
+    def observed_factory():
+        session = factory()
+
+        def observe(statement):
+            if statement.is_relationship_load:
+                relationship_loads.append(statement.statement)
+
+        event.listen(session, "do_orm_execute", observe)
+        return session
+
+    refusal, terminal = watch._check_landing_root(result.path, observed_factory)
+    assert refusal is None
+    assert terminal
+    assert relationship_loads == []

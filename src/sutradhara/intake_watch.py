@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from sutradhara.catalog.models import Intake
@@ -523,8 +523,10 @@ def _check_landing_root(
 
     session = session_factory()
     try:
-        intake = session.get(Intake, candidate.name)
-        terminal = intake is not None and intake.status in {
+        status = session.scalar(
+            select(Intake.status).where(Intake.intake_id == candidate.resolve().name)
+        )
+        terminal = status in {
             IntakeStatus.REGISTERED,
             IntakeStatus.QUARANTINED,
         }
