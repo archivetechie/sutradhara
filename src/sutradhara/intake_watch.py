@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import logging
 import time
 from collections.abc import Callable
@@ -21,6 +22,7 @@ from typing import Any
 from sqlalchemy import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import make_engine, make_session_factory
 from sutradhara.catalog.types import IntakeStatus
 from sutradhara.grpc.store import GrpcIntake
@@ -53,6 +55,7 @@ TERMINAL_MARKERS = (
 ROUTE_REGISTER_STATUSES = {"ready", "already-registered", "quarantined"}
 VERIFICATION_PROGRESS_PASSES = 1
 VERIFICATION_PROGRESS_INTERVAL = 0.5
+HELD_VERDICT_MAX_AGE_SECONDS = 600
 logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], None]
@@ -111,8 +114,8 @@ class WatchState:
         default_factory=dict
     )
     error_counts: dict[Path, int] = field(default_factory=dict)
-    held_verdicts: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], WatchEvent]] = field(
-        default_factory=dict
+    held_verdicts: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], WatchEvent, float]] = (
+        field(default_factory=dict)
     )
 
 
@@ -415,10 +418,15 @@ def _process_candidate(
 
     progress = _VerificationProgressWriter(candidate)
     try:
-        refusal = _check_landing_root(candidate, session_factory)
+        refusal, terminal = _check_landing_root(candidate, session_factory)
         if refusal is not None:
             return refusal
-        if held_verdict is not None and held_verdict[0] == state.snapshots[candidate][0]:
+        if (
+            held_verdict is not None
+            and not terminal
+            and held_verdict[0] == state.snapshots[candidate][0]
+            and time.monotonic() - held_verdict[2] < HELD_VERDICT_MAX_AGE_SECONDS
+        ):
             state.held_verdicts[candidate] = held_verdict
             return held_verdict[1]
         attempt = _inspect_with_retries(
@@ -457,8 +465,15 @@ def _process_candidate(
                 reason=inspection.reason or "bag-incomplete",
                 details=inspection.details,
             )
-            if _snapshot_is_unchanged(candidate, state):
-                state.held_verdicts[candidate] = (state.snapshots[candidate][0], event)
+            if (
+                _snapshot_is_unchanged(candidate, state)
+                and (MANIFEST_NAME, "parsed", 0, 0) in state.snapshots[candidate][0]
+            ):
+                state.held_verdicts[candidate] = (
+                    state.snapshots[candidate][0],
+                    event,
+                    time.monotonic(),
+                )
             return event
     except Exception as exc:
         if is_transient_share_error(exc):
@@ -503,25 +518,33 @@ def _process_candidate(
 
 def _check_landing_root(
     candidate: Path, session_factory: sessionmaker[Session] | Callable[[], Session]
-) -> WatchEvent | None:
-    """Leave the owning receive intent untouched if this delivery is in another root."""
+) -> tuple[WatchEvent | None, bool]:
+    """Check root identity and terminal catalog status in the same read session."""
 
     session = session_factory()
     try:
+        intake = session.get(Intake, candidate.name)
+        terminal = intake is not None and intake.status in {
+            IntakeStatus.REGISTERED,
+            IntakeStatus.QUARANTINED,
+        }
         row = session.get(GrpcIntake, candidate.name)
         if row is None or not isinstance(row.landing_root, str) or not row.landing_root:
-            return None
+            return None, terminal
         row_root = Path(row.landing_root).resolve()
         parent = candidate.resolve().parent
         if row_root == parent:
-            return None
-        return WatchEvent(
-            event="intake-identity-refused",
-            path=candidate,
-            intake_id=candidate.name,
-            status="refused",
-            reason="landing-root",
-            error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+            return None, terminal
+        return (
+            WatchEvent(
+                event="intake-identity-refused",
+                path=candidate,
+                intake_id=candidate.name,
+                status="refused",
+                reason="landing-root",
+                error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+            ),
+            terminal,
         )
     finally:
         session.close()
@@ -764,6 +787,8 @@ def _snapshot_is_unchanged(candidate: Path, state: WatchState) -> bool:
 
 
 def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...]:
+    """Observe filesystem metadata plus manifest parse outcome and parsed-content digest."""
+
     entries: list[tuple[str, str, int, int]] = []
     for name in (
         "intake.json",
@@ -780,13 +805,19 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
             for path in sorted(payload_root.rglob("*")):
                 _append_path_snapshot(entries, path, path.relative_to(candidate).as_posix())
     data_root = candidate / DATA_DIR_NAME
+    _append_path_snapshot(entries, data_root, DATA_DIR_NAME)
+    if not data_root.exists():
+        _append_absent(entries, DATA_DIR_NAME)
     manifest_path = candidate / MANIFEST_NAME
     try:
         manifest = read_manifest_sha256(manifest_path)
     except Exception:
-        if not data_root.exists():
-            _append_absent(entries, DATA_DIR_NAME)
+        entries.append((MANIFEST_NAME, "unreadable", 0, 0))
     else:
+        # Synthetic entries distinguish successful parsing and same-metadata repairs.
+        entries.append((MANIFEST_NAME, "parsed", 0, 0))
+        digest = hashlib.sha256(repr(sorted(manifest.items())).encode("utf-8")).hexdigest()
+        entries.append((MANIFEST_NAME, f"sha256:{digest}", 0, 0))
         for relpath in sorted(manifest):
             try:
                 payload_path = safe_payload_path(data_root, relpath)

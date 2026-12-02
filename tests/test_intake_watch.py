@@ -1584,3 +1584,196 @@ def test_retry_a2_memo_survives_failed_listing_then_prunes(adopt_site):
         == []
     )
     assert state.held_verdicts == {}
+
+
+@pytest.fixture
+def retry_r8a_inspections(monkeypatch):
+    """Count the watcher's ordinary inspection calls without changing validation."""
+    from sutradhara import intake_watch as watch
+
+    calls = []
+    inspect = watch.inspect_intake_attempt
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(watch, "inspect_intake_attempt", counted)
+    return calls
+
+
+@pytest.mark.parametrize("damage", ["omitted-member", "checksum-syntax"])
+def test_retry_r8a_manifest_repair_preserving_metadata(adopt_site, retry_r8a_inspections, damage):
+    """Same-size, same-mtime manifest repairs must reach ordinary inspection."""
+    import os
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    if damage == "omitted-member":
+        (site.source / "late.mov").write_bytes(b"second original")
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    manifest = result.path / "manifest-sha256.txt"
+    original = manifest.read_bytes()
+    damaged = (
+        b"".join(
+            b"\n" * len(line) if line.endswith(b"late.mov\n") else line
+            for line in original.splitlines(keepends=True)
+        )
+        if damage == "omitted-member"
+        else b"g" + original[1:]
+    )
+    assert damaged != original
+    assert len(damaged) == len(original)
+    manifest.write_bytes(damaged)
+    if damage == "omitted-member":
+        assert set(watch.read_manifest_sha256(manifest)) == {"clip.mov"}
+    state = watch.WatchState()
+    first = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [(event.event, event.reason) for event in first] == [
+        ("intake-validation-retry", "bag-incomplete")
+    ]
+    assert len(retry_r8a_inspections) == 1
+    before = manifest.stat()
+    manifest.write_bytes(original)
+    os.utime(manifest, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = manifest.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    repaired = watch.process_landing_once(
+        site.landing, state=state, **_retry_a2_watch_settings(site)
+    )
+    assert len(retry_r8a_inspections) == 2
+    assert [event.event for event in repaired] == ["intake-registered"]
+    assert state.held_verdicts == {}
+
+
+@pytest.mark.parametrize("root_kind", ["absent", "file"])
+def test_retry_r8a_empty_data_root_repair(adopt_site, retry_r8a_inspections, root_kind):
+    """An empty data directory's presence and kind participate in the memo key."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+    from sutradhara_receive import read_bag_info, validate_bag, write_bagit_files
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/clip.mov").unlink()
+    (result.path / "data/empty").rmdir()
+    metadata = read_bag_info(result.path / "bag-info.txt")
+    write_bagit_files(result.path, entries={}, metadata={**metadata, "Payload-Oxum": "0.0"})
+    assert (result.path / "manifest-sha256.txt").read_bytes() == b""
+    assert validate_bag(result.path).valid
+    data = result.path / "data"
+    data.rmdir()
+    if root_kind == "file":
+        data.write_bytes(b"not a directory")
+    state = watch.WatchState()
+    first = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [(event.event, event.reason) for event in first] == [
+        ("intake-validation-retry", "bag-incomplete")
+    ]
+    assert result.path in state.held_verdicts
+    if root_kind == "file":
+        data.unlink()
+    data.mkdir()
+    repaired = watch.process_landing_once(
+        site.landing, state=state, **_retry_a2_watch_settings(site)
+    )
+    assert len(retry_r8a_inspections) == 2
+    assert [event.event for event in repaired] == ["intake-registered"]
+    assert state.held_verdicts == {}
+
+
+def test_retry_r8a_terminal_catalog_row_bypasses_memo(adopt_site, retry_r8a_inspections):
+    """A committed quarantine without its marker must get ordinary reconciliation."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    state = watch.WatchState()
+    first = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [event.event for event in first] == ["intake-validation-retry"]
+    assert result.path in state.held_verdicts
+    with session_scope(site.engine) as session:
+        outcome = register_intake(
+            session, result.path, cache_root=site.previews, cloud_backend_name="none"
+        )
+        assert outcome.status == "quarantined"
+    marker = result.path / "intake.quarantined.json"
+    assert not marker.exists()
+    with session_scope(site.engine) as session:
+        assert session.get(Intake, result.intake_id).status == IntakeStatus.QUARANTINED
+    reconciled = watch.process_landing_once(
+        site.landing, state=state, **_retry_a2_watch_settings(site)
+    )
+    assert len(retry_r8a_inspections) == 2
+    assert [event.event for event in reconciled] == ["intake-quarantined"]
+    assert marker.exists()
+    assert state.held_verdicts == {}
+
+
+@pytest.mark.parametrize("fail_observation", [False, True])
+def test_retry_r8a_failed_manifest_recheck_does_not_store(
+    adopt_site, monkeypatch, fail_observation
+):
+    """A failed final manifest read cannot seed a held verdict, even after two failures."""
+    import errno
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    read_manifest = watch.read_manifest_sha256
+    reads = 0
+
+    def fail_manifest(path):
+        nonlocal reads
+        reads += 1
+        if fail_observation or reads == 2:
+            raise OSError(errno.EIO, "Input/output error during manifest recheck")
+        return read_manifest(path)
+
+    monkeypatch.setattr(watch, "read_manifest_sha256", fail_manifest)
+    state = watch.WatchState()
+    events = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [(event.event, event.reason) for event in events] == [
+        ("intake-validation-retry", "bag-incomplete")
+    ]
+    assert reads == 2
+    assert state.held_verdicts == {}
+
+
+def test_retry_r8a_held_verdict_expires_after_600_seconds(
+    adopt_site, monkeypatch, retry_r8a_inspections
+):
+    """Hits do not renew the bound; a full inspection creates a fresh timed verdict."""
+    import time
+    from types import SimpleNamespace
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    now = [100.0]
+    monkeypatch.setattr(
+        watch,
+        "time",
+        SimpleNamespace(monotonic=lambda: now[0], time=time.time, sleep=time.sleep),
+    )
+    state = watch.WatchState()
+    for seconds, expected_calls in [(100.0, 1), (699.9, 1), (700.0, 2), (1299.9, 2), (1300.1, 3)]:
+        now[0] = seconds
+        events = watch.process_landing_once(
+            site.landing, state=state, **_retry_a2_watch_settings(site)
+        )
+        assert [(event.event, event.reason) for event in events] == [
+            ("intake-validation-retry", "bag-incomplete")
+        ]
+        assert len(retry_r8a_inspections) == expected_calls
+        assert result.path in state.held_verdicts
