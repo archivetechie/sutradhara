@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from functools import wraps
 from pathlib import Path
 
 import pytest
@@ -23,11 +24,13 @@ from sutradhara.cli.worker import worker_cmd
 @pytest.fixture
 def temp_root(tmp_path, monkeypatch):
     """Set both TMPDIR and its in-process cache; each test owns this whole root."""
-    root = tmp_path / "temporary"
-    root.mkdir()
-    monkeypatch.setenv("TMPDIR", str(root))
-    monkeypatch.setattr(tempfile, "tempdir", str(root))
-    return root
+    # Resolve pytest's tmp_path before changing its temporary-directory parent.
+    # Keep real gRPC sockets below the Unix-socket pathname limit as well.
+    with tempfile.TemporaryDirectory(prefix="sws1-work-") as raw:
+        root = Path(raw)
+        monkeypatch.setenv("TMPDIR", str(root))
+        monkeypatch.setattr(tempfile, "tempdir", str(root))
+        yield root
 
 
 @pytest.fixture
@@ -215,7 +218,7 @@ def _assert_locked(path):
         os.close(descriptor)
 
 
-def test_w4_flush_and_restore_makers(tmp_path, monkeypatch):
+def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch):
     """The real build and batch-restore media call observe locked, marked roots."""
     from contextlib import contextmanager
 
@@ -250,7 +253,7 @@ def test_w4_flush_and_restore_makers(tmp_path, monkeypatch):
 
             @contextmanager
             def read(*args, **kwargs):
-                roots = list(Path(tempfile.gettempdir()).glob("sutradhara-bundle-restore-*"))
+                roots = list(temp_root.glob("sutradhara-bundle-restore-*"))
                 assert len(roots) == 1
                 _assert_locked(roots[0])
                 observed.append("restore")
@@ -277,7 +280,7 @@ def test_w4_flush_and_restore_makers(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def test_w4_repair_maker(tmp_path, monkeypatch):
+def test_w4_repair_maker(temp_root, tmp_path, monkeypatch):
     """A rebuild after reading an existing copy holds the repair root's lock."""
     from sqlalchemy import select
 
@@ -349,7 +352,8 @@ def test_sweep_leaves_other_owner_and_closes_after_removal_error(temp_root, even
         assert work_dirs.sweep_leftover_work_dirs() == []
         assert events[-1][1]["reason"] == "not-ours"
 
-    def fail(_):
+    @wraps(work_dirs.shutil.rmtree)
+    def fail(_, **kwargs):
         raise PermissionError(errno.EACCES, "remove refused")
 
     with monkeypatch.context() as patch:
@@ -362,3 +366,179 @@ def test_sweep_leaves_other_owner_and_closes_after_removal_error(temp_root, even
     finally:
         os.close(descriptor)
     assert work_dirs.sweep_leftover_work_dirs() == [str(candidate)]
+
+
+def test_g1_removal_stays_on_opened_root(temp_root, tmp_path, monkeypatch):
+    """Replacing an ancestor at the removal call cannot redirect the traversal."""
+    candidate = _marked(temp_root / "sutradhara-bundle-original")
+    (candidate / "payload").write_text("original")
+    root_identity = temp_root.stat()
+    displaced = tmp_path / "displaced-root"
+    replacement = tmp_path / "replacement-root"
+    replacement.mkdir()
+    foreign = replacement / candidate.name
+    foreign.mkdir()
+    (foreign / "payload").write_text("foreign")
+    original_remove = work_dirs.shutil.rmtree
+    swapped = False
+    removal_root = None
+
+    @wraps(original_remove)
+    def replace_root(path, *args, **kwargs):
+        nonlocal swapped, removal_root
+        if not swapped and Path(path).name == candidate.name:
+            swapped = True
+            descriptor = kwargs.get("dir_fd")
+            if descriptor is not None:
+                removal_root = os.fstat(descriptor)
+            temp_root.rename(displaced)
+            replacement.rename(temp_root)
+        return original_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(work_dirs.shutil, "rmtree", replace_root)
+    removed = work_dirs.sweep_leftover_work_dirs()
+    assert swapped
+    assert (candidate / "payload").exists(), "replacement root contents must be left"
+    assert (candidate / "payload").read_text() == "foreign"
+    assert not (displaced / candidate.name).exists(), "original root candidate must be removed"
+    assert removed == [str(candidate)]
+    assert removal_root is not None
+    assert (removal_root.st_dev, removal_root.st_ino) == (
+        root_identity.st_dev,
+        root_identity.st_ino,
+    )
+
+
+def test_g1_recheck_leaves_replaced_candidate(temp_root, tmp_path, events, monkeypatch):
+    """A different inode installed before the final recheck is left intact."""
+    candidate = _marked(temp_root / "sutradhara-bundle-candidate")
+    (candidate / "payload").write_text("original")
+    displaced = tmp_path / "displaced-candidate"
+    replacement = tmp_path / "replacement-candidate"
+    replacement.mkdir()
+    (replacement / "payload").write_text("replacement")
+    original_match = work_dirs._marker_matches
+
+    def replace_candidate(descriptor, identity):
+        matched = original_match(descriptor, identity)
+        candidate.rename(displaced)
+        replacement.rename(candidate)
+        return matched
+
+    monkeypatch.setattr(work_dirs, "_marker_matches", replace_candidate)
+    removed = work_dirs.sweep_leftover_work_dirs()
+    assert candidate.exists(), "replacement candidate must be left"
+    assert (candidate / "payload").read_text() == "replacement"
+    assert (displaced / "payload").read_text() == "original"
+    assert removed == []
+    assert events == [("bundle_work_dir_left", {"path": str(candidate), "reason": "changed"})]
+
+
+def test_g2_recursion_failure_keeps_worker_starting(temp_root, tmp_path, events, monkeypatch):
+    """A failing removal leaves its folder and the worker still drains normally."""
+    candidate = _marked(temp_root / "sutradhara-bundle-deep")
+    other = _marked(temp_root / "sutradhara-bundle-other")
+    original_remove = work_dirs.shutil.rmtree
+
+    @wraps(original_remove)
+    def recurse(path, *args, **kwargs):
+        if Path(path).name == candidate.name:
+            raise RecursionError("nested cleanup exhausted recursion")
+        return original_remove(path, *args, **kwargs)
+
+    url = f"sqlite:///{tmp_path / 'recursion-worker.db'}"
+    engine = make_engine(url)
+    create_all(engine)
+    engine.dispose()
+    monkeypatch.setenv("SUTRADHARA_DB_URL", url)
+    with monkeypatch.context() as patch:
+        patch.setattr(work_dirs.shutil, "rmtree", recurse)
+        result = CliRunner().invoke(worker_cmd, ["--once"])
+    assert result.exit_code == 0, "cleanup recursion must not prevent worker startup"
+    assert "worker drained 0 job(s)" in result.output
+    assert candidate.is_dir()
+    assert not other.exists()
+    failures = [fields for event, fields in events if event == "bundle_work_dir_left"]
+    assert failures == [
+        {
+            "path": str(candidate),
+            "reason": "error:RecursionError",
+            "error": "nested cleanup exhausted recursion",
+        }
+    ]
+    descriptor = os.open(candidate, work_dirs._DIRECTORY_FLAGS)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("failure", ["lock", "exclusive-create"])
+def test_g3_fallback_preserves_existing_marker(temp_root, events, monkeypatch, failure):
+    """Neither a refused lock nor exclusive-create failure owns the existing marker."""
+    original_lock = work_dirs.fcntl.flock
+
+    def existing_marker(descriptor, operation):
+        if failure == "exclusive-create":
+            original_lock(descriptor, operation)
+        marker = os.open(
+            ".sutradhara-work", os.O_WRONLY | os.O_CREAT | os.O_EXCL, dir_fd=descriptor
+        )
+        try:
+            os.write(marker, b"pre-existing marker")
+        finally:
+            os.close(marker)
+        if failure == "lock":
+            raise BlockingIOError(errno.EAGAIN, "lock refused")
+
+    monkeypatch.setattr(work_dirs.fcntl, "flock", existing_marker)
+    with work_dirs.bundle_work_dir("sutradhara-bundle-existing-") as name:
+        marker = Path(name) / ".sutradhara-work"
+        assert marker.exists(), "pre-existing marker must survive maker fallback"
+        assert marker.read_bytes() == b"pre-existing marker"
+    assert [event for event, _ in events] == ["bundle_work_dir_unlocked"]
+
+
+def test_g3_fallback_removes_its_own_partial_marker(temp_root, events, monkeypatch):
+    """After exclusive creation, a write failure still removes this maker's marker."""
+
+    def fail_identity(_):
+        raise OSError(errno.EIO, "marker identity unavailable")
+
+    monkeypatch.setattr(work_dirs, "_identity", fail_identity)
+    with work_dirs.bundle_work_dir("sutradhara-bundle-partial-") as name:
+        assert not (Path(name) / ".sutradhara-work").exists()
+    assert [event for event, _ in events] == ["bundle_work_dir_unlocked"]
+
+
+def test_g1_refuses_unsafe_rmtree(temp_root, events, monkeypatch):
+    """A platform without descriptor-safe recursive deletion leaves the candidate."""
+    candidate = _marked(temp_root / "sutradhara-bundle-unsafe")
+    monkeypatch.setattr(work_dirs.shutil.rmtree, "avoids_symlink_attacks", False)
+    assert work_dirs.sweep_leftover_work_dirs() == []
+    assert candidate.is_dir()
+    assert events[-1][1]["reason"] == f"error:{errno.errorcode[errno.ENOTSUP]}"
+    assert "safe removal is unavailable" in events[-1][1]["error"]
+
+
+def test_g4_outer_error_names_resolved_root(temp_root, events, monkeypatch):
+    """A root scan error reports the selected root, independent of tempfile's cache."""
+
+    def fail_scan(_):
+        raise PermissionError(errno.EACCES, "scan refused")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_dirs.tempfile, "gettempdir", lambda: str(temp_root))
+        patch.setattr(work_dirs.tempfile, "tempdir", None)
+        patch.setattr(work_dirs.os, "scandir", fail_scan)
+        assert work_dirs.sweep_leftover_work_dirs() == []
+    assert events == [
+        (
+            "bundle_work_dir_left",
+            {
+                "path": str(temp_root),
+                "reason": "error:EACCES",
+                "error": "[Errno 13] scan refused",
+            },
+        )
+    ]

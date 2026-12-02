@@ -32,6 +32,7 @@ def bundle_work_dir(prefix: str) -> Iterator[str]:
     """Hold the directory lock through normal cleanup; degrade safely if marking fails."""
     directory = tempfile.TemporaryDirectory(prefix=prefix)
     descriptor = None
+    marker_created = False
     try:
         try:
             descriptor = os.open(directory.name, _DIRECTORY_FLAGS)
@@ -41,10 +42,11 @@ def bundle_work_dir(prefix: str) -> Iterator[str]:
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                 dir_fd=descriptor,
             )
+            marker_created = True
             with os.fdopen(marker, "wb") as handle:
                 handle.write(_identity(os.fstat(descriptor)))
         except OSError as exc:
-            if descriptor is not None:
+            if marker_created and descriptor is not None:
                 with suppress(OSError):
                     os.unlink(_MARKER, dir_fd=descriptor)
             emit_structured_event("bundle_work_dir_unlocked", path=directory.name, error=str(exc))
@@ -71,17 +73,17 @@ def _marker_matches(descriptor: int, identity: bytes) -> bool:
         os.close(marker)
 
 
-def _sweep_one(path: Path) -> str | None:
+def _sweep_one(root: int, name: str) -> str | None:
     """Return the reason to leave a candidate, or remove it while its lock is held."""
-    before = path.lstat()
+    before = os.stat(name, dir_fd=root, follow_symlinks=False)
     if not stat.S_ISDIR(before.st_mode):
         return "not-a-folder"
     if before.st_uid != os.geteuid():
         return "not-ours"
-    descriptor = os.open(path, _DIRECTORY_FLAGS)
+    descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=root)
     try:
-        identity = _identity(before)
-        if _identity(os.fstat(descriptor)) != identity:
+        identity = _identity(os.fstat(descriptor))
+        if identity != _identity(before):
             return "changed"
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -91,20 +93,27 @@ def _sweep_one(path: Path) -> str | None:
             raise
         if not _marker_matches(descriptor, identity):
             return "no-marker"
+        if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+            raise OSError(errno.ENOTSUP, "descriptor-relative safe removal is unavailable")
         try:
-            after = path.lstat()
+            after = os.stat(name, dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
             return "changed"
         if _identity(after) != identity:
             return "changed"
-        shutil.rmtree(path)
+        # A writer of the work root can still rename another entry into this name
+        # between the recheck and removal: POSIX has no compare-and-unlink.
+        # The root descriptor binds ancestor resolution, not that residual window.
+        shutil.rmtree(name, dir_fd=root)
         return None
     finally:
         os.close(descriptor)
 
 
-def _error_reason(error: OSError) -> str:
+def _error_reason(error: OSError | RecursionError) -> str:
     """Use a symbolic errno when available, retaining an unknown numeric value."""
+    if isinstance(error, RecursionError):
+        return "error:RecursionError"
     code = error.errno
     name = errno.errorcode.get(code) if code is not None else None
     return f"error:{name or code}"
@@ -113,26 +122,38 @@ def _error_reason(error: OSError) -> str:
 def sweep_leftover_work_dirs() -> list[str]:
     """Remove only this version's unlocked, identity-checked batch work directories."""
     removed = []
+    root = None
     try:
         root = Path(tempfile.gettempdir())
-        with os.scandir(root) as entries:
-            for entry in entries:
-                if not entry.name.startswith("sutradhara-bundle-"):
-                    continue
-                path = root / entry.name
-                try:
-                    reason = _sweep_one(path)
-                except OSError as exc:
-                    reason = _error_reason(exc)
-                if reason is None:
-                    removed.append(str(path))
-                    emit_structured_event("bundle_work_dir_swept", path=str(path))
-                else:
-                    emit_structured_event("bundle_work_dir_left", path=str(path), reason=reason)
-    except OSError as exc:
+        descriptor = os.open(root, _DIRECTORY_FLAGS)
+        try:
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("sutradhara-bundle-"):
+                        continue
+                    path = root / entry.name
+                    try:
+                        reason = _sweep_one(descriptor, entry.name)
+                    except (OSError, RecursionError) as exc:
+                        emit_structured_event(
+                            "bundle_work_dir_left",
+                            path=str(path),
+                            reason=_error_reason(exc),
+                            error=str(exc),
+                        )
+                        continue
+                    if reason is None:
+                        removed.append(str(path))
+                        emit_structured_event("bundle_work_dir_swept", path=str(path))
+                    else:
+                        emit_structured_event("bundle_work_dir_left", path=str(path), reason=reason)
+        finally:
+            os.close(descriptor)
+    except (OSError, RecursionError) as exc:
         emit_structured_event(
             "bundle_work_dir_left",
-            path=tempfile.tempdir,
+            path=None if root is None else str(root),
             reason=_error_reason(exc),
+            error=str(exc),
         )
     return removed
