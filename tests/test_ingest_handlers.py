@@ -45,6 +45,7 @@ from sutradhara.jobs.reconcilers.spine import reconcile
 from sutradhara.keys import KeyEpoch
 from sutradhara.rem_archive_cli import RemArchiveBuildResult
 from sutradhara.sealing.port import Representation
+from tests.policy_helpers import seed_policy_rows
 
 BACKUP_EPOCH = "backup-" + "1" * 32
 RECOVERY_EPOCH = "recovery-" + "2" * 32
@@ -54,6 +55,7 @@ RECOVERY_EPOCH = "recovery-" + "2" * 32
 def engine() -> Iterator[Engine]:
     eng = make_engine("sqlite:///:memory:")
     create_all(eng)
+    seed_policy_rows(eng, "s-masters", "video-master")
     yield eng
     eng.dispose()
 

@@ -25,6 +25,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
+from sutradhara.artifactclass_policy import get_artifactclass_policy
 from sutradhara.catalog.models import (
     ArtifactClassPolicyRecord,
     Copy,
@@ -365,6 +366,8 @@ def register_intake(
         _copy_grpc_identity(session, existing)
         _transition_receive_intent(session, validated.intake_id, "committed")
         return outcome
+
+    get_artifactclass_policy(session, resolved_class)
 
     if not validated.valid:
         reason = "bag-incomplete" if not validated.complete else "bag-invalid"

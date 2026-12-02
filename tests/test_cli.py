@@ -50,6 +50,7 @@ from sutradhara.jobs.engine import submit
 from sutradhara.jobs.models import Job, JobStatus
 from sutradhara_receive import receive_source
 from tests.bundle_group_helpers import bundle_kwargs
+from tests.policy_helpers import seed_policy_rows
 
 FIXTURE = Path(__file__).parent / "fixtures" / "remanence_objects.json"
 
@@ -203,6 +204,11 @@ def test_intake_register_and_accept_cli_publish_markers_post_commit(
     tmp_path: Path,
 ) -> None:
     _run(["db", "init"])
+    engine = make_engine()
+    try:
+        seed_policy_rows(engine, "video-master")
+    finally:
+        engine.dispose()
     source = tmp_path / "source"
     source.mkdir()
     (source / "clip.mov").write_bytes(b"video")
@@ -245,6 +251,11 @@ def test_intake_watch_cli_once_registers_prepares_and_surfaces_quarantine(
     tmp_path: Path,
 ) -> None:
     _run(["db", "init"])
+    engine = make_engine()
+    try:
+        seed_policy_rows(engine, "video-master")
+    finally:
+        engine.dispose()
     source = tmp_path / "watch-source"
     source.mkdir()
     (source / "clip.mov").write_bytes(b"video")

@@ -86,6 +86,39 @@ holds a complete BagIt bag whose `intake.json` sentinel was written last.
 the exit code is 3 (release not confirmed) — expected when no server is
 running.
 
+Registration admits an intake only when its artifactclass has an applied policy, which names the pools the class is
+written to. `sutra receive` files an intake under the class `default` when none is named, so give that class one
+pool and a policy:
+
+```sh
+sutra pools add qs-pool --backend tape1 --representation rem-object-v1
+
+cat > /tmp/qs-policy.toml <<'EOF'
+ruleset = "quickstart.rules"
+expect = "messy"
+
+[[placements]]
+pool = "qs-pool"
+role = "working"
+
+[bundling]
+target_gb = 1
+max_age = "1h"
+
+[restore]
+preference = ["qs-pool"]
+
+[durability]
+min_copies = 1
+min_impl_families = 1
+EOF
+
+sutra archive artifactclass apply default /tmp/qs-policy.toml
+```
+
+The `[durability]` table lowers the class's floor to one copy, which is all a single pool can hold; the default floor
+is three copies across two implementation families, and the apply refuses a policy whose pools cannot meet it.
+
 Now cross the acceptance boundary:
 
 ```sh

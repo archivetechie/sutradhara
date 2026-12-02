@@ -47,12 +47,14 @@ from sutradhara.jobs.reconcilers.spine import process, reconcile
 from sutradhara.jobs.registry import JobContext
 from sutradhara.jobs.tool_versions import register_tool_version, unregister_tool_version
 from sutradhara.sealing.port import Representation
+from tests.policy_helpers import seed_policy_rows
 
 
 @pytest.fixture
 def engine() -> Iterator[Engine]:
     eng = make_engine("sqlite:///:memory:")
     create_all(eng)
+    seed_policy_rows(eng, "s-masters")
     yield eng
     eng.dispose()
 
@@ -699,7 +701,7 @@ def test_public_selection_matches_existing_routes(
         session.add(pool)
         session.flush()
         session.add(ArtifactClassPool(artifactclass="s-masters", pool_id=pool.id, active=True))
-        session.add(
+        session.merge(
             ArtifactClassPolicyRecord(
                 artifactclass="s-masters",
                 ruleset="keep-all",
