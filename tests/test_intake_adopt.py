@@ -81,6 +81,9 @@ def adopt_template(tmp_path_factory):
 
 @pytest.fixture
 def adopt_site(tmp_path, adopt_template, monkeypatch):
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "local")
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "0.5")
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_INTERVAL_SECONDS", "0.01")
     share = tmp_path / "share"
     share.mkdir()
     source, landing, team, restored = [
@@ -606,20 +609,29 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
 
     monkeypatch.setattr(adopt, "_rename", rename)
     result = CliRunner().invoke(cli, _cli_args(site))
-    assert result.exit_code == 1, result.output
-    assert "send this text to the archive administrator" in result.output
-    assert "device=" in result.output
-    assert "inode=" in result.output
-    for source, destination in calls:
-        assert repr(str(source)) in result.output
-        assert repr(str(destination)) in result.output
+    succeeds = moved or error in (errno.EACCES, errno.EIO)
+    assert result.exit_code == (0 if succeeds else 1), result.output
     wrapper = calls[0][1].parent
     final = site.landing / wrapper.name.removeprefix(".adopt-")
-    package = final if call == 2 and moved else wrapper
-    payload = site.source if call == 1 and not moved else package / "data"
-    assert _tree(payload) == before
-    assert package.is_dir(), "rename uncertainty must preserve the package"
-    assert {*FILES} <= {p.name for p in package.iterdir()}
+    if succeeds:
+        assert {p.name for p in final.iterdir()} == {*FILES, "data"}
+        assert _tree(final / "data") == before
+        assert not wrapper.exists()
+        assert not site.source.exists()
+    else:
+        assert "send this text to the archive administrator" in result.output
+        assert "device=" in result.output
+        assert "inode=" in result.output
+        for source, destination in calls:
+            assert repr(str(source)) in result.output
+            assert repr(str(destination)) in result.output
+        if call == 1:
+            assert list(site.landing.iterdir()) == []
+            assert _tree(site.source) == before
+        else:
+            assert wrapper.is_dir(), "a failed exposure must preserve the package"
+            assert {*FILES, "data"} == {p.name for p in wrapper.iterdir()}
+            assert _tree(wrapper / "data") == before
     assert _catalog_rows(site)["intake"] == []
 
 
@@ -1109,3 +1121,437 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
     assert _tree(site.source) == before
     assert list(site.landing.iterdir()) == []
     assert _catalog_rows(site)["intake"] == []
+
+
+def test_a6_residue_describes_adoption_and_partial_listing(adopt_site, monkeypatch):
+    """Residue names its payload and start, retaining children seen before a listing error."""
+    site = adopt_site
+    real_move = adopt._rename
+
+    def refuse_exposure(source, destination):
+        if source.parent == site.landing:
+            raise OSError(errno.EPERM, "exposure refused")
+        real_move(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", refuse_exposure)
+    failed = CliRunner().invoke(cli, _cli_args(site))
+    assert failed.exit_code == 1
+    (wrapper,) = site.landing.iterdir()
+    info = core.read_bag_info(wrapper / "bag-info.txt")
+    adopted = f"the folder adopted from {info['Source-Ref']} (started {info['Receive-Started']})"
+    upper, empty, unnamed, partial = [
+        site.landing / name
+        for name in (".adopt-upper", ".adopt-empty", ".adopt-unnamed", ".adopt-partial")
+    ]
+    for entry in (upper, empty, unnamed, partial):
+        entry.mkdir()
+    (upper / "DATA").mkdir()
+    (upper / "bag-info.txt").write_text("Source-Ref: upper source\nBagging-Date: 2026-12-02\n")
+    (empty / "bag-info.txt").write_text("Source-Ref: empty source\n")
+    (partial / "bag-info.txt").write_text("Source-Ref: partial source\n")
+    first = partial / "first.txt"
+    first.write_bytes(b"first child")
+    real_scan = adopt.os.scandir
+
+    class PartialScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            with real_scan(partial) as entries:
+                yield next(entry for entry in entries if entry.name == first.name)
+            raise OSError(errno.EACCES, "partial listing denied")
+
+    def scan(path):
+        return PartialScan() if Path(path) == partial else real_scan(path)
+
+    monkeypatch.setattr(adopt.os, "scandir", scan)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 2
+    assert f"{adopted} is inside this hidden folder, at {wrapper}/data" in result.output
+    assert (
+        f"the folder adopted from upper source (started 2026-12-02) is inside this hidden folder, at {upper}/data"
+        in result.output
+    )
+    upper_text = result.output.split(repr(str(upper)) + ":", 1)[1]
+    assert "real data directory: True" in upper_text
+    assert (
+        "the adoption did not move the folder adopted from empty source (start unknown)"
+        in result.output
+    )
+    assert "the adoption did not move an unnamed folder (bag-info.txt:" in result.output
+    assert str(unnamed / "bag-info.txt") in result.output
+    assert (
+        "this hidden folder could not be fully listed, so whether it holds the folder adopted from partial source (start unknown) is not known"
+        in result.output
+    )
+    assert "'first.txt': type=file size=11" in result.output
+    assert "listing error: [Errno 13] partial listing denied" in result.output
+    assert result.output.rstrip().endswith("send this listing to the archive administrator")
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        *(("SUTRA_ADOPT_RENAME_WAIT_SECONDS", value) for value in ("0", "-1", "abc", "nan", "inf")),
+        ("SUTRA_ADOPT_RENAME_INTERVAL_SECONDS", "1"),
+        ("SUTRA_SHARE_KIND", "smb"),
+    ],
+)
+def test_a7_settings_refused_before_changes(adopt_site, monkeypatch, variable, value):
+    """Invalid rename settings refuse admission before touching the source or landing."""
+    site = adopt_site
+    before = _tree(site.source)
+    monkeypatch.setenv(variable, value)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 2, result.output
+    assert "refused:" in result.output
+    assert variable in result.output
+    assert value in result.output
+    assert _tree(site.source) == before
+    assert list(site.landing.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["manifest-sha256.txt", "bagit.txt"])
+def test_a13_cleanup_preserves_replaced_objects(adopt_site, monkeypatch, name):
+    """A pre-move failure cannot unlink foreign metadata or remove a replacement wrapper."""
+    site = adopt_site
+    real_open = Path.open
+    aside = site.base / "original-wrapper"
+    wrapper = None
+    old_tree = None
+
+    def opened(path, mode="r", *args, **kwargs):
+        nonlocal wrapper, old_tree
+        if path.name == name and mode == "xb":
+            wrapper = path.parent
+            wrapper.rename(aside)
+            wrapper.mkdir()
+            if name == "manifest-sha256.txt":
+                (wrapper / "bagit.txt").write_bytes(b"foreign bagit")
+            old_tree = _tree(aside)
+            raise OSError(errno.EIO, "create failed after wrapper replacement")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    if name == "manifest-sha256.txt":
+        foreign = wrapper / "bagit.txt"
+        assert foreign.is_file()
+        assert foreign.read_bytes() == b"foreign bagit"
+        assert "cleanup observations:" in result.output
+        assert str(foreign) in result.output.split("cleanup observations:", 1)[1].split("\n", 1)[0]
+    else:
+        assert wrapper.is_dir()
+    assert _tree(aside) == old_tree
+
+
+def test_a1_exposure_refused_then_succeeds(adopt_site, monkeypatch):
+    """Held-folder refusals wait and eventually expose the original payload."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+    calls = []
+
+    def rename(source, destination):
+        if source.parent == site.landing:
+            calls.append((source, destination))
+            if len(calls) <= 2:
+                raise OSError([errno.EACCES, errno.EBUSY][len(calls) - 1], "held open")
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 0, result.output
+    wrapper, final = calls[0]
+    assert {p.name for p in final.iterdir()} == {*FILES, "data"}
+    assert _tree(final / "data") == before
+    assert not wrapper.exists()
+    assert "the exposure: the server refused the rename (EACCES)" in result.output
+    assert "succeeded after 3 attempts" in result.output
+    assert "warning:" not in result.output
+
+
+def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
+    """A bounded exposure refusal leaves a complete hidden delivery for inspection."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+    calls = []
+
+    def rename(source, destination):
+        if source.parent == site.landing:
+            calls.append((source, destination))
+            raise OSError(errno.EACCES, "held open")
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) >= 2
+    wrapper = calls[0][0]
+    assert "is inside" in result.output
+    assert str(wrapper / "data") in result.output
+    assert {p.name for p in wrapper.iterdir()} == {*FILES, "data"}
+    assert _tree(wrapper / "data") == before
+    assert not site.source.exists()
+    assert _catalog_rows(site)["intake"] == []
+
+
+@pytest.mark.parametrize("stage", ["source", "exposure"])
+@pytest.mark.parametrize(
+    "error", [errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EEXIST, "ValueError"]
+)
+def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
+    """A definite failure never retries; cleanup follows a confirmed source non-move."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+    calls = []
+
+    def rename(source, destination):
+        if (source == site.source) == (stage == "source"):
+            calls.append((source, destination))
+            if error == "ValueError":
+                raise ValueError("definite failure")
+            raise OSError(error, "definite failure")
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    if stage == "source":
+        assert list(site.landing.iterdir()) == []
+        assert _tree(site.source) == before
+        assert "was not moved; it is still at" in result.output
+    else:
+        wrapper = calls[0][0]
+        assert {p.name for p in wrapper.iterdir()} == {*FILES, "data"}
+        assert _tree(wrapper / "data") == before
+
+
+@pytest.mark.parametrize(
+    "change", ["final-occupied", "wrapper-replaced", "data-removed", "source-wrapper-replaced"]
+)
+def test_a4_changed_names_stop_without_cleanup(adopt_site, monkeypatch, change):
+    """An ambiguous observation preserves exactly the directories the failed attempt left."""
+    site = adopt_site
+    real = adopt._rename
+    calls = []
+    aside = site.base / "aside"
+    observed = None
+
+    def rename(source, destination):
+        nonlocal observed
+        is_source = source == site.source
+        if is_source != (change == "source-wrapper-replaced"):
+            real(source, destination)
+            return
+        calls.append((source, destination))
+        if len(calls) == 1:
+            wrapper = destination.parent if is_source else source
+            if change == "final-occupied":
+                destination.mkdir()
+            elif change in ("wrapper-replaced", "source-wrapper-replaced"):
+                wrapper.rename(aside)
+                wrapper.mkdir()
+            else:
+                (wrapper / "data").rename(aside)
+            observed = (_tree(site.share), _tree(aside))
+        raise OSError(errno.EACCES, "held open after names changed")
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    assert (_tree(site.share), _tree(aside)) == observed
+    if change == "source-wrapper-replaced":
+        assert site.source.is_dir()
+        assert calls[0][1].parent.is_dir()
+        assert aside.is_dir()
+    assert "could not confirm where the folder is" in result.output
+
+
+@pytest.mark.parametrize("stage", ["exposure", "source"])
+def test_a5_error_after_real_rename(adopt_site, monkeypatch, stage):
+    """Looking at both names recognizes a completed move despite a transient error."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+
+    def rename(source, destination):
+        real(source, destination)
+        if (source == site.source) == (stage == "source"):
+            raise OSError(errno.EIO, "reply lost")
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 0, result.output
+    (final,) = site.landing.iterdir()
+    assert not final.name.startswith(".adopt-")
+    assert {p.name for p in final.iterdir()} == {*FILES, "data"}
+    assert _tree(final / "data") == before
+    assert "was found complete after EIO" in result.output
+
+
+def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
+    """A source that never moved remains intact and its owned metadata is removed."""
+    site = adopt_site
+    before = _tree(site.source)
+    calls = []
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        raise OSError(errno.EACCES, "held open")
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) >= 2
+    assert all(source == site.source for source, _ in calls)
+    assert "was not moved; it is still at" in result.output
+    assert list(site.landing.iterdir()) == []
+    assert _tree(site.source) == before
+
+
+def test_a10_cifs_without_server_inodes(adopt_site, monkeypatch):
+    """CIFS inode observations are untrusted unless the mount declares serverino."""
+    site = adopt_site
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "cifs")
+    before = _tree(site.source)
+    real = adopt._rename
+    calls = []
+
+    def rename(source, destination):
+        if source.parent == site.landing:
+            calls.append((source, destination))
+            if len(calls) == 1:
+                raise OSError(errno.EIO, "uncertain reply")
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    assert "could not confirm where the folder is" in result.output
+    wrapper = calls[0][0]
+    assert {p.name for p in wrapper.iterdir()} == {*FILES, "data"}
+    assert _tree(wrapper / "data") == before
+
+
+def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
+    """Ctrl-C on a retry observes once and cleans a confirmed non-move."""
+    site = adopt_site
+    calls = []
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise OSError(errno.EACCES, "held open")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    assert len(calls) == 2
+    assert all(source == site.source for source, _ in calls)
+    assert "was not moved; it is still at" in result.output
+    assert list(site.landing.iterdir()) == []
+
+
+def test_a11b_interrupt_after_exposure(adopt_site, monkeypatch):
+    """Ctrl-C after exposure reports the receiving-area location without claiming success."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+    final = None
+
+    def rename(source, destination):
+        nonlocal final
+        real(source, destination)
+        if source.parent == site.landing:
+            final = destination
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    # Expose an unhandled interrupt on the base instead of Click's generic "Aborted!".
+    result = CliRunner().invoke(cli, _cli_args(site), standalone_mode=False, catch_exceptions=False)
+    assert result.exit_code == 1
+    assert "is in the receiving area at" in result.output
+    assert str(final) in result.output
+    assert {p.name for p in final.iterdir()} == {*FILES, "data"}
+    assert _tree(final / "data") == before
+
+
+def test_a11c_interrupt_wait(adopt_site, monkeypatch):
+    """Ctrl-C in the first wait observes immediately without another rename or wait."""
+    import time
+
+    site = adopt_site
+    # Equal bound and interval must still reach the first observation wait.
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "0.01")
+    calls, sleeps = [], []
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        raise OSError(errno.EACCES, "held open")
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(time, "sleep", sleep)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert len(sleeps) == 1
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    assert list(site.landing.iterdir()) == []
+    assert "was not moved; it is still at" in result.output
+
+
+@pytest.mark.parametrize("outcome", ["source-not-moved", "exposure-moved", "exposure-unknown"])
+def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
+    """ENOENT requires observation but never licenses another rename attempt."""
+    site = adopt_site
+    before = _tree(site.source)
+    real = adopt._rename
+    calls = []
+    aside = site.base / "aside"
+    observed = None
+
+    def rename(source, destination):
+        nonlocal observed
+        if (source == site.source) != (outcome == "source-not-moved"):
+            real(source, destination)
+            return
+        calls.append((source, destination))
+        if outcome == "exposure-moved":
+            real(source, destination)
+        elif outcome == "exposure-unknown":
+            source.rename(aside)
+            observed = (_tree(site.share), _tree(aside))
+        raise OSError(errno.ENOENT, "uncertain reply")
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == (0 if outcome == "exposure-moved" else 1), result.output
+    if outcome == "source-not-moved":
+        assert len(calls) == 1
+        assert list(site.landing.iterdir()) == []
+        assert _tree(site.source) == before
+        assert "was not moved; it is still at" in result.output
+    elif outcome == "exposure-moved":
+        final = calls[0][1]
+        assert {p.name for p in final.iterdir()} == {*FILES, "data"}
+        assert _tree(final / "data") == before
+        assert "was found complete after ENOENT" in result.output
+    else:
+        assert len(calls) == 1
+        assert (_tree(site.share), _tree(aside)) == observed
+        assert "could not confirm where the folder is" in result.output

@@ -61,6 +61,8 @@ when old encrypted objects must remain readable.
 | `SUTRA_INCOMING_SETTLE_SECONDS` | `300` | Non-negative decimal integer: how long the server must have observed the same inventory before showing ready. `0` permits immediate readiness. (`api/routes_incoming.py`) |
 | `SUTRA_SHARE_ROOT` | unset (required) | Absolute share root for incoming-folder inspection and adoption. (`api/routes_incoming.py`, `cli/intake.py`) |
 | `SUTRA_RESTORED_ROOT` | unset (required) | Absolute restored-files root, protected from adoption. (`api/routes_incoming.py`, `cli/intake.py`) |
+| `SUTRA_ADOPT_RENAME_WAIT_SECONDS` | `600` | Finite positive decimal seconds to wait for each adoption rename, separately, in CLI adoption and console Receive. (`intake_adopt.py`) |
+| `SUTRA_ADOPT_RENAME_INTERVAL_SECONDS` | `5` | Finite positive decimal seconds between rename observations; must not exceed the wait bound. Used by CLI adoption and console Receive. (`intake_adopt.py`) |
 
 `sutra serve` reads these settings for the console on each request, including
 all three required roots: `SUTRA_SHARE_ROOT`, `SUTRA_RECEIVE_LANDING_ROOT` and

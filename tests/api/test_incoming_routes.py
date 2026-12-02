@@ -1026,7 +1026,7 @@ def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypa
     def rename(source, target):
         calls.append((source, target))
         if len(calls) == 2:
-            raise OSError(errno.EIO, "injected exposure failure", str(source))
+            raise OSError(errno.EPERM, "injected exposure failure", str(source))
         return real(source, target)
 
     monkeypatch.setattr(adopt, "_rename", rename)
@@ -2059,3 +2059,28 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     assert sorted(os.listdir(site.landing)) == []
     assert records(site) == []
     assert_free(app)
+
+
+def test_a12_post_retries_exposure_without_power_loss_warning(client, site, app, monkeypatch):
+    """A transient exposure refusal stays in one Receive and records an adopted result."""
+    body = receive_body(client, site)
+    real = adopt._rename
+    exposure_calls = []
+
+    def rename(source, destination):
+        if source.parent == site.landing:
+            exposure_calls.append((source, destination))
+            if len(exposure_calls) == 1:
+                raise OSError(errno.EIO, "transient exposure refusal", str(source))
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    response = post(client, body).json()
+    assert response["status"] == "adopted"
+    assert response["warning"] is None
+    (record,) = records(site)
+    assert record.intake_id == response["intake_id"]
+    assert record.response_json == response
+    assert record.status == "completed"
+    assert_free(app)
+    assert len(exposure_calls) == 2

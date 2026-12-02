@@ -80,6 +80,7 @@ def intake_adopt(
             restored_root=restored_root,
             previews_root=previews_root,
             engine=engine,
+            notice=lambda text: click.echo(text, err=True),
         )
     except AdoptionRefused as exc:
         click.echo(f"refused: {exc}", err=True)
