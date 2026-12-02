@@ -105,12 +105,15 @@ class WatchEvent:
 
 @dataclass
 class WatchState:
-    """In-memory stability and error state for a running watcher process."""
+    """In-memory stability, held verdicts and error state for a running watcher process."""
 
     snapshots: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], int]] = field(
         default_factory=dict
     )
     error_counts: dict[Path, int] = field(default_factory=dict)
+    held_verdicts: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], WatchEvent]] = field(
+        default_factory=dict
+    )
 
 
 def process_landing_once(
@@ -134,6 +137,9 @@ def process_landing_once(
     """Run one watcher pass, sleeping internally only to satisfy stable polls."""
 
     root = Path(landing_root).resolve()
+    refusal = _staging_root_refusal(root)
+    if refusal is not None:
+        return [refusal]
     final_cache_root = Path(cache_root).resolve() if cache_root else root / ".sutradhara-cache"
     current_state = state or WatchState()
     factory = _session_factory(engine=engine, session_factory=session_factory)
@@ -201,6 +207,11 @@ def watch_landing(
     """Run the foreground polling loop until stopped."""
 
     root = Path(landing_root).resolve()
+    refusal = _staging_root_refusal(root)
+    if refusal is not None:
+        if on_event is not None:
+            on_event(refusal)
+        return [refusal]
     final_cache_root = Path(cache_root).resolve() if cache_root else root / ".sutradhara-cache"
     current_state = WatchState()
     factory = _session_factory(engine=engine, session_factory=session_factory)
@@ -250,6 +261,20 @@ def watch_landing(
             sleep(interval_seconds)
         emit(WatchEvent(event="watch-stop", path=root))
     return events
+
+
+def _staging_root_refusal(root: Path) -> WatchEvent | None:
+    """Refuse resolved staging roots and descendants before any watcher side effects."""
+
+    if any(part.casefold().startswith(".adopt-") for part in root.parts):
+        return WatchEvent(
+            event="intake-error",
+            path=root,
+            status="error",
+            reason="ValueError",
+            error="adoption staging cannot be a watch root",
+        )
+    return None
 
 
 def _share_unavailable(root: Path) -> WatchEvent | None:
@@ -332,6 +357,8 @@ def _run_scan(
                 error=str(exc),
             )
         ]
+    for departed in state.held_verdicts.keys() - set(candidates):
+        del state.held_verdicts[departed]
     for candidate in candidates:
         events.append(
             _process_candidate(
@@ -365,6 +392,9 @@ def _process_candidate(
     cloud_pool_id: str,
     state: WatchState,
 ) -> WatchEvent:
+    """Reuse only unchanged incomplete verdicts; all other outcomes discard the memo."""
+
+    held_verdict = state.held_verdicts.pop(candidate, None)
     if (candidate / ".receiving.json").exists():
         return WatchEvent(
             event="intake-skipped", path=candidate, status="skipped", reason="active-receive"
@@ -388,6 +418,9 @@ def _process_candidate(
         refusal = _check_landing_root(candidate, session_factory)
         if refusal is not None:
             return refusal
+        if held_verdict is not None and held_verdict[0] == state.snapshots[candidate][0]:
+            state.held_verdicts[candidate] = held_verdict
+            return held_verdict[1]
         attempt = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
@@ -415,6 +448,18 @@ def _process_candidate(
                 status="retry",
                 reason="not-stable",
             )
+        if inspection.status == "incomplete":
+            event = WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                intake_id=inspection.intake_id,
+                status=inspection.status,
+                reason=inspection.reason or "bag-incomplete",
+                details=inspection.details,
+            )
+            if _snapshot_is_unchanged(candidate, state):
+                state.held_verdicts[candidate] = (state.snapshots[candidate][0], event)
+            return event
     except Exception as exc:
         if is_transient_share_error(exc):
             return WatchEvent(
@@ -445,15 +490,6 @@ def _process_candidate(
             cloud_pool_id=cloud_pool_id,
             attempt=attempt,
             progress=progress,
-        )
-    if inspection.status == "incomplete":
-        return WatchEvent(
-            event="intake-validation-retry",
-            path=candidate,
-            intake_id=inspection.intake_id,
-            status=inspection.status,
-            reason=inspection.reason or "bag-incomplete",
-            details=inspection.details,
         )
     return WatchEvent(
         event="intake-error",

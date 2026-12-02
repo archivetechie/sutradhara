@@ -411,7 +411,16 @@ def _emit_watch_event(event: WatchEvent, *, json_lines: bool) -> None:
         click.echo(f"{name}: skipped reason={event.reason}")
         return
     if event.event == "intake-validation-retry":
-        click.echo(f"{name}: validation-retry reason={event.reason}")
+        line = f"{name}: validation-retry reason={event.reason}"
+        for key in ("missing", "extra", "mismatched"):
+            entries = (event.details or {}).get(key)
+            if not entries:
+                continue
+            paths = [entry["path"] for entry in entries] if key == "mismatched" else entries
+            line += f" {key}={paths[:10]!r}"
+            if len(paths) > 10:
+                line += f" +{len(paths) - 10} more"
+        click.echo(line)
         return
     if event.event == "intake-error":
         click.echo(f"{name}: error reason={event.reason}")

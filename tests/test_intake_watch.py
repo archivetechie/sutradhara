@@ -1357,3 +1357,230 @@ def test_adopt_missing_member_holds_without_row(adopt_site):
     ]
     assert _catalog_rows(site)["intake"] == []
     assert not (result.path / "intake.quarantined.json").exists()
+
+
+@pytest.mark.parametrize("change", ["extra", "many-extra", "missing"])
+def test_retry_a2_cli_names_held_files(adopt_site, change):
+    """The watcher's text retry names the held payload members with a ten-name limit."""
+    from click.testing import CliRunner
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara.cli.main import cli
+    from tests.test_intake_adopt import _catalog_rows
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    if change == "missing":
+        (result.path / "data/clip.mov").unlink()
+        suffix = " missing=['clip.mov']"
+    else:
+        names = [".DS_Store"] if change == "extra" else [f"._x{i:02d}" for i in range(12)]
+        for name in names:
+            (result.path / "data" / name).write_bytes(b"extra")
+        suffix = f" extra={names[:10]!r}"
+        if len(names) > 10:
+            suffix += " +2 more"
+    output = CliRunner().invoke(
+        cli,
+        [
+            "intake",
+            "watch",
+            "--once",
+            "--landing-root",
+            str(site.landing),
+            "--cache-root",
+            str(site.previews),
+            "--settle-seconds",
+            "0",
+            "--stable-polls",
+            "1",
+            "--validation-attempts",
+            "1",
+            "--cloud-backend",
+            "none",
+        ],
+    )
+    assert output.exit_code == 0, output.output
+    assert output.output.splitlines() == [
+        f"{result.path.name}: validation-retry reason=bag-incomplete{suffix}"
+    ]
+    assert _catalog_rows(site)["intake"] == []
+
+
+def test_retry_a2_printer_escapes_mismatched_names(capsys):
+    """Retry details keep their prescribed order and escape embedded line breaks."""
+    from sutradhara.cli.intake import _emit_watch_event
+    from sutradhara.intake_watch import WatchEvent
+
+    event = WatchEvent(
+        event="intake-validation-retry",
+        path=Path("held-delivery"),
+        reason="bag-incomplete",
+        details={
+            "mismatched": [{"path": "a'b\nc", "expected": "x", "actual": "y"}],
+            "extra": ["e"],
+            "missing": [],
+            "errors": ["z"],
+        },
+    )
+    _emit_watch_event(event, json_lines=False)
+    assert capsys.readouterr().out.splitlines() == [
+        "held-delivery: validation-retry reason=bag-incomplete extra=['e'] mismatched=[\"a'b\\nc\"]"
+    ]
+
+
+@pytest.mark.parametrize("route", ["once", "loop", "descendant"])
+def test_retry_a2_staging_refused_before_lock(adopt_site, route):
+    """A staging root or its child is refused without creating the default cache."""
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    root = site.landing / (".adopt-y" if route == "descendant" else ".adopt-x")
+    if route == "descendant":
+        root /= "data"
+    root.mkdir(parents=True)
+    expected = [
+        watch.WatchEvent(
+            event="intake-error",
+            path=root.resolve(),
+            status="error",
+            reason="ValueError",
+            error="adoption staging cannot be a watch root",
+        )
+    ]
+    if route == "loop":
+        seen = []
+        events = watch.watch_landing(
+            root,
+            engine=site.engine,
+            use_lock=True,
+            cloud_backend_name="none",
+            max_iterations=1,
+            sleep=lambda _s: None,
+            on_event=seen.append,
+        )
+        assert events == seen == expected
+        assert not (root / ".sutradhara-cache").exists()
+    else:
+        events = watch.process_landing_once(
+            root, engine=site.engine, use_lock=True, cloud_backend_name="none"
+        )
+        assert not (root / ".sutradhara-cache").exists()
+        assert events == expected
+
+
+def _retry_a2_watch_settings(site):
+    """Use adoption's one-pass watch settings while allowing shared in-memory state."""
+    return dict(
+        engine=site.engine,
+        settle_seconds=0,
+        stable_polls=1,
+        validation_attempts=1,
+        use_lock=False,
+        cloud_backend_name="none",
+        cache_root=site.previews,
+    )
+
+
+def test_retry_a2_held_delivery_inspected_once(adopt_site, monkeypatch):
+    """A held verdict is reused until a payload mtime or membership changes."""
+    import os
+
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    extra = result.path / "data/.DS_Store"
+    extra.write_bytes(b"extra")
+    inspect = watch.inspect_intake_attempt
+    calls = 0
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(watch, "inspect_intake_attempt", counted)
+    state = watch.WatchState()
+    first = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    second = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    for events in (first, second):
+        assert [(event.event, event.reason) for event in events] == [
+            ("intake-validation-retry", "bag-incomplete")
+        ]
+    assert first[0].details == second[0].details
+    assert calls == 1
+    before = extra.stat()
+    os.utime(extra, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    third = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [(event.event, event.reason) for event in third] == [
+        ("intake-validation-retry", "bag-incomplete")
+    ]
+    assert calls == 2
+    extra.unlink()
+    registered = watch.process_landing_once(
+        site.landing, state=state, **_retry_a2_watch_settings(site)
+    )
+    assert [event.event for event in registered] == ["intake-registered"]
+    assert calls == 3
+    assert state.held_verdicts == {}
+
+
+def test_retry_a2_loop_reuses_held_verdict(adopt_site, monkeypatch):
+    """The foreground loop emits each held retry while inspecting only once."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    inspect = watch.inspect_intake_attempt
+    calls = 0
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return inspect(*args, **kwargs)
+
+    monkeypatch.setattr(watch, "inspect_intake_attempt", counted)
+    seen = []
+    events = watch.watch_landing(
+        site.landing,
+        max_iterations=3,
+        sleep=lambda _s: None,
+        on_event=seen.append,
+        **_retry_a2_watch_settings(site),
+    )
+    assert events == seen
+    retries = [event for event in seen if event.event == "intake-validation-retry"]
+    assert len(retries) == 3
+    assert all(event.reason == "bag-incomplete" for event in retries)
+    assert all(event.details == retries[0].details for event in retries)
+    assert calls == 1
+
+
+def test_retry_a2_memo_survives_failed_listing_then_prunes(adopt_site):
+    """Only a successful listing can evict held folders that have left the root."""
+    from sutradhara import intake_adopt as adopt
+    from sutradhara import intake_watch as watch
+
+    site = adopt_site
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    (result.path / "data/.DS_Store").write_bytes(b"extra")
+    state = watch.WatchState()
+    watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert result.path in state.held_verdicts
+    remembered = state.held_verdicts[result.path]
+    aside = site.landing.with_name("landing-aside")
+    site.landing.rename(aside)
+    failed = watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+    assert [event.event for event in failed] == ["intake-error"]
+    aside.rename(site.landing)
+    assert state.held_verdicts[result.path] == remembered
+    result.path.rename(site.base / result.path.name)
+    assert (
+        watch.process_landing_once(site.landing, state=state, **_retry_a2_watch_settings(site))
+        == []
+    )
+    assert state.held_verdicts == {}
