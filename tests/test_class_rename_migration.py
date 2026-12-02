@@ -4,12 +4,14 @@ The catalogue is seeded with the shapes of the live one: the class under its
 old name on every table that names a class, a second class beside it, and
 every record the rename must leave as it is. The revision is then run as the
 installer runs it, by ``python -m alembic``.
+
+Seed inserts were captured from the BASE catalogue, so later ORM columns cannot
+leak into setup for this historical schema. The post-upgrade ORM read stays live.
 """
 
 from __future__ import annotations
 
 import copy
-import datetime as dt
 import hashlib
 import json
 import os
@@ -24,43 +26,11 @@ from typing import Any
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from sutradhara import archive_sweeper
-from sutradhara.api.store import IdempotencyRecord
-from sutradhara.bundle_group import (
-    BASIS_SOURCE_DERIVED,
-    compute_bundle_group,
-    fingerprint_basis,
-    group_basis_document,
-)
-from sutradhara.catalog.models import (
-    Arrangement,
-    ArtifactClassPolicyRecord,
-    ArtifactClassPool,
-    AssetLocator,
-    Backend,
-    Bundle,
-    BundleCopyWriteAttempt,
-    BundleMember,
-    Copy,
-    ExclusionRecord,
-    IngestItem,
-    Intake,
-    LogicalAsset,
-    Pool,
-    RetentionEvent,
-    StagingTransform,
-    Submission,
-    VerifyReceipt,
-    VirtualArrangement,
-    VirtualArrangementHistory,
-    VirtualArrangementMember,
-)
+from sutradhara.bundle_group import fingerprint_basis
+from sutradhara.catalog.models import ArtifactClassPolicyRecord
 from sutradhara.catalog.session import make_engine, session_scope
-from sutradhara.grpc.store import GrpcIntake
-from sutradhara.hdcache.models import CacheDisk, CacheEntry, RestoreRequest, RestoreRequestItem
-from sutradhara.jobs.models import Job
 
 BASE = "f9a1b3c5d7e0"
 REVISION = "a2c4e6f8b0d1"
@@ -68,7 +38,6 @@ OLD = "seg-original"
 NEW = "pre-archive-backup"
 OTHER = "other-class"
 REPO_ROOT = Path(__file__).resolve().parents[1]
-NOW = dt.datetime(2026, 11, 30, 9, 0, tzinfo=dt.UTC)
 
 # Rows 1-14 of the order's table: every table with an ``artifactclass`` column.
 CLASS_TABLES = (
@@ -133,16 +102,14 @@ def _alembic(db: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _write(db: Path, change: Callable[[Session], None]) -> None:
-    """Apply one ORM change and leave the catalogue as a single closed file."""
+def _write(db: Path, sql: str) -> None:
+    """Replay captured inserts and leave the catalogue as a single closed file."""
 
-    engine = make_engine(f"sqlite:///{db.as_posix()}")
-    try:
-        with session_scope(engine) as session:
-            change(session)
-    finally:
-        engine.dispose()
     with closing(sqlite3.connect(db)) as conn:
+        # Dump order can put a child before its parent; check keys after upgrade.
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.executescript(sql)
+        conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
@@ -219,320 +186,12 @@ def _mapped(before: Dump, source: str, target: str, version: str) -> Dump:
     return after
 
 
-def _seed_class(session: Session, backend: Backend, disk: CacheDisk, name: str, tag: str) -> None:
-    """Seed one class on every table that names a class, and its surroundings."""
-
-    pool_id = "seg-tape" if name == OLD else f"{tag}-tape"
-    assets = [_sha(f"{tag}-asset-{index}") for index in range(4)]
-    session.add_all(LogicalAsset(content_sha256=digest, size_bytes=10) for digest in assets)
-    session.add(Pool(id=pool_id, backend_id=backend.id, representation="rem-object-v1"))
-    session.flush()
-    session.add(ArtifactClassPool(artifactclass=name, pool_id=pool_id, role="plain", active=True))
-    session.flush()
-    fingerprint, basis = compute_bundle_group(session, name)
-    session.add(
-        ArtifactClassPolicyRecord(
-            artifactclass=name,
-            ruleset="seg-keep-all.rules",
-            expect="messy",
-            bundle_group=fingerprint,
-            target_bytes=32 * 1024**3,
-            max_age_seconds=172800,
-            restore_preference=[pool_id],
-            min_copies=1,
-            min_impl_families=1,
-            policy_source=f"/etc/sutradhara/policies/{name}.toml",
-            policy_sha256=hashlib.sha256(f"policy of {name}".encode()).hexdigest(),
-        )
-    )
-
-    handed, held = f"{tag}-handed-over", f"{tag}-held"
-    session.add_all(
-        [
-            Intake(
-                intake_id=handed,
-                operator="ada",
-                source_kind="share",
-                artifactclass=name,
-                status="registered",
-                retention_state="handed_over",
-                released_at=NOW,
-                release_policy_fingerprint="v1:" + hashlib.sha256(name.encode()).hexdigest(),
-            ),
-            Intake(
-                intake_id=held,
-                operator="ada",
-                source_kind="share",
-                artifactclass=name,
-                status="registered",
-                retention_state="held",
-            ),
-        ]
-    )
-    session.flush()
-    session.add(
-        RetentionEvent(
-            intake_id=handed,
-            subject_type="intake",
-            subject_id=handed,
-            action="release_attempted",
-            operation_id=f"release-{tag}",
-            actor="ada",
-            detail={"artifactclass": name, "pool": pool_id},
-        )
-    )
-    for index, digest in enumerate(assets):
-        session.add(
-            IngestItem(
-                intake_id=handed if index < 2 else held,
-                logical_asset_hash=digest,
-                as_received_path=f"clips/{index}.mov",
-                virtual_path=f"clips/{index}.mov",
-                size_bytes=10,
-                artifactclass=name,
-            )
-        )
-
-    bundle_id = f"{tag}-bundle"
-    rung_path = f"{assets[1].hex()}.{name}-0a1b2c3d"
-    session.add(
-        Bundle(
-            id=bundle_id,
-            bundle_group=fingerprint,
-            group_basis=group_basis_document(
-                basis,
-                basis_source=BASIS_SOURCE_DERIVED,
-                target_bytes=32 * 1024**3,
-                max_age_seconds=172800,
-            ),
-            status="sealed",
-            total_bytes=20,
-            member_count=2,
-            sealed_at=NOW,
-            review_summary={
-                "quarantined_members": [
-                    {"member_path": "clips/odd.mov", "artifactclass": name, "reason": "unreadable"},
-                    {"member_path": "clips/else.mov", "artifactclass": "third", "reason": OLD},
-                ]
-            },
-        )
-    )
-    session.flush()
-    members = [
-        BundleMember(
-            bundle_id=bundle_id,
-            logical_asset_hash=digest,
-            artifactclass=name,
-            member_path=path,
-            size_bytes=10,
-            file_sha256=digest,
-        )
-        for digest, path in ((assets[0], "clips/0.mov"), (assets[1], rung_path))
-    ]
-    session.add_all(members)
-    locator = {"pool_id": pool_id, "object_id": f"{tag}-object", "tape_file_number": 1}
-    copy_row = Copy(
-        bundle_id=bundle_id,
-        backend_id=backend.id,
-        pool_id=pool_id,
-        native_locator=locator,
-        native_locator_key=f"{pool_id}/{tag}-object",
-        integrity_hash=_sha(f"{tag}-object"),
-        source="ingest",
-    )
-    session.add(copy_row)
-    session.flush()
-    session.add_all(
-        AssetLocator(
-            logical_asset_hash=member.logical_asset_hash,
-            pool_id=pool_id,
-            copy_id=copy_row.id,
-            bundle_id=bundle_id,
-            native_locator={**locator, "member_path": member.member_path},
-            member_path=member.member_path,
-            representation="rem-object-v1",
-        )
-        for member in members
-    )
-    session.add(
-        BundleCopyWriteAttempt(
-            bundle_id=bundle_id,
-            pool_id=pool_id,
-            backend_id=backend.id,
-            generation=0,
-            object_name=f"{bundle_id}.rem-object",
-            digest_algorithm="sha256",
-            digest=_sha(f"{tag}-object"),
-            size_bytes=20,
-            member_layout=[{"member_path": member.member_path} for member in members],
-            issued_by="flusher",
-            issued_at=NOW,
-        )
-    )
-    session.add(
-        VerifyReceipt(
-            copy_id=copy_row.id,
-            backend_id=backend.id,
-            expected_digest=_sha(f"{tag}-object"),
-            measured_digest=_sha(f"{tag}-object"),
-            backend_ok=True,
-            source="fanout",
-            execution_id=f"fanout:{name}:{bundle_id}",
-            producer_process="worker",
-        )
-    )
-    session.add(
-        GrpcIntake(
-            intake_id=f"{tag}-received",
-            operator="ada",
-            device_id="device-1",
-            state="committed",
-            idempotency_key=f"{tag}-key",
-            source_plan_digest="0" * 64,
-            artifactclass=name,
-            source_kind="card",
-            landing_root="/landing",
-        )
-    )
-    session.add(
-        Job(
-            kind="hdcache_fill",
-            params={"artifactclass": name, "group_key": f"{name}:2026-11-30"},
-            status="succeeded",
-        )
-    )
-
-    arrangement = Arrangement(label=f"{tag} cut", intake_id=held, artifactclass=name)
-    session.add(arrangement)
-    session.flush()
-    session.add(
-        Submission(
-            id=f"{tag}-submission",
-            arrangement_id=arrangement.id,
-            artifactclass=name,
-            source_map_path=f"/maps/{tag}.json",
-            manifest_digest="1" * 64,
-            member_count=1,
-            submitted_by="ada",
-        )
-    )
-    virtual = VirtualArrangement(name=f"{tag} view", created_by="ada")
-    session.add(virtual)
-    session.flush()
-    virtual_member = VirtualArrangementMember(
-        va_id=virtual.id,
-        logical_asset_hash=assets[0],
-        artifactclass=name,
-        path="view/0.mov",
-        added_by="ada",
-    )
-    session.add(virtual_member)
-    session.flush()
-    session.add(
-        VirtualArrangementHistory(
-            va_id=virtual.id,
-            va_member_id=virtual_member.id,
-            logical_asset_hash=assets[0],
-            artifactclass=name,
-            old_path="view/0.mov",
-            new_path="view/first.mov",
-            actor="ada",
-        )
-    )
-    session.add(
-        StagingTransform(
-            bundle_member_id=members[0].id,
-            bundle_id=bundle_id,
-            logical_asset_hash=assets[0],
-            artifactclass=name,
-            step_order=0,
-            kind="compress",
-            reversible=True,
-            original_member_path="clips/0.mov",
-            stored_member_path="clips/0.mov.zst",
-            original_size_bytes=10,
-            stored_size_bytes=8,
-            original_sha256=assets[0],
-            stored_sha256=_sha(f"{tag}-stored"),
-        )
-    )
-    session.add(
-        ExclusionRecord(
-            bundle_id=bundle_id,
-            artifactclass=name,
-            reason="junk-cluster",
-            # Only the top-level key is the class; the nested values stay.
-            detail={
-                "scan_root": f"/landing/{OLD}",
-                "artifactclass": name,
-                "prefix": "tmp/",
-                "samples": [f"tmp/{OLD}.tmp"],
-                "funnel": {"artifactclass": OLD},
-            },
-        )
-    )
-    session.add(
-        CacheEntry(
-            content_sha256=assets[0],
-            artifactclass=name,
-            group_key=f"{name}:2026-11-30",
-            disk_id=disk.disk_id,
-            relpath=f"{tag}/0",
-            size_bytes=10,
-        )
-    )
-    request = RestoreRequest(
-        id=f"{tag}-restore",
-        identity="ada",
-        destination_id="edit-bay",
-        idempotency_key=f"{tag}-restore-key",
-        idempotency_body_hash=hashlib.sha256(f"restore {name}".encode()).hexdigest(),
-    )
-    session.add(request)
-    session.flush()
-    session.add(
-        RestoreRequestItem(request_id=request.id, content_sha256=assets[0], artifactclass=name)
-    )
-    session.add(
-        IdempotencyRecord(
-            operator_username="ada",
-            endpoint="receive",
-            idempotency_key=f"{tag}-receive-key",
-            request_hash=hashlib.sha256(f"receive {name}".encode()).hexdigest(),
-            status="completed",
-        )
-    )
-
-
-def _seed(session: Session) -> None:
-    backend = Backend(name="seg-rem", kind="rem_tape", tier="self_describing")
-    disk = CacheDisk(disk_id="disk-1", serial="S1", fs_uuid="uuid-1", mount="/cache/disk-1")
-    session.add_all([backend, disk])
-    session.flush()
-    _seed_class(session, backend, disk, OLD, "old")
-    _seed_class(session, backend, disk, OTHER, "other")
-    # A group key that only resembles the old prefix is not the class's.
-    lookalike = _sha("lookalike-asset")
-    session.add(LogicalAsset(content_sha256=lookalike, size_bytes=10))
-    session.flush()
-    session.add(
-        CacheEntry(
-            content_sha256=lookalike,
-            artifactclass=OTHER,
-            group_key=f"{OLD}s:2026-11-30",
-            disk_id=disk.disk_id,
-            relpath="other/lookalike",
-            size_bytes=10,
-        )
-    )
-
-
 @pytest.fixture(scope="module")
 def seeded_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     db = tmp_path_factory.mktemp("class-rename") / "catalog.db"
     result = _alembic(db, "upgrade", BASE)
     assert result.returncode == 0, result.stderr
-    _write(db, _seed)
+    _write(db, (REPO_ROOT / "tests/fixtures/class_rename_seed.sql").read_text())
     return db
 
 
@@ -629,150 +288,66 @@ def test_upgrade_renames_the_class_and_downgrade_restores_it(
     assert _dump(catalogue) == before
 
 
-def _intake(intake_id: str, artifactclass: str, state: str) -> Intake:
-    return Intake(
-        intake_id=intake_id,
-        operator="ada",
-        source_kind="share",
-        artifactclass=artifactclass,
-        status="registered",
-        retention_state=state,
-        released_at=NOW,
-        release_policy_fingerprint="v1:" + "f" * 64,
-    )
-
-
-def _fingerprinted_intake(state: str, *, by_item: bool) -> Callable[[Session], None]:
-    def change(session: Session) -> None:
-        session.add(_intake("in-flight", OTHER if by_item else OLD, state))
-        session.flush()
-        if by_item:
-            session.add(
-                IngestItem(
-                    intake_id="in-flight",
-                    logical_asset_hash=_sha("old-asset-0"),
-                    as_received_path="clips/late.mov",
-                    virtual_path="clips/late.mov",
-                    size_bytes=10,
-                    artifactclass=OLD,
-                )
-            )
-
-    return change
-
-
-def _live_job(status: str, params: dict[str, Any]) -> Callable[[Session], None]:
-    def change(session: Session) -> None:
-        session.add(Job(id=4242, kind="hdcache_fill", params=params, status=status))
-
-    return change
-
-
-def _receive(state: str) -> Callable[[Session], None]:
-    def change(session: Session) -> None:
-        session.add(
-            GrpcIntake(
-                intake_id="in-flight",
-                operator="ada",
-                device_id="device-1",
-                state=state,
-                idempotency_key="in-flight-key",
-                source_plan_digest="0" * 64,
-                artifactclass=OLD,
-                source_kind="card",
-                landing_root="/landing",
-            )
-        )
-
-    return change
-
-
-def _class_already_named(session: Session) -> None:
-    session.add(
-        ArtifactClassPolicyRecord(
-            artifactclass=NEW,
-            ruleset="seg-keep-all.rules",
-            expect="messy",
-            target_bytes=1024,
-            max_age_seconds=3600,
-            restore_preference=[],
-        )
-    )
-
-
-def _group_key_already_named(session: Session) -> None:
-    digest = _sha("new-group-asset")
-    session.add(LogicalAsset(content_sha256=digest, size_bytes=10))
-    session.flush()
-    session.add(
-        CacheEntry(
-            content_sha256=digest,
-            artifactclass=OTHER,
-            group_key=f"{NEW}:2026-12-01",
-            disk_id="disk-1",
-            relpath="other/new-group",
-            size_bytes=10,
-        )
-    )
-
-
 RUN = "sutra retention handover run"
 ACCEPT = "sutra retention handover accept-skipped <id> --reason <text>"
 RESOLVE = "sutra retention handover resolve <id> --moved-by-team --reason <text>"
 
 REFUSALS = [
     pytest.param(
-        _class_already_named,
+        """INSERT INTO "artifactclass_policy" VALUES('pre-archive-backup','seg-keep-all.rules','messy',1024,3600,'[]',3,2,'{}','{}',NULL,NULL,'2026-12-02 15:49:54.844182',NULL,NULL,NULL);""",
         ["artifactclass_policy.artifactclass", repr(NEW), "never merges"],
         id="a-class-column",
     ),
     pytest.param(
-        _group_key_already_named,
+        """INSERT INTO "cache_entry" VALUES(X'73D11D7D74C322FF28FBE91C1C0EA883EF99E59D62F4B546373ED874D5DE78D5','other-class',NULL,'pre-archive-backup:2026-12-01','disk-1','other/new-group',10,'filling','raw-bytes',NULL,NULL,1,'2026-12-02 15:49:55.006294',NULL,NULL,NULL,NULL,NULL);
+INSERT INTO "logical_asset" VALUES(X'73D11D7D74C322FF28FBE91C1C0EA883EF99E59D62F4B546373ED874D5DE78D5',10,'2026-12-02 15:49:55.005294',NULL,NULL,NULL,'unvalidated',NULL,NULL,NULL,NULL);""",
         ["cache_entry.group_key", _sha("new-group-asset").hex(), "never merges"],
         id="a-group-key",
     ),
     pytest.param(
-        _fingerprinted_intake("released", by_item=False),
+        """INSERT INTO "intake" VALUES('in-flight','ada','share',NULL,'seg-original',NULL,NULL,'registered','2026-12-02 15:49:55.200819','2026-12-02 15:49:55.200823',NULL,NULL,NULL,NULL,'released','2026-11-30 09:00:00.000000',NULL,NULL,NULL,'v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',NULL,NULL,NULL,NULL,'legacy_unknown',NULL);""",
         ["'released'", "in-flight", RUN, ACCEPT],
         id="b-released-by-intake",
     ),
     pytest.param(
-        _fingerprinted_intake("released", by_item=True),
+        """INSERT INTO "ingest_item" VALUES(9,'in-flight',X'8579D33BC92546A81C07E13F98F5EFD5534A8800FA17B59551676FC47ABD1B6D','clips/late.mov','clips/late.mov',NULL,NULL,10,'seg-original','{}','2026-12-02 15:49:55.359029','legacy_unknown',NULL,NULL,NULL,NULL);
+INSERT INTO "intake" VALUES('in-flight','ada','share',NULL,'other-class',NULL,NULL,'registered','2026-12-02 15:49:55.357760','2026-12-02 15:49:55.357763',NULL,NULL,NULL,NULL,'released','2026-11-30 09:00:00.000000',NULL,NULL,NULL,'v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',NULL,NULL,NULL,NULL,'legacy_unknown',NULL);""",
         ["'released'", "in-flight", RUN, ACCEPT],
         id="b-released-by-item",
     ),
     pytest.param(
-        _fingerprinted_intake("handover_unresolved", by_item=False),
+        """INSERT INTO "intake" VALUES('in-flight','ada','share',NULL,'seg-original',NULL,NULL,'registered','2026-12-02 15:49:55.566343','2026-12-02 15:49:55.566346',NULL,NULL,NULL,NULL,'handover_unresolved','2026-11-30 09:00:00.000000',NULL,NULL,NULL,'v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',NULL,NULL,NULL,NULL,'legacy_unknown',NULL);""",
         ["'handover_unresolved'", "in-flight", RESOLVE],
         id="b-unresolved-by-intake",
     ),
     pytest.param(
-        _fingerprinted_intake("handover_unresolved", by_item=True),
+        """INSERT INTO "ingest_item" VALUES(9,'in-flight',X'8579D33BC92546A81C07E13F98F5EFD5534A8800FA17B59551676FC47ABD1B6D','clips/late.mov','clips/late.mov',NULL,NULL,10,'seg-original','{}','2026-12-02 15:49:55.770869','legacy_unknown',NULL,NULL,NULL,NULL);
+INSERT INTO "intake" VALUES('in-flight','ada','share',NULL,'other-class',NULL,NULL,'registered','2026-12-02 15:49:55.769132','2026-12-02 15:49:55.769136',NULL,NULL,NULL,NULL,'handover_unresolved','2026-11-30 09:00:00.000000',NULL,NULL,NULL,'v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',NULL,NULL,NULL,NULL,'legacy_unknown',NULL);""",
         ["'handover_unresolved'", "in-flight", RESOLVE],
         id="b-unresolved-by-item",
     ),
     pytest.param(
-        _live_job("pending", {"artifactclass": OLD}),
+        """INSERT INTO "job" VALUES(4242,'hdcache_fill','{"artifactclass": "seg-original"}','[]','[]','pending','{}',0,NULL,'2026-12-02 15:49:55.890319',NULL,NULL,'2026-12-02 15:49:55.890316',0,NULL,NULL,NULL,0,0);""",
         ["job", "4242", "finish or cancel"],
         id="c-pending-job",
     ),
     pytest.param(
-        _live_job("queued", {"artifactclass": OLD}),
+        """INSERT INTO "job" VALUES(4242,'hdcache_fill','{"artifactclass": "seg-original"}','[]','[]','queued','{}',0,NULL,'2026-12-02 15:49:56.029001',NULL,NULL,'2026-12-02 15:49:56.028998',0,NULL,NULL,NULL,0,0);""",
         ["job", "4242", "finish or cancel"],
         id="c-queued-job",
     ),
     pytest.param(
-        _live_job("running", {"artifactclass": OTHER, "group_key": f"{OLD}:2026-11-30"}),
+        """INSERT INTO "job" VALUES(4242,'hdcache_fill','{"artifactclass": "other-class", "group_key": "seg-original:2026-11-30"}','[]','[]','running','{}',0,NULL,'2026-12-02 15:49:56.191106',NULL,NULL,'2026-12-02 15:49:56.191102',0,NULL,NULL,NULL,0,0);""",
         ["job", "4242", "finish or cancel"],
         id="c-running-job-by-group-key",
     ),
     pytest.param(
-        _receive("streaming"),
+        """INSERT INTO "grpc_intake" VALUES('in-flight','ada','device-1','streaming',NULL,'in-flight-key','0000000000000000000000000000000000000000000000000000000000000000','seg-original','card',NULL,NULL,'/landing','2026-12-02 15:49:56.334395','2026-12-02 15:49:56.334400',NULL,NULL,NULL);""",
         ["receive", "in-flight", "commit or abort"],
         id="d-streaming",
     ),
     pytest.param(
-        _receive("committing"),
+        """INSERT INTO "grpc_intake" VALUES('in-flight','ada','device-1','committing',NULL,'in-flight-key','0000000000000000000000000000000000000000000000000000000000000000','seg-original','card',NULL,NULL,'/landing','2026-12-02 15:49:56.525806','2026-12-02 15:49:56.525811',NULL,NULL,NULL);""",
         ["receive", "in-flight", "commit or abort"],
         id="d-committing",
     ),
@@ -781,7 +356,7 @@ REFUSALS = [
 
 @pytest.mark.parametrize(("change", "named"), REFUSALS)
 def test_upgrade_refuses_and_changes_nothing(
-    catalogue: Path, change: Callable[[Session], None], named: list[str]
+    catalogue: Path, change: str, named: list[str]
 ) -> None:
     """(v) each precondition refuses, naming the rows and the remedy."""
 
@@ -803,10 +378,10 @@ def test_downgrade_refuses_under_the_mirrored_precondition(catalogue: Path) -> N
     result = _alembic(catalogue, "upgrade", REVISION)
     assert result.returncode == 0, result.stderr
 
-    def old_name_back(session: Session) -> None:
-        session.add(_intake("named-old-again", OLD, "held"))
-
-    _write(catalogue, old_name_back)
+    _write(
+        catalogue,
+        """INSERT INTO "intake" VALUES('named-old-again','ada','share',NULL,'seg-original',NULL,NULL,'registered','2026-12-02 15:49:57.371451','2026-12-02 15:49:57.371455',NULL,NULL,NULL,NULL,'held','2026-11-30 09:00:00.000000',NULL,NULL,NULL,'v1:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',NULL,NULL,NULL,NULL,'legacy_unknown',NULL);""",
+    )
     before = _sql_text(catalogue)
 
     result = _alembic(catalogue, "downgrade", BASE)

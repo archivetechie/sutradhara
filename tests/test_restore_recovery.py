@@ -431,7 +431,7 @@ def test_r3_failed_counted_end_retries_outside_registry_lock(
         assert summary.latest.cause == "source_integrity"
 
 
-def _cancelled_attempt(rig: _Rig, name: str, *, seconds: float = 1) -> service_module._AttemptEntry:
+def _cancelled_attempt(rig: _Rig, name: str, *, seconds: float = 5) -> service_module._AttemptEntry:
     """Seed a leased cancellation whose first end can fail independently of the stream."""
 
     item_id = _item(rig, name)
