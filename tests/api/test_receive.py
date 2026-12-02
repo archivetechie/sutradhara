@@ -159,6 +159,43 @@ def test_receive_without_a_free_id_is_refused_and_frees_the_key(
         assert session.scalars(select(Intake)).one().operator == "ada"
 
 
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+def test_receive_dates_its_bag_in_the_site_zone(
+    api_engine: Engine,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    computer_zone: Callable[[str], None],
+    native: bool,
+) -> None:
+    """The console's bag uses the site's day even when its computer uses UTC."""
+    _prepare_roots(tmp_path, monkeypatch)
+    _pin_minting(monkeypatch, computer_zone, native, ["kmtx"])
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.post(
+        "/api/receive",
+        headers=post_headers("operator"),
+        json={
+            "sourceId": "card-a",
+            "landingId": "main",
+            "artifactclass": "s-masters",
+            "idempotencyKey": str(uuid4()),
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["intakeId"] == "20261202-0000-ada-kmtx"
+    bag = tmp_path / "landings" / "main" / response.json()["intakeId"]
+    lines = (bag / "bag-info.txt").read_text().splitlines()
+    assert "Bagging-Date: 2026-12-02" in lines
+    assert lines[-2:] == [
+        "Bagging-Timezone: Asia/Kolkata",
+        "Receive-Started: 2026-12-02T00:00:00+05:30",
+    ]
+    validation = receive_core.validate_bag(bag)
+    assert validation.valid, validation.details()
+
+
 def _pin_minting(
     monkeypatch: pytest.MonkeyPatch,
     computer_zone: Callable[[str], None],

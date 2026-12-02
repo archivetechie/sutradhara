@@ -230,6 +230,8 @@ def _receive_and_register(
     landing: LandingEntry,
     body: ReceiveRequest,
 ) -> dict[str, str]:
+    from sutradhara.site_zone import site_zone
+
     receive_impl: Callable[..., ReceiveResult] = request.app.state.receive_source
     register_impl: Callable[..., Any] = request.app.state.register_intake
     result = receive_impl(
@@ -241,6 +243,7 @@ def _receive_and_register(
         artifactclass=body.artifactclass,
         label=body.label,
         intake_id_minter=_catalogue_minter(request.app.state.engine),
+        zone=site_zone(),
     )
     with session_scope(request.app.state.engine) as session:
         register_impl(session, result.intake_dir, artifactclass=body.artifactclass)

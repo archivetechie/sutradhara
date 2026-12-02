@@ -894,6 +894,7 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
         file_count=1,
         total_bytes=len(b"original bytes"),
         skipped_count=0,
+        zone=site_zone(),
     )
     metadata["Bagging-Timezone"] = site_zone().key
     metadata["Receive-Started"] = started_at.isoformat(timespec="seconds")

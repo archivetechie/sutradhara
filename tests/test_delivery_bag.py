@@ -6,6 +6,7 @@ import datetime as dt
 import errno
 import fcntl
 import hashlib
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -94,6 +95,7 @@ def _base_labels() -> dict[str, str]:
         file_count=1,
         total_bytes=len(b"video"),
         skipped_count=0,
+        zone=dt.UTC,
     )
 
 
@@ -108,7 +110,7 @@ def test_t1_grpc_bag_info_carries_the_receive_start_in_site_time(tmp_path, monke
     assert base["Bagging-Date"] == "2026-12-01"
     # Every other label, and no further label, is as at the base.
     assert {key: value for key, value in labels.items() if key not in _SITE_LABELS} == {
-        key: value for key, value in base.items() if key != "Bagging-Date"
+        key: value for key, value in base.items() if key not in _SITE_LABELS
     }
 
 
@@ -121,13 +123,24 @@ def test_t1_grpc_bag_info_follows_the_zone_setting(tmp_path, monkeypatch) -> Non
     assert labels["Receive-Started"] == "2026-12-01T20:00:00+00:00"
 
 
-def test_t1_invalid_zone_keeps_the_utc_date_and_adds_no_label(tmp_path, monkeypatch) -> None:
+def test_t1_invalid_zone_keeps_the_utc_date_and_says_so(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv(_ZONE_SETTING, "Nowhere/Zone")
     labels = _assembled_labels(tmp_path, _STARTED_UTC)
 
-    assert "Receive-Started" not in labels
-    assert "Bagging-Timezone" not in labels
+    assert labels["Bagging-Date"] == "2026-12-01"
+    assert labels["Bagging-Timezone"] == "+00:00"
+    assert labels["Receive-Started"] == "2026-12-01T20:00:00+00:00"
     assert labels == _base_labels()
+
+
+@pytest.mark.parametrize("aware", [True, False], ids=["aware", "zone-less"])
+def test_t1_grpc_sentinel_carries_the_streams_start(tmp_path, monkeypatch, aware) -> None:
+    """The final sentinel records the row's first start, normalizing a zone-less row to UTC."""
+    monkeypatch.delenv(_ZONE_SETTING, raising=False)
+    created_at = _STARTED_UTC if aware else _STARTED_UTC.replace(tzinfo=None)
+    _assembled_labels(tmp_path, created_at)
+    sentinel = json.loads((tmp_path / "landing" / "intake-1" / "intake.json").read_text())
+    assert sentinel["created_at"] == "2026-12-01T20:00:00+00:00"
 
 
 def test_t1_zone_less_start_is_utc(tmp_path, monkeypatch) -> None:

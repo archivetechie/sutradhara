@@ -1,7 +1,8 @@
 """The site's time zone: one setting, read by one function.
 
-The archive window, its report and the hand-over's date folders all mean the
-same wall clock, so they read the same variable here and nowhere else.
+The archive window, its report, the hand-over's date folders, a delivery's id
+and the date labels of its bag all mean the same wall clock, so they read the same
+variable here and nowhere else.
 """
 
 from __future__ import annotations

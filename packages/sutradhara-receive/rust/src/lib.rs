@@ -21,6 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
+use time::{OffsetDateTime, UtcOffset};
 use unicode_normalization::UnicodeNormalization;
 
 pub const RECEIVE_VERSION: &str = "receive-v2";
@@ -104,12 +105,55 @@ pub struct ReceiveOptions {
     pub intake_id: String,
     pub created_at: String,
     pub bagging_date: String,
+    pub bagging_timezone: String,
+    pub receive_started: String,
     pub source_kind: String,
     pub operator: String,
     pub source_ref: Option<String>,
     pub artifactclass: String,
     pub label: Option<String>,
     pub verify: VerifyMode,
+}
+
+/// A receive's bag date and start, expressed in the supplied numeric UTC offset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BagDateLabels {
+    pub bagging_date: String,
+    pub bagging_timezone: String,
+    pub receive_started: String,
+}
+
+/// Date a receive's bag from one instant, truncating subseconds and retaining offset seconds.
+pub fn bag_date_labels(start: OffsetDateTime, offset: UtcOffset) -> BagDateLabels {
+    let local = start.to_offset(offset);
+    let bagging_date = format!(
+        "{:04}-{:02}-{:02}",
+        local.year(),
+        u8::from(local.month()),
+        local.day()
+    );
+    let seconds = offset.whole_seconds();
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let magnitude = seconds.abs();
+    let mut bagging_timezone = format!(
+        "{sign}{:02}:{:02}",
+        magnitude / 3600,
+        (magnitude % 3600) / 60
+    );
+    if magnitude % 60 != 0 {
+        bagging_timezone.push_str(&format!(":{:02}", magnitude % 60));
+    }
+    let receive_started = format!(
+        "{bagging_date}T{:02}:{:02}:{:02}{bagging_timezone}",
+        local.hour(),
+        local.minute(),
+        local.second()
+    );
+    BagDateLabels {
+        bagging_date,
+        bagging_timezone,
+        receive_started,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -880,6 +924,9 @@ where
             "source_kind": options.source_kind,
             "source_ref": options.source_ref,
             "started_at": options.created_at,
+            "bagging_date": options.bagging_date,
+            "bagging_timezone": options.bagging_timezone,
+            "receive_started": options.receive_started,
         }),
         observer,
     )?;
@@ -943,10 +990,27 @@ where
         "resumed intake {intake_id} from {}",
         source_root.display()
     )];
+    // The four texts are one record. Older or damaged markers use this run's start in full.
+    let (created_at, bagging_date, bagging_timezone, receive_started_text) = match (
+        optional_json_string(&receiving, "started_at"),
+        optional_json_string(&receiving, "bagging_date"),
+        optional_json_string(&receiving, "bagging_timezone"),
+        optional_json_string(&receiving, "receive_started"),
+    ) {
+        (Some(start), Some(date), Some(zone), Some(local)) => (start, date, zone, local),
+        _ => (
+            options.created_at.clone(),
+            options.bagging_date.clone(),
+            options.bagging_timezone.clone(),
+            options.receive_started.clone(),
+        ),
+    };
     let resume_options = ReceiveOptions {
         intake_id: intake_id.to_string(),
-        created_at: options.created_at.clone(),
-        bagging_date: options.bagging_date.clone(),
+        created_at,
+        bagging_date,
+        bagging_timezone,
+        receive_started: receive_started_text,
         source_kind: optional_json_string(&receiving, "source_kind")
             .unwrap_or_else(|| options.source_kind.clone()),
         operator: optional_json_string(&receiving, "operator")
@@ -2465,6 +2529,14 @@ fn bag_info_metadata(
 ) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("Bagging-Date".to_string(), options.bagging_date.clone()),
+        (
+            "Bagging-Timezone".to_string(),
+            options.bagging_timezone.clone(),
+        ),
+        (
+            "Receive-Started".to_string(),
+            options.receive_started.clone(),
+        ),
         (
             "Payload-Oxum".to_string(),
             format!("{total_bytes}.{file_count}"),

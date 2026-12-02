@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 use sutradhara_receive::{
     BAG_PROFILE, INTAKE_ID_ALPHABET, INTAKE_ID_SUFFIX_LENGTH, ReceiveOptions, ReceiveSourceResult,
-    VerifyMode, resume_receive_source, slug_operator, sweep_orphans, verify_destination,
-    verify_pending,
+    VerifyMode, bag_date_labels, resume_receive_source, slug_operator, sweep_orphans,
+    verify_destination, verify_pending,
 };
 use time::{OffsetDateTime, UtcOffset};
 
@@ -157,20 +157,21 @@ fn run_receive(args: &[String]) -> Result<u8, String> {
 
     let now = OffsetDateTime::now_utc();
     let operator = operator.unwrap_or_else(default_operator);
-    // A resume keeps its own id. A new receive dates its id on this computer's
-    // clock and zone, and refuses before any write when the zone is unknown.
+    // Every run dates its bag in this computer's zone and refuses before any
+    // write when the offset is unknown. A resume keeps its existing id.
+    let offset = UtcOffset::local_offset_at(now)
+        .map_err(|_| "this computer's UTC offset cannot be determined".to_string())?;
+    let labels = bag_date_labels(now, offset);
     let intake_id = match &resume {
         Some(resume) => resume.clone(),
-        None => {
-            let offset = UtcOffset::local_offset_at(now)
-                .map_err(|_| "this computer's UTC offset cannot be determined".to_string())?;
-            mint_intake_id(&operator, now.to_offset(offset), &landing)?
-        }
+        None => mint_intake_id(&operator, now.to_offset(offset), &landing)?,
     };
     let options = ReceiveOptions {
         intake_id,
         created_at: iso_utc(now),
-        bagging_date: bagging_date(now),
+        bagging_date: labels.bagging_date,
+        bagging_timezone: labels.bagging_timezone,
+        receive_started: labels.receive_started,
         source_kind,
         operator,
         source_ref,
@@ -496,15 +497,6 @@ fn iso_utc(now: OffsetDateTime) -> String {
         now.hour(),
         now.minute(),
         now.second()
-    )
-}
-
-fn bagging_date(now: OffsetDateTime) -> String {
-    format!(
-        "{:04}-{:02}-{:02}",
-        now.year(),
-        u8::from(now.month()),
-        now.day()
     )
 }
 
