@@ -55,6 +55,16 @@ def assemble_committed_bag(
         for item in files
     }
     packages = [_package_index_entry(item) for item in package_indexes]
+    for package in packages:
+        stored_path = package["stored_member_path"]
+        manifest_sha256 = manifest_entries.get(stored_path)
+        if manifest_sha256 is None:
+            raise AssemblyError(f"package {stored_path!r} has no manifest line")
+        if manifest_sha256 != package["sha256"]:
+            raise AssemblyError(
+                f"package {stored_path!r} sha256 mismatch: "
+                f"index {package['sha256']}, manifest {manifest_sha256}"
+            )
     extra_tags: tuple[str, ...] = ()
     if packages:
         package_index = build_package_index(packages)
