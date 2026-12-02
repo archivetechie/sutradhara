@@ -156,6 +156,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                         source_ref=request.source_ref or None,
                         label=request.label or None,
                         landing_root=str(self.config.landing_root),
+                        created_at=now,
                     )
             if decision.state == "missing":
                 _abort(

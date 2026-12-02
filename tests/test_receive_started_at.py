@@ -31,6 +31,7 @@ from tests.test_intake_adopt import adopt_template as adopt_template
 from tests.test_intake_watch import c1_committed_bag as c1_committed_bag
 
 _ZONE_SETTING = "SUTRA_WINDOW_TIMEZONE"
+OLD = "20261201-ops-0123456789abcdef0123456789abcdef"
 
 
 @pytest.fixture(autouse=True)
@@ -97,10 +98,18 @@ def _sentinel_time(root: Path) -> dt.datetime:
     return dt.datetime.fromisoformat(json.loads((root / "intake.json").read_text())["created_at"])
 
 
-def test_adopted_folder_gets_its_sentinel_time(adopt_site, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("instant", "prefix"),
+    [
+        (dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC), "20261201-1130-"),
+        (dt.datetime(2026, 12, 1, 19, 0, tzinfo=dt.UTC), "20261202-0030-"),
+    ],
+)
+def test_adopted_folder_gets_its_sentinel_time(
+    adopt_site, monkeypatch, instant: dt.datetime, prefix: str
+) -> None:
     """(i) Adopt writes the instant its id is minted from; registration stores it."""
     site = adopt_site
-    instant = dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC)
 
     class Pinned(dt.datetime):
         @classmethod
@@ -112,11 +121,11 @@ def test_adopted_folder_gets_its_sentinel_time(adopt_site, monkeypatch) -> None:
         adopt, "dt", SimpleNamespace(UTC=dt.UTC, timedelta=dt.timedelta, datetime=Pinned)
     )
     adopted = adopt.adopt_intake(site.source, **site.kwargs())
-    assert adopted.intake_id.startswith("20261201-1130-")
+    assert adopted.intake_id.startswith(prefix)
     written = _sentinel_time(adopted.path)
     assert written == instant
     assert written.utcoffset() == dt.timedelta(0)
-    assert f"{written:%Y%m%d}-" == adopted.intake_id[:9]
+    assert f"{written.astimezone(site_zone()):%Y%m%d}-" == adopted.intake_id[:9]
     events = _watch(site.landing, site.previews)
     assert [event["event"] for event in events] == ["intake-registered"]
     assert _start(site.engine, adopted.intake_id) == written
@@ -197,9 +206,9 @@ def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -
     ("started", "intake_id", "stored"),
     [
         (dt.datetime(2026, 12, 1, 6, 0, tzinfo=dt.UTC), "20261201-1130-op-kmtx", True),
-        # From 18:30 UTC the id names the site's next day and the UTC day no longer
-        # matches it: no start is stored, and the date folder comes from the id's day.
-        (dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC), "20261202-0430-op-kmtx", False),
+        # From 18:30 UTC the id names the site's next day, and so does the start
+        # read at the site: it is stored.
+        (dt.datetime(2026, 12, 1, 23, 0, tzinfo=dt.UTC), "20261202-0430-op-kmtx", True),
     ],
 )
 def test_uninterrupted_receive_gets_its_start(
@@ -251,10 +260,15 @@ def test_the_day_an_id_names(intake_id: str, expected: dt.date | None) -> None:
     ("written", "counted"),
     [
         ("2026-12-01T06:00:00+00:00", True),
-        ("2026-12-01T23:59:59.999999+00:00", True),
         ("2026-12-01T06:00:00Z", True),
+        # The site's day of 1 Dec runs from 18:30 UTC on 30 Nov to 18:30 UTC on 1 Dec.
+        ("2026-11-30T18:30:00+00:00", True),
+        ("2026-11-30T23:59:59+00:00", True),
+        ("2026-12-01T18:29:59.999999+00:00", True),
+        ("2026-11-30T18:29:59.999999+00:00", False),
+        ("2026-12-01T18:30:00+00:00", False),
+        ("2026-12-01T23:59:59.999999+00:00", False),
         ("2026-12-02T00:00:00+00:00", False),
-        ("2026-11-30T23:59:59+00:00", False),
         ("2026-12-01T06:00:00", False),
         ("2026-12-01T06:00:00+05:30", False),
         ("2026-12-01", False),
@@ -263,7 +277,9 @@ def test_the_day_an_id_names(intake_id: str, expected: dt.date | None) -> None:
         (20261201, False),
     ],
 )
-def test_the_sentinel_time_counts_only_in_utc_on_the_ids_day(written: Any, counted: bool) -> None:
+def test_the_sentinel_time_counts_only_in_utc_on_the_ids_site_day(
+    written: Any, counted: bool
+) -> None:
     found = intake_module._sentinel_receive_start("20261201-ops-abc", {"created_at": written})
     if counted:
         assert found == dt.datetime.fromisoformat(written)
@@ -271,6 +287,47 @@ def test_the_sentinel_time_counts_only_in_utc_on_the_ids_day(written: Any, count
     else:
         assert found is None
     assert intake_module._sentinel_receive_start("delivery", {"created_at": written}) is None
+
+
+@pytest.mark.parametrize(
+    ("intake_id", "written", "counted"),
+    [
+        (OLD, "2026-12-01T00:00:00+00:00", True),
+        (OLD, "2026-12-01T23:59:59.999999+00:00", True),
+        (OLD, "2026-11-30T18:30:00+00:00", False),
+        (OLD, "2026-12-02T00:00:00+00:00", False),
+        ("20261201-ops-" + "0" * 32, "2026-12-01T20:00:00+00:00", True),
+        ("20261201-ops-" + "0" * 31, "2026-12-01T20:00:00+00:00", False),
+        ("20261201-ops-" + "0123456789ABCDEF" * 2, "2026-12-01T20:00:00+00:00", False),
+    ],
+)
+def test_an_id_in_the_older_form_names_a_utc_day(
+    intake_id: str, written: str, counted: bool
+) -> None:
+    """Only a last part of 32 lower-case hex digits names an older UTC day."""
+    assert (
+        intake_module._sentinel_receive_start(intake_id, {"created_at": written}) is not None
+    ) is counted
+
+
+@pytest.mark.parametrize(
+    ("zone", "intake_id", "written", "counted"),
+    [
+        ("UTC", "20261201-ops-abc", "2026-12-01T23:59:59+00:00", True),
+        ("UTC", "20261201-ops-abc", "2026-11-30T23:59:59+00:00", False),
+        ("Nowhere/Zone", "20261201-ops-abc", "2026-12-01T06:00:00+00:00", False),
+        ("", "20261201-ops-abc", "2026-12-01T06:00:00+00:00", False),
+        ("Nowhere/Zone", OLD, "2026-12-01T06:00:00+00:00", True),
+    ],
+)
+def test_the_ids_day_is_read_in_the_zone_setting(
+    monkeypatch: pytest.MonkeyPatch, zone: str, intake_id: str, written: str, counted: bool
+) -> None:
+    """An invalid site zone counts nothing for a site-dated id and leaves old ids readable."""
+    monkeypatch.setenv(_ZONE_SETTING, zone)
+    assert (
+        intake_module._sentinel_receive_start(intake_id, {"created_at": written}) is not None
+    ) is counted
 
 
 def test_a_later_registration_never_overwrites_the_start(adopt_site, tmp_path: Path) -> None:

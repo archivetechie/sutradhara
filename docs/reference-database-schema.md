@@ -115,7 +115,7 @@ as evidence but creates no registered `ingest_item` rows.
 | `status` | enum | `receiving`, `verifying`, `quarantined`, or `registered`; defaults to `receiving`. |
 | `created_at`, `updated_at` | time | Creation and last state-update times. |
 | `registered_at`, `quarantined_at` | time, optional | Terminal acceptance or quarantine time. |
-| `receive_started_at` | time, optional | When this delivery's receive first started, in UTC. Registration writes it once, from the gRPC intake row when one exists, otherwise from the `created_at` of `intake.json` when that time is in UTC and falls on the day the intake id names; otherwise it stays empty. The hand-over's date folder is this time's day at the site. |
+| `receive_started_at` | time, optional | When this delivery's receive first started, in UTC. Registration writes it once, from the gRPC intake row when one exists, otherwise from the `created_at` of `intake.json` when that time is written in UTC and falls on the day the intake id names; otherwise it stays empty. An intake id names a day in the site's time zone, or a day in UTC when its last hyphen-separated part is 32 lower-case hexadecimal digits. The hand-over's date folder is this time's day at the site. |
 | `retention_state` | enum | Landing-byte lifecycle: `held`, `released`, `tombstoned`, `abandoned`, or `purged`; defaults to `held`. |
 | `released_at` | time, optional | When policy made source staging releasable. |
 | `release_policy_fingerprint` | text, optional | Versioned digest of the gate-relevant policy snapshot frozen at release. |
