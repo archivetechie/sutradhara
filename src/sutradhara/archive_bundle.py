@@ -51,6 +51,9 @@ from sutradhara.structured_logs import emit_structured_event
 from sutradhara_receive import DATA_DIR_NAME
 from sutradhara_receive.member_name import escape_path_name, escape_path_text
 
+# Bound the daemon's roughly 260 KiB of admission memory per member.
+BUNDLE_MEMBER_LIMIT = 20_000
+
 
 class ArchiveBundleError(Exception):
     """Base class for archive bundle catalog errors."""
@@ -577,8 +580,10 @@ def _append(
         and delivery_tag is None
         and bundle.status == "open"
         and bundle.archive_id is None
-        and bundle.target_bytes > 0
-        and bundle.total_bytes >= bundle.target_bytes
+        and (
+            (bundle.target_bytes > 0 and bundle.total_bytes >= bundle.target_bytes)
+            or bundle.member_count >= BUNDLE_MEMBER_LIMIT
+        )
     ):
         bundle.archive_id = f"archive-{bundle.id}"
         session.flush()
@@ -648,7 +653,9 @@ def bundle_due(
         return bundle.member_count > 0
     if bundle.member_count == 0:
         return False
-    if bundle.target_bytes and bundle.total_bytes >= bundle.target_bytes:
+    if (
+        bundle.target_bytes and bundle.total_bytes >= bundle.target_bytes
+    ) or bundle.member_count >= BUNDLE_MEMBER_LIMIT:
         return True
     if not bundle.max_age_seconds:
         return False

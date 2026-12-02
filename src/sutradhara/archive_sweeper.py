@@ -53,6 +53,7 @@ from typing import Any
 from sqlalchemy import ColumnElement, and_, literal, select, union_all, update
 from sqlalchemy.orm import Session
 
+from sutradhara.archive_bundle import BUNDLE_MEMBER_LIMIT
 from sutradhara.archive_fanout import ArchiveBuilder, flush_bundle
 from sutradhara.bundle_group import compute_group_basis, fingerprint_basis
 from sutradhara.catalog.models import (
@@ -264,6 +265,7 @@ def due_bundles(session: Session, *, now: dt.datetime | None = None) -> list[Bun
             and row.claimed_by is None
         )
         or (row.target_bytes and row.total_bytes >= row.target_bytes)
+        or row.member_count >= BUNDLE_MEMBER_LIMIT
         or (
             row.max_age_seconds
             and row.opened_at is not None
@@ -541,6 +543,7 @@ def _scalar_due_selection(
                     and row.claimed_by is None
                 )
                 or (row.target_bytes and row.total_bytes >= row.target_bytes)
+                or row.member_count >= BUNDLE_MEMBER_LIMIT
                 or (
                     row.max_age_seconds
                     and (reference - opened).total_seconds() >= row.max_age_seconds

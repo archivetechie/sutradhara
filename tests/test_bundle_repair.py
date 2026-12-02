@@ -1157,3 +1157,146 @@ def test_fr1_submitted_copy_repair_lineage(tmp_path, monkeypatch, request, linea
     _c2_lineage_run(
         tmp_path, monkeypatch, request, source="copy", deliveries=1, repair_lineage=lineage
     )
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_sw_s1_repair_copy_checks_spool_space_first(engine, tmp_path, monkeypatch, short):
+    """T4(ii): a source read needs members, one build and one daemon spool copy."""
+    from types import SimpleNamespace
+
+    backend = _Backend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    trace = []
+    original_extract = bundle_repair._extract_member_sources
+    original_touch = bundle_repair.touch_copy_tape
+    original_staging = bundle_repair._staging_member_sources
+
+    def extract(**kwargs):
+        trace.append("extract")
+        return original_extract(**kwargs)
+
+    def touch(*args):
+        trace.append("touch")
+        return original_touch(*args)
+
+    def staging(*args):
+        trace.append("staging")
+        return original_staging(*args)
+
+    class Builder(_OutputsBuilder):
+        def build(self, **kwargs):
+            trace.append("build")
+            return super().build(**kwargs)
+
+    with session_scope(engine) as session:
+        session.scalars(select(Copy).where(Copy.pool_id == "p2")).one().health = CopyHealth.MISSING
+        size = session.get(Bundle, bundle_id).total_bytes
+        monkeypatch.setattr(
+            bundle_repair.os,
+            "statvfs",
+            lambda _: SimpleNamespace(f_bavail=3 * size - int(short), f_frsize=1),
+        )
+        monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _: backend)
+        monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: Builder())
+        monkeypatch.setattr(bundle_repair, "touch_copy_tape", touch)
+        monkeypatch.setattr(bundle_repair, "_extract_member_sources", extract)
+        monkeypatch.setattr(bundle_repair, "_staging_member_sources", staging)
+        writes = len(backend.writes)
+        backend.reads.clear()
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        if short:
+            assert not result.ok
+            assert result.condition.reason == "transient-backend-failure"
+            assert "repair skipped" in result.detail
+            assert f"needs {3 * size}" in result.detail
+            assert trace == []
+            assert backend.reads == []
+            assert len(backend.writes) == writes
+        else:
+            assert result.ok, result.detail
+            assert trace == ["touch", "extract", "build", "touch"]
+            assert len(backend.writes) == writes + 1
+
+
+@pytest.mark.parametrize("short", [True, False])
+def test_sw_s1_repair_staging_checks_space_before_hashing(engine, tmp_path, monkeypatch, short):
+    """T4(iii): refuse before the staging checker opens a file; equality proceeds."""
+    from types import SimpleNamespace
+
+    backend = _Backend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1",))
+    calls = []
+    original = bundle_repair._staging_member_sources
+
+    def staging(*args):
+        calls.append("staging")
+        return original(*args)
+
+    class Builder(_OutputsBuilder):
+        def build(self, **kwargs):
+            calls.append("build")
+            return super().build(**kwargs)
+
+    with session_scope(engine) as session:
+        session.scalars(select(Copy)).one().health = CopyHealth.MISSING
+        size = session.get(Bundle, bundle_id).total_bytes
+        monkeypatch.setattr(
+            bundle_repair.os,
+            "statvfs",
+            lambda _: SimpleNamespace(f_bavail=2 * size - int(short), f_frsize=1),
+        )
+        monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _: backend)
+        monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: Builder())
+        monkeypatch.setattr(bundle_repair, "_staging_member_sources", staging)
+        writes = len(backend.writes)
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        if short:
+            assert not result.ok
+            assert result.condition.reason == "transient-backend-failure"
+            assert "repair skipped" in result.detail
+            assert calls == []
+            assert len(backend.writes) == writes
+        else:
+            assert result.ok, result.detail
+            assert calls == ["staging", "build"]
+            assert len(backend.writes) == writes + 1
+
+
+def test_sw_s1_repair_reads_backend_without_writable_pool(engine, tmp_path, monkeypatch):
+    """T4(i): a healthy source remains readable after its backend is write-fenced."""
+    backend = _Backend()
+    source_backend = _Backend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    source_backend.objects.update(backend.objects)
+    built_rows = []
+    with session_scope(engine) as session:
+        row = Backend(
+            name="read-only-source", kind=BackendKind.REM_TAPE, tier=BackendTier.SELF_DESCRIBING
+        )
+        session.add(row)
+        session.flush()
+        source_id = row.id
+        source = session.scalars(select(Copy).where(Copy.pool_id == "p1")).one()
+        source.backend_id = source_id
+        pool = session.get(Pool, "p1")
+        pool.backend_id = source_id
+        pool.accepts_writes = False
+        session.get(ArtifactClassPolicyRecord, "class-a").min_copies = 1
+        session.scalars(select(Copy).where(Copy.pool_id == "p2")).one().health = CopyHealth.MISSING
+        for member in session.get(Bundle, bundle_id).members:
+            member.source_path = str(tmp_path / "purged" / member.member_path)
+
+        def factory(row):
+            built_rows.append(row.id)
+            return source_backend if row.id == source_id else backend
+
+        monkeypatch.setattr(bundle_repair.factory, "backend_from_row", factory)
+        monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: _OutputsBuilder())
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        assert result.ok, result.detail
+        assert source_backend.reads
+        assert source_id in built_rows
+        assert backend.writes[-1] == "p2"

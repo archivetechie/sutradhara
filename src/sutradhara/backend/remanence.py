@@ -1173,9 +1173,53 @@ class RemanenceBackend:
             raise ValueError("content_sha256 must be exactly 32 bytes")
         source = Path(source)
         caller_id = caller_object_id or source.name
+        return self._write_one_object(source, pool, caller_id, content_sha256=content_sha256)
+
+    def write_canonical_object_to_pool(
+        self,
+        source: Path | str,
+        pool: str,
+        *,
+        object_id: bytes,
+        caller_object_id: str,
+        content_sha256: bytes,
+    ) -> RemanenceWriteResult:
+        """Store a built plaintext REM-OBJECT with its build identity, without wrapping."""
+        if not isinstance(object_id, bytes) or len(object_id) != 16 or not any(object_id):
+            raise ValueError("object_id must be a non-nil 16-byte UUID")
+        if not caller_object_id:
+            raise ValueError("caller_object_id must be non-empty")
+        if not isinstance(content_sha256, bytes) or len(content_sha256) != 32:
+            raise ValueError("content_sha256 must be exactly 32 bytes")
+        source = Path(source)
+        if source.stat().st_size == 0:
+            raise ValueError("canonical object must have nonzero size")
+        return self._write_one_object(
+            source,
+            pool,
+            caller_object_id,
+            content_sha256=content_sha256,
+            stored_object_id=object_id,
+        )
+
+    def _write_one_object(
+        self,
+        source: Path,
+        pool: str,
+        caller_id: str,
+        *,
+        content_sha256: bytes | None,
+        stored_object_id: bytes | None = None,
+    ) -> RemanenceWriteResult:
+        """Share the batch-of-one commit and abort boundary for both write routes."""
         batch = self.open_batch(pool)
         try:
-            batch.append(source, caller_id, content_sha256=content_sha256)
+            batch.append(
+                source,
+                caller_id,
+                content_sha256=content_sha256,
+                stored_object_id=stored_object_id,
+            )
             committed = [*batch.checkpoint(), *batch.close()]
         except Exception:
             batch.abort("batch-of-one write failed")
@@ -1239,6 +1283,7 @@ class RemanenceBackend:
         caller_object_id: str,
         *,
         content_sha256: bytes | None = None,
+        stored_object_id: bytes | None = None,
     ) -> Iterator[layer5_pb2.AppendObjectMessage]:
         """Stream a file and refuse Finish if its supplied digest differs.
 
@@ -1252,18 +1297,35 @@ class RemanenceBackend:
         if content_sha256 is not None and len(content_sha256) != 32:
             raise ValueError("content_sha256 must be exactly 32 bytes")
         digest = hashlib.sha256()
-        start = layer5_pb2.AppendObjectStart(
-            session_id=session_id,
-            caller_object_id=caller_object_id,
-            declared_size_bytes=source.stat().st_size,
-        )
-        if content_sha256 is not None:
-            start.expected_content_sha256 = content_sha256
-            start.expected_content_digest.CopyFrom(
-                layer5_pb2.Digest(algorithm="sha256", value=content_sha256)
+        if stored_object_id is not None:
+            yield layer5_pb2.AppendObjectMessage(
+                canonical_start=layer5_pb2.AppendCanonicalPlaintextObjectStart(
+                    session_id=session_id,
+                    declared_size_bytes=source.stat().st_size,
+                    expected_plaintext_digest=layer5_pb2.Digest(
+                        algorithm="sha256",
+                        value=content_sha256,
+                    ),
+                    source_replay_capability=layer5_pb2.SOURCE_REPLAY_CAPABILITY_REPLAY_FROM_START,
+                    expected_object_id=stored_object_id,
+                    expected_caller_object_id=caller_object_id,
+                )
             )
-            start.source_replay_capability = layer5_pb2.SOURCE_REPLAY_CAPABILITY_REPLAY_FROM_START
-        yield layer5_pb2.AppendObjectMessage(start=start)
+        else:
+            start = layer5_pb2.AppendObjectStart(
+                session_id=session_id,
+                caller_object_id=caller_object_id,
+                declared_size_bytes=source.stat().st_size,
+            )
+            if content_sha256 is not None:
+                start.expected_content_sha256 = content_sha256
+                start.expected_content_digest.CopyFrom(
+                    layer5_pb2.Digest(algorithm="sha256", value=content_sha256)
+                )
+                start.source_replay_capability = (
+                    layer5_pb2.SOURCE_REPLAY_CAPABILITY_REPLAY_FROM_START
+                )
+            yield layer5_pb2.AppendObjectMessage(start=start)
         with source.open("rb") as f:
             while True:
                 chunk = f.read(_WRITE_CHUNK_BYTES)
@@ -1382,6 +1444,7 @@ class BatchWriter:
         caller_object_id: str,
         *,
         content_sha256: bytes | None = None,
+        stored_object_id: bytes | None = None,
     ) -> WrittenReceipt:
         """Stream one object and return only its advisory WRITTEN identity.
 
@@ -1395,6 +1458,15 @@ class BatchWriter:
         self._require_open()
         if content_sha256 is not None and len(content_sha256) != 32:
             raise ValueError("content_sha256 must be exactly 32 bytes")
+        if stored_object_id is not None:
+            if (
+                not isinstance(stored_object_id, bytes)
+                or len(stored_object_id) != 16
+                or not any(stored_object_id)
+            ):
+                raise ValueError("stored_object_id must be a non-nil 16-byte UUID")
+            if content_sha256 is None:
+                raise ValueError("stored_object_id requires content_sha256")
         source = Path(source)
         if not caller_object_id:
             raise ValueError("caller_object_id must be non-empty")
@@ -1408,7 +1480,11 @@ class BatchWriter:
             nonlocal stream_error
             try:
                 yield from self._backend._append_messages(
-                    self.session_id, source, caller_object_id, content_sha256=content_sha256
+                    self.session_id,
+                    source,
+                    caller_object_id,
+                    content_sha256=content_sha256,
+                    stored_object_id=stored_object_id,
                 )
             except RemanenceDigestMismatchError as exc:
                 stream_error = exc

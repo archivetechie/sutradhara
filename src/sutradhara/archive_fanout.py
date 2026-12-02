@@ -19,7 +19,6 @@ import re
 import shutil
 import sys
 import tarfile
-import tempfile
 import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -120,6 +119,7 @@ from sutradhara.share_probe import (
     probe_share,
 )
 from sutradhara.structured_logs import emit_structured_event
+from sutradhara.work_dirs import bundle_work_dir
 
 LOGGER = logging.getLogger(__name__)
 
@@ -386,6 +386,7 @@ def _record_copy_result(
     result: VerifyResult | None,
     error: Exception | None,
     run: str,
+    stored_size_bytes: int | None = None,
 ) -> Copy:
     """Adopt the located object, reusing locator/root rows when it already exists."""
     report_tape_locator(record.native_locator)
@@ -401,7 +402,7 @@ def _record_copy_result(
         storage_metadata=_copy_storage_metadata(
             target.representation,
             recipient_epochs=artifact.recipient_epochs,
-            stored_size_bytes=record.size_bytes,
+            stored_size_bytes=record.size_bytes if stored_size_bytes is None else stored_size_bytes,
         ),
     )
     if created:
@@ -588,6 +589,7 @@ class BuildArtifact:
     blob_roots: tuple[BuiltBlobRoot, ...] = ()
     exclusions: tuple[BuiltExclusion, ...] = ()
     recipient_epochs: tuple[str, ...] = ()
+    object_id: bytes | None = None
 
 
 class ArchiveBuilder(Protocol):
@@ -787,6 +789,7 @@ class RemArchiveBuilder:
         output_path = work_dir / f"{bundle.id}-{representation.value}.rem-object"
         manifest_path = work_dir / f"{bundle.id}-{representation.value}.manifest.json"
         expected_recipient_epochs: tuple[str, ...] = ()
+        object_id = None
         if map_path is None:
             raise ArchiveFanoutError(
                 "RemArchiveBuilder builds by map only; the --inputs route is retired"
@@ -814,7 +817,10 @@ class RemArchiveBuilder:
                 failure_label="rem archive build",
             )
         else:
+            object_id = uuid.uuid4()
             result = run_rem_archive_build(
+                object_id=str(object_id),
+                caller_object_id=output_path.name,
                 inputs=None,
                 ruleset=None,
                 map_path=map_path,
@@ -846,6 +852,7 @@ class RemArchiveBuilder:
             blob_roots=tuple(_blob_roots_from_manifest(manifest)),
             exclusions=tuple(_exclusions_from_manifest(manifest)),
             recipient_epochs=recipient_epochs,
+            object_id=None if object_id is None else object_id.bytes,
         )
 
     @contextmanager
@@ -1081,7 +1088,7 @@ def _flush_bundle(
         )
         raise SealKeyUnavailable(exc.reason, f"{exc}; {guidance}") from exc
 
-    with tempfile.TemporaryDirectory(prefix=f"sutradhara-bundle-{bundle.id}-") as raw:
+    with bundle_work_dir(f"sutradhara-bundle-{bundle.id}-") as raw:
         work_dir = Path(raw)
         # §8 preflight: the flush materialises the bundle once per pool target.
         # Skip-and-alarm BEFORE anything is mutated — the claim, the archive_id
@@ -1609,8 +1616,9 @@ def _preflight_flush_work_dir(
     bundle_id: str,
     required_bytes: int,
     target_count: int,
+    operation: str = "flush",
 ) -> None:
-    """Check build and read-back scratch capacity before the claim; skip-and-alarm."""
+    """Raise on insufficient scratch space before the caller starts its work."""
     stats = os.statvfs(work_dir)
     available = stats.f_bavail * stats.f_frsize
     if available < required_bytes:
@@ -1623,7 +1631,7 @@ def _preflight_flush_work_dir(
             work_dir=str(work_dir),
         )
         raise FlushPreflightShort(
-            f"bundle {bundle_id!r} flush skipped: work dir has {available} bytes free, "
+            f"bundle {bundle_id!r} {operation} skipped: work dir has {available} bytes free, "
             f"needs {required_bytes} ({target_count} targets)"
         )
 

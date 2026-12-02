@@ -159,13 +159,19 @@ def resolve_identity(
     from sutradhara.catalog.models import Copy
     from sutradhara.jobs.commit_point import commit_point_for
     from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
-    from sutradhara.replication import PoolObject
+    from sutradhara.replication import CanonicalObjectWriter, PoolObject
 
     point = commit_point_for(session)
     run, job_id, job_attempt, issued_by = _copy_run(session)
     before = identity_attempts(session, bundle_id=bundle_id, pool_id=target.pool_id, generation=0)
     snapshots = {
-        row.id: (row.digest, outcome, _artifact_from_attempt(row, work_dir), row.object_name)
+        row.id: (
+            row.digest,
+            outcome,
+            _artifact_from_attempt(row, work_dir),
+            row.object_name,
+            row.size_bytes,
+        )
         for row, outcome in before
     }
     landed_copies = {}
@@ -216,11 +222,22 @@ def resolve_identity(
         lookup = True
         if write_artifact is not None:
             try:
-                record = backend.write_object_to_pool(
-                    write_artifact.artifact_path,
-                    target.pool_id,
-                    content_sha256=write_artifact.stored_digest,
-                )
+                if write_artifact.object_id is not None and isinstance(
+                    backend, CanonicalObjectWriter
+                ):
+                    record = backend.write_canonical_object_to_pool(
+                        write_artifact.artifact_path,
+                        target.pool_id,
+                        object_id=write_artifact.object_id,
+                        caller_object_id=write_artifact.artifact_path.name,
+                        content_sha256=write_artifact.stored_digest,
+                    )
+                else:
+                    record = backend.write_object_to_pool(
+                        write_artifact.artifact_path,
+                        target.pool_id,
+                        content_sha256=write_artifact.stored_digest,
+                    )
             except (AttemptSuperseded, AttemptBoundaryError):
                 raise
             except BackendWriteInDoubtError as exc:
@@ -263,21 +280,18 @@ def resolve_identity(
         if pool_object is not None and problem is None and (matched_id is not None or matched_copy):
             if matched_copy:
                 artifact = copy_artifact
+                metadata = copy_metadata
             else:
                 if matched_id is None:
                     raise RuntimeError("read-back has no matched attempt")
                 artifact = snapshots[matched_id][2]
-            if artifact is None:
-                raise RuntimeError("matched copy has no read-back layout")
-            metadata = (
-                copy_metadata
-                if matched_copy
-                else _copy_storage_metadata(
+                metadata = _copy_storage_metadata(
                     target.representation,
                     recipient_epochs=artifact.recipient_epochs,
-                    stored_size_bytes=pool_object.copy_record.size_bytes,
+                    stored_size_bytes=snapshots[matched_id][4],
                 )
-            )
+            if artifact is None:
+                raise RuntimeError("matched copy has no read-back layout")
             locator = pool_object.copy_record.native_locator
             if not response and matched_id in landed_copies:
                 artifact, locator, metadata = landed_copies[matched_id]
@@ -534,6 +548,7 @@ def resolve_identity(
                 target=target,
                 record=pool_object.copy_record,
                 artifact=_artifact_from_attempt(matched, work_dir),
+                stored_size_bytes=snapshots[matched_id][4],
                 result=read_result,
                 error=read_error,
                 run=run,

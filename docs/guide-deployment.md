@@ -127,6 +127,15 @@ assert desired state periodically; they are safe to rerun. On first start, the
 server creates its CA and server key below the configured PKI directory. Back up
 that directory as sensitive state and restrict it to the service account.
 
+A flush, a repair and a batch restore each use a work folder under the temporary
+directory (`TMPDIR`) of the process that runs them, whether a worker or a command.
+The folder holds one built batch for each pool being written; a repair from a
+stored copy also holds the files read out of it. While a batch is written to a
+Remanence pool, the Remanence daemon's spool holds one more copy. At startup, a
+worker removes batch work folders left in its own temporary directory by ended
+runs of this version. It leaves folders held by live runs and folders from older
+versions, which have no marker.
+
 <!-- code-anchor: deploy/Caddyfile.example src/sutradhara/api/identity.py src/sutradhara/api/app.py src/sutradhara/cli/api.py @ 747b3c2 -->
 ## Reverse proxy and identity boundary
 

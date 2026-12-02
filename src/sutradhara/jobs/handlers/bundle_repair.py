@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import stat
-import tempfile
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -22,6 +21,7 @@ from sutradhara.archive_bundle import bundle_artifactclasses
 from sutradhara.archive_fanout import (
     ArchiveBuilder,
     ArchiveFanoutError,
+    FlushPreflightShort,
     MemberInput,
     PoolWriteFailure,
     RemArchiveBuilder,
@@ -35,6 +35,7 @@ from sutradhara.archive_fanout import (
     _member_inputs_for_flush,
     _original_source_checks,
     _pool_slug,
+    _preflight_flush_work_dir,
     _project_copy_problems,
     _read_copy_result,
     _ReadAssetLocatorView,
@@ -88,6 +89,7 @@ from sutradhara.replication import (
 from sutradhara.resource_control import ResourceControlUnavailable
 from sutradhara.sealing.port import Representation
 from sutradhara.staging import APPLEDOUBLE_MERGE_KIND
+from sutradhara.work_dirs import bundle_work_dir
 
 DOMAIN = "bundle_copy"
 _HOST_KEY_GUIDANCE = (
@@ -297,7 +299,7 @@ def _repair_after_preflight(
     rebuild = set()
     reread_copy_ids: set[int] = set()
     resolved_pool_ids: set[str] = set()
-    with tempfile.TemporaryDirectory(prefix=f"sutradhara-bundle-repair-{bundle_id}-") as raw:
+    with bundle_work_dir(f"sutradhara-bundle-repair-{bundle_id}-") as raw:
         temp_root = Path(raw)
         pool_ids = list(
             ctx.session.scalars(
@@ -443,98 +445,135 @@ def _repair_after_preflight(
         source_id = None
         source_kind = None
         if write_targets:
-            errors = []
-            member_sources = None
-            sources = list(
-                select_source_candidates(ctx.session, BundleTarget(bundle.id), purpose="self_heal")
-            )
-            unreadable_sources, key_failure = _check_source_keys(
-                ctx, bundle.id, sources=sources, backends=backends, keys=keys
-            )
-            if key_failure is not None:
-                return key_failure
-            for source in sources:
-                if source.health != CopyHealth.OK:
-                    errors.append(f"copy id={source.id}: health={source.health}")
-                    continue
-                source_backend = backends.get(source.backend_id)
-                if source_backend is None:
-                    errors.append(
-                        f"copy id={source.id}: backend_id={source.backend_id} unavailable"
+            try:
+                errors = []
+                member_sources = None
+                sources = list(
+                    select_source_candidates(
+                        ctx.session, BundleTarget(bundle.id), purpose="self_heal"
                     )
-                    continue
-                if source.id in unreadable_sources:
-                    errors.append(unreadable_sources[source.id])
-                    continue
-                touch_copy_tape(ctx, source)
-                try:
-                    member_sources = _extract_member_sources(
-                        ctx=ctx,
-                        bundle=bundle,
-                        source_copy_id=source.id,
-                        source_backend=source_backend,
-                        scratch=temp_root / f"source-{source.id}",
-                        rem_bin=rem_bin,
-                        keys=keys,
-                    )
-                except _SourceDigestMismatch as exc:
-                    source.health = CopyHealth.SUSPECT
-                    errors.append(f"copy id={source.id}: {exc}")
-                    continue
-                except (ArchiveFanoutError, ArchiveRestoreError, BackendError, OSError) as exc:
-                    errors.append(f"copy id={source.id}: {exc}")
-                    continue
-                source_id = source.id
-                source_kind = "copy"
-                break
-            if member_sources is None and not durable_placements(
-                ctx.session,
-                BundleTarget(bundle_id),
-                require_verified=False,
-                artifactclass=None,
-            ):
-                member_sources, staging_errors, check_failed = _staging_member_sources(
-                    ctx, bundle_id
                 )
-                errors.extend(staging_errors)
-                if check_failed and _staging_failure_is_final(ctx.session, bundle_id):
-                    message = (
-                        f"cannot repair bundle {bundle_id}: {'; '.join(staging_errors)}; "
-                        "a human decides how to recover the staging source"
+                unreadable_sources, key_failure = _check_source_keys(
+                    ctx, bundle.id, sources=sources, backends=backends, keys=keys
+                )
+                if key_failure is not None:
+                    return key_failure
+                for source in sources:
+                    if source.health != CopyHealth.OK:
+                        errors.append(f"copy id={source.id}: health={source.health}")
+                        continue
+                    source_backend = backends.get(source.backend_id)
+                    if source_backend is None:
+                        row = ctx.session.get(Backend, source.backend_id)
+                        if row is None:
+                            errors.append(
+                                f"copy id={source.id}: backend_id={source.backend_id} unavailable: backend row is missing"
+                            )
+                            continue
+                        try:
+                            source_backend = cast(
+                                WritableStorageBackend, factory.backend_from_row(row)
+                            )
+                        except Exception as exc:
+                            errors.append(
+                                f"copy id={source.id}: backend_id={source.backend_id} unavailable: {exc}"
+                            )
+                            continue
+                        backends[source.backend_id] = source_backend
+                    if source.id in unreadable_sources:
+                        errors.append(unreadable_sources[source.id])
+                        continue
+                    _preflight_flush_work_dir(
+                        temp_root,
+                        bundle_id=bundle_id,
+                        required_bytes=bundle.total_bytes * (2 + len(write_targets)),
+                        target_count=len(write_targets),
+                        operation="repair",
                     )
+                    touch_copy_tape(ctx, source)
+                    try:
+                        member_sources = _extract_member_sources(
+                            ctx=ctx,
+                            bundle=bundle,
+                            source_copy_id=source.id,
+                            source_backend=source_backend,
+                            scratch=temp_root / f"source-{source.id}",
+                            rem_bin=rem_bin,
+                            keys=keys,
+                        )
+                    except _SourceDigestMismatch as exc:
+                        source.health = CopyHealth.SUSPECT
+                        errors.append(f"copy id={source.id}: {exc}")
+                        continue
+                    except (ArchiveFanoutError, ArchiveRestoreError, BackendError, OSError) as exc:
+                        errors.append(f"copy id={source.id}: {exc}")
+                        continue
+                    source_id = source.id
+                    source_kind = "copy"
+                    break
+                if member_sources is None and not durable_placements(
+                    ctx.session,
+                    BundleTarget(bundle_id),
+                    require_verified=False,
+                    artifactclass=None,
+                ):
+                    _preflight_flush_work_dir(
+                        temp_root,
+                        bundle_id=bundle_id,
+                        required_bytes=bundle.total_bytes * (1 + len(write_targets)),
+                        target_count=len(write_targets),
+                        operation="repair",
+                    )
+                    member_sources, staging_errors, check_failed = _staging_member_sources(
+                        ctx, bundle_id
+                    )
+                    errors.extend(staging_errors)
+                    if check_failed and _staging_failure_is_final(ctx.session, bundle_id):
+                        message = (
+                            f"cannot repair bundle {bundle_id}: {'; '.join(staging_errors)}; "
+                            "a human decides how to recover the staging source"
+                        )
+                        projection, _ = _project_copy_problems(ctx.session, bundle_id)
+                        if projection is not None:
+                            message += f". {projection.message}"
+                        return JobResult(
+                            ok=False,
+                            detail=message,
+                            condition=ConditionProjection(
+                                condition=CONDITION_BLOCKED,
+                                reason="staging-source-unavailable",
+                                message=message,
+                            ),
+                        )
+                    if member_sources is not None:
+                        source_kind = "staging"
+                if member_sources is None:
                     projection, _ = _project_copy_problems(ctx.session, bundle_id)
-                    if projection is not None:
-                        message += f". {projection.message}"
                     return JobResult(
                         ok=False,
-                        detail=message,
-                        condition=ConditionProjection(
-                            condition=CONDITION_BLOCKED,
-                            reason="staging-source-unavailable",
-                            message=message,
-                        ),
+                        detail=f"cannot repair bundle {bundle_id}: "
+                        + ("; ".join(errors) if errors else "no healthy source copy"),
+                        condition=projection,
                     )
-                if member_sources is not None:
-                    source_kind = "staging"
-            if member_sources is None:
-                projection, _ = _project_copy_problems(ctx.session, bundle_id)
-                return JobResult(
-                    ok=False,
-                    detail=f"cannot repair bundle {bundle_id}: "
-                    + ("; ".join(errors) if errors else "no healthy source copy"),
-                    condition=projection,
+                repaired.update(
+                    _repair_missing_targets(
+                        ctx=ctx,
+                        bundle=bundle,
+                        targets=write_targets,
+                        member_sources=member_sources,
+                        builder=builder,
+                        key_epoch=key_epoch,
+                        work_dir=temp_root / "build",
+                    )
                 )
-            repaired.update(
-                _repair_missing_targets(
-                    ctx=ctx,
-                    bundle=bundle,
-                    targets=write_targets,
-                    member_sources=member_sources,
-                    builder=builder,
-                    key_epoch=key_epoch,
-                    work_dir=temp_root / "build",
-                )
-            )
+            except FlushPreflightShort as exc:
+                for _, target in write_targets:
+                    _remember_copy_problem(
+                        ctx.session,
+                        bundle_id,
+                        target.pool_id,
+                        _copy_problem(target.pool_id, "transient-backend-failure", str(exc)),
+                    )
 
     projection, _ = _project_copy_problems(ctx.session, bundle_id)
     if projection is not None:

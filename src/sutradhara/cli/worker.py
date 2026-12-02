@@ -15,6 +15,7 @@ from sutradhara.jobs.worker import JobWorker
 from sutradhara.jobs.worker_lock import WorkerAlreadyRunning, worker_lock
 from sutradhara.resource_control import capability
 from sutradhara.structured_logs import configure_structured_stdout_logging
+from sutradhara.work_dirs import sweep_leftover_work_dirs
 
 
 @click.command("worker")
@@ -73,6 +74,7 @@ def worker_cmd(once: bool, pools: tuple[str, ...]) -> None:
             try:
                 for sig in previous_handlers:
                     signal.signal(sig, handle_stop)
+                sweep_leftover_work_dirs()
                 if once:
                     outcomes = worker.drain()
                     click.echo(f"worker drained {len(outcomes)} job(s)")

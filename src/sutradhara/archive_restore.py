@@ -63,6 +63,7 @@ from sutradhara.restore import (
 from sutradhara.sealing.port import Representation
 from sutradhara.sealing.rem_object import REM_OBJECT_CHUNK_SIZE
 from sutradhara.staging import StagingError
+from sutradhara.work_dirs import bundle_work_dir
 from sutradhara_receive.member_name import (
     MemberNameError,
     escape_member_name,
@@ -1991,7 +1992,7 @@ def _extract_rem_object_bundle_with_rem_to_paths(
 ) -> None:
     if not locators:
         return
-    with tempfile.TemporaryDirectory(prefix="sutradhara-bundle-restore-") as raw:
+    with bundle_work_dir("sutradhara-bundle-restore-") as raw:
         object_path = Path(raw) / "bundle.rem-object"
         _materialize_copy_to_path(backend, copy, object_path)
         for locator in locators:

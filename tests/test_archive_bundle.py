@@ -342,3 +342,77 @@ def test_append_cost_does_not_grow_with_the_open_batch(engine: Engine, tmp_path:
         if re.search(r"FROM bundle_member\b.*bundle_member\.bundle_id IN", statement, re.S)
     ]
     assert not member_loads, f"{counts=}, selectin member loads: {len(member_loads)}"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_sw_s1_member_count_closes_and_selects_batches(engine, tmp_path, monkeypatch, paired):
+    """T5: count closes paired accumulators and makes all batches due at all three readers."""
+    from sutradhara import archive_bundle, archive_sweeper
+    from sutradhara.catalog.models import ArtifactClassPolicyRecord
+    from tests.test_archive_flush_map import _enqueue, _install_class
+
+    monkeypatch.setattr(archive_bundle, "BUNDLE_MEMBER_LIMIT", 3, raising=False)
+    monkeypatch.setattr(archive_sweeper, "BUNDLE_MEMBER_LIMIT", 3, raising=False)
+    with session_scope(engine) as session:
+        _install_class(
+            session, "counted", pools=(("count-pool", Representation.REM_OBJECT_V1.value),)
+        )
+        policy = session.get(ArtifactClassPolicyRecord, "counted")
+        if paired:
+            policy.handover_team_root = str(tmp_path / "handover")
+            policy.handover_name_rule = "label-or-id"
+        policy.max_age_seconds = 86400
+        session.flush()
+        batches = []
+        for index in range(4):
+            source = tmp_path / f"member-{index}"
+            source.write_bytes(bytes([index]))
+            batches.append(
+                _enqueue(session, artifactclass="counted", source=source, member_path=source.name)
+            )
+        first = batches[0]
+        assert all(batch.id == first.id for batch in batches[:3])
+        assert first.total_bytes < first.target_bytes
+        if paired:
+            assert first.member_count == 3, "paired batch must close at the count"
+            assert first.archive_id is not None, "count must mark the paired accumulator"
+            assert batches[3].id != first.id
+            source = tmp_path / "fifth"
+            source.write_bytes(b"fifth")
+            fifth = _enqueue(
+                session, artifactclass="counted", source=source, member_path=source.name
+            )
+            assert fifth.id == batches[3].id
+            assert fifth.member_count == 2
+        else:
+            assert first.member_count == 4
+            assert batches[3].id == first.id
+            assert first.archive_id is None
+        now = first.opened_at
+        session.flush()
+        assert archive_bundle.bundle_due(first, now=now), "bundle_due must include count"
+        assert first.id in {b.id for b in archive_sweeper.due_bundles(session, now=now)}, (
+            "due_bundles must include count"
+        )
+        assert first.id in archive_sweeper.due_selection(session, None, now=now), (
+            "due_selection must include count"
+        )
+        if paired:
+            source = tmp_path / "new-sixth"
+            source.write_bytes(b"sixth")
+            digest = _hash(source.read_bytes())
+            session.add(LogicalAsset(content_sha256=digest, size_bytes=source.stat().st_size))
+            session.flush()
+            with pytest.raises(archive_bundle.BundleStateError, match="already marked"):
+                archive_bundle._append(
+                    session,
+                    bundle=first,
+                    artifactclass="counted",
+                    logical_asset_hash=digest,
+                    member_path=source.name,
+                    source_path=str(source),
+                    size_bytes=source.stat().st_size,
+                    file_sha256=digest,
+                    source=source,
+                    metadata={},
+                )

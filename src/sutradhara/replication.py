@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict, TypeVar
+from typing import Any, Literal, Protocol, TypedDict, TypeVar, runtime_checkable
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -96,6 +96,23 @@ class WritableStorageBackend(StorageBackend, Protocol):
         caller keeps the source unchanged until the write returns. Backends
         without start-digest support accept and ignore it.
         """
+        ...
+
+
+@runtime_checkable
+class CanonicalObjectWriter(Protocol):
+    """Optional backend capability to store a built plaintext REM-OBJECT verbatim."""
+
+    def write_canonical_object_to_pool(
+        self,
+        source: Path | str,
+        pool: str,
+        *,
+        object_id: bytes,
+        caller_object_id: str,
+        content_sha256: bytes,
+    ) -> CopyRecord:
+        """Return the durable copy of the object with the supplied build identity."""
         ...
 
 
