@@ -445,6 +445,14 @@ def _repair_after_preflight(
         source_id = None
         source_kind = None
         if write_targets:
+            # Encrypted targets still stream; the daemon may hold one copy on
+            # its disk spool while writing. Plaintext local handoffs need none.
+            spool_copies = int(
+                any(
+                    target.representation == Representation.REM_ENCRYPT_V1.value
+                    for _, target in write_targets
+                )
+            )
             try:
                 errors = []
                 member_sources = None
@@ -486,7 +494,7 @@ def _repair_after_preflight(
                     _preflight_flush_work_dir(
                         temp_root,
                         bundle_id=bundle_id,
-                        required_bytes=bundle.total_bytes * (2 + len(write_targets)),
+                        required_bytes=bundle.total_bytes * (1 + spool_copies + len(write_targets)),
                         target_count=len(write_targets),
                         operation="repair",
                     )
@@ -520,7 +528,7 @@ def _repair_after_preflight(
                     _preflight_flush_work_dir(
                         temp_root,
                         bundle_id=bundle_id,
-                        required_bytes=bundle.total_bytes * (1 + len(write_targets)),
+                        required_bytes=bundle.total_bytes * (spool_copies + len(write_targets)),
                         target_count=len(write_targets),
                         operation="repair",
                     )

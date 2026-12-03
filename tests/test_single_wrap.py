@@ -1,10 +1,11 @@
-"""SW-S1: real REM builds through canonical write and repair ledger funnels."""
+"""Single-wrap real REM builds, in-place handoff and repair ledger funnels."""
 
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 from concurrent import futures
@@ -21,7 +22,7 @@ from sutradhara._proto import layer5_pb2_grpc as rpc
 from sutradhara.archive_fanout import RemArchiveBuilder, flush_bundle
 from sutradhara.archive_sweeper import sweep_bundles
 from sutradhara.archive_window import classify_failure
-from sutradhara.backend.remanence import RemanenceBackend
+from sutradhara.backend.remanence import BatchWriter, RemanenceBackend
 from sutradhara.bundle_copy_ledger import attempt_outcome
 from sutradhara.catalog.models import Backend, Bundle, BundleCopyWriteAttempt, Copy
 from sutradhara.catalog.session import create_all, make_engine, session_scope
@@ -44,8 +45,17 @@ def engine(tmp_path):
 class _Store:
     """Daemon-shaped state: canonical logical size is the member sum."""
 
-    def __init__(self, *, refusal=None, midstream=False, checkpoint_lost=False):
+    def __init__(
+        self,
+        *,
+        refusal=None,
+        code=grpc.StatusCode.RESOURCE_EXHAUSTED,
+        midstream=False,
+        checkpoint_lost=False,
+    ):
         self.refusal = refusal
+        self.code = code
+        self.refusal_detail = None
         self.midstream = midstream
         self.checkpoint_lost = checkpoint_lost
         self.tape = uuid4().bytes
@@ -59,6 +69,10 @@ class _Store:
         self.aborts = 0
         self.lookups = []
         self.inspected = None
+        self.local_path = None
+        self.local_path_existed = False
+        self.source_exists_on_abort = []
+        self.chunk_refusal = None
 
 
 class _Write(rpc.WriteSessionServiceServicer):
@@ -77,12 +91,22 @@ class _Write(rpc.WriteSessionServiceServicer):
         data = bytearray()
         for message in request_iterator:
             s.messages.append(message)
+            if message.HasField("canonical_local_start"):
+                s.local_path = Path(message.canonical_local_start.local_source_path)
             if s.refusal and not s.midstream:
-                context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, s.refusal)
+                s.refusal_detail = s.refusal(s.local_path) if callable(s.refusal) else s.refusal
+                context.abort(s.code, s.refusal_detail)
             if message.HasField("chunk"):
+                if s.local_path is not None:
+                    s.chunk_refusal = "canonical local start takes no chunks"
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, s.chunk_refusal)
                 data.extend(message.chunk.data)
-                if s.refusal:
-                    context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED, s.refusal)
+        if s.refusal:
+            s.refusal_detail = s.refusal(s.local_path) if callable(s.refusal) else s.refusal
+            context.abort(s.code, s.refusal_detail)
+        if s.local_path is not None:
+            s.local_path_existed = s.local_path.is_file()
+            data = s.local_path.read_bytes()
         s.data = bytes(data)
         with tempfile.TemporaryDirectory(prefix="sw-inspect-") as raw:
             path = Path(raw) / "received.rem-object"
@@ -93,8 +117,12 @@ class _Write(rpc.WriteSessionServiceServicer):
                 )
             )
         first = s.messages[0]
-        if first.HasField("canonical_start"):
-            start = first.canonical_start
+        if first.HasField("canonical_start") or first.HasField("canonical_local_start"):
+            start = (
+                first.canonical_local_start
+                if first.HasField("canonical_local_start")
+                else first.canonical_start
+            )
             object_id = start.expected_object_id
             caller = start.expected_caller_object_id
             logical_size = sum(f["size_bytes"] for f in s.inspected["files"])
@@ -146,6 +174,9 @@ class _Write(rpc.WriteSessionServiceServicer):
 
     def AbortWriteSession(self, request, context):
         self.s.aborts += 1
+        self.s.source_exists_on_abort.append(
+            self.s.local_path is not None and self.s.local_path.is_file()
+        )
         return pb.WriteSession(session_id=self.s.write_session, tape_uuid=self.s.tape)
 
 
@@ -221,24 +252,50 @@ def _healthy(engine, bundle_id, stored_size, diagnostic=None):
         return attempt.object_name
 
 
-def test_t1_canonical_write_and_readback(engine, tmp_path):
+def test_t1_canonical_write_and_readback(engine, tmp_path, monkeypatch):
     """A two-member map build is stored as built with matching IDs and digest."""
+    monkeypatch.delenv("SUTRA_BUNDLE_WORK_DIR", raising=False)
     bundle_id, _ = _two_member_bundle(engine, tmp_path)
     store = _Store()
+    artifacts = []
+    original_build = RemArchiveBuilder.build
+
+    def build(self, **kwargs):
+        artifact = original_build(self, **kwargs)
+        artifacts.append(artifact.artifact_path)
+        return artifact
+
+    monkeypatch.setattr(RemArchiveBuilder, "build", build)
     with _serve(store) as backend:
         result = _flush(engine, bundle_id, backend)
     first = store.messages[0]
-    assert first.HasField("canonical_start"), first
+    assert first.HasField("canonical_local_start"), first
+    assert [m.WhichOneof("payload") for m in store.messages] == [
+        "canonical_local_start",
+        "finish",
+    ], store.chunk_refusal
     assert not any(m.HasField("start") for m in store.messages)
-    start = first.canonical_start
+    start = first.canonical_local_start
+    assert start.session_id == store.write_session
     assert start.declared_size_bytes == len(store.data)
     assert start.expected_plaintext_digest.algorithm == "sha256"
     assert start.expected_plaintext_digest.value == hashlib.sha256(store.data).digest()
-    assert start.source_replay_capability == pb.SOURCE_REPLAY_CAPABILITY_REPLAY_FROM_START
     assert start.expected_object_id == UUID(store.inspected["object_id"]).bytes
     assert start.expected_caller_object_id == store.inspected["caller_object_id"]
+    assert len(artifacts) == 1
+    assert start.local_source_path == str(artifacts[0])
+    assert store.local_path_existed
+    folder = next(p for p in artifacts[0].parents if p.name.startswith("sutradhara-bundle-"))
+    assert folder.parent == Path(tempfile.gettempdir())
+    assert folder.name.startswith(f"sutradhara-bundle-{bundle_id}-")
+    assert not folder.exists()
     assert store.record.logical_size_bytes == 19 < len(store.data)
     assert store.messages[-1].HasField("finish")
+    assert store.messages[-1].finish.session_id == start.session_id
+    assert (
+        store.messages[-1].finish.expected_content_sha256 == start.expected_plaintext_digest.value
+    )
+    assert store.messages[-1].finish.expected_content_digest.algorithm == "sha256"
     assert (
         store.messages[-1].finish.expected_content_digest.value
         == hashlib.sha256(store.data).digest()
@@ -246,6 +303,75 @@ def test_t1_canonical_write_and_readback(engine, tmp_path):
     assert start.expected_caller_object_id == _healthy(
         engine, bundle_id, len(store.data), result.condition_message
     )
+
+
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="root can read mode-000 files; unreadability proof requires non-root"
+)
+def test_t1b_local_start_does_not_read_file(tmp_path):
+    """The canonical adapter stats an unreadable file and sends supplied declarations."""
+    source = tmp_path / "finished"
+    source.write_bytes(b"complete")
+    source.chmod(0o000)
+    try:
+        messages = list(
+            RemanenceBackend("test")._append_messages(
+                b"session", source, "caller", content_sha256=b"d" * 32, stored_object_id=b"i" * 16
+            )
+        )
+    finally:
+        source.chmod(0o600)
+    assert [m.WhichOneof("payload") for m in messages] == ["canonical_local_start", "finish"]
+    assert messages[0].canonical_local_start.declared_size_bytes == len(b"complete")
+    assert messages[-1].finish.expected_content_sha256 == b"d" * 32
+
+
+def test_t1b_local_path_keeps_spelling(tmp_path, monkeypatch):
+    """Relative paths retain both link names and dot-dot components on the wire."""
+    real = tmp_path / "real"
+    (real / "child").mkdir(parents=True)
+    (real / "object").write_bytes(b"complete")
+    (tmp_path / "link").symlink_to(real, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    source = Path("link/child/../object")
+    messages = list(
+        RemanenceBackend("test")._append_messages(
+            b"session", source, "caller", content_sha256=b"d" * 32, stored_object_id=b"i" * 16
+        )
+    )
+    assert messages[0].canonical_local_start.local_source_path == str(Path.cwd() / source)
+
+
+@pytest.mark.parametrize("abort_interrupt", [False, True])
+def test_t1c_interrupt_aborts_before_cleanup(engine, tmp_path, monkeypatch, abort_interrupt):
+    """The original interruption survives cleanup, with the source kept until abort."""
+    bundle_id, _ = _two_member_bundle(engine, tmp_path)
+    store = _Store()
+    calls = []
+
+    def interrupt(self):
+        raise KeyboardInterrupt("checkpoint interrupted")
+
+    def interrupt_abort(*args):
+        calls.append(args)
+        store.source_exists_on_abort.append(store.local_path.is_file())
+        raise SystemExit("abort interrupted")
+
+    monkeypatch.setattr(BatchWriter, "checkpoint", interrupt)
+    with _serve(store) as backend:
+        if abort_interrupt:
+            monkeypatch.setattr(backend, "_safe_abort", interrupt_abort)
+        with pytest.raises(KeyboardInterrupt, match="checkpoint interrupted"):
+            _flush(engine, bundle_id, backend)
+    if abort_interrupt:
+        assert len(calls) == 1
+        assert store.source_exists_on_abort == [True]
+    else:
+        assert store.aborts == 1
+        assert store.source_exists_on_abort == [True]
+    assert store.local_path is not None
+    folder = next(p for p in store.local_path.parents if p.name.startswith("sutradhara-bundle-"))
+    assert not folder.exists()
 
 
 def test_t2_repair_resolves_lost_checkpoint_without_append(engine, tmp_path, monkeypatch):
@@ -302,23 +428,68 @@ _REFUSALS = [
 ]
 
 
+# Full wire details and phases staged from Remanence 5050fe97 for SW-S2.
+_REFUSALS = [(*row, grpc.StatusCode.RESOURCE_EXHAUSTED) for row in _REFUSALS] + [
+    (
+        "canonical local start is not enabled: daemon.local_source_roots is empty",
+        False,
+        "other",
+        grpc.StatusCode.FAILED_PRECONDITION,
+    ),
+    (
+        "local_source_path /srv/elsewhere/sutradhara-bundle-0001/b-0001.rem is not beneath any daemon.local_source_roots directory",
+        False,
+        "other",
+        grpc.StatusCode.FAILED_PRECONDITION,
+    ),
+    (
+        "cannot link local_source_path /var/lib/sutradhara/work/sutradhara-bundle-0001/b-0001.rem into the spool /var/lib/remanence/spool: Permission denied (os error 13)",
+        True,
+        "other",
+        grpc.StatusCode.FAILED_PRECONDITION,
+    ),
+    (
+        "invalid pool write input: canonical plaintext REM object grew after admission",
+        True,
+        "other",
+        grpc.StatusCode.INVALID_ARGUMENT,
+    ),
+    (
+        "content SHA-256 mismatch: expected 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08, actual 60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752",
+        True,
+        "other",
+        grpc.StatusCode.FAILED_PRECONDITION,
+    ),
+]
+
+
 @pytest.mark.parametrize(
-    ("text", "midstream", "classification"),
+    ("text", "midstream", "classification", "code"),
     _REFUSALS,
-    ids=["admission", "midstream", "overlong", "parity", "roll", "fresh"],
+    ids=[
+        "admission",
+        "midstream",
+        "overlong",
+        "parity",
+        "roll",
+        "fresh",
+        "empty-roots",
+        "outside-root",
+        "cannot-link",
+        "grew",
+        "hash",
+    ],
 )
-def test_t3_refusals_do_not_retry(engine, tmp_path, monkeypatch, text, midstream, classification):
+def test_t3_refusals_do_not_retry(engine, tmp_path, text, midstream, classification, code):
     """Each refusal is aborted, resolved absent and left sealed, without retry."""
-    if midstream:
-        monkeypatch.setattr("sutradhara.backend.remanence._WRITE_CHUNK_BYTES", 262144)
     bundle_id, _ = _two_member_bundle(engine, tmp_path)
-    store = _Store(refusal=text, midstream=midstream)
+    store = _Store(refusal=text, code=code, midstream=midstream)
     with _serve(store) as backend:
         result = _flush(engine, bundle_id, backend)
     assert store.appends == 1
     assert store.aborts == 1
-    assert not any(m.HasField("finish") for m in store.messages)
-    assert sum(m.HasField("chunk") for m in store.messages) == int(midstream)
+    assert not any(m.HasField("chunk") for m in store.messages)
+    assert sum(m.HasField("finish") for m in store.messages) == int(midstream)
     assert result.condition_reason == "transient-backend-failure"
     assert text in result.condition_message
     with session_scope(engine) as session:
@@ -417,3 +588,52 @@ def test_append_rejects_invalid_stored_identity_before_rpc(tmp_path, identifier,
             assert store.appends == 0
         finally:
             batch.abort("test cleanup")
+
+
+def test_t3_worker_persists_full_outside_root_detail(engine, tmp_path, monkeypatch):
+    """The job's persisted failure retains a real path beyond the nightly text limit."""
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+
+    root = tmp_path
+    for index in range(6):
+        root /= f"work-{index}-" + "x" * 85
+    root.mkdir(parents=True)
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
+    bundle_id, _ = _two_member_bundle(engine, tmp_path)
+    store = _Store(
+        refusal=lambda path: (
+            f"local_source_path {path} is not beneath any daemon.local_source_roots directory"
+        ),
+        code=grpc.StatusCode.FAILED_PRECONDITION,
+    )
+    with _serve(store) as backend:
+        monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda _: backend)
+        with session_scope(engine) as session:
+            session.get(Bundle, bundle_id).opened_at = dt.datetime.now(dt.UTC) - dt.timedelta(
+                days=1
+            )
+            job = submit(session, "bundle-sweep", {"rem_bin": resolve_rem_bin()})
+            job_id = job.id
+        outcomes = JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+        assert len(outcomes) == 1
+        assert outcomes[0].result.ok, outcomes[0].result.detail
+    assert store.appends == store.aborts == 1
+    assert [m.WhichOneof("payload") for m in store.messages] == ["canonical_local_start"]
+    assert store.local_path.is_relative_to(root)
+    detail = f"local_source_path {store.local_path} is not beneath any daemon.local_source_roots directory"
+    assert store.refusal_detail == detail
+    assert len(detail) > 500
+    with session_scope(engine) as session:
+        attempt = session.scalars(select(JobAttempt).where(JobAttempt.job_id == job_id)).one()
+        failures = [
+            failure
+            for observation in attempt.detail["observations"]
+            for failure in observation.get("failures", [])
+            if failure["id"] == bundle_id
+        ]
+        assert len(failures) == 1
+        assert failures[0]["kind"] == "sealed-without-copy"
+        assert detail in failures[0]["reason"]

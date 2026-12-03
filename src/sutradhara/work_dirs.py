@@ -1,6 +1,6 @@
 """Keep live batch work directories locked and sweep marked leftovers at worker start.
 
-The temporary directory follows Python's normal TMPDIR selection. Identity comes
+The work root follows SUTRA_BUNDLE_WORK_DIR or Python's normal TMPDIR selection. Identity comes
 from the directory's device/inode marker, and liveness from its descriptor lock.
 """
 
@@ -22,6 +22,25 @@ _MARKER = ".sutradhara-work"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+def _work_root() -> Path:
+    """Select the same validated root for batch makers and the worker's sweep."""
+    value = os.environ.get("SUTRA_BUNDLE_WORK_DIR")
+    if not value:
+        return Path(tempfile.gettempdir())
+    root = Path(value)
+    if (
+        not root.is_absolute()
+        or ".." in root.parts
+        or os.path.islink(root)
+        or not os.path.isdir(root)
+    ):
+        raise ValueError(
+            "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
+            f"that is not a symbolic link and has no '..' component, not {value!r}"
+        )
+    return root
+
+
 def _identity(info: os.stat_result) -> bytes:
     """Encode the descriptor's identity in the marker's fixed ASCII format."""
     return f"{info.st_dev}:{info.st_ino}".encode("ascii")
@@ -30,7 +49,7 @@ def _identity(info: os.stat_result) -> bytes:
 @contextmanager
 def bundle_work_dir(prefix: str) -> Iterator[str]:
     """Hold the directory lock through normal cleanup; degrade safely if marking fails."""
-    directory = tempfile.TemporaryDirectory(prefix=prefix)
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=_work_root())
     descriptor = None
     marker_created = False
     try:
@@ -124,7 +143,16 @@ def sweep_leftover_work_dirs() -> list[str]:
     removed = []
     root = None
     try:
-        root = Path(tempfile.gettempdir())
+        try:
+            root = _work_root()
+        except ValueError as exc:
+            emit_structured_event(
+                "bundle_work_dir_left",
+                path=os.environ.get("SUTRA_BUNDLE_WORK_DIR"),
+                reason="invalid-setting",
+                error=str(exc),
+            )
+            return []
         descriptor = os.open(root, _DIRECTORY_FLAGS)
         try:
             with os.scandir(descriptor) as entries:

@@ -1281,6 +1281,15 @@ class RemanenceBackend:
         except Exception:
             batch.abort("batch-of-one write failed")
             raise
+        except BaseException:
+            if stored_object_id is not None:
+                # Give up the local-file session before its work folder is removed.
+                # An interrupted abort must not replace the original interruption.
+                try:  # noqa: SIM105 -- keep the explicit interruption guard required by SW-S2.
+                    batch.abort("batch-of-one write interrupted")
+                except BaseException:
+                    pass
+            raise
         matches = [copy for copy in committed if copy.caller_object_id == caller_id]
         if len(matches) != 1:
             raise RemanenceWriteSessionError(
@@ -1342,9 +1351,12 @@ class RemanenceBackend:
         content_sha256: bytes | None = None,
         stored_object_id: bytes | None = None,
     ) -> Iterator[layer5_pb2.AppendObjectMessage]:
-        """Stream a file and refuse Finish if its supplied digest differs.
+        """Hand a canonical file over by path, or stream an ordinary append.
 
-        The replay promise means the file stays unchanged while it streams.
+        A canonical start uses the supplied digest without reading the file;
+        the daemon checks the bytes through its own spool link. The caller
+        keeps its name until checkpoint or until it gives up the session.
+        For an ordinary start, the replay promise means the file stays unchanged while it streams.
         Sutradhara never resends a failed append from the same file within the
         session; a later attempt rebuilds or reseals and sends a new object.
         For raw representations, the sealed path is the intake file itself,
@@ -1356,18 +1368,28 @@ class RemanenceBackend:
         digest = hashlib.sha256()
         if stored_object_id is not None:
             yield layer5_pb2.AppendObjectMessage(
-                canonical_start=layer5_pb2.AppendCanonicalPlaintextObjectStart(
+                canonical_local_start=layer5_pb2.AppendCanonicalLocalObjectStart(
                     session_id=session_id,
                     declared_size_bytes=source.stat().st_size,
                     expected_plaintext_digest=layer5_pb2.Digest(
                         algorithm="sha256",
                         value=content_sha256,
                     ),
-                    source_replay_capability=layer5_pb2.SOURCE_REPLAY_CAPABILITY_REPLAY_FROM_START,
                     expected_object_id=stored_object_id,
                     expected_caller_object_id=caller_object_id,
+                    local_source_path=str(source.absolute()),
                 )
             )
+            yield layer5_pb2.AppendObjectMessage(
+                finish=layer5_pb2.AppendObjectFinish(
+                    session_id=session_id,
+                    expected_content_sha256=content_sha256,
+                    expected_content_digest=layer5_pb2.Digest(
+                        algorithm="sha256", value=content_sha256
+                    ),
+                )
+            )
+            return
         else:
             start = layer5_pb2.AppendObjectStart(
                 session_id=session_id,

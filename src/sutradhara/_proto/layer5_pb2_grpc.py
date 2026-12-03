@@ -2470,10 +2470,11 @@ class WriteSessionServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def AppendObject(self, request_iterator, context):
-        """Stream one object into the session. The first message in each call must
-        be an AppendObjectStart; subsequent messages are AppendObjectChunk; the
-        last is AppendObjectFinish. In per-object mode the returned ObjectRecord
-        is CHECKPOINTED. In batched mode it may be a locator-free WRITTEN advisory
+        """Append one object to the session. The first message is AppendObjectStart,
+        AppendCanonicalPlaintextObjectStart, or AppendCanonicalLocalObjectStart.
+        The first two take AppendObjectChunk messages; the local start takes no
+        chunk. All end with one AppendObjectFinish and the end of the stream.
+        In per-object mode the returned ObjectRecord is CHECKPOINTED. In batched mode it may be a locator-free WRITTEN advisory
         acknowledgement; callers must retain and re-send it after any session or
         stream failure unless CheckpointSession reports its committed copy.
         """
@@ -2796,12 +2797,25 @@ class ReadSessionServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ReadObjectRange(self, request, context):
-        """Read a whole object payload or a byte range from it.
-        Empty file_id resolves the object's sole payload member and treats
-        [start_byte, end_byte) as object/payload-relative offsets over opaque
-        stored bytes. Non-empty file_id resolves that catalog member and treats the
-        range as member-relative. The daemon does not decrypt or interpret payload
-        bytes; both-zero range reads the whole payload/member.
+        """Read an object, or one member of it, whole or as a byte range.
+        Non-empty file_id resolves that catalog member, and [start_byte, end_byte)
+        is member-relative. Empty file_id returns exactly the bytes whose SHA-256
+        is the catalogue's recorded content hash of the object, decided from the
+        catalogue for the copy on the session's tape, in four cases tried in order.
+        First, an object with no recorded content hash returns its sole payload
+        member. Second, when the copy is plaintext, the object has exactly one file
+        row and that row's digest is the content hash, the read returns that
+        member. Third, when the copy is plaintext and its stored digest is the
+        content hash, the read returns the stored object, every block of its tape
+        file in order. Fourth, any other read is refused with FAILED_PRECONDITION
+        before any command that moves or reads the tape.
+        A digest counts in the second and third cases only when its algorithm is
+        sha256 and it is 32 bytes long. With an empty file_id the range addresses
+        the byte string the case returns and is not verified. A both-zero range is
+        a whole read: of the member for a non-empty file_id, of that byte string
+        for an empty one. A whole read in the second or third case is hashed as it
+        is streamed and ends with DATA_LOSS when the digest is not the content
+        hash. The daemon does not decrypt the bytes it returns.
         Classified read findings carry remanence-finding: media-damage on the failing status.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -2810,6 +2824,10 @@ class ReadSessionServiceServicer:
 
     def ReadFile(self, request, context):
         """Read an entire file from an object.
+        Empty file_id is the whole read of ReadObjectRange's empty-file_id rule:
+        the bytes whose SHA-256 is the object's recorded content hash, hashed as
+        they are streamed (DATA_LOSS when the digest differs), or
+        FAILED_PRECONDITION before any command that moves or reads the tape.
         Classified read findings carry remanence-finding: media-damage on the failing status.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)

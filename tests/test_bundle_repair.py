@@ -1161,7 +1161,7 @@ def test_fr1_submitted_copy_repair_lineage(tmp_path, monkeypatch, request, linea
 
 @pytest.mark.parametrize("short", [True, False])
 def test_sw_s1_repair_copy_checks_spool_space_first(engine, tmp_path, monkeypatch, short):
-    """T4(ii): a source read needs members, one build and one daemon spool copy."""
+    """T4(ii): plaintext needs source members and one build, with no spool copy."""
     from types import SimpleNamespace
 
     backend = _Backend()
@@ -1194,7 +1194,7 @@ def test_sw_s1_repair_copy_checks_spool_space_first(engine, tmp_path, monkeypatc
         monkeypatch.setattr(
             bundle_repair.os,
             "statvfs",
-            lambda _: SimpleNamespace(f_bavail=3 * size - int(short), f_frsize=1),
+            lambda _: SimpleNamespace(f_bavail=2 * size - int(short), f_frsize=1),
         )
         monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _: backend)
         monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: Builder())
@@ -1209,7 +1209,7 @@ def test_sw_s1_repair_copy_checks_spool_space_first(engine, tmp_path, monkeypatc
             assert not result.ok
             assert result.condition.reason == "transient-backend-failure"
             assert "repair skipped" in result.detail
-            assert f"needs {3 * size}" in result.detail
+            assert f"needs {2 * size}" in result.detail
             assert trace == []
             assert backend.reads == []
             assert len(backend.writes) == writes
@@ -1244,7 +1244,7 @@ def test_sw_s1_repair_staging_checks_space_before_hashing(engine, tmp_path, monk
         monkeypatch.setattr(
             bundle_repair.os,
             "statvfs",
-            lambda _: SimpleNamespace(f_bavail=2 * size - int(short), f_frsize=1),
+            lambda _: SimpleNamespace(f_bavail=size - int(short), f_frsize=1),
         )
         monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _: backend)
         monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: Builder())
@@ -1256,6 +1256,7 @@ def test_sw_s1_repair_staging_checks_space_before_hashing(engine, tmp_path, monk
             assert not result.ok
             assert result.condition.reason == "transient-backend-failure"
             assert "repair skipped" in result.detail
+            assert f"needs {size}" in result.detail
             assert calls == []
             assert len(backend.writes) == writes
         else:
@@ -1300,3 +1301,75 @@ def test_sw_s1_repair_reads_backend_without_writable_pool(engine, tmp_path, monk
         assert source_backend.reads
         assert source_id in built_rows
         assert backend.writes[-1] == "p2"
+
+
+@pytest.mark.parametrize("source_kind", ["copy", "staging"])
+def test_sw_s2_encrypted_target_keeps_spool_allowance(engine, tmp_path, monkeypatch, source_kind):
+    """One new encrypted destination reserves spool space before reading any source."""
+    from types import SimpleNamespace
+
+    backend = _Backend()
+    bundle_id, backend_id, _ = _flushed_bundle(engine, tmp_path, backend, ("p1",))
+    preflights = []
+
+    def seal_preflight(targets, builder):
+        preflights.extend(target for _, target in targets)
+
+    def forbidden_read(*args, **kwargs):
+        pytest.fail("space check must precede every source read or tape touch")
+
+    with session_scope(engine) as session:
+        session.add(
+            Pool(
+                id="encrypted-destination",
+                backend_id=backend_id,
+                representation=Representation.REM_ENCRYPT_V1.value,
+            )
+        )
+        session.flush()
+        apply_artifactclass_policy(
+            session,
+            "class-a",
+            ArtifactClassPolicy(
+                ruleset="",
+                placements=(PlacementPolicy("p1"), PlacementPolicy("encrypted-destination")),
+                bundling=BundlingPolicy(target_gb=1, max_age_seconds=60),
+                restore_preference=("p1",),
+                expect="messy",
+                durability=DurabilityPolicy(min_copies=1, min_impl_families=1),
+            ),
+        )
+        assert (
+            list(session.scalars(select(Copy).where(Copy.pool_id == "encrypted-destination"))) == []
+        )
+        source = session.scalars(select(Copy).where(Copy.pool_id == "p1")).one()
+        if source_kind == "staging":
+            source.health = CopyHealth.MISSING
+            # Keep the old plaintext pool as history, leaving one write target.
+            session.get(Pool, "p1").accepts_writes = False
+        else:
+            assert source.health == CopyHealth.OK
+        size = session.get(Bundle, bundle_id).total_bytes
+        required = (3 if source_kind == "copy" else 2) * size
+        monkeypatch.setattr(
+            bundle_repair.os,
+            "statvfs",
+            lambda _: SimpleNamespace(f_bavail=required - 1, f_frsize=1),
+        )
+        monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _: backend)
+        monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: _OutputsBuilder())
+        monkeypatch.setattr(bundle_repair, "preflight_seal_keys", seal_preflight)
+        monkeypatch.setattr(bundle_repair, "touch_copy_tape", forbidden_read)
+        monkeypatch.setattr(bundle_repair, "_extract_member_sources", forbidden_read)
+        monkeypatch.setattr(bundle_repair, "_staging_member_sources", forbidden_read)
+        writes = len(backend.writes)
+        backend.reads.clear()
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        assert [target.pool_id for target in preflights] == ["encrypted-destination"]
+        assert not result.ok
+        assert result.condition.reason == "transient-backend-failure"
+        assert "repair skipped" in result.detail
+        assert f"needs {required}" in result.detail
+        assert backend.reads == []
+        assert len(backend.writes) == writes
