@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import ipaddress
-import shutil
+import os
+import stat
 import threading
 from concurrent import futures
 from dataclasses import dataclass
@@ -16,6 +18,12 @@ from sqlalchemy import Engine
 from sutradhara._proto import device_pb2_grpc, intake_pb2_grpc, restore_pb2_grpc
 from sutradhara.grpc.ca import load_server_credentials
 from sutradhara.grpc.device_service import DeviceService, DeviceServiceConfig
+from sutradhara.grpc.incoming import (
+    clear_incoming,
+    log_link,
+    open_child_directory,
+    open_incoming,
+)
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.restore_service import RestoreService, RestoreServiceConfig
@@ -146,20 +154,43 @@ def sweep_landing_once(
     if not landing_root.exists():
         return
     cutoff = current - older_than
-    for incoming in landing_root.glob("*/.incoming"):
-        if not incoming.is_dir():
-            continue
-        for child in incoming.iterdir():
-            try:
-                mtime = dt.datetime.fromtimestamp(child.stat().st_mtime, tz=dt.UTC)
-            except FileNotFoundError:
-                continue
-            if mtime >= cutoff:
-                continue
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink(missing_ok=True)
+    try:
+        landing_fd = os.open(landing_root, os.O_RDONLY | os.O_DIRECTORY)
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return
+    try:
+        with os.scandir(landing_fd) as entries:
+            for entry in entries:
+                child = landing_root / entry.name
+                try:
+                    child_fd = open_child_directory(landing_fd, entry.name, child)
+                except OSError as exc:
+                    if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                        continue
+                    raise
+                try:
+                    incoming = child / ".incoming"
+                    try:
+                        st = os.stat(".incoming", dir_fd=child_fd, follow_symlinks=False)
+                    except (FileNotFoundError, PermissionError):
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        log_link(incoming)
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    try:
+                        incoming_fd = open_incoming(child_fd, incoming, log_entry=False)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    try:
+                        clear_incoming(incoming_fd, incoming, cutoff=cutoff)
+                    finally:
+                        os.close(incoming_fd)
+                finally:
+                    os.close(child_fd)
+    finally:
+        os.close(landing_fd)
 
 
 def start_sweep_loop(

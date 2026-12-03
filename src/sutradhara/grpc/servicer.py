@@ -8,6 +8,7 @@ terminal markers remain owned by ``sutra intake watch``.
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import itertools
 import json
@@ -17,7 +18,6 @@ import shutil
 import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -35,6 +35,12 @@ from sutradhara.catalog.session import make_session_factory
 from sutradhara.grpc import assembly, readback
 from sutradhara.grpc import ca as grpc_ca
 from sutradhara.grpc import store as grpc_store
+from sutradhara.grpc.incoming import (
+    clear_incoming,
+    new_temp_name,
+    open_child_directory,
+    open_incoming,
+)
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.status import intake_status
 from sutradhara.site_zone import site_zone
@@ -361,7 +367,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             self._check_readback_mount(readback_root / row.intake_id, intake_dir, context)
         incoming = intake_dir / ".incoming"
         incoming.mkdir(exist_ok=True)
-        temp_path = incoming / f"{uuid.uuid4().hex}.tmp"
+        temp_path = incoming / new_temp_name()
         destination = safe_payload_path(intake_dir / DATA_DIR_NAME, relpath)
         digest = hashlib.sha256()
         received = 0
@@ -706,13 +712,30 @@ def _read_receipts(
 
 def _clear_incoming(intake_dir: Path) -> None:
     incoming = intake_dir / ".incoming"
-    if not incoming.exists():
+    try:
+        landing_fd = os.open(intake_dir.parent, os.O_PATH | os.O_DIRECTORY)
+    except (FileNotFoundError, NotADirectoryError):
         return
-    for child in incoming.iterdir():
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
-            child.unlink(missing_ok=True)
+    try:
+        try:
+            intake_fd = open_child_directory(landing_fd, intake_dir.name, intake_dir)
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                return
+            raise
+    finally:
+        os.close(landing_fd)
+    try:
+        try:
+            incoming_fd = open_incoming(intake_fd, incoming)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        try:
+            clear_incoming(incoming_fd, incoming)
+        finally:
+            os.close(incoming_fd)
+    finally:
+        os.close(intake_fd)
 
 
 def _append_receipt(
