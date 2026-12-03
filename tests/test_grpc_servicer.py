@@ -792,6 +792,115 @@ def _c1_state(service, intake_id):
         return store.get_intake(session, intake_id).state
 
 
+def _cpd_upload_package(c1_receive, tmp_path, *, wrong_tar=False, stored_member_path=None):
+    """Upload a collision-shaped package and attach the source package's index."""
+    from sutradhara_receive import PACKAGE_PROFILE_VERSION, plan_payload_units
+
+    service, context, request = c1_receive
+    source = tmp_path / "source"
+    for relpath, payload in (("a/b.app", b"AAAA"), ("a_b.app", b"BBBB")):
+        contents = source / relpath / "Contents"
+        contents.mkdir(parents=True)
+        (contents / "x").write_bytes(payload)
+
+    packages = {}
+    for unit in plan_payload_units(source).units:
+        tar_bytes = b"".join(unit.byte_chunks(1024))
+        index = unit.package_index(hashlib.sha256(tar_bytes).hexdigest())
+        assert index is not None
+        packages[unit.relpath] = (tar_bytes, index)
+    own_tar, index = packages["a/b.app.tar"]
+    other_tar, other_index = packages["a_b.app.tar"]
+    assert len(own_tar) == len(other_tar)
+    assert index["sha256"] != other_index["sha256"]
+    receipt = _c1_upload(
+        service,
+        context,
+        request,
+        relpath="a/b.app.tar",
+        payload=other_tar if wrong_tar else own_tar,
+    )
+    request.receive_facts.package_profile_version = PACKAGE_PROFILE_VERSION
+    if stored_member_path is not None:
+        index["stored_member_path"] = stored_member_path
+    package = intake_pb2.PackageIndex(
+        logical_member_path=index["logical_member_path"],
+        stored_member_path=index["stored_member_path"],
+        sha256=index["sha256"],
+    )
+    for member in index["members"]:
+        entry = package.members.add(
+            member=member["member"], type=member["type"], length=member["length"]
+        )
+        for field in ("sha256", "data_offset", "linkname"):
+            value = member.get(field)
+            if value is not None:
+                setattr(entry, field, value)
+    request.package_indexes.append(package)
+    return index["sha256"], receipt.server_sha256
+
+
+def test_cpd_commit_refuses_mismatched_package_digest(c1_receive, tmp_path):
+    """A receipt matching the wrong tar must not let Commit publish tag files."""
+    service, context, request = c1_receive
+    package_digest, manifest_sha256 = _cpd_upload_package(c1_receive, tmp_path, wrong_tar=True)
+
+    with pytest.raises(_Abort) as caught:
+        service.CommitIntake(request, context)
+
+    assert caught.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "a/b.app.tar" in caught.value.details
+    assert package_digest in caught.value.details
+    assert manifest_sha256 in caught.value.details
+    assert _c1_state(service, request.intake_id) == "streaming"
+    root = service.config.landing_root / request.intake_id
+    for tag in (
+        "package-index.json",
+        "manifest-sha256.txt",
+        "bag-info.txt",
+        "bagit.txt",
+        "tagmanifest-sha256.txt",
+        "intake.json",
+    ):
+        assert not (root / tag).exists()
+
+
+def test_cpd_commit_refuses_package_without_manifest_line(c1_receive, tmp_path):
+    """An index referring to an unlisted stored path is refused before writing."""
+    service, context, request = c1_receive
+    _cpd_upload_package(c1_receive, tmp_path, stored_member_path="never/uploaded.app.tar")
+
+    with pytest.raises(_Abort) as caught:
+        service.CommitIntake(request, context)
+
+    assert caught.value.code == grpc.StatusCode.FAILED_PRECONDITION
+    assert "never/uploaded.app.tar" in caught.value.details
+    assert "no manifest line" in caught.value.details
+    assert _c1_state(service, request.intake_id) == "streaming"
+    root = service.config.landing_root / request.intake_id
+    for tag in (
+        "package-index.json",
+        "manifest-sha256.txt",
+        "bag-info.txt",
+        "bagit.txt",
+        "tagmanifest-sha256.txt",
+        "intake.json",
+    ):
+        assert not (root / tag).exists()
+
+
+def test_cpd_commit_accepts_matching_package_digest(c1_receive, tmp_path):
+    """Matching stored-path digests still produce a valid committed receive bag."""
+    from sutradhara_receive import validate_bag
+
+    service, context, request = c1_receive
+    _cpd_upload_package(c1_receive, tmp_path)
+
+    assert service.CommitIntake(request, context).status == "verifying"
+    assert _c1_state(service, request.intake_id) == "committed"
+    assert validate_bag(service.config.landing_root / request.intake_id).valid
+
+
 class _C1Interrupt(BaseException):
     """Exercise the commit guarantee beyond ordinary Exception subclasses."""
 
