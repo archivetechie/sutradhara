@@ -53,10 +53,12 @@ from sutradhara.jobs.models import (
 )
 from sutradhara.jobs.reconcilers import bundle_copy, spine
 from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED
+from sutradhara.rem_archive_cli import operator_words
 from sutradhara.share_probe import is_transient_share_error, probe_share
 
 # The contract's waits, in seconds. They are not site settings.
 SHARE_WAIT_SECONDS = 300
+SHARE_STRIKE_LIMIT = 3
 IDLE_WAIT_SECONDS = 300
 BAY_POLL_SECONDS = 60
 BAY_BUSY_LIMIT_SECONDS = 1800
@@ -258,6 +260,16 @@ class _EndedJob:
     observation: dict[str, Any] | None
 
 
+@dataclass(frozen=True)
+class _ShareStrike:
+    """The latest batch-local share failure and its observed flush try count."""
+
+    tries: int
+    kind: str
+    text: str
+    said: str | None
+
+
 @dataclass
 class _Night:
     """What this window has done so far; it becomes the line."""
@@ -266,7 +278,9 @@ class _Night:
     flushed: list[str] = field(default_factory=list)
     repaired: list[str] = field(default_factory=list)
     rolled: list[str] = field(default_factory=list)
-    failed: list[dict[str, str]] = field(default_factory=list)
+    failed: list[dict[str, Any]] = field(default_factory=list)
+    strikes: dict[str, _ShareStrike] = field(default_factory=dict)
+    share_waits: dict[str, int] = field(default_factory=dict)
     enqueue_errors: list[str] = field(default_factory=list)
     # Bundles an unrecognised failure took out of both lanes for this window.
     excluded: set[str] = field(default_factory=set)
@@ -361,6 +375,21 @@ def run_window(
     stop = window.run()
     ended = window.now()
     night = window.night
+    failed = list(night.failed)
+    for bundle_id, strike in night.strikes.items():
+        if bundle_id in night.excluded:
+            continue
+        entry: dict[str, Any] = {
+            "id": bundle_id,
+            "lane": _LANE_FLUSH,
+            "kind": strike.kind,
+            "text": strike.text[:_TEXT_LIMIT],
+            "tries": strike.tries,
+            "pending": True,
+        }
+        if strike.said is not None:
+            entry["said"] = strike.said
+        failed.append(entry)
     line: dict[str, Any] = {
         "date": started.astimezone(config.timezone).strftime("%Y-%m-%d"),
         "started_at": _iso(started),
@@ -373,10 +402,12 @@ def run_window(
         "repaired": list(night.repaired),
         "rolled": list(night.rolled),
         "blocked_repairs": window.blocked_repairs(),
-        "failed": list(night.failed),
+        "failed": failed,
         "enqueue_errors": list(night.enqueue_errors),
         "last_tape": window.last_tape(),
     }
+    if night.share_waits:
+        line["share_waits"] = dict(night.share_waits)
     _append_line(log_path, line)
     return WindowResult(stop_reason=stop.reason, stop_detail=line["stop_detail"], line=line)
 
@@ -419,7 +450,7 @@ class _Window:
             return _Stop(STOP_DEADLINE)
         # 1. The share. A false answer is a share fault for this cycle only.
         if not self._probe():
-            self._wait(SHARE_WAIT_SECONDS)
+            self._share_wait("probe")
             return None
         # 2. The enqueue pass, in a session of its own (it commits and rolls back).
         try:
@@ -427,7 +458,7 @@ class _Window:
                 enqueue_held_deliveries(session)
         except Exception as exc:
             if is_transient_share_error(exc):
-                self._wait(SHARE_WAIT_SECONDS)
+                self._share_wait("enqueue")
                 return None
             # A delivery that cannot be enqueued must not stop batches that are
             # already due from being written.
@@ -478,6 +509,11 @@ class _Window:
 
     def _probe(self) -> bool:
         return probe_share(self.config.probe_paths, timeout_s=self.config.probe_timeout_s)
+
+    def _share_wait(self, cause: str) -> None:
+        """Count entry into a share wait, even when the deadline clips it to zero."""
+        self.night.share_waits[cause] = self.night.share_waits.get(cause, 0) + 1
+        self._wait(SHARE_WAIT_SECONDS)
 
     # --- step 3: the bay -------------------------------------------------
 
@@ -698,6 +734,7 @@ class _Window:
             if bundle_id in flushed:
                 if self._verified(bundle_id):
                     self.night.flushed.append(bundle_id)
+                    self.night.strikes.pop(bundle_id, None)
                     self.night.failing = False
                     continue
                 stop = self._other(bundle_id, _LANE_FLUSH, _KIND_UNVERIFIED, _TEXT_UNVERIFIED)
@@ -708,6 +745,7 @@ class _Window:
                     _LANE_FLUSH,
                     str(entry.get("kind") or job.status),
                     str(entry.get("reason") or ""),
+                    share_unwell=entry.get("share_unwell") is True,
                 )
             if stop is not None:
                 return stop
@@ -721,18 +759,37 @@ class _Window:
             self.night.touched.add(bundle_id)
         if job.status == JobStatus.SUCCEEDED.value and self._verified(bundle_id):
             self.night.repaired.append(bundle_id)
+            self.night.strikes.pop(bundle_id, None)
             self.night.failing = False
             return None
         reason, message = self._condition_text(bundle_id)
         text = job.last_error or message or _TEXT_REPAIR_UNVERIFIED
         return self._classified(bundle_id, _LANE_REPAIR, reason or job.status, text)
 
-    def _classified(self, bundle_id: str, lane: str, kind: str, text: str) -> _Stop | None:
+    def _classified(
+        self, bundle_id: str, lane: str, kind: str, text: str, *, share_unwell: bool = False
+    ) -> _Stop | None:
         failure_class = classify_failure(kind, text, probe=self._probe)
         if failure_class == CLASS_CLAIM_LOST:
             return None
         if failure_class == CLASS_SHARE:
-            self._wait(SHARE_WAIT_SECONDS)
+            if (
+                lane == _LANE_FLUSH
+                and bundle_id
+                and not share_unwell
+                and bundle_id not in self.night.excluded
+            ):
+                previous = self.night.strikes.get(bundle_id)
+                strike = _ShareStrike(
+                    tries=1 if previous is None else previous.tries + 1,
+                    kind=kind,
+                    text=text,
+                    said=operator_words(text),
+                )
+                self.night.strikes[bundle_id] = strike
+                if strike.tries >= SHARE_STRIKE_LIMIT:
+                    return self._other(bundle_id, lane, kind, text, tries=SHARE_STRIKE_LIMIT)
+            self._share_wait(lane)
             return None
         if failure_class == CLASS_ROLLED:
             # Remanence is closing the full tape itself; the repair lane writes
@@ -744,12 +801,24 @@ class _Window:
             return _Stop(_STOP_FOR_CLASS[failure_class], text)
         return self._other(bundle_id, lane, kind, text)
 
-    def _other(self, bundle_id: str, lane: str, kind: str, text: str) -> _Stop | None:
-        """Record an unrecognised failure; two in a row on two bundles end the window."""
+    def _other(
+        self, bundle_id: str, lane: str, kind: str, text: str, tries: int | None = None
+    ) -> _Stop | None:
+        """Record a set-aside failure; two in a row on two bundles end the window."""
         seen = bool(bundle_id) and any(entry["id"] == bundle_id for entry in self.night.failed)
-        self.night.failed.append(
-            {"id": bundle_id, "lane": lane, "kind": kind, "text": text[:_TEXT_LIMIT]}
-        )
+        said = operator_words(text)
+        entry: dict[str, Any] = {
+            "id": bundle_id,
+            "lane": lane,
+            "kind": kind,
+            "text": text[:_TEXT_LIMIT],
+        }
+        if said is not None:
+            entry["said"] = said
+        if tries is not None:
+            entry["tries"] = tries
+        self.night.failed.append(entry)
+        self.night.strikes.pop(bundle_id, None)
         if seen:
             # A further failure of a bundle already skipped is recorded, not counted.
             return None
@@ -757,7 +826,7 @@ class _Window:
             self.night.excluded.add(bundle_id)
         if self.night.failing:
             reason = STOP_FLUSH_FAILED if lane == _LANE_FLUSH else STOP_REPAIR_FAILED
-            return _Stop(reason, text)
+            return _Stop(reason, said if said is not None else text)
         self.night.failing = True
         return None
 

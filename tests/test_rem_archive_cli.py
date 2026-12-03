@@ -272,3 +272,56 @@ def _write_executable(path: Path) -> Path:
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+# --- FLUSH-NAMED-W: decode only the first complete formatter record -----------
+
+
+def test_operator_words_nested_stderr_is_part_of_the_tool_words():
+    """A stderr= fragment inside stderr is data, including its escaped quotes."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = "error: diagnostic contains stderr='x' and \\\"quoted\\\" detail"
+    text = f"failed: command='rem archive build' stdout='' stderr={stderr!r}"
+    assert operator_words(text) == stderr
+
+
+def test_operator_words_accepts_double_quoted_literals():
+    """All three fields may use double quotes and backslash escapes."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    text = 'failed: command="rem \\"archive\\" build" stdout="" stderr="error: can\'t open\\ninput"'
+    assert operator_words(text) == "error: can't open input"
+
+
+def test_operator_words_empty_stderr_has_no_words():
+    """Empty and whitespace-only stderr do not add a said field."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    for stderr in ("", " \n\t "):
+        assert operator_words(f"command='rem' stdout='' stderr={stderr!r}") is None
+
+
+def test_operator_words_excludes_suffix_and_later_records():
+    """Guidance and another record cannot replace or extend the first stderr."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    text = "command='rem' stdout='' stderr='first error'; supply --key-epoch archive-next"
+    text += " command='later rem' stdout='' stderr='later error'"
+    assert operator_words(text) == "first error"
+
+
+def test_operator_words_reads_engine_last_error_and_folds_before_cutting():
+    """Engine prefixes and traceback suffixes stay out; all whitespace folds."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = " \tfirst\nsecond\r\n" + "x" * 600
+    text = f"RuntimeError: command='rem' stdout='noise' stderr={stderr!r}\n\nTraceback (most recent call last):\n details"
+    assert operator_words(text) == ("first second " + "x" * 600)[:500]
+
+
+def test_operator_words_stderr_alone_is_not_a_record():
+    """A lone stderr field supplies no trustworthy formatter record."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    assert operator_words("stderr='x'") is None

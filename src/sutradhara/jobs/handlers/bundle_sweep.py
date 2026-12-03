@@ -64,9 +64,14 @@ def handle_bundle_sweep(ctx: JobContext) -> JobResult:
             "failed": [bundle_id for bundle_id, _ in result.failed],
             "selected": list(result.selected),
             "failures": [
-                {"id": bundle_id, "reason": reason, "kind": kind}
-                for (bundle_id, reason), kind in zip(
-                    result.failed, result.failed_kinds, strict=True
+                {
+                    "id": bundle_id,
+                    "reason": reason,
+                    "kind": kind,
+                    **({"share_unwell": True} if unwell else {}),
+                }
+                for (bundle_id, reason), kind, unwell in zip(
+                    result.failed, result.failed_kinds, result.failed_unwell, strict=True
                 )
             ],
         }
