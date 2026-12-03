@@ -194,8 +194,9 @@ def test_t1_adopt_writes_the_same_labels_from_its_now(
 
 def test_t1_adopt_under_an_invalid_zone_is_refused_before_any_write(client, site, monkeypatch):
     """The id is minted first, in the site's zone: a bad setting refuses, so no label is written."""
-    monkeypatch.setenv(_ZONE_SETTING, "Nowhere/Zone")
     body = receive_body(client, site)
+    # Set after the folder is read: the incoming routes refuse an invalid zone themselves (CONSOLE-U1-S).
+    monkeypatch.setenv(_ZONE_SETTING, "Nowhere/Zone")
     before = sorted(path.name for path in site.landing.iterdir())
     response = post(client, body)
     assert response.status_code == 200, response.text
