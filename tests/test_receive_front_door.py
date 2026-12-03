@@ -52,12 +52,14 @@ from sutradhara_receive import (
 )
 from sutradhara_receive import core as receive_core
 from sutradhara_receive.cli import main as receive_cli_main
+from tests.policy_helpers import seed_policy_rows
 
 
 @pytest.fixture
 def engine() -> Iterator[Engine]:
     eng = make_engine("sqlite:///:memory:")
     create_all(eng)
+    seed_policy_rows(eng, "default", "pre-archive-backup")
     yield eng
     eng.dispose()
 

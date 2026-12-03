@@ -227,6 +227,8 @@ Flags: `--json`.
 ### sutra intake register INTAKE_ID
 
 Explicitly accept one completed intake into the catalog.
+The intake's artifactclass must have an applied policy
+(`sutra archive artifactclass apply`); otherwise the command prints an error, exits 2 and writes nothing.
 
 | Flag | Default | Meaning |
 |---|---|---|

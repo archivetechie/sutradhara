@@ -244,7 +244,8 @@ The intended flow, each step naming the code that implements it:
    validates again and admits the intake — creating `LogicalAsset` and
    `IngestItem` rows and ensuring the cloud-temp disaster-recovery blob —
    keyed on an acceptance fingerprint so re-registration is idempotent;
-   invalid never-accepted bags are quarantined. For device-relayed
+   invalid never-accepted bags are quarantined, and a bag whose artifactclass has no applied policy is refused with an error
+   before any row is written. For device-relayed
    receives, `register` also copies the card/device identity from the
    gRPC intake row onto `Intake` and transitions the receive-intent
    record (see "Operator surface") to its terminal `committed` or

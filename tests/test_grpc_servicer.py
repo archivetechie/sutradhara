@@ -27,12 +27,14 @@ from sutradhara.grpc.server import sweep_landing_once, validate_bind_address
 from sutradhara.grpc.servicer import LEASE_LOST_DETAIL, GrpcIntakeConfig, IntakeServicer
 from sutradhara.intake_watch import process_landing_once
 from sutradhara_receive import ReceiveError
+from tests.policy_helpers import seed_policy_rows
 
 
 @pytest.fixture
 def engine() -> Iterator[Engine]:
     eng = make_engine("sqlite:///:memory:")
     create_all(eng)
+    seed_policy_rows(eng, "video-master")
     yield eng
     eng.dispose()
 

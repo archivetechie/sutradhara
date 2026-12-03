@@ -17,6 +17,7 @@ from sutradhara.intake import register_intake
 from sutradhara.intake_watch import process_landing_once
 from sutradhara.verification_progress import read_verification_progress
 from sutradhara_receive import receive_source
+from tests.policy_helpers import seed_policy_rows
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 
@@ -25,6 +26,7 @@ from tests.test_intake_adopt import adopt_template as adopt_template
 def engine() -> Iterator[Engine]:
     eng = make_engine("sqlite:///:memory:")
     create_all(eng)
+    seed_policy_rows(eng, "video-master", "pre-archive-backup", "plain")
     yield eng
     eng.dispose()
 
@@ -217,6 +219,7 @@ def c1_committed_bag(tmp_path, monkeypatch):
     from tests.test_pools import _c1_migrate_catalog
 
     engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    seed_policy_rows(engine, "video-master", "pre-archive-backup", "plain")
     fingerprint = "AA" * 32
     with session_scope(engine) as session:
         store.record_device_enrollment(
@@ -504,6 +507,7 @@ def test_c1_watch_registers_count_obligation_without_cloud(tmp_path, monkeypatch
     from tests.test_pools import _c1_migrate_catalog, _c1_policy_text
 
     engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    seed_policy_rows(engine, "video-master", "pre-archive-backup", "plain")
     runner = CliRunner()
     monkeypatch.setitem(profiles.PROFILES, ("pre-archive-backup", "pab-c1-test"), ())
     landing = tmp_path / "landing"
@@ -1015,6 +1019,7 @@ def test_one_read_parity_with_two_pass_route(tmp_path, monkeypatch, case):
         engine = make_engine("sqlite:///:memory:")
         try:
             create_all(engine)
+            seed_policy_rows(engine, "video-master", "pre-archive-backup", "plain")
             if route == "standalone":
                 kwargs = dict(cloud_backend_name="none", cache_root=root.parent.parent / "cache")
                 with session_scope(engine) as session:
