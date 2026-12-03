@@ -68,7 +68,7 @@ def test_media_settle_t1_other_states_are_not_settling(text, state):
 
 @pytest.mark.parametrize(
     "suffix",
-    ["", "operation=broken", f"operation=broken operation={OPERATION}"],
+    ["", "operation=broken", f"operation=broken operation={OPERATION}", f"operation= {OPERATION}"],
 )
 def test_media_settle_t1_absent_or_invalid_first_id(suffix):
     from sutradhara.media_readiness import is_settling, settling_operation_id
@@ -206,6 +206,7 @@ def test_media_settle_t3_backend_mapping(states, error, mismatch, expected):
     request, timeout = daemon.calls[0]
     assert request.operation_id == operation
     assert timeout == 123.5
+    assert daemon.cancelled
 
 
 def test_media_settle_t3_no_client():

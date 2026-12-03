@@ -144,7 +144,7 @@ def record_condition(
         return row
 
     if condition == CONDITION_BACKOFF and reason in (REASON_SHARE_TRANSIENT, REASON_MEDIA_SETTLING):
-        # A parked row stays parked: a share fault must not reopen it.
+        # A parked row stays parked: a share fault or settling media must not reopen it.
         if not was_blocked:
             row.condition = CONDITION_BACKOFF
             row.reason = reason

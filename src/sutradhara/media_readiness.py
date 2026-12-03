@@ -21,7 +21,7 @@ def settling_operation_id(text: str) -> str | None:
     if not is_settling(text):
         return None
     _, marker, tail = text.partition("operation=")
-    if not marker or not tail:
+    if not marker or not tail or tail[0].isspace():
         return None
     try:
         return str(uuid.UUID(tail.split(maxsplit=1)[0]))

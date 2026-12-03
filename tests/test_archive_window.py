@@ -2026,6 +2026,15 @@ def test_media_settle_t7_same_released_id_waits_to_bound(engine, tmp_path, monke
         ACTIVE_REFUSAL.replace(SECOND_OPERATION, OPERATION),
     ]
     first_times = []
+    failure_times = []
+    real_other = archive_window._Window._other
+
+    def other(window, bundle_id, *args, **kwargs):
+        if bundle_id == batch:
+            failure_times.append(window.now())
+        return real_other(window, bundle_id, *args, **kwargs)
+
+    monkeypatch.setattr(archive_window._Window, "_other", other)
     night.backend.answers = [("not-found", lambda: first_times.append(night.now()))]
     result = night.run(seconds=6000)
     assert len(_settle_repairs(night)) == 1
@@ -2036,6 +2045,11 @@ def test_media_settle_t7_same_released_id_waits_to_bound(engine, tmp_path, monke
     assert night.returned_nights[-1].settling == {}
     # The final watch has less than one poll left; its sleep reaches the bound.
     assert 0 < night.backend.timeouts[-1] <= 60
+    assert len(failure_times) == 1
+    # The fixture includes real time around simulated sleeps. One second is
+    # below the >=60 s wait separating the first refusal from the repair lane.
+    expected_failure = first_times[0] + dt.timedelta(seconds=5400)
+    assert abs((failure_times[0] - expected_failure).total_seconds()) < 1
     assert night.now() >= first_times[0] + dt.timedelta(seconds=5400)
     assert result.stop_reason == "deadline"
 
