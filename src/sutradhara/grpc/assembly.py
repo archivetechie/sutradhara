@@ -11,12 +11,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import shutil
 from collections.abc import Iterable, Mapping
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from sutradhara.grpc.incoming import clear_incoming, open_child_directory, open_incoming
 from sutradhara.grpc.store import GrpcIntake
 from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
@@ -107,10 +107,26 @@ def assemble_committed_bag(
     )
 
     incoming = intake_dir / ".incoming"
-    if incoming.exists():
-        shutil.rmtree(incoming)
-    incoming.mkdir(exist_ok=True)
-    _fsync_dir(incoming)
+    landing_fd = os.open(intake_dir.parent, os.O_PATH | os.O_DIRECTORY)
+    try:
+        intake_fd = open_child_directory(landing_fd, intake_dir.name, intake_dir)
+        try:
+            try:
+                incoming_fd = open_incoming(intake_fd, incoming)
+            except FileNotFoundError:
+                with suppress(FileExistsError):
+                    os.mkdir(".incoming", dir_fd=intake_fd)
+                incoming_fd = open_incoming(intake_fd, incoming)
+            try:
+                clear_incoming(incoming_fd, incoming)
+                with suppress(OSError):
+                    os.fsync(incoming_fd)
+            finally:
+                os.close(incoming_fd)
+        finally:
+            os.close(intake_fd)
+    finally:
+        os.close(landing_fd)
 
     sentinel = {
         "intake_id": row.intake_id,

@@ -156,7 +156,7 @@ def test_servicer_start_upload_commit_watch_and_owner_check(engine: Engine, tmp_
     assert progress.bytes_received == 0
     assert progress.bytes_total == len(payload)
     assert progress.files == ()
-    leftover = landing / start.intake_id / ".incoming" / "crash.tmp"
+    leftover = landing / start.intake_id / ".incoming" / "0123456789abcdef0123456789abcdef.tmp"
     leftover.write_bytes(b"partial")
     listed = servicer.ListIntakeFiles(
         intake_pb2.ListIntakeFilesRequest(intake_id=start.intake_id),
@@ -668,7 +668,7 @@ def test_server_sweep_removes_stale_receiving_and_incoming(tmp_path: Path) -> No
     stale_incoming.mkdir(parents=True)
     receiving = stale / ".receiving.json"
     receiving.write_text("{}", encoding="utf-8")
-    temp = stale_incoming / "old.tmp"
+    temp = stale_incoming / "fedcba9876543210fedcba9876543210.tmp"
     temp.write_bytes(b"partial")
     old_time = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=25)).timestamp()
     os.utime(receiving, (old_time, old_time))
