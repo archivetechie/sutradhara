@@ -1899,3 +1899,370 @@ def test_flush_named_t11_verified_repair_drops_a_flush_strike(engine, tmp_path, 
     assert night.verified(first)
     assert [job.kind for job in night.jobs()] == ["bundle-sweep", "bundle-sweep", "bundle-repair"]
     assert result.line["failed"] == []
+
+
+# --- MEDIA-SETTLE r5: wait for the readiness operation before rebuilding ------
+
+
+class _SettlingBackend(_TapeBackend):
+    """Scripted read-only readiness answers, with hooks before each answer."""
+
+    def __init__(self):
+        super().__init__()
+        self.answers: list[tuple[str, Callable[[], None] | None]] = []
+        self.watch_calls: list[tuple[str, str]] = []
+        self.timeouts: list[float] = []
+        self.events: list[tuple[str, Any]] = []
+
+    def media_readiness_outcome(self, operation_id: str, *, timeout_s: float) -> str:
+        answer, hook = self.answers.pop(0) if self.answers else ("not-found", None)
+        self.watch_calls.append((operation_id, answer))
+        self.timeouts.append(timeout_s)
+        self.events.append(("watch", operation_id))
+        if hook is not None:
+            hook()
+        return answer
+
+
+def _settling_night(engine, tmp_path, monkeypatch):
+    """Use W7's real worker fixture and observe each repair before following it."""
+    backend = _SettlingBackend()
+    night = _Night(engine, tmp_path, monkeypatch, backend=backend)
+    real_follow = archive_window._Window._follow_and_judge
+    real_run = archive_window._Window.run
+    night.returned_nights = []
+
+    def follow(window, job_id, lane, *, expected):
+        if lane == "repair":
+            backend.events.append(("repair", job_id))
+        return real_follow(window, job_id, lane, expected=expected)
+
+    def run(window):
+        stop = real_run(window)
+        night.returned_nights.append(window.night)
+        return stop
+
+    monkeypatch.setattr(archive_window._Window, "_follow_and_judge", follow)
+    monkeypatch.setattr(archive_window._Window, "run", run)
+    return night
+
+
+def _settle_repairs(night):
+    return [job for job in night.jobs() if job.kind == "bundle-repair"]
+
+
+def _settle_pending(night, bundle_id):
+    """Inspect the committed refusal before the fake watch releases it."""
+    condition = _condition(night.engine, bundle_id)
+    assert (condition.condition, condition.reason, condition.attempt_count) == (
+        "backoff",
+        "media-settling",
+        0,
+    )
+
+
+def test_media_settle_t4_ready_rebuilds_once(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+    night.backend.answers = [("ready", lambda: _settle_pending(night, batch))]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "ready")]
+    assert len(_settle_repairs(night)) == 1
+    assert result.line["repaired"] == [batch]
+    assert result.line["failed"] == []
+    assert batch not in night.returned_nights[-1].excluded
+    assert night.returned_nights[-1].settling == {}
+    assert night.verified(batch)
+
+
+def test_media_settle_t5_two_nonanswers_then_one_repair(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "not-found")] * 2
+    (repair,) = _settle_repairs(night)
+    assert night.backend.events == [("watch", OPERATION)] * 2 + [("repair", repair.id)]
+    assert result.line["repaired"] == [batch]
+    assert result.line["failed"] == []
+    assert night.verified(batch)
+
+
+def test_media_settle_t6_new_operation_then_ready(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import ACTIVE_REFUSAL, OPERATION, RAW_REFUSAL, SECOND_OPERATION
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL, ACTIVE_REFUSAL]
+
+    def pending():
+        _settle_pending(night, batch)
+
+    night.backend.answers = [("not-found", pending), ("not-found", pending), ("ready", pending)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [
+        (OPERATION, "not-found"),
+        (OPERATION, "not-found"),
+        (SECOND_OPERATION, "ready"),
+    ]
+    assert len(_settle_repairs(night)) == 2
+    assert result.line["repaired"] == [batch]
+    assert result.line["failed"] == []
+    assert night.verified(batch)
+
+
+def test_media_settle_t7_same_released_id_waits_to_bound(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import ACTIVE_REFUSAL, OPERATION, RAW_REFUSAL, SECOND_OPERATION
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [
+        RAW_REFUSAL,
+        ACTIVE_REFUSAL.replace(SECOND_OPERATION, OPERATION),
+    ]
+    first_times = []
+    night.backend.answers = [("not-found", lambda: first_times.append(night.now()))]
+    result = night.run(seconds=6000)
+    assert len(_settle_repairs(night)) == 1
+    assert len(night.backend.watch_calls) > 2
+    assert all(call == (OPERATION, "not-found") for call in night.backend.watch_calls)
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "repair")]
+    assert batch in night.returned_nights[-1].excluded
+    assert night.returned_nights[-1].settling == {}
+    # The final watch has less than one poll left; its sleep reaches the bound.
+    assert 0 < night.backend.timeouts[-1] <= 60
+    assert night.now() >= first_times[0] + dt.timedelta(seconds=5400)
+    assert result.stop_reason == "deadline"
+
+
+def test_media_settle_t8_failed_watch_sets_aside(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+    night.backend.answers = [("failed", None)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "failed")]
+    assert _settle_repairs(night) == []
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "flush")]
+    assert batch in night.returned_nights[-1].excluded
+
+
+@pytest.mark.parametrize("prior_failure", [False, True], ids=["A-then-C", "B-A-C"])
+def test_media_settle_t9_preserves_failure_streak(engine, tmp_path, monkeypatch, prior_failure):
+    from tests.test_media_settle import RAW_REFUSAL
+
+    batches = _due_bundles(engine, tmp_path, 3 if prior_failure else 2)
+    a, c = batches[-2:]
+    a_pool = "pool-w1" if prior_failure else "pool-w0"
+    c_pool = "pool-w2" if prior_failure else "pool-w1"
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse[a_pool] = [RAW_REFUSAL]
+    night.backend.refuse[c_pool] = [REFUSAL]
+    if prior_failure:
+        night.backend.refuse["pool-w0"] = [REFUSAL]
+
+    def hold_a():
+        with session_scope(engine) as session:
+            row = session.scalars(
+                select(ReconciliationCondition).where(ReconciliationCondition.target_key == a)
+            ).one()
+            row.next_eligible_at = night.now() + dt.timedelta(days=1)
+
+    night.backend.answers = [("ready", hold_a)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls
+    assert [entry["id"] for entry in result.line["failed"]] == (
+        [batches[0], c] if prior_failure else [c]
+    )
+    assert result.stop_reason == ("flush failed" if prior_failure else "deadline")
+    assert _settle_repairs(night) == []
+    assert a not in night.returned_nights[-1].excluded
+
+
+def test_media_settle_t10_mixed_pools_never_watch(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import RAW_REFUSAL
+
+    # Both placements are installed before enqueue, so both refusals participate.
+    with session_scope(engine) as session:
+        _install_class(session, "mixed", pools=("pool-m1", "pool-m2"))
+        for suffix in ("a", "b"):
+            bundle = _enqueue(
+                session, artifactclass="mixed", source=_source(tmp_path, suffix), member_path=suffix
+            )
+        batch = bundle.id
+    night = _settling_night(engine, tmp_path, monkeypatch)
+
+    def arm():
+        night.backend.refuse = {"pool-m1": [RAW_REFUSAL], "pool-m2": [REFUSAL]}
+
+    arm()
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == []
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "flush")]
+    assert _settle_repairs(night) == []
+    assert _condition(engine, batch).reason == "transient-backend-failure"
+    _set_condition(engine, batch)
+    arm()
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == []
+    assert len(_settle_repairs(night)) == 1
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "repair")]
+    assert _condition(engine, batch).reason == "transient-backend-failure"
+
+
+def test_media_settle_t11_late_failed_answer_keeps_pending(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+
+    def past_deadline():
+        night.slept += 1000
+
+    night.backend.answers = [("failed", past_deadline)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "failed")]
+    assert result.stop_reason == "deadline"
+    assert _settle_repairs(night) == []
+    assert result.line["failed"] == []
+    assert batch not in night.returned_nights[-1].excluded
+    assert night.status(batch) == "sealed"
+    assert not night.verified(batch)
+    _settle_pending(night, batch)
+
+
+@pytest.mark.parametrize("reconciler", [False, True], ids=["manual", "reconciler"])
+def test_media_settle_t12_stale_row_is_not_the_followed_jobs_refusal(
+    engine, tmp_path, monkeypatch, reconciler
+):
+    from sutradhara.jobs.models import JobAttempt
+    from tests.test_media_settle import RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    _seal_without_copy(night, "pool-w0")
+    with session_scope(engine) as session:
+        earlier = session.scalars(select(JobAttempt).order_by(JobAttempt.id)).first()
+        assert earlier is not None
+        earlier_id = earlier.id
+        row = session.scalars(
+            select(ReconciliationCondition).where(ReconciliationCondition.target_key == batch)
+        ).one()
+        row.condition, row.reason, row.message = "backoff", "media-settling", RAW_REFUSAL
+        row.last_attempt_id = earlier_id
+        row.next_eligible_at = night.now() + dt.timedelta(days=1)
+        job = submit(
+            session,
+            "bundle-repair",
+            {"bundle_id": batch},
+            recon_domain="bundle_copy" if reconciler else None,
+            recon_target_key=batch if reconciler else None,
+        )
+        followed_id = job.id
+    night.backend.refuse["pool-w0"] = [REFUSAL]
+    real_sleep = night.sleep
+    installed = []
+
+    def sleep(seconds):
+        real_sleep(seconds)
+        if not reconciler or installed:
+            return
+        with session_scope(engine) as session:
+            job = session.get(Job, followed_id)
+            if job.status != JobStatus.FAILED.value:
+                return
+            row = session.scalars(
+                select(ReconciliationCondition).where(ReconciliationCondition.target_key == batch)
+            ).one()
+            row.condition, row.reason, row.message = "backoff", "media-settling", RAW_REFUSAL
+            row.last_attempt_id = earlier_id
+            row.next_eligible_at = night.now() + dt.timedelta(days=1)
+            installed.append(True)
+
+    night.sleep = sleep
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == []
+    assert len(_settle_repairs(night)) == 1
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "repair")]
+    assert REFUSAL in result.line["failed"][0]["text"]
+    if reconciler:
+        assert installed == [True]
+
+
+def test_media_settle_one_budget_and_failed_wins_across_backends(engine, tmp_path, monkeypatch):
+    """A slow first reporter consumes the second reporter's available time."""
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+
+    def consume_time():
+        night.slept += 10
+
+    night.backend.answers = [("ready", consume_time), ("failed", None)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "ready"), (OPERATION, "failed")]
+    assert 0 < night.backend.timeouts[1] < night.backend.timeouts[0] - 9
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(first, "flush")]
+    assert result.line["flushed"] == [second]
+    assert _settle_repairs(night) == []
+
+
+def test_media_settle_no_id_takes_bound_exit_on_waking(engine, tmp_path, monkeypatch):
+    """A clipped no-id sleep counts the expired bound before ordinary selection."""
+    from tests.test_media_settle import RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    monkeypatch.setattr(archive_window, "SETTLE_LIMIT_SECONDS", 30)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL.replace("operation=", "operation_missing=")]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == []
+    assert _settle_repairs(night) == []
+    assert [(entry["id"], entry["lane"]) for entry in result.line["failed"]] == [(batch, "flush")]
+    assert batch in night.returned_nights[-1].excluded
+    assert 30 in night.sleeps or any(29 < seconds < 30 for seconds in night.sleeps)
+
+
+def test_media_settle_ready_still_releases_an_already_released_id(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import ACTIVE_REFUSAL, OPERATION, RAW_REFUSAL, SECOND_OPERATION
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [
+        RAW_REFUSAL,
+        ACTIVE_REFUSAL.replace(SECOND_OPERATION, OPERATION),
+    ]
+    night.backend.answers = [("not-found", None)] * 4 + [("ready", None)]
+    result = night.run(seconds=900)
+    assert night.backend.watch_calls == [(OPERATION, "not-found")] * 4 + [(OPERATION, "ready")]
+    assert len(_settle_repairs(night)) == 2
+    assert result.line["repaired"] == [batch]
+    assert result.line["failed"] == []
+    assert night.returned_nights[-1].released == {OPERATION}
+    assert night.verified(batch)
+
+
+def test_media_settle_ended_flush_after_deadline_never_watches(engine, tmp_path, monkeypatch):
+    from tests.test_media_settle import RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+    result = night.run(seconds=1)
+    assert result.stop_reason == "deadline"
+    assert night.backend.watch_calls == []
+    assert _settle_repairs(night) == []
+    assert result.line["failed"] == []
+    assert batch not in night.returned_nights[-1].excluded
+    assert night.status(batch) == "sealed"
+    _settle_pending(night, batch)

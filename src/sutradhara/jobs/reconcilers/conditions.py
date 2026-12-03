@@ -34,9 +34,10 @@ OBSERVED_MISSING = "missing"
 WORKABLE_CONDITIONS = (CONDITION_OPEN, CONDITION_BACKOFF)
 HELD_CONDITIONS = (CONDITION_BACKOFF, CONDITION_BLOCKED, CONDITION_SUPPRESSED)
 
-# A backoff with this reason says the share was unreachable, not that the work
-# failed: it is linked and rescheduled but never counted towards giving up.
+# Backoffs for an unreachable share or settling media are linked and
+# rescheduled, but never counted towards giving up.
 REASON_SHARE_TRANSIENT = "share-transient"
+REASON_MEDIA_SETTLING = "media-settling"
 
 DEFAULT_BACKOFF_SECONDS = 60
 DEFAULT_BACKOFF_GIVE_UP_ATTEMPTS = 3
@@ -142,7 +143,7 @@ def record_condition(
         session.flush([row])
         return row
 
-    if condition == CONDITION_BACKOFF and reason == REASON_SHARE_TRANSIENT:
+    if condition == CONDITION_BACKOFF and reason in (REASON_SHARE_TRANSIENT, REASON_MEDIA_SETTLING):
         # A parked row stays parked: a share fault must not reopen it.
         if not was_blocked:
             row.condition = CONDITION_BACKOFF

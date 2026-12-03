@@ -24,6 +24,7 @@ import json
 import math
 import threading
 import time
+import uuid
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -369,6 +370,14 @@ class _LibraryClient(Protocol):
     ) -> layer5_pb2.GetLiveStatusResponse: ...
 
 
+class _DaemonClient(Protocol):
+    """The daemon's read-only operation watch; never starts media work."""
+
+    def WatchOperation(
+        self, request: layer5_pb2.GetOperationRequest, *, timeout: float
+    ) -> Iterator[layer5_pb2.OperationStatus]: ...
+
+
 class _ReadPlanClient(Protocol):
     def PlanBatchRead(
         self,
@@ -621,6 +630,7 @@ class RemanenceBackend:
         channel: grpc.Channel | None = None,
         read_plan: _ReadPlanClient | None = None,
         read_open_deadline_seconds: float = 600.0,
+        daemon: _DaemonClient | None = None,
     ) -> None:
         if not math.isfinite(read_open_deadline_seconds) or read_open_deadline_seconds <= 0:
             raise ValueError("read_open_deadline_seconds must be finite and greater than zero")
@@ -632,6 +642,7 @@ class RemanenceBackend:
         self._read_session = read_session
         self._library = library
         self._read_plan = read_plan
+        self._daemon = daemon
         self._library_identity = library_identity
         self._channel = channel
         self._drive_queue = (
@@ -732,6 +743,10 @@ class RemanenceBackend:
             _ReadPlanClient,
             layer5_pb2_grpc.ReadPlanServiceStub(channel),  # type: ignore[no-untyped-call]
         )
+        daemon = cast(
+            _DaemonClient,
+            layer5_pb2_grpc.DaemonStub(channel),  # type: ignore[no-untyped-call]
+        )
         return cls(
             name,
             endpoint=endpoint,
@@ -743,6 +758,7 @@ class RemanenceBackend:
             channel=channel,
             read_plan=read_plan,
             read_open_deadline_seconds=read_open_deadline_seconds,
+            daemon=daemon,
         )
 
     # --- StorageBackend protocol -----------------------------------------
@@ -1002,6 +1018,47 @@ class RemanenceBackend:
         if state == _DRIVE_ASSIGNMENT_ACTIVE:
             return "busy"
         return "unknown"
+
+    def media_readiness_outcome(
+        self, operation_id: str, *, timeout_s: float
+    ) -> Literal["ready", "failed", "not-found", "unanswered"]:
+        """Read a readiness wait from the daemon's live registry, within one RPC budget.
+
+        This neither starts an operation nor changes media. Missing clients,
+        interrupted watches and mismatched identities give no readiness evidence.
+        """
+        if self._daemon is None or not math.isfinite(timeout_s) or timeout_s <= 0:
+            return "unanswered"
+        try:
+            identity = uuid.UUID(operation_id).bytes
+        except ValueError:
+            return "unanswered"
+        try:
+            statuses = self._daemon.WatchOperation(
+                layer5_pb2.GetOperationRequest(operation_id=identity), timeout=timeout_s
+            )
+            try:
+                for status in statuses:
+                    if (
+                        status.operation_id != identity
+                        or status.operation_kind != "media_readiness_wait"
+                    ):
+                        return "unanswered"
+                    if status.state == layer5_pb2.OPERATION_STATE_SUCCEEDED:
+                        return "ready"
+                    if status.state in (
+                        layer5_pb2.OPERATION_STATE_FAILED,
+                        layer5_pb2.OPERATION_STATE_CANCELLED,
+                        layer5_pb2.OPERATION_STATE_COMPLETION_UNKNOWN,
+                    ):
+                        return "failed"
+            finally:
+                cancel = getattr(statuses, "cancel", None)
+                if cancel is not None:
+                    cancel()
+        except grpc.RpcError as exc:
+            return "not-found" if exc.code() == grpc.StatusCode.NOT_FOUND else "unanswered"
+        return "unanswered"
 
     def get_copy_read_span(self, locator: BackendLocator) -> tuple[int, int] | None:
         """Return this copy's volume-global `[start, end)` span, or None.
