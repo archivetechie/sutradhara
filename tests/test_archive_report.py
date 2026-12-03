@@ -1334,3 +1334,97 @@ def test_x3_a_lookup_that_raises_anything_is_only_a_missing_barcode(
         f"barcode unavailable ({TAPE_ONE}): written unavailable",
         f"barcode unavailable ({TAPE_TWO}): written unavailable",
     ]
+
+
+# --- FLUSH-NAMED fix round 1 -------------------------------------------------
+
+
+def test_fix1_report_escapes_controls_in_legacy_text_fallback(world: _World) -> None:
+    """Empty said falls back to text, with controls escaped in reasons and details."""
+    world.write_log(
+        world.line(
+            1,
+            stop_detail="detail \u202e\x07",
+            failed=[
+                {"id": "batch-control", "kind": "Error\x07", "said": "", "text": "open \x1b[31m"}
+            ],
+        )
+    )
+    text = world.render()
+    section = world.section("1. Period and windows", text)
+    assert r"Error\x07: open \x1b[31m" in section
+    assert r"detail \u202e\x07" in section
+    for control in ("\x1b", "\u202e", "\x07"):
+        assert control not in text
+    world.write_log(world.line(1, "flush failed", stop_detail="stop \x1b[31m"))
+    assert r"stop \x1b[31m" in world.section("2. What to do")
+
+
+def test_fix1_newest_window_outside_the_week_is_shown(world: _World) -> None:
+    """Section 2's named failure always has its window and reason in section 1."""
+    line = world.line(
+        9, failed=[{"id": "bundle-oldest-123", "kind": "Error", "text": "old reason"}]
+    )
+    world.log_path.write_text(json.dumps(line) + "\n")
+    text = world.render()
+    windows = world.section("1. Period and windows", text)
+    assert any(value.startswith(world.date(9) + ":") for value in windows)
+    assert "batch bundle-oldes (unknown): set aside" in windows
+    assert "Error: old reason" in windows
+    assert world.section("2. What to do", text)[0] == (
+        "the last window recorded failed attempts on these batches: bundle-oldes"
+    )
+
+
+def test_fix1_legacy_failure_mapping_says_no_details(world: _World) -> None:
+    """A positive legacy count cannot print an empty list or a reasons cross-reference."""
+    world.write_log(world.line(1, failed={"old-a": "reason a", "old-b": "reason b"}))
+    assert world.section("2. What to do") == [
+        "the last window recorded 2 failed attempts; no batch details were recorded",
+        "A sealed batch that does not yet have all its copies is listed in section 3. "
+        "If the same batch is listed again tomorrow, send this report to the maintainers.",
+    ]
+
+
+def test_fix1_report_uses_one_log_snapshot(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A window appended during rendering cannot change another section's snapshot."""
+    first = world.line(1, failed=[{"id": "batch-first", "text": "first reason"}])
+    later = world.line(1, failed=[{"id": "batch-later", "text": "later reason"}])
+    world.log_path.write_text(json.dumps(first) + "\n")
+    read_text = Path.read_text
+    reads: list[Path] = []
+
+    def read(path, *args, **kwargs):
+        result = read_text(path, *args, **kwargs)
+        if path == world.log_path:
+            reads.append(path)
+            world.log_path.write_text(json.dumps(later) + "\n")
+        return result
+
+    monkeypatch.setattr(Path, "read_text", read)
+    text = world.render()
+    assert reads == [world.log_path]
+    assert "unknown: first reason" in world.section("1. Period and windows", text)
+    assert world.section("2. What to do", text)[0].endswith("batch-first")
+    assert "batch-later" not in text
+
+
+def test_fix1_report_shares_a_failed_log_read(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read failure is also one snapshot, with the same unavailable sections."""
+    read_text = Path.read_text
+    reads: list[Path] = []
+
+    def read(path, *args, **kwargs):
+        if path == world.log_path:
+            reads.append(path)
+            raise OSError("log unavailable")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    text = world.render()
+    assert reads == [world.log_path]
+    for section in ("1. Period and windows", "2. What to do", "8. Untaped and the rate"):
+        assert world.section(section, text) == ["unavailable: OSError"]
+    assert "sealed in the period:" in text

@@ -325,3 +325,41 @@ def test_operator_words_stderr_alone_is_not_a_record():
     from sutradhara.rem_archive_cli import operator_words
 
     assert operator_words("stderr='x'") is None
+
+
+# --- FLUSH-NAMED fix round 1 -------------------------------------------------
+
+
+def test_fix1_operator_words_shows_nonprintable_characters_as_escapes():
+    """Decoded controls are inert visible text, while printable Unicode survives."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = " \tÉrror \x1b[31m\u202e\x07\n details "
+    record = f"command='rem' stdout='' stderr={stderr!r}"
+    assert operator_words(record) == r"Érror \x1b[31m\u202e\x07 details"
+    long_stderr = "x" * 497 + "\x1b" + "end"
+    assert (
+        operator_words(f"command='rem' stdout='' stderr={long_stderr!r}")
+        == ("x" * 497 + r"\x1b" + "end")[:500]
+    )
+
+
+@pytest.mark.parametrize("field", ["command", "stdout", "stderr"])
+def test_fix1_operator_words_skips_malformed_candidates(field):
+    """Every literal must be valid; a malformed candidate cannot hide a later one."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    values = {"command": "'rem'", "stdout": "''", "stderr": "'untrusted'"}
+    values[field] = r"'\N'"
+    malformed = " ".join(f"{name}={value}" for name, value in values.items())
+    valid = "command='rem' stdout='' stderr='valid reason'"
+    assert operator_words(malformed + " " + valid) == "valid reason"
+    empty = "command='rem' stdout='' stderr='  '"
+    assert operator_words(empty + " " + valid) is None
+
+
+def test_fix1_operator_words_rejects_an_invalid_stdout_literal():
+    """An otherwise plausible record is untrusted when its stdout is malformed."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    assert operator_words(r"command='rem' stdout='\N' stderr='untrusted'") is None

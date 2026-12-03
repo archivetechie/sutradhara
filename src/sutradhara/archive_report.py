@@ -71,6 +71,7 @@ from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED, CONDITION_
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import occurrence_coverage
+from sutradhara.rem_archive_cli import visible_escapes
 from sutradhara.retention import retention_status
 
 _PREVIEW_FACT = "preview-v1"
@@ -140,13 +141,18 @@ class _Report:
         self.now = now
         self.start: dt.datetime | None = None
         self.tapes = _Tapes(session)
+        self._window_log: tuple[list[_WindowLine], int] | Exception
+        try:
+            self._window_log = self._log()
+        except Exception as exc:
+            self._window_log = exc
 
     def render(self) -> str:
         out = ["Sutradhara morning report", ""]
         try:
             # The period: from the end of the last-but-one window, so that the
             # newest window's night is inside it.
-            lines, _unreadable = self._log()
+            lines, _unreadable = self._log_snapshot()
             self.start = lines[-2].ended_at if len(lines) >= 2 else None
         except Exception:
             self.start = None  # section 1 says why the log could not be read
@@ -175,6 +181,13 @@ class _Report:
         return "\n".join(out).rstrip("\n")
 
     # --- the window log ---------------------------------------------------
+
+    def _log_snapshot(self) -> tuple[list[_WindowLine], int]:
+        """Give every section the same log read, including a failed read."""
+        snapshot = self._window_log
+        if isinstance(snapshot, Exception):
+            raise snapshot
+        return snapshot
 
     def _log(self) -> tuple[list[_WindowLine], int]:
         try:
@@ -209,13 +222,16 @@ class _Report:
     # --- 1 ----------------------------------------------------------------
 
     def _windows(self) -> list[str]:
-        lines, unreadable = self._log()
+        lines, unreadable = self._log_snapshot()
         opening = "the beginning" if self.start is None else self._local(self.start)
         out = [f"period: {opening} to {self._local(self.now)}"]
         today = self.now.astimezone(self.zone).date().isoformat()
         dates = self._dates()
         if any(line.date == today for line in lines):
             dates.append(today)
+        if lines and lines[-1].date not in dates:
+            dates.append(lines[-1].date)
+            dates.sort()
         for date in dates:
             night = [line for line in lines if line.date == date]
             if not night:
@@ -237,12 +253,20 @@ class _Report:
     # --- 2 ----------------------------------------------------------------
 
     def _what_to_do(self) -> list[str]:
-        lines, _unreadable = self._log()
+        lines, _unreadable = self._log_snapshot()
         if not lines:
             return ["no window has finished yet"]
         newest = lines[-1]
         if newest.stop_reason in QUIET_STOP_REASONS:
             if newest.failed > 0:
+                if not newest.failed_entries:
+                    return [
+                        f"the last window recorded {newest.failed} failed attempts; "
+                        "no batch details were recorded",
+                        "A sealed batch that does not yet have all its copies is listed in "
+                        "section 3. If the same batch is listed again tomorrow, send this "
+                        "report to the maintainers.",
+                    ]
                 batches = ", ".join(
                     _short(identifier) if identifier else "a job that named no batch"
                     for identifier in _failure_groups(newest.failed_entries)
@@ -596,7 +620,7 @@ class _Report:
             untaped_bytes += coverage.total.bytes - coverage.verified.bytes
             untaped_files += coverage.total.files - coverage.verified.files
         out = [f"not yet on tape: {untaped_files} file(s), {_size(untaped_bytes)}"]
-        lines, _unreadable = self._log()
+        lines, _unreadable = self._log_snapshot()
         dates = set(self._dates())
         week = [line for line in lines if line.date in dates]
         nights = len({line.date for line in week})
@@ -776,8 +800,8 @@ def _parse_line(raw: Any) -> _WindowLine:
 
 
 def _display(text: str) -> str:
-    """Keep recorded text on one line and shorten long runs of hyphens for the kit."""
-    return re.sub(r"-{5,}", "---", " ".join(text.split()))
+    """Fold whitespace, visibly escape controls and shorten hyphen runs for the kit."""
+    return re.sub(r"-{5,}", "---", visible_escapes(" ".join(text.split())))
 
 
 def _positive_int(value: Any) -> int | None:

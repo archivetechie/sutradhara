@@ -166,24 +166,33 @@ def run_rem_archive_build(
     )
 
 
+def visible_escapes(text: str) -> str:
+    """Show nonprintable characters as inert escapes in operator diagnostics."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
+
+
 def operator_words(text: str) -> str | None:
-    """Extract stderr from the first complete archive CLI formatter record.
+    """Extract stderr from the first valid archive CLI formatter record.
 
     Quoted diagnostic fragments and guidance after that record are not fields.
-    Decode the literal before folding whitespace and limiting the operator text.
+    Validate all three literals, fold whitespace, visibly escape nonprintable
+    characters, then limit the operator text.
     """
     literal = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
-    record = re.search(rf"command={literal} stdout={literal} stderr=({literal})", text, re.DOTALL)
-    if record is None:
-        return None
-    try:
-        stderr = ast.literal_eval(record.group(1))
-    except (SyntaxError, ValueError):
-        return None
-    if not isinstance(stderr, str):
-        return None
-    words = " ".join(stderr.split())[:500]
-    return words or None
+    for record in re.finditer(
+        rf"command=({literal}) stdout=({literal}) stderr=({literal})", text, re.DOTALL
+    ):
+        try:
+            command, stdout, stderr = (ast.literal_eval(value) for value in record.groups())
+        except (SyntaxError, ValueError):
+            continue
+        if not all(isinstance(value, str) for value in (command, stdout, stderr)):
+            continue
+        words = visible_escapes(" ".join(stderr.split()))[:500]
+        return words or None
+    return None
 
 
 def run_rem_archive_scan(
