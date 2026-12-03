@@ -837,6 +837,8 @@ def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, m
     assert {p.name for p in wrapper.iterdir()} == set(FILES[:3])
     assert (wrapper / "bagit.txt").read_bytes() == core.BAGIT_TEXT.encode("utf-8")
     info = core.read_bag_info(wrapper / "bag-info.txt")
+    from sutradhara.site_zone import site_zone
+
     expected = adopt._metadata(
         site.source,
         site.source.name,
@@ -844,6 +846,7 @@ def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, m
         "Ada Human",
         "original",
         dt.datetime.fromisoformat(info["Receive-Started"]),
+        site_zone(),
         1,
         len(b"original bytes"),
     )
