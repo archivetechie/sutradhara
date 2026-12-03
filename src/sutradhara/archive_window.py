@@ -90,7 +90,7 @@ STOP_WORKER = "worker not claiming"
 QUIET_STOP_REASONS = frozenset({STOP_DEADLINE, STOP_INSUFFICIENT_TIME})
 
 _TWO_WRITES_FAILED = (
-    "Two writes in a row failed for a reason the window does not recognise. The reason is below."
+    "Two writes in a row failed. Section 1 of the morning report gives the recorded reasons."
 )
 
 # What the operator is told for each stop reason that needs a person. The

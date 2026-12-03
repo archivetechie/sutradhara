@@ -121,12 +121,10 @@ SENTENCES = {
         "maintainers which tape and when."
     ),
     "flush failed": (
-        "Two writes in a row failed for a reason the window does not recognise. The reason is "
-        "below."
+        "Two writes in a row failed. Section 1 of the morning report gives the recorded reasons."
     ),
     "repair failed": (
-        "Two writes in a row failed for a reason the window does not recognise. The reason is "
-        "below."
+        "Two writes in a row failed. Section 1 of the morning report gives the recorded reasons."
     ),
     "worker not claiming": (
         "The window's job was not claimed by a worker within 15 minutes, so nothing was written "
@@ -672,6 +670,236 @@ def test_m2_today_is_listed_when_a_line_carries_it_and_a_short_log_starts_at_the
     assert section[-1].endswith("bay-busy; flushed 0, repaired 0, failed 0, rolled 0")
     world.log_path.unlink()
     assert world.section("2. What to do") == ["no window has finished yet"]
+
+
+# --- FLUSH-NAMED-R: recorded failures in the morning report -------------------------
+
+
+@pytest.fixture
+def failed_window(world: _World) -> dict[str, Any]:
+    """The order's mixed new/old entries, including unnamed and malformed attempts."""
+    return world.line(
+        1,
+        stop_detail="job 9 (bundle-sweep) was still pending at the deadline",
+        failed=[
+            {
+                "id": "bundle-a1b2c3d4e5f6",
+                "lane": "flush",
+                "kind": "ShareTransientError",
+                "text": "rem archive build failed",
+                "said": "error: open input /share/f180.bin: Resource temporarily unavailable (os error 11)",
+                "tries": 3,
+            },
+            {
+                "id": "bundle-0f9e8d7c6b5a",
+                "lane": "flush",
+                "kind": "SealKeyUnavailable",
+                "text": "epoch 4 -----BEGIN X-----\n  unusable (os error 5)",
+                "tries": 2,
+                "pending": True,
+            },
+            {
+                "id": "",
+                "lane": "flush",
+                "kind": "failed",
+                "text": "RuntimeError: boom\n\nTraceback (most recent call last): x",
+            },
+            {
+                "id": "bundle-a1b2c3d4e5f6",
+                "lane": "flush",
+                "kind": "RuntimeError",
+                "text": "a later failure",
+            },
+            {"id": "bundle-c0ffee000000"},
+            7,
+        ],
+        share_waits={"flush": 2, "probe": 1, "bogus": 4, "repair": True},
+    )
+
+
+def test_r_t1_section_one_names_failed_batches(
+    world: _World, failed_window: dict[str, Any]
+) -> None:
+    """Keep the count, first-seen groups, reasons, pending state and report indentation."""
+    world.write_log(failed_window)
+    text = world.render()
+    section = world.section("1. Period and windows", text)
+    start = next(i for i, line in enumerate(section) if line.startswith(world.date(1)))
+    assert section[start].endswith("failed 6, rolled 0")
+    assert section[start + 1 : -1] == [
+        "job 9 (bundle-sweep) was still pending at the deadline",
+        "batch bundle-a1b2c (flush): set aside after 3 tries",
+        "ShareTransientError: error: open input /share/f180.bin: Resource temporarily unavailable (os error 11)",
+        "RuntimeError: a later failure",
+        "batch bundle-0f9e8 (flush): failed 2 times; the window ended before it was set aside",
+        "SealKeyUnavailable: epoch 4 ---BEGIN X--- unusable (os error 5)",
+        "a write job failed without naming its batch",
+        "failed: RuntimeError: boom Traceback (most recent call last): x",
+        "unknown: unknown",
+        "batch bundle-c0ffe (unknown): set aside",
+        "unknown: unknown",
+        "waited to retry after a share fault 3 times (probe 1, flush 2)",
+    ]
+    assert "    batch bundle-a1b2c (flush): set aside after 3 tries" in text.splitlines()
+    assert (
+        "      ShareTransientError: error: open input /share/f180.bin: "
+        "Resource temporarily unavailable (os error 11)"
+    ) in text.splitlines()
+
+
+def test_r_t2_quiet_stop_points_to_failed_batches(
+    world: _World, failed_window: dict[str, Any]
+) -> None:
+    """Quiet stops direct the reader to recorded attempts and incomplete copies."""
+    world.write_log(failed_window)
+    instruction = (
+        "Their recorded reasons are in section 1. A sealed batch that does not yet have all its "
+        "copies is listed in section 3. If the same batch is listed again tomorrow, send this "
+        "report to the maintainers."
+    )
+    assert world.section("2. What to do") == [
+        "the last window recorded failed attempts on these batches: bundle-a1b2c, "
+        "bundle-0f9e8, a job that named no batch, bundle-c0ffe",
+        instruction,
+    ]
+    world.write_log(world.line(1, failed=[{"id": ""}]))
+    assert world.section("2. What to do") == [
+        "the last window recorded failed attempts on these batches: a job that named no batch",
+        instruction,
+    ]
+
+
+def test_r_t3_nonquiet_stop_displays_detail(world: _World) -> None:
+    """A stop retains its sentence and tape while its detail stays on one safe line."""
+    world.write_log(
+        world.line(
+            1, "flush failed", stop_detail="x -----BEGIN K-----\nline two", last_tape=TAPE_ONE
+        )
+    )
+    text = world.render()
+    assert world.section("2. What to do", text) == [
+        "the last window stopped: flush failed",
+        "Two writes in a row failed. Section 1 of the morning report gives the recorded reasons.",
+        "x ---BEGIN K--- line two",
+        f"tape last written: VOL001L9 ({TAPE_ONE})",
+    ]
+    assert re.search(r"-{5,}", text) is None
+
+
+def test_r_t4_fixed_failure_lines_survive_kit_filter(
+    world: _World, failed_window: dict[str, Any]
+) -> None:
+    """Check presence before kit safety; verbatim failure reasons are deliberately exempt."""
+    world.write_log(failed_window)
+    text = world.render()
+    lines = [
+        "job 9 (bundle-sweep) was still pending at the deadline",
+        "batch bundle-a1b2c (flush): set aside after 3 tries",
+        "batch bundle-0f9e8 (flush): failed 2 times; the window ended before it was set aside",
+        "a write job failed without naming its batch",
+        "batch bundle-c0ffe (unknown): set aside",
+        "waited to retry after a share fault 3 times (probe 1, flush 2)",
+        "the last window recorded failed attempts on these batches: bundle-a1b2c, "
+        "bundle-0f9e8, a job that named no batch, bundle-c0ffe",
+        "Their recorded reasons are in section 1. A sealed batch that does not yet have all its "
+        "copies is listed in section 3. If the same batch is listed again tomorrow, send this "
+        "report to the maintainers.",
+    ]
+    for line in lines:
+        assert line in [rendered.strip() for rendered in text.splitlines()]
+        assert KIT_DROPS.search(line) is None
+    world.write_log(world.line(1, "flush failed", stop_detail="x -----BEGIN K-----\nline two"))
+    text = world.render()
+    for line in (
+        "the last window stopped: flush failed",
+        "Two writes in a row failed. Section 1 of the morning report gives the recorded reasons.",
+    ):
+        assert line in [rendered.strip() for rendered in text.splitlines()]
+        assert KIT_DROPS.search(line) is None
+
+
+def test_r_fields_are_tolerant_and_reasons_are_distinct(world: _World) -> None:
+    """Bad fields do not hide a line; only positive integers and literal True count."""
+    world.write_log(
+        world.line(
+            1,
+            stop_detail="  job\t9\n------BEGIN X------  ",
+            failed=[
+                {
+                    "id": "same-prefix-a",
+                    "lane": "repair",
+                    "kind": " Error\tname ",
+                    "said": " \n ",
+                    "text": "one\nreason",
+                    "tries": True,
+                    "pending": 1,
+                },
+                {
+                    "id": "same-prefix-a",
+                    "lane": "flush",
+                    "kind": "Error name",
+                    "said": "one reason",
+                    "tries": 1,
+                },
+                {
+                    "id": "same-prefix-a",
+                    "kind": "Error name",
+                    "said": 9,
+                    "text": "different",
+                    "tries": 0,
+                },
+                {"id": "same-prefix-b", "lane": [], "kind": "\t", "text": {}, "tries": 1},
+                {"id": "pending-one", "pending": True, "tries": 1, "said": "kept", "text": "lost"},
+                {"id": "pending-old", "pending": True, "tries": 1.5},
+                {"id": 9, "lane": "\n", "kind": False, "said": [], "text": "\t", "tries": -1},
+                None,
+            ],
+            share_waits={"repair": 3, "flush": 1, "enqueue": 2, "probe": 1, "bogus": 99},
+        )
+    )
+    section = world.section("1. Period and windows")
+    start = next(i for i, line in enumerate(section) if line.startswith(world.date(1)))
+    assert section[start].endswith("failed 8, rolled 0")
+    assert section[start + 1 : -1] == [
+        "job 9 ---BEGIN X---",
+        "batch same-prefix- (repair): set aside after 1 try",
+        "Error name: one reason",
+        "Error name: different",
+        "batch same-prefix- (unknown): set aside after 1 try",
+        "unknown: unknown",
+        "batch pending-one (unknown): failed 1 time; the window ended before it was set aside",
+        "unknown: kept",
+        "batch pending-old (unknown): failed; the window ended before it was set aside",
+        "unknown: unknown",
+        "a write job failed without naming its batch",
+        "unknown: unknown",
+        "waited to retry after a share fault 7 times (probe 1, enqueue 2, flush 1, repair 3)",
+    ]
+    assert world.section("2. What to do")[0] == (
+        "the last window recorded failed attempts on these batches: same-prefix-, same-prefix-, "
+        "pending-one, pending-old, a job that named no batch"
+    )
+
+
+@pytest.mark.parametrize(
+    "waits", [None, [], "invalid", {"probe": True, "enqueue": 0, "flush": -1, "repair": 1.5}]
+)
+def test_r_invalid_waits_are_ignored(world: _World, waits: Any) -> None:
+    """An invalid waits field neither hides the window nor adds a retry line."""
+    world.write_log(world.line(1, share_waits=waits))
+    section = world.section("1. Period and windows")
+    start = next(i for i, line in enumerate(section) if line.startswith(world.date(1)))
+    assert section[start + 1 :] == ["unreadable line count in the window log: 1 (skipped)"]
+
+
+@pytest.mark.parametrize("failed", ["old", {"id": "old"}])
+def test_r_nonlist_failures_keep_the_old_count(world: _World, failed: Any) -> None:
+    """Legacy non-list values still contribute len(), with no parsed batch entries."""
+    world.write_log(world.line(1, failed=failed))
+    section = world.section("1. Period and windows")
+    start = next(i for i, line in enumerate(section) if line.startswith(world.date(1)))
+    assert section[start].endswith(f"failed {len(failed)}, rolled 0")
+    assert section[start + 1 :] == ["unreadable line count in the window log: 1 (skipped)"]
 
 
 # --- M3: what to do ----------------------------------------------------------------
