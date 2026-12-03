@@ -52,7 +52,12 @@ from sutradhara.jobs.models import (
     ReconciliationCondition,
 )
 from sutradhara.jobs.reconcilers import bundle_copy, spine
-from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED
+from sutradhara.jobs.reconcilers.conditions import (
+    CONDITION_BACKOFF,
+    CONDITION_BLOCKED,
+    REASON_MEDIA_SETTLING,
+)
+from sutradhara.media_readiness import is_settling, settling_operation_id
 from sutradhara.rem_archive_cli import operator_words
 from sutradhara.share_probe import is_transient_share_error, probe_share
 
@@ -62,6 +67,7 @@ SHARE_STRIKE_LIMIT = 3
 IDLE_WAIT_SECONDS = 300
 BAY_POLL_SECONDS = 60
 BAY_BUSY_LIMIT_SECONDS = 1800
+SETTLE_LIMIT_SECONDS = 5400
 JOB_POLL_SECONDS = 5
 UNCLAIMED_LIMIT_SECONDS = 900
 
@@ -247,6 +253,13 @@ class _Stop:
     detail: str | None = None
 
 
+@runtime_checkable
+class _ReadinessReporter(Protocol):
+    """A backend that can read a media-readiness operation's outcome."""
+
+    def media_readiness_outcome(self, operation_id: str, *, timeout_s: float) -> str: ...
+
+
 @dataclass(frozen=True)
 class _EndedJob:
     """A followed job read at the poll that found it ended."""
@@ -280,6 +293,8 @@ class _Night:
     rolled: list[str] = field(default_factory=list)
     failed: list[dict[str, Any]] = field(default_factory=list)
     strikes: dict[str, _ShareStrike] = field(default_factory=dict)
+    settling: dict[str, dt.datetime] = field(default_factory=dict)
+    released: set[str] = field(default_factory=set)
     share_waits: dict[str, int] = field(default_factory=dict)
     enqueue_errors: list[str] = field(default_factory=list)
     # Bundles an unrecognised failure took out of both lanes for this window.
@@ -735,6 +750,7 @@ class _Window:
                 if self._verified(bundle_id):
                     self.night.flushed.append(bundle_id)
                     self.night.strikes.pop(bundle_id, None)
+                    self.night.settling.pop(bundle_id, None)
                     self.night.failing = False
                     continue
                 stop = self._other(bundle_id, _LANE_FLUSH, _KIND_UNVERIFIED, _TEXT_UNVERIFIED)
@@ -760,15 +776,26 @@ class _Window:
         if job.status == JobStatus.SUCCEEDED.value and self._verified(bundle_id):
             self.night.repaired.append(bundle_id)
             self.night.strikes.pop(bundle_id, None)
+            self.night.settling.pop(bundle_id, None)
             self.night.failing = False
             return None
         reason, message = self._condition_text(bundle_id)
         text = job.last_error or message or _TEXT_REPAIR_UNVERIFIED
-        return self._classified(bundle_id, _LANE_REPAIR, reason or job.status, text)
+        return self._classified(bundle_id, _LANE_REPAIR, reason or job.status, text, job=job)
 
     def _classified(
-        self, bundle_id: str, lane: str, kind: str, text: str, *, share_unwell: bool = False
+        self,
+        bundle_id: str,
+        lane: str,
+        kind: str,
+        text: str,
+        *,
+        share_unwell: bool = False,
+        job: _EndedJob | None = None,
     ) -> _Stop | None:
+        settling_text = self._settling(bundle_id, lane, kind, text, job)
+        if settling_text is not None:
+            return self._wait_settling(bundle_id, lane, kind, settling_text)
         failure_class = classify_failure(kind, text, probe=self._probe)
         if failure_class == CLASS_CLAIM_LOST:
             return None
@@ -801,6 +828,100 @@ class _Window:
             return _Stop(_STOP_FOR_CLASS[failure_class], text)
         return self._other(bundle_id, lane, kind, text)
 
+    def _settling(
+        self, bundle_id: str, lane: str, kind: str, text: str, job: _EndedJob | None
+    ) -> str | None:
+        """Return the winning refusal's text only when this lane proves settling."""
+        if lane == _LANE_REPAIR:
+            if job is None or job.status != JobStatus.FAILED.value:
+                return None
+            with Session(self.engine) as session:
+                row = session.execute(
+                    select(ReconciliationCondition.message)
+                    .join(JobAttempt, JobAttempt.id == ReconciliationCondition.last_attempt_id)
+                    .where(
+                        ReconciliationCondition.domain == bundle_copy.DOMAIN,
+                        ReconciliationCondition.target_key == bundle_id,
+                        ReconciliationCondition.condition == CONDITION_BACKOFF,
+                        ReconciliationCondition.reason == REASON_MEDIA_SETTLING,
+                        JobAttempt.job_id == job.job_id,
+                    )
+                ).first()
+            return None if row is None else (row[0] or "")
+        if kind in (_KIND_CLAIM_LOST, _KIND_SHARE):
+            return None
+        if kind == _KIND_SEALED_WITHOUT_COPY:
+            return (
+                text if text.startswith(f"sealed with no copy: {REASON_MEDIA_SETTLING}: ") else None
+            )
+        return text if is_settling(text) else None
+
+    def _wait_settling(self, bundle_id: str, lane: str, kind: str, text: str) -> _Stop | None:
+        """Watch in place, sharing one cutoff across both lanes and all backends."""
+        first = self.night.settling.setdefault(bundle_id, self.now())
+        cutoff = min(self.until, first + dt.timedelta(seconds=SETTLE_LIMIT_SECONDS))
+
+        def at_cutoff() -> _Stop | None:
+            # The deadline wins a tie and leaves the batch pending.
+            if cutoff == self.until:
+                return _Stop(STOP_DEADLINE)
+            return self._other(bundle_id, lane, kind, text)
+
+        def wait_once() -> None:
+            remaining = (cutoff - self.now()).total_seconds()
+            if remaining > 0:
+                self._wait(min(BAY_POLL_SECONDS, remaining))
+
+        if self.now() >= cutoff:
+            return at_cutoff()
+        operation_id = settling_operation_id(text)
+        if operation_id is None:
+            wait_once()
+            return at_cutoff() if self.now() >= cutoff else None
+
+        nonanswers = 0
+        while True:
+            if self.now() >= cutoff:
+                return at_cutoff()
+            answer = self._readiness_round(operation_id, cutoff)
+            if self.now() >= cutoff:
+                return at_cutoff()
+            if answer == "failed":
+                return self._other(bundle_id, lane, kind, text)
+            if answer == "ready":
+                return None
+            nonanswers += 1
+            if nonanswers >= 2 and operation_id not in self.night.released:
+                self.night.released.add(operation_id)
+                return None
+            wait_once()
+            if self.now() >= cutoff:
+                return at_cutoff()
+
+    def _readiness_round(self, operation_id: str, cutoff: dt.datetime) -> str:
+        """Ask every reporter with the remaining budget; a failed watch wins."""
+        backends: list[Any] = []
+        with Session(self.engine) as session:
+            for row in session.scalars(select(Backend).order_by(Backend.id)):
+                try:
+                    backends.append(factory.backend_from_row(row))
+                except Exception as exc:
+                    self._name_unbuildable(row, exc)
+        answers: set[str] = set()
+        for backend in backends:
+            if not isinstance(backend, _ReadinessReporter):
+                continue
+            remaining = (cutoff - self.now()).total_seconds()
+            if remaining <= 0:
+                break
+            answers.add(backend.media_readiness_outcome(operation_id, timeout_s=remaining))
+            if self.now() >= cutoff:
+                break
+        for answer in ("failed", "ready", "not-found"):
+            if answer in answers:
+                return answer
+        return "unanswered"
+
     def _other(
         self, bundle_id: str, lane: str, kind: str, text: str, tries: int | None = None
     ) -> _Stop | None:
@@ -819,6 +940,7 @@ class _Window:
             entry["tries"] = tries
         self.night.failed.append(entry)
         self.night.strikes.pop(bundle_id, None)
+        self.night.settling.pop(bundle_id, None)
         if seen:
             # A further failure of a bundle already skipped is recorded, not counted.
             return None

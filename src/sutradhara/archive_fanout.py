@@ -165,6 +165,11 @@ def _project_copy_problems(
     session: Session, bundle_id: str
 ) -> tuple[ConditionProjection | None, tuple[str, ...]]:
     """Combine this run and every identity's ledger using the fixed precedence."""
+    from dataclasses import replace
+
+    from sutradhara.jobs.reconcilers.conditions import REASON_MEDIA_SETTLING
+    from sutradhara.media_readiness import is_settling
+
     problems = {
         pool: value
         for (bundle, pool), value in session.info.get("bundle_copy_problems", {}).items()
@@ -222,6 +227,13 @@ def _project_copy_problems(
             )
     if not problems:
         return None, ()
+    for pool_id, problem in problems.items():
+        if (
+            problem.condition == CONDITION_BACKOFF
+            and problem.reason == "transient-backend-failure"
+            and is_settling(problem.message or "")
+        ):
+            problems[pool_id] = replace(problem, reason=REASON_MEDIA_SETTLING)
     precedence = {
         CONDITION_BLOCKED: (
             "copy-identity-conflict",
@@ -233,6 +245,7 @@ def _project_copy_problems(
             "write-outcome-unknown",
             "write-unresolved",
             "transient-backend-failure",
+            REASON_MEDIA_SETTLING,
         ),
     }
     winner = min(
