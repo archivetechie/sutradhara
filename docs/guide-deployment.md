@@ -135,9 +135,12 @@ stored copy also holds the files read out of it. A plaintext REM artifact with
 an object id, written through the Remanence adapter, is not copied again: the
 daemon hard-links the built file into its spool and reads it there. An encrypted
 batch is still streamed, and the daemon may hold one more copy while writing it.
-At startup, a worker looks in the same work root and removes batch work folders
-left by ended runs of this version. It leaves folders held by live runs and
-folders from older versions, which have no marker.
+At startup, a worker looks in the currently configured work root and removes a
+batch work folder only when no live run holds its lock and its marker matches
+the folder. It leaves a folder that was never marked, folders in a former work
+root after the setting changes, and folders from older versions, which have no
+marker; an operator removes those. Only the worker's own user should be able to
+create or rename entries in the work root.
 
 The work folder is private to the user that makes it, so the Remanence daemon
 must run as the same user as the worker for the in-place hand-over. The sample

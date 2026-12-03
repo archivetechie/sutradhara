@@ -254,6 +254,7 @@ def _healthy(engine, bundle_id, stored_size, diagnostic=None):
 
 def test_t1_canonical_write_and_readback(engine, tmp_path, monkeypatch):
     """A two-member map build is stored as built with matching IDs and digest."""
+    monkeypatch.delenv("SUTRA_BUNDLE_WORK_DIR", raising=False)
     bundle_id, _ = _two_member_bundle(engine, tmp_path)
     store = _Store()
     artifacts = []
@@ -353,7 +354,7 @@ def test_t1c_interrupt_aborts_before_cleanup(engine, tmp_path, monkeypatch, abor
 
     def interrupt_abort(*args):
         calls.append(args)
-        assert store.local_path.is_file()
+        store.source_exists_on_abort.append(store.local_path.is_file())
         raise SystemExit("abort interrupted")
 
     monkeypatch.setattr(BatchWriter, "checkpoint", interrupt)
@@ -364,6 +365,7 @@ def test_t1c_interrupt_aborts_before_cleanup(engine, tmp_path, monkeypatch, abor
             _flush(engine, bundle_id, backend)
     if abort_interrupt:
         assert len(calls) == 1
+        assert store.source_exists_on_abort == [True]
     else:
         assert store.aborts == 1
         assert store.source_exists_on_abort == [True]

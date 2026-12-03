@@ -30,6 +30,7 @@ def temp_root(tmp_path, monkeypatch):
         root = Path(raw)
         monkeypatch.setenv("TMPDIR", str(root))
         monkeypatch.setattr(tempfile, "tempdir", str(root))
+        monkeypatch.delenv("SUTRA_BUNDLE_WORK_DIR", raising=False)
         yield root
 
 
@@ -605,7 +606,7 @@ def test_t2_invalid_setting_makes_nothing(temp_root, tmp_path, monkeypatch, even
     monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", value)
     expected = (
         "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
-        f"that is not a symbolic link, not {value!r}"
+        f"that is not a symbolic link and has no '..' component, not {value!r}"
     )
     before = sorted(tmp_path.rglob("*"))
     temporary_before = sorted(temp_root.rglob("*"))
@@ -659,7 +660,7 @@ def test_t2_invalid_setting_flush_preserves_bundle(temp_root, tmp_path, monkeypa
             _flush(engine, bundle_id, backend)
         assert str(caught.value) == (
             "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
-            "that is not a symbolic link, not 'relative-work'"
+            "that is not a symbolic link and has no '..' component, not 'relative-work'"
         )
         with session_scope(engine) as session:
             assert session.get(Bundle, bundle_id).status == before
@@ -667,3 +668,56 @@ def test_t2_invalid_setting_flush_preserves_bundle(temp_root, tmp_path, monkeypa
         assert list(temp_root.glob("sutradhara-bundle-*")) == []
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("entry_point", "through_link"),
+    [("maker", False), ("sweep", False), ("maker", True)],
+    ids=["maker-dotdot", "sweep-dotdot", "maker-link-dotdot"],
+)
+def test_fix1_dotdot_setting_is_rejected(
+    temp_root, tmp_path, monkeypatch, events, entry_point, through_link
+):
+    """Reject dot-dot before mkdtemp can create a folder under a different spelling."""
+    ancestor = tmp_path / "a"
+    ancestor.mkdir()
+    (tmp_path / "work").mkdir()
+    if through_link:
+        target = tmp_path / "x" / "y"
+        target.mkdir(parents=True)
+        (tmp_path / "x" / "work").mkdir()
+        (ancestor / "link").symlink_to(target, target_is_directory=True)
+        root = ancestor / "link" / ".." / "work"
+        assert not (ancestor / "work").exists()
+    else:
+        root = ancestor / ".." / "work"
+    # All three former validation checks accept this spelling.
+    assert root.is_absolute()
+    assert root.is_dir()
+    assert not root.is_symlink()
+    value = str(root)
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", value)
+    expected = (
+        "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
+        f"that is not a symbolic link and has no '..' component, not {value!r}"
+    )
+    before = sorted(tmp_path.rglob("*"))
+    temporary_before = sorted(temp_root.rglob("*"))
+    if entry_point == "maker":
+        with (
+            pytest.raises(ValueError, match="SUTRA_BUNDLE_WORK_DIR") as caught,
+            work_dirs.bundle_work_dir("sutradhara-bundle-dotdot-"),
+        ):
+            pass
+        assert str(caught.value) == expected
+        assert events == []
+    else:
+        assert work_dirs.sweep_leftover_work_dirs() == []
+        assert events == [
+            (
+                "bundle_work_dir_left",
+                {"path": value, "reason": "invalid-setting", "error": expected},
+            )
+        ]
+    assert sorted(tmp_path.rglob("*")) == before
+    assert sorted(temp_root.rglob("*")) == temporary_before

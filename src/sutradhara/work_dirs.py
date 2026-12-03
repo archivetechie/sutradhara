@@ -28,10 +28,15 @@ def _work_root() -> Path:
     if not value:
         return Path(tempfile.gettempdir())
     root = Path(value)
-    if not root.is_absolute() or os.path.islink(root) or not os.path.isdir(root):
+    if (
+        not root.is_absolute()
+        or ".." in root.parts
+        or os.path.islink(root)
+        or not os.path.isdir(root)
+    ):
         raise ValueError(
             "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
-            f"that is not a symbolic link, not {value!r}"
+            f"that is not a symbolic link and has no '..' component, not {value!r}"
         )
     return root
 
