@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib
 import importlib.util
+import shutil
 import threading
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -160,6 +161,38 @@ def test_handover_folder_invalid_settings(client, site, monkeypatch, setting, va
     assert response.status_code == 503, response.text
     assert response.json()["detail"]["error"] == "incoming_not_configured"
     assert setting in response.json()["detail"]["detail"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [("SUTRA_HANDOVER_DATE_FORMAT", "%Q"), ("SUTRA_WINDOW_TIMEZONE", "Invalid/Zone")],
+)
+@pytest.mark.parametrize("level", ["empty_root", "hidden_root", "empty_parent", "hidden_parent"])
+def test_handover_invalid_settings_without_visible_rows(
+    client, site, monkeypatch, setting, value, level
+):
+    """Date configuration is validated even when no folder row will be built."""
+    _pin_date(monkeypatch)
+    root = site.source.parent
+    site.landing = site.landing.rename(site.share / site.landing.name)
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(site.landing))
+    shutil.rmtree(site.source)
+    parent = root / "Batch" if level.endswith("parent") else root
+    if parent != root:
+        parent.mkdir()
+    if level.startswith("hidden"):
+        (parent / ".hidden").mkdir()
+    params = {} if parent == root else {"parent": parent.name}
+    valid = client.get(LIST, params=params)
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["folders"] == []
+    monkeypatch.setenv(setting, value)
+    response = client.get(LIST, params=params)
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"] == {
+        "error": "incoming_not_configured",
+        "detail": f"Check {setting}.",
+    }
 
 
 @pytest.mark.parametrize(
@@ -357,3 +390,35 @@ def test_host_unreadable_meminfo(api_engine, monkeypatch, tmp_path):
     _, proc, _, _ = _fake_host(monkeypatch, tmp_path)
     (proc / "meminfo").unlink()
     assert _host_response(_resources(api_engine)) is None
+
+
+def test_host_undecodable_interface_preserves_valid_figures_and_pools(
+    api_engine, monkeypatch, tmp_path, caplog
+):
+    """An unrelated bad name cannot hide a configured link or scheduler pools."""
+    _, proc, sys, clock = _fake_host(monkeypatch, tmp_path)
+    monkeypatch.setenv("SUTRA_CONSOLE_NETWORK", "zeta=Archive")
+    client = _resources(api_engine)
+    first = client.get(RESOURCES, headers=auth_headers("viewer"))
+    assert first.status_code == 200, first.text
+    pools = first.json()["pools"]
+    assert pools
+    _network(proc, sys, {"zeta": (1400, 2600, "up")})
+    netdev = proc / "net" / "dev"
+    netdev.write_bytes(netdev.read_bytes() + b" \xff: 123 0 0 0 0 0 0 0 456 0 0 0 0 0 0 0\n")
+    for received, sent in [(200.0, 300.0), (0.0, 0.0)]:
+        clock[0] += 2
+        response = client.get(RESOURCES, headers=auth_headers("viewer"))
+        assert response.status_code == 200, response.text
+        assert response.json()["pools"] == pools
+        assert response.json()["host"]["network"] == [
+            {
+                "interface": "zeta",
+                "label": "Archive",
+                "received_bytes_per_second": received,
+                "sent_bytes_per_second": sent,
+            }
+        ]
+    warnings = [record for record in caplog.records if record.name == "sutradhara.api.host_figures"]
+    assert len(warnings) == 1
+    assert "undecodable" in warnings[0].message

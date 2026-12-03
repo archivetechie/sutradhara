@@ -44,28 +44,36 @@ def _memory() -> dict[str, int] | None:
 
 
 def _counters() -> dict[str, tuple[int, int]]:
-    """Read receive/transmit byte counters; unavailable networking gives no rows."""
+    """Read byte counters, skipping individual names that cannot decode as UTF-8."""
     try:
-        lines = (PROC_ROOT / "net" / "dev").read_text().splitlines()
+        lines = (PROC_ROOT / "net" / "dev").read_bytes().splitlines()
     except OSError:
         return {}
     counters = {}
     for line in lines:
-        name, separator, raw = line.rpartition(":")
+        name, separator, raw = line.rpartition(b":")
         fields = raw.split()
         if not separator or len(fields) < 16:
+            continue
+        try:
+            interface = name.strip().decode("utf-8")
+        except UnicodeDecodeError:
+            _warn_once(
+                ("undecodable", name.hex()),
+                "Skipping console network interface with an undecodable name",
+            )
             continue
         try:
             received, sent = int(fields[0]), int(fields[8])
         except ValueError:
             continue
         if received >= 0 and sent >= 0:
-            counters[name.strip()] = (received, sent)
+            counters[interface] = (received, sent)
     return counters
 
 
 def _warn_once(key: tuple[str, str], message: str, *args: object) -> None:
-    """Log an operator configuration problem once while holding the sample lock."""
+    """Log a console network problem once while holding the sample lock."""
     if key not in _warned:
         _warned.add(key)
         LOG.warning(message, *args)
