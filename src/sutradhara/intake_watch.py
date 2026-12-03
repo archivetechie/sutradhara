@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import hashlib
 import logging
 import time
 from collections.abc import Callable
@@ -18,9 +19,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import make_engine, make_session_factory
 from sutradhara.catalog.types import IntakeStatus
 from sutradhara.grpc.store import GrpcIntake
@@ -53,6 +55,7 @@ TERMINAL_MARKERS = (
 ROUTE_REGISTER_STATUSES = {"ready", "already-registered", "quarantined"}
 VERIFICATION_PROGRESS_PASSES = 1
 VERIFICATION_PROGRESS_INTERVAL = 0.5
+HELD_VERDICT_MAX_AGE_SECONDS = 600
 logger = logging.getLogger(__name__)
 
 SleepFn = Callable[[float], None]
@@ -105,12 +108,15 @@ class WatchEvent:
 
 @dataclass
 class WatchState:
-    """In-memory stability and error state for a running watcher process."""
+    """In-memory stability, held verdicts and error state for a running watcher process."""
 
     snapshots: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], int]] = field(
         default_factory=dict
     )
     error_counts: dict[Path, int] = field(default_factory=dict)
+    held_verdicts: dict[Path, tuple[tuple[tuple[str, str, int, int], ...], WatchEvent, float]] = (
+        field(default_factory=dict)
+    )
 
 
 def process_landing_once(
@@ -134,6 +140,9 @@ def process_landing_once(
     """Run one watcher pass, sleeping internally only to satisfy stable polls."""
 
     root = Path(landing_root).resolve()
+    refusal = _staging_root_refusal(root)
+    if refusal is not None:
+        return [refusal]
     final_cache_root = Path(cache_root).resolve() if cache_root else root / ".sutradhara-cache"
     current_state = state or WatchState()
     factory = _session_factory(engine=engine, session_factory=session_factory)
@@ -201,6 +210,11 @@ def watch_landing(
     """Run the foreground polling loop until stopped."""
 
     root = Path(landing_root).resolve()
+    refusal = _staging_root_refusal(root)
+    if refusal is not None:
+        if on_event is not None:
+            on_event(refusal)
+        return [refusal]
     final_cache_root = Path(cache_root).resolve() if cache_root else root / ".sutradhara-cache"
     current_state = WatchState()
     factory = _session_factory(engine=engine, session_factory=session_factory)
@@ -250,6 +264,20 @@ def watch_landing(
             sleep(interval_seconds)
         emit(WatchEvent(event="watch-stop", path=root))
     return events
+
+
+def _staging_root_refusal(root: Path) -> WatchEvent | None:
+    """Refuse resolved staging roots and descendants before any watcher side effects."""
+
+    if any(part.casefold().startswith(".adopt-") for part in root.parts):
+        return WatchEvent(
+            event="intake-error",
+            path=root,
+            status="error",
+            reason="ValueError",
+            error="adoption staging cannot be a watch root",
+        )
+    return None
 
 
 def _share_unavailable(root: Path) -> WatchEvent | None:
@@ -332,6 +360,8 @@ def _run_scan(
                 error=str(exc),
             )
         ]
+    for departed in state.held_verdicts.keys() - set(candidates):
+        del state.held_verdicts[departed]
     for candidate in candidates:
         events.append(
             _process_candidate(
@@ -365,6 +395,9 @@ def _process_candidate(
     cloud_pool_id: str,
     state: WatchState,
 ) -> WatchEvent:
+    """Reuse only unchanged incomplete verdicts; all other outcomes discard the memo."""
+
+    held_verdict = state.held_verdicts.pop(candidate, None)
     if (candidate / ".receiving.json").exists():
         return WatchEvent(
             event="intake-skipped", path=candidate, status="skipped", reason="active-receive"
@@ -385,9 +418,17 @@ def _process_candidate(
 
     progress = _VerificationProgressWriter(candidate)
     try:
-        refusal = _check_landing_root(candidate, session_factory)
+        refusal, terminal = _check_landing_root(candidate, session_factory)
         if refusal is not None:
             return refusal
+        if (
+            held_verdict is not None
+            and not terminal
+            and held_verdict[0] == state.snapshots[candidate][0]
+            and time.monotonic() - held_verdict[2] < HELD_VERDICT_MAX_AGE_SECONDS
+        ):
+            state.held_verdicts[candidate] = held_verdict
+            return held_verdict[1]
         attempt = _inspect_with_retries(
             candidate,
             session_factory=session_factory,
@@ -415,6 +456,25 @@ def _process_candidate(
                 status="retry",
                 reason="not-stable",
             )
+        if inspection.status == "incomplete":
+            event = WatchEvent(
+                event="intake-validation-retry",
+                path=candidate,
+                intake_id=inspection.intake_id,
+                status=inspection.status,
+                reason=inspection.reason or "bag-incomplete",
+                details=inspection.details,
+            )
+            if (
+                _snapshot_is_unchanged(candidate, state)
+                and (MANIFEST_NAME, "parsed", 0, 0) in state.snapshots[candidate][0]
+            ):
+                state.held_verdicts[candidate] = (
+                    state.snapshots[candidate][0],
+                    event,
+                    time.monotonic(),
+                )
+            return event
     except Exception as exc:
         if is_transient_share_error(exc):
             return WatchEvent(
@@ -446,15 +506,6 @@ def _process_candidate(
             attempt=attempt,
             progress=progress,
         )
-    if inspection.status == "incomplete":
-        return WatchEvent(
-            event="intake-validation-retry",
-            path=candidate,
-            intake_id=inspection.intake_id,
-            status=inspection.status,
-            reason=inspection.reason or "bag-incomplete",
-            details=inspection.details,
-        )
     return WatchEvent(
         event="intake-error",
         path=candidate,
@@ -467,25 +518,35 @@ def _process_candidate(
 
 def _check_landing_root(
     candidate: Path, session_factory: sessionmaker[Session] | Callable[[], Session]
-) -> WatchEvent | None:
-    """Leave the owning receive intent untouched if this delivery is in another root."""
+) -> tuple[WatchEvent | None, bool]:
+    """Check root identity and terminal catalog status in the same read session."""
 
     session = session_factory()
     try:
+        status = session.scalar(
+            select(Intake.status).where(Intake.intake_id == candidate.resolve().name)
+        )
+        terminal = status in {
+            IntakeStatus.REGISTERED,
+            IntakeStatus.QUARANTINED,
+        }
         row = session.get(GrpcIntake, candidate.name)
         if row is None or not isinstance(row.landing_root, str) or not row.landing_root:
-            return None
+            return None, terminal
         row_root = Path(row.landing_root).resolve()
         parent = candidate.resolve().parent
         if row_root == parent:
-            return None
-        return WatchEvent(
-            event="intake-identity-refused",
-            path=candidate,
-            intake_id=candidate.name,
-            status="refused",
-            reason="landing-root",
-            error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+            return None, terminal
+        return (
+            WatchEvent(
+                event="intake-identity-refused",
+                path=candidate,
+                intake_id=candidate.name,
+                status="refused",
+                reason="landing-root",
+                error=f"identity: receive row landing root {str(row_root)!r} is not the delivery's parent {str(parent)!r}",
+            ),
+            terminal,
         )
     finally:
         session.close()
@@ -728,6 +789,8 @@ def _snapshot_is_unchanged(candidate: Path, state: WatchState) -> bool:
 
 
 def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...]:
+    """Observe filesystem metadata plus manifest parse outcome and parsed-content digest."""
+
     entries: list[tuple[str, str, int, int]] = []
     for name in (
         "intake.json",
@@ -744,13 +807,19 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
             for path in sorted(payload_root.rglob("*")):
                 _append_path_snapshot(entries, path, path.relative_to(candidate).as_posix())
     data_root = candidate / DATA_DIR_NAME
+    _append_path_snapshot(entries, data_root, DATA_DIR_NAME)
+    if not data_root.exists():
+        _append_absent(entries, DATA_DIR_NAME)
     manifest_path = candidate / MANIFEST_NAME
     try:
         manifest = read_manifest_sha256(manifest_path)
     except Exception:
-        if not data_root.exists():
-            _append_absent(entries, DATA_DIR_NAME)
+        entries.append((MANIFEST_NAME, "unreadable", 0, 0))
     else:
+        # Synthetic entries distinguish successful parsing and same-metadata repairs.
+        entries.append((MANIFEST_NAME, "parsed", 0, 0))
+        digest = hashlib.sha256(repr(sorted(manifest.items())).encode("utf-8")).hexdigest()
+        entries.append((MANIFEST_NAME, f"sha256:{digest}", 0, 0))
         for relpath in sorted(manifest):
             try:
                 payload_path = safe_payload_path(data_root, relpath)
