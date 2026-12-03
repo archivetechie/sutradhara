@@ -437,7 +437,7 @@ def test_a_later_registration_never_overwrites_the_start(adopt_site, tmp_path: P
         row = session.get(Intake, received.intake_id)
         assert row.status == "quarantined"
         assert _utc(row.receive_started_at) == first
-    # The repair: the payload as received, no marker, and a sentinel a resume rewrote.
+    # The repair: the payload as received, no marker, and a repaired sentinel with a later start.
     clip.write_bytes(b"video")
     (received.intake_dir / "intake.quarantined.json").unlink()
     sentinel_path = received.intake_dir / "intake.json"

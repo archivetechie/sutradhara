@@ -211,7 +211,14 @@ def test_settling_window_rebuilds_by_name(engine, tmp_path, monkeypatch, phase):
     assert repair_folder in repair.path.parents
     assert store.record is not None
     assert store.pending is None
-    assert store.record.object_id == repair.messages[0].canonical_local_start.expected_object_id
+    assert (
+        repair.messages[0].canonical_local_start.expected_object_id
+        == UUID(store.inspected["object_id"]).bytes
+    )
+    assert (
+        repair.messages[0].canonical_local_start.expected_caller_object_id
+        == store.inspected["caller_object_id"]
+    )
     assert store.record.content_sha256 == repair.digest
     assert night.verified(batch)
     assert list(work_root.iterdir()) == []
