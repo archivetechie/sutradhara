@@ -581,12 +581,31 @@ def _inspect_child(
 
 
 def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved) -> dict[str, Any]:
+    """Build every folder row, including its predicted hand-over destination."""
+    from sutradhara import handover_fs
+    from sutradhara.retention import handover_date_folder
+
+    now = _now()
+    try:
+        date = handover_date_folder(
+            str(config.incoming.joinpath(*segments)), now
+        ) or handover_fs.date_folder(now)
+    except ValueError as exc:
+        setting = str(exc).split(" ", 1)[0]
+        LOG.exception("Incoming configuration failed at %s", setting)
+        _error(503, "incoming_not_configured", f"Check {setting}.")
+    team = (
+        config.team.relative_to(config.share)
+        if config.team.is_relative_to(config.share)
+        else config.team
+    )
     inspection = result.inspection
     state = "refused" if inspection is None else "ready" if result.ready else "still_being_written"
     return {
         "id": "/".join(segments),
         "name": segments[-1],
         "path": config.incoming.relative_to(config.share).joinpath(*segments).as_posix(),
+        "handover_folder": team.joinpath(date).as_posix(),
         "state": state,
         "eligible": state == "ready",
         "size_bytes": inspection.size_bytes if inspection is not None else None,
@@ -649,11 +668,32 @@ def _viewer(request: Request) -> str:
     return identity.operator_username
 
 
+def _check_handover_date_settings() -> None:
+    """Reject invalid date settings before reading any incoming level, even an empty one."""
+    from sutradhara import handover_fs
+
+    try:
+        handover_fs.date_folder(_now())
+    except ValueError as exc:
+        setting = str(exc).split(" ", 1)[0]
+        LOG.exception("Incoming configuration failed at %s", setting)
+        _error(503, "incoming_not_configured", f"Check {setting}.")
+
+
+@router.get("/intake-adoptions/current")
+def current_adoption(request: Request) -> dict[str, Any]:
+    """Read only this app's Receive slot, independently of incoming configuration."""
+    _viewer(request)
+    state: _IncomingState = request.app.state.incoming
+    return {"as_of": _iso(_now()), "adoption": state.adoption()}
+
+
 @router.get("/incoming-folders")
 def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]:
     """The folders directly inside `parent`, or inside the incoming root without one."""
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
+    _check_handover_date_settings()
     state: _IncomingState = request.app.state.incoming
     above: tuple[str, ...] = ()
     if parent is not None:
@@ -698,6 +738,7 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
 def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
+    _check_handover_date_settings()
     segments = _parse_id(folder_id)
     if segments is None:
         _error(404, "not_found", "This incoming folder was not found.")

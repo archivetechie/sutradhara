@@ -1751,6 +1751,19 @@ def _dated_ancestor(source_ref: str | None) -> str | None:
     return None
 
 
+def handover_date_folder(source_ref: str | None, started: dt.datetime | None) -> str | None:
+    """Share the hand-over's date choice with the console, without reading the share.
+
+    A dated ancestor wins even without a receive start. Otherwise use the
+    site's day of the start, when known; an intake id's fallback stays with
+    the delivery-specific caller.
+    """
+    ancestor = _dated_ancestor(source_ref)
+    if ancestor is not None:
+        return ancestor
+    return handover_fs.date_folder(started) if started is not None else None
+
+
 def _delivery_date_folder(row: Intake, *, started: dt.datetime | None = None) -> str | None:
     """The name of a delivery's date folder; the one place it is decided.
 
@@ -1759,13 +1772,11 @@ def _delivery_date_folder(row: Intake, *, started: dt.datetime | None = None) ->
     Nothing else is a date: no day is guessed. ``started`` is the start the
     catch-up's dry run would fill, used only while the row has none.
     """
-    ancestor = _dated_ancestor(row.source_ref)
+    ancestor = handover_date_folder(
+        row.source_ref, row.receive_started_at if row.receive_started_at is not None else started
+    )
     if ancestor is not None:
         return ancestor
-    if row.receive_started_at is not None:
-        started = row.receive_started_at
-    if started is not None:
-        return handover_fs.date_folder(started)
     day = _intake_id_day(row.intake_id)
     return handover_fs.date_folder(day) if day is not None else None
 

@@ -106,6 +106,7 @@ def test_list_ready_and_hidden_children(client, site):
         "id",
         "name",
         "path",
+        "handover_folder",
         "state",
         "eligible",
         "size_bytes",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from typing import Any
+from unittest.mock import ANY
 
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
@@ -233,7 +234,8 @@ def test_resources_complete_pool_enumeration_from_worker_config(api_engine: Engi
             {"pool": "gpu", "capacity": 1, "in_use": 0, "waiting": 1},
             {"pool": "io", "capacity": 2, "in_use": 1, "waiting": 1},
             {"pool": "tape_drive", "capacity": 0, "in_use": 0, "waiting": 0},
-        ]
+        ],
+        "host": ANY,
     }
 
 

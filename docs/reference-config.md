@@ -75,6 +75,16 @@ a protected directory inside incoming is allowed and hidden, but a protected
 root cannot contain incoming. Invalid configuration refuses the whole request,
 even when incoming is empty.
 
+`GET /api/ui/intake-adoptions/current` checks only viewer permission and the
+app's in-memory Receive slot; it does not require the incoming configuration.
+
+### Console
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUTRA_CONSOLE_HOST_NAME` | machine's short host name | Machine label in `GET /api/ui/resources`'s `host` figures. Read on every request. (`api/host_figures.py`) |
+| `SUTRA_CONSOLE_NETWORK` | up interfaces except `lo`, sorted and labelled by interface name | `iface=Label;iface=Label`: network interfaces to show, preserving order and labels. Read on every request. Missing configured interfaces are omitted and logged once; a malformed entry gives an empty network list and logs once. Rates are bytes per second against the process's previous reading, or null on the first reading or after more than 600 seconds. `host` is null when Linux memory figures cannot be read. (`api/host_figures.py`) |
+
 ### Hand-over
 
 | Variable | Default | Purpose |
