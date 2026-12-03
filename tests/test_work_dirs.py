@@ -218,7 +218,8 @@ def _assert_locked(path):
         os.close(descriptor)
 
 
-def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("configured", [False, True])
+def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch, configured):
     """The real build and batch-restore media call observe locked, marked roots."""
     from contextlib import contextmanager
 
@@ -236,9 +237,22 @@ def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch):
     create_all(engine)
     observed = []
     original_build = RemArchiveBuilder.build
+    work_root = temp_root
+    if configured:
+        work_root = tmp_path / "configured-work"
+        work_root.mkdir()
+        monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(work_root))
 
     def build(self, **kwargs):
         _assert_locked(kwargs["work_dir"])
+        folder = next(
+            p
+            for p in (kwargs["work_dir"], *kwargs["work_dir"].parents)
+            if p.name.startswith("sutradhara-bundle-")
+        )
+        assert folder.parent == work_root
+        if configured:
+            assert list(temp_root.glob("sutradhara-bundle-*")) == []
         observed.append("flush")
         return original_build(self, **kwargs)
 
@@ -253,8 +267,10 @@ def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch):
 
             @contextmanager
             def read(*args, **kwargs):
-                roots = list(temp_root.glob("sutradhara-bundle-restore-*"))
+                roots = list(work_root.glob("sutradhara-bundle-restore-*"))
                 assert len(roots) == 1
+                if configured:
+                    assert list(temp_root.glob("sutradhara-bundle-*")) == []
                 _assert_locked(roots[0])
                 observed.append("restore")
                 with original_read(*args, **kwargs) as chunks:
@@ -280,7 +296,8 @@ def test_w4_flush_and_restore_makers(temp_root, tmp_path, monkeypatch):
         engine.dispose()
 
 
-def test_w4_repair_maker(temp_root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("configured", [False, True])
+def test_w4_repair_maker(temp_root, tmp_path, monkeypatch, configured):
     """A rebuild after reading an existing copy holds the repair root's lock."""
     from sqlalchemy import select
 
@@ -295,10 +312,23 @@ def test_w4_repair_maker(temp_root, tmp_path, monkeypatch):
     create_all(engine)
     backend = _Backend()
     observed = []
+    work_root = temp_root
+    if configured:
+        work_root = tmp_path / "configured-work"
+        work_root.mkdir()
+        monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(work_root))
 
     class Builder(_OutputsBuilder):
         def build(self, **kwargs):
             _assert_locked(kwargs["work_dir"])
+            folder = next(
+                p
+                for p in (kwargs["work_dir"], *kwargs["work_dir"].parents)
+                if p.name.startswith("sutradhara-bundle-")
+            )
+            assert folder.parent == work_root
+            if configured:
+                assert list(temp_root.glob("sutradhara-bundle-*")) == []
             observed.append(kwargs["work_dir"])
             return super().build(**kwargs)
 
@@ -542,3 +572,98 @@ def test_g4_outer_error_names_resolved_root(temp_root, events, monkeypatch):
             },
         )
     ]
+
+
+def test_t2_sweep_uses_configured_root(temp_root, tmp_path, monkeypatch, events):
+    """The worker sweeps marked dead folders only in the configured work root."""
+    temporary = _dead_folder()
+    root = tmp_path / "configured-work"
+    root.mkdir()
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
+    configured = _dead_folder()
+    assert configured.parent == root
+    assert work_dirs.sweep_leftover_work_dirs() == [str(configured)]
+    assert temporary.is_dir()
+    assert not configured.exists()
+    assert events == [("bundle_work_dir_swept", {"path": str(configured)})]
+
+
+@pytest.mark.parametrize("kind", ["relative", "missing", "link", "link-slash"])
+def test_t2_invalid_setting_makes_nothing(temp_root, tmp_path, monkeypatch, events, kind):
+    """Both entry points reject the same raw value before creating any folder."""
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    link = tmp_path / "linked"
+    link.symlink_to(existing, target_is_directory=True)
+    monkeypatch.chdir(tmp_path)
+    value = {
+        "relative": "existing",
+        "missing": str(tmp_path / "missing"),
+        "link": str(link),
+        "link-slash": str(link) + "/",
+    }[kind]
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", value)
+    expected = (
+        "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
+        f"that is not a symbolic link, not {value!r}"
+    )
+    before = sorted(tmp_path.rglob("*"))
+    temporary_before = sorted(temp_root.rglob("*"))
+    with (
+        pytest.raises(ValueError, match="SUTRA_BUNDLE_WORK_DIR") as caught,
+        work_dirs.bundle_work_dir("sutradhara-bundle-invalid-"),
+    ):
+        pytest.fail("invalid setting reached the work body")
+    assert str(caught.value) == expected
+    assert work_dirs.sweep_leftover_work_dirs() == []
+    assert events == [
+        (
+            "bundle_work_dir_left",
+            {"path": value, "reason": "invalid-setting", "error": expected},
+        )
+    ]
+    assert sorted(tmp_path.rglob("*")) == before
+    assert sorted(temp_root.rglob("*")) == temporary_before
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_t2_default_root_for_maker_and_sweep(temp_root, monkeypatch, value):
+    """Unset and empty retain the process's temporary directory for both routes."""
+    if value is None:
+        monkeypatch.delenv("SUTRA_BUNDLE_WORK_DIR", raising=False)
+    else:
+        monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", value)
+    with work_dirs.bundle_work_dir("sutradhara-bundle-default-") as raw:
+        assert Path(raw).parent == temp_root
+    leftover = _marked(temp_root / "sutradhara-bundle-leftover")
+    assert work_dirs.sweep_leftover_work_dirs() == [str(leftover)]
+
+
+def test_t2_invalid_setting_flush_preserves_bundle(temp_root, tmp_path, monkeypatch):
+    """The real flush propagates the exact setting error before any claim or attempt."""
+    from sqlalchemy import select
+
+    from sutradhara.catalog.models import Bundle, BundleCopyWriteAttempt
+    from sutradhara.catalog.session import session_scope
+    from tests.test_archive_flush_map import _two_member_bundle
+    from tests.test_single_wrap import _flush
+
+    engine = make_engine(f"sqlite:///{tmp_path / 'invalid-setting.db'}")
+    create_all(engine)
+    try:
+        bundle_id, backend = _two_member_bundle(engine, tmp_path)
+        with session_scope(engine) as session:
+            before = session.get(Bundle, bundle_id).status
+        monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", "relative-work")
+        with pytest.raises(ValueError, match="SUTRA_BUNDLE_WORK_DIR") as caught:
+            _flush(engine, bundle_id, backend)
+        assert str(caught.value) == (
+            "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
+            "that is not a symbolic link, not 'relative-work'"
+        )
+        with session_scope(engine) as session:
+            assert session.get(Bundle, bundle_id).status == before
+            assert list(session.scalars(select(BundleCopyWriteAttempt))) == []
+        assert list(temp_root.glob("sutradhara-bundle-*")) == []
+    finally:
+        engine.dispose()

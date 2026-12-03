@@ -491,7 +491,8 @@ structural-fallback parsing discarded the real committed-copy set — an
 archive write could report zero durable copies while tape held the data
 fine.
 
-Remanence writes accept an optional `content_sha256` for the stored bytes.
+Ordinary Remanence writes, including encrypted batches, accept an optional
+`content_sha256` for the stored bytes.
 Archive fan-out and replication pass the digest they already compute when
 building or sealing the artifact. With this digest, the start message carries
 the declared size, matching SHA-256 digest fields, and replay capability.
@@ -510,6 +511,22 @@ Finish carries both SHA-256 digest fields. A supplied digest of any length other
 than 32 bytes is refused before any message is sent. Without a supplied
 digest, the start message omits these claims and Remanence spools and hashes
 the whole object before writing it to tape.
+
+A plaintext REM artifact with an object id, written through the Remanence
+adapter, is handed over by name with `canonical_local_start`. The start carries
+the file's absolute path, its size, its SHA-256 digest and the object and caller
+ids the build wrote into it. No chunk follows; Finish carries the digest. The
+daemon hard-links the built file into its spool and reads it there, so the batch
+lies on the fast disk once. Sutradhara does not read or hash the file while
+sending, never changes it once the start is sent, and removes its own name only
+after the session has checkpointed the object, or after the write failed and
+the session was given up. An interruption after the start attempts the abort
+before removing the work folder and preserves the original interruption even
+if the abort is interrupted. For a fresh append the daemon verifies the object
+it regenerates from the file against the digest before the object's first WRITE,
+and the bytes it hands to the drive before it commits. A matching retry checks
+the declarations without reading object bytes. Encrypted batches and other
+writes keep the ordinary streamed start described above.
 
 Every write also carries a `caller_object_id`, an opaque per-invocation
 identity Remanence uses to detect duplicate or conflicting writes across
