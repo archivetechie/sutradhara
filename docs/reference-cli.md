@@ -202,10 +202,10 @@ whose a folder is or how many copies of a delivery exist. These steps move nothi
 
 1. **Pause adoption and receiving.** For that landing root, wait until no `sutra intake adopt` is running and no
    Receive is in progress in the console (a running adoption has a hidden folder of its own). Stop every program
-   that sweeps or verifies it, and let any that is running finish first: `sutra serve` and `sutra serve-grpc`
-   (their hourly sweep removes stale receives), and `sutra receive sweep`, `sutra receive verify-pending` and the
-   `sutra-receive` client's `sweep`, `sweep-orphans` and `verify-pending`, timers included. Restart them after
-   step 5.
+   that sweeps or verifies it: `sutra serve` and `sutra serve-grpc` (their hourly sweep removes stale receives),
+   and `sutra receive sweep`, `sutra receive verify-pending` and the `sutra-receive` client's `sweep`,
+   `sweep-orphans` and `verify-pending`. Stop new launches first, timers included, then let any that is running
+   finish. Restart them after step 5.
 2. **Record what is there.** List the landing root and each entry whose name starts with `.adopt-`, in any case,
    without following links: `ls -la '<landing root>'`, and `ls -la '<landing root>/<entry>'` for an entry that is a
    real directory (`d`, not `l`). Note whether each entry holds a real directory named `data`, in any case, and the
@@ -217,9 +217,10 @@ whose a folder is or how many copies of a delivery exist. These steps move nothi
    else in it.
 4. **Move each hidden entry into it, keeping its name**, with the rename adoption itself uses, which never copies and
    never replaces. You need the absolute path of the Python of the Sutradhara installation that runs your `sutra`
-   command (ask whoever installed it if you do not know it). For each entry run
+   command (ask whoever installed it if you do not know it); `-I` below keeps that Python from loading code from the
+   folder you are in, and if the command reports that it cannot import `sutradhara`, stop. For each entry run
 
-   `'<that Python>' -c 'import sys; from sutradhara.handover_fs import rename_noreplace; rename_noreplace(sys.argv[1], sys.argv[2])' '<landing root>/<entry>' '<holder>/<entry>'`
+   `'<that Python>' -I -c 'import sys; from sutradhara.handover_fs import rename_noreplace; rename_noreplace(sys.argv[1], sys.argv[2])' '<landing root>/<entry>' '<holder>/<entry>'`
 
    Do not use `mv`: where a rename fails, `mv` copies and then deletes. Check with `ls -la` that the entry is in
    `<holder>` and gone from the landing root. On any error, or if a listing is unclear, stop and find which of the two
