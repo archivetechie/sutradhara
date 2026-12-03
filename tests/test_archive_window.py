@@ -484,6 +484,25 @@ def test_w10_share_faults_and_lost_claims_are_not_failures(engine, tmp_path, mon
     assert len(waits) >= 4
 
 
+def test_flush_named_t4_four_preclaim_failures_then_success(engine, tmp_path, monkeypatch):
+    """Four failed pre-claim probes must not set aside the batch."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    monkeypatch.setattr(archive_window, "probe_share", lambda paths, timeout_s: True)
+    answers = [False] * 4
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.probe_share",
+        lambda paths, timeout_s: (answers or [True]).pop(0),
+    )
+    result = night.run(seconds=1500)
+
+    assert result.line["failed"] == []
+    assert result.line["flushed"] == [first]
+    assert night.verified(first)
+    assert answers == []
+    assert len(night.jobs()) == 5
+
+
 # --- W11: bay and time ----------------------------------------------------------
 
 
@@ -1644,3 +1663,243 @@ def test_y5_a_deadline_passed_before_the_bay_is_asked_leaves_it_unasked(
     assert (result.stop_reason, result.exit_code) == ("deadline", 0)
     assert night.backend.bay_calls == []
     assert night.jobs() == []
+
+
+# --- FLUSH-NAMED-W: bounded batch failures and the tool's own words -----------
+
+
+def _named_record(stderr: str) -> str:
+    """The archive CLI's formatter record, including Python string escapes."""
+    return f"rem archive build failed (exit 1): command='rem archive build' stdout='' stderr={stderr!r}"
+
+
+def _named_builder(night: _Night, bundle_id: str, text: str) -> list[str]:
+    """Fail one batch through the real fan-out and retain calls across factories."""
+    calls: list[str] = []
+
+    class Builder(LocalArchiveBuilder):
+        def build(self, *, bundle, **kwargs):
+            calls.append(bundle.id)
+            if bundle.id == bundle_id:
+                raise RuntimeError(text)
+            return super().build(bundle=bundle, **kwargs)
+
+    night.builder = Builder
+    return calls
+
+
+def _named_healthy_probes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the cycle and the fan-out's independent probes healthy."""
+    monkeypatch.setattr(archive_window, "probe_share", lambda paths, timeout_s: True)
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda paths, timeout_s: True)
+
+
+def test_flush_named_t1_incident_sets_aside_the_batch_and_flushes_the_rest(
+    engine, tmp_path, monkeypatch
+):
+    """An input's persistent EAGAIN cannot monopolise the whole night."""
+    first, second, third = _due_bundles(engine, tmp_path, 3)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    said = "error: open input /x/f180.bin: Resource temporarily unavailable (os error 11)"
+    text = _named_record(said)
+    calls = _named_builder(night, first, text)
+
+    result = night.run(seconds=1200)
+
+    assert result.line["flushed"] == [second, third], "B flushed, then C"
+    assert night.verified(second)
+    assert night.verified(third)
+    assert calls.count(first) == 3
+    assert result.stop_reason == "deadline"
+    assert result.line["failed"] == [
+        {
+            "id": first,
+            "lane": "flush",
+            "kind": "ShareTransientError",
+            "text": text,
+            "tries": 3,
+            "said": said,
+        }
+    ]
+    assert result.line["share_waits"] == {"flush": 2}
+
+
+def test_flush_named_t2_key_preflight_is_bounded_per_batch(engine, tmp_path, monkeypatch):
+    """A preflight EIO never reaches the fan-out's post-failure probe."""
+    from sutradhara import archive_fanout
+    from sutradhara.archive_fanout import SealKeyUnavailable
+
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    real_preflight = archive_fanout.preflight_seal_keys
+    calls: list[str] = []
+
+    def preflight(targets, builder):
+        for _, target in targets:
+            if target.pool_id == "pool-w0":
+                calls.append(target.pool_id)
+                raise SealKeyUnavailable("key-epoch-unusable", "preflight failed (os error 5)")
+        return real_preflight(targets, builder)
+
+    monkeypatch.setattr(archive_fanout, "preflight_seal_keys", preflight)
+    result = night.run(seconds=1200)
+
+    assert result.line["flushed"] == [second], "B flushed"
+    assert night.verified(second)
+    (failure,) = result.line["failed"]
+    assert (failure["id"], failure["tries"]) == (first, 3)
+    assert failure["kind"] == "SealKeyUnavailable"
+    assert "said" not in failure
+    assert calls == ["pool-w0"] * 3
+
+
+def test_flush_named_t3_post_failure_outage_never_strikes(engine, tmp_path, monkeypatch):
+    """The fan-out's failed post-probe protects a batch through a long outage."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    monkeypatch.setattr(archive_window, "probe_share", lambda paths, timeout_s: True)
+    probes: list[bool] = []
+
+    def probe(paths, timeout_s):
+        answer = len(probes) % 2 == 0
+        probes.append(answer)
+        return answer
+
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", probe)
+    calls = _named_builder(night, first, "input unavailable (os error 11)")
+    result = night.run(seconds=1250)
+
+    assert result.line["failed"] == []
+    assert len(calls) == 5
+    assert probes == [True, False] * 5
+    assert night.status(first) == "open"
+    assert all(job.params["exclude"] == [] for job in night.jobs())
+    assert result.line["share_waits"] == {"flush": 5}
+
+
+def test_flush_named_t5_short_window_reports_the_remaining_strikes(engine, tmp_path, monkeypatch):
+    """Deadline expiry records pending tries without excluding the batch."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    said = "input temporarily unavailable (os error 11)"
+    text = "wrapper context " + "x" * 500 + " " + _named_record(said)
+    calls = _named_builder(night, first, text)
+    result = night.run(seconds=450)
+
+    assert result.line["failed"] == [
+        {
+            "id": first,
+            "lane": "flush",
+            "kind": "ShareTransientError",
+            "text": text[:500],
+            "said": said,
+            "tries": 2,
+            "pending": True,
+        }
+    ]
+    assert calls == [first, first]
+    assert result.stop_reason == "deadline"
+    assert result.line["share_waits"] == {"flush": 2}
+    assert all(job.params["exclude"] == [] for job in night.jobs())
+    assert night.status(first) == "open"
+
+
+def test_flush_named_t6w_real_builder_records_operator_words_at_once(engine, tmp_path, monkeypatch):
+    """Real CLI diagnostics reach both the failed entries and the stop detail."""
+    import subprocess
+
+    from sutradhara.archive_fanout import RemArchiveBuilder
+
+    first, second = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    rem = tmp_path / "rem"
+    rem.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rem.chmod(0o755)
+    said = "error: open input /x/m1.bin: Permission denied (os error 13)"
+    calls: list[list[str]] = []
+
+    def run(cmd, **kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=said)
+
+    monkeypatch.setattr("sutradhara.rem_archive_cli.run_managed", run)
+    night.builder = lambda: RemArchiveBuilder(rem_bin=rem)
+    result = night.run(seconds=900)
+
+    assert [entry.get("said") for entry in result.line["failed"]] == [said, said]
+    assert [entry["id"] for entry in result.line["failed"]] == [first, second]
+    assert all("tries" not in entry for entry in result.line["failed"])
+    assert len(calls) == 2
+    assert [job.kind for job in night.jobs()] == ["bundle-sweep"] * 2
+    assert result.stop_reason == "flush failed"
+    assert result.stop_detail == said
+    assert "share_waits" not in result.line
+
+
+def test_flush_named_t10a_waits_name_cycle_and_enqueue_causes(engine, tmp_path, monkeypatch):
+    """Probe and enqueue waits are counted independently in one window."""
+    night = _Night(engine, tmp_path, monkeypatch)
+    answers = [False]
+    monkeypatch.setattr(
+        archive_window, "probe_share", lambda paths, timeout_s: (answers or [True]).pop(0)
+    )
+    remaining = [True, True]
+
+    def enqueue():
+        if remaining:
+            remaining.pop()
+            raise RuntimeError("share unavailable (os error 11)")
+
+    night.on_enqueue = enqueue
+    result = night.run(seconds=1000)
+    assert result.line["share_waits"] == {"probe": 1, "enqueue": 2}
+    assert remaining == []
+    assert result.line["failed"] == []
+
+
+def test_flush_named_t10b_repair_share_wait_is_counted_without_a_strike(
+    engine, tmp_path, monkeypatch
+):
+    """The repair lane keeps its scheduling and retry rules after a share fault."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    _seal_without_copy(night, "pool-w0")
+    _set_condition(engine, first)
+    night.backend.refuse["pool-w0"] = ["input unavailable (os error 11)"]
+    result = night.run(seconds=900)
+
+    assert result.line["share_waits"] == {"repair": 1}
+    assert result.line["failed"] == []
+    assert result.line["repaired"] == [first]
+    assert night.verified(first)
+
+
+def test_flush_named_t11_verified_repair_drops_a_flush_strike(engine, tmp_path, monkeypatch):
+    """A roll followed by verified repair clears the earlier flush strike."""
+    (first,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    remaining = [True]
+
+    class Builder(LocalArchiveBuilder):
+        def build(self, **kwargs):
+            if remaining:
+                remaining.pop()
+                raise RuntimeError("input unavailable (os error 11)")
+            return super().build(**kwargs)
+
+    night.builder = Builder
+    night.backend.refuse["pool-w0"] = [ROLL]
+    result = night.run(seconds=1200)
+
+    assert result.line["rolled"] == [first]
+    assert result.line["repaired"] == [first]
+    assert result.line["flushed"] == []
+    assert night.verified(first)
+    assert [job.kind for job in night.jobs()] == ["bundle-sweep", "bundle-sweep", "bundle-repair"]
+    assert result.line["failed"] == []

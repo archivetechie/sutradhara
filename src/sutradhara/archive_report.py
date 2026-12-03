@@ -9,9 +9,11 @@ Remanence daemon that cannot be asked never fails the report.
 
 The site kit copies this output into a pack through a filter that drops lines
 holding certain words (the fixed text here uses none of them) and blanks long
-unbroken identifiers. So the report prints no file-system path, and beside
+unbroken identifiers. So the fixed text prints no file-system path, and beside
 every long identifier it prints a handle that survives: a tape's barcode, a
-delivery's label, a batch's short id.
+delivery's label, a batch's short id. A failure's reason is printed as the failing
+code worded it, and can name a file-system path, usually a share file a tool could
+not read.
 
 The period runs from the end of the last-but-one window in the log to now, or
 from the beginning while the log has fewer than two lines: nothing is stored
@@ -24,8 +26,9 @@ import datetime as dt
 import json
 import math
 import os
+import re
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -68,6 +71,7 @@ from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED, CONDITION_
 from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import occurrence_coverage
+from sutradhara.rem_archive_cli import visible_escapes
 from sutradhara.retention import retention_status
 
 _PREVIEW_FACT = "preview-v1"
@@ -77,6 +81,7 @@ _NIGHTS = 7
 _BARCODE_UNAVAILABLE = "barcode unavailable"
 _UNFINISHED_RECEIVES = ("aborted", "failed", "quarantined")
 _IN_CHUNK = 500
+_WAIT_CAUSES = ("probe", "enqueue", "flush", "repair")
 
 
 @runtime_checkable
@@ -84,6 +89,18 @@ class _TapeFactsReader(Protocol):
     """A backend that can read one tape's catalogue facts from its daemon."""
 
     def get_tape_facts(self, tape_uuid: bytes) -> Any: ...
+
+
+@dataclass(frozen=True)
+class _FailedEntry:
+    """One recorded attempt, with malformed fields replaced independently."""
+
+    id: str
+    lane: str
+    kind: str
+    reason: str
+    tries: int | None
+    pending: bool
 
 
 @dataclass(frozen=True)
@@ -99,6 +116,8 @@ class _WindowLine:
     repaired: tuple[str, ...]
     rolled: tuple[str, ...]
     failed: int
+    failed_entries: tuple[_FailedEntry, ...]
+    share_waits: tuple[tuple[str, int], ...]
     last_tape: str | None
 
 
@@ -122,13 +141,18 @@ class _Report:
         self.now = now
         self.start: dt.datetime | None = None
         self.tapes = _Tapes(session)
+        self._window_log: tuple[list[_WindowLine], int] | Exception
+        try:
+            self._window_log = self._log()
+        except Exception as exc:
+            self._window_log = exc
 
     def render(self) -> str:
         out = ["Sutradhara morning report", ""]
         try:
             # The period: from the end of the last-but-one window, so that the
             # newest window's night is inside it.
-            lines, _unreadable = self._log()
+            lines, _unreadable = self._log_snapshot()
             self.start = lines[-2].ended_at if len(lines) >= 2 else None
         except Exception:
             self.start = None  # section 1 says why the log could not be read
@@ -157,6 +181,13 @@ class _Report:
         return "\n".join(out).rstrip("\n")
 
     # --- the window log ---------------------------------------------------
+
+    def _log_snapshot(self) -> tuple[list[_WindowLine], int]:
+        """Give every section the same log read, including a failed read."""
+        snapshot = self._window_log
+        if isinstance(snapshot, Exception):
+            raise snapshot
+        return snapshot
 
     def _log(self) -> tuple[list[_WindowLine], int]:
         try:
@@ -191,13 +222,16 @@ class _Report:
     # --- 1 ----------------------------------------------------------------
 
     def _windows(self) -> list[str]:
-        lines, unreadable = self._log()
+        lines, unreadable = self._log_snapshot()
         opening = "the beginning" if self.start is None else self._local(self.start)
         out = [f"period: {opening} to {self._local(self.now)}"]
         today = self.now.astimezone(self.zone).date().isoformat()
         dates = self._dates()
         if any(line.date == today for line in lines):
             dates.append(today)
+        if lines and lines[-1].date not in dates:
+            dates.append(lines[-1].date)
+            dates.sort()
         for date in dates:
             night = [line for line in lines if line.date == date]
             if not night:
@@ -210,7 +244,8 @@ class _Report:
                     f"rolled {len(line.rolled)}"
                 )
                 if line.stop_reason == STOP_DEADLINE and line.stop_detail is not None:
-                    out.append(f"  {line.stop_detail}")
+                    out.append(f"  {_display(line.stop_detail)}")
+                out.extend(_failure_lines(line))
         if unreadable:
             out.append(f"unreadable line count in the window log: {unreadable} (skipped)")
         return out
@@ -218,18 +253,37 @@ class _Report:
     # --- 2 ----------------------------------------------------------------
 
     def _what_to_do(self) -> list[str]:
-        lines, _unreadable = self._log()
+        lines, _unreadable = self._log_snapshot()
         if not lines:
             return ["no window has finished yet"]
         newest = lines[-1]
         if newest.stop_reason in QUIET_STOP_REASONS:
+            if newest.failed > 0:
+                if not newest.failed_entries:
+                    return [
+                        f"the last window recorded {newest.failed} failed attempts; "
+                        "no batch details were recorded",
+                        "A sealed batch that does not yet have all its copies is listed in "
+                        "section 3. If the same batch is listed again tomorrow, send this "
+                        "report to the maintainers.",
+                    ]
+                batches = ", ".join(
+                    _short(identifier) if identifier else "a job that named no batch"
+                    for identifier in _failure_groups(newest.failed_entries)
+                )
+                return [
+                    f"the last window recorded failed attempts on these batches: {batches}",
+                    "Their recorded reasons are in section 1. A sealed batch that does not yet "
+                    "have all its copies is listed in section 3. If the same batch is listed "
+                    "again tomorrow, send this report to the maintainers.",
+                ]
             return [f"nothing: the last window ended on {newest.stop_reason}"]
         out = [
             f"the last window stopped: {newest.stop_reason}",
             OPERATOR_SENTENCES.get(newest.stop_reason, "This stop reason has no instruction."),
         ]
         if newest.stop_detail is not None:
-            out.append(newest.stop_detail)
+            out.append(_display(newest.stop_detail))
         if newest.last_tape:
             out.append(
                 f"tape last written: {self.tapes.barcode(newest.last_tape)} ({newest.last_tape})"
@@ -566,7 +620,7 @@ class _Report:
             untaped_bytes += coverage.total.bytes - coverage.verified.bytes
             untaped_files += coverage.total.files - coverage.verified.files
         out = [f"not yet on tape: {untaped_files} file(s), {_size(untaped_bytes)}"]
-        lines, _unreadable = self._log()
+        lines, _unreadable = self._log_snapshot()
         dates = set(self._dates())
         week = [line for line in lines if line.date in dates]
         nights = len({line.date for line in week})
@@ -726,6 +780,7 @@ def _parse_line(raw: Any) -> _WindowLine:
         raise TypeError("a window line is a JSON object")
     detail = raw.get("stop_detail")
     tape = raw.get("last_tape")
+    failed = raw.get("failed")
     return _WindowLine(
         date=dt.date.fromisoformat(str(raw["date"])).isoformat(),
         started_at=_as_utc(dt.datetime.fromisoformat(str(raw["started_at"]))),
@@ -736,8 +791,101 @@ def _parse_line(raw: Any) -> _WindowLine:
         repaired=tuple(str(item) for item in raw.get("repaired") or ()),
         rolled=tuple(str(item) for item in raw.get("rolled") or ()),
         failed=len(raw.get("failed") or ()),
+        failed_entries=tuple(_parse_failure(entry) for entry in failed)
+        if isinstance(failed, list)
+        else (),
+        share_waits=_parse_waits(raw.get("share_waits")),
         last_tape=None if tape is None else str(tape),
     )
+
+
+def _display(text: str) -> str:
+    """Fold whitespace, visibly escape controls and shorten hyphen runs for the kit."""
+    return re.sub(r"-{5,}", "---", visible_escapes(" ".join(text.split())))
+
+
+def _positive_int(value: Any) -> int | None:
+    """Accept only positive integer counts, excluding JSON booleans."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
+def _parse_failure(raw: Any) -> _FailedEntry:
+    """Read an attempt field by field without making its window unreadable."""
+    if not isinstance(raw, Mapping):
+        raw = {}
+    identifier = raw.get("id")
+    lane = raw.get("lane")
+    kind = raw.get("kind")
+    reason = "unknown"
+    for field in ("said", "text"):
+        value = raw.get(field)
+        if isinstance(value, str) and (shown := _display(value)):
+            reason = shown
+            break
+    return _FailedEntry(
+        id=identifier if isinstance(identifier, str) else "",
+        lane=lane if isinstance(lane, str) and lane.strip() else "unknown",
+        kind=kind if isinstance(kind, str) and kind.strip() else "unknown",
+        reason=reason,
+        tries=_positive_int(raw.get("tries")),
+        pending=raw.get("pending") is True,
+    )
+
+
+def _parse_waits(raw: Any) -> tuple[tuple[str, int], ...]:
+    """Keep recognized share-fault counts in the report's fixed cause order."""
+    if not isinstance(raw, Mapping):
+        return ()
+    return tuple(
+        (cause, count)
+        for cause in _WAIT_CAUSES
+        if (count := _positive_int(raw.get(cause))) is not None
+    )
+
+
+def _failure_groups(entries: Iterable[_FailedEntry]) -> dict[str, list[_FailedEntry]]:
+    """Group by full id, retaining first appearance and one group for unnamed jobs."""
+    groups: dict[str, list[_FailedEntry]] = {}
+    for entry in entries:
+        groups.setdefault(entry.id, []).append(entry)
+    return groups
+
+
+def _failure_lines(line: _WindowLine) -> list[str]:
+    """Build nested batch headings, distinct recorded reasons and retry waits."""
+    out: list[str] = []
+    for identifier, group in _failure_groups(line.failed_entries).items():
+        if not identifier:
+            heading = "a write job failed without naming its batch"
+        else:
+            heading = f"batch {_short(identifier)} ({group[0].lane}): "
+            tries = max(entry.tries or 0 for entry in group)
+            if any(entry.pending for entry in group):
+                heading += "failed"
+                if tries:
+                    heading += f" {tries} {'time' if tries == 1 else 'times'}"
+                heading += "; the window ended before it was set aside"
+            else:
+                heading += "set aside"
+                if tries:
+                    heading += f" after {tries} {'try' if tries == 1 else 'tries'}"
+        out.append(f"  {heading}")
+        seen: set[tuple[str, str]] = set()
+        for entry in group:
+            pair = (_display(entry.kind), _display(entry.reason))
+            if pair not in seen:
+                seen.add(pair)
+                out.append(f"    {pair[0]}: {pair[1]}")
+    if line.share_waits:
+        total = sum(count for _cause, count in line.share_waits)
+        causes = ", ".join(f"{cause} {count}" for cause, count in line.share_waits)
+        out.append(
+            f"  waited to retry after a share fault {total} "
+            f"{'time' if total == 1 else 'times'} ({causes})"
+        )
+    return out
 
 
 def _delivery(intake_id: str | None, intake: Intake | None) -> str:

@@ -1061,7 +1061,9 @@ def _flush_bundle(
     with point.window():
         healthy = probe_share(paths, timeout_s=timeout)
     if not healthy:
-        raise ShareTransientError("share probe failed before flush claim")
+        error = ShareTransientError("share probe failed before flush claim")
+        vars(error)["_sutradhara_share_unwell"] = True
+        raise error
     # The writer slot was lent to the probe. Refresh only scalar eligibility;
     # the member snapshot must still follow the claim.
     session.refresh(bundle, attribute_names=["status", "member_count"])
@@ -1236,7 +1238,10 @@ def _flush_bundle(
                         f"bundle {bundle_id!r} lost its claim during share probe"
                     ) from failure
                 if transient or not healthy:
-                    raise ShareTransientError(str(failure)) from failure
+                    error = ShareTransientError(str(failure))
+                    if not healthy:
+                        vars(error)["_sutradhara_share_unwell"] = True
+                    raise error from failure
                 if not isinstance(failure, _MemberBuildFailure):
                     raise
                 if (

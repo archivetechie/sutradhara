@@ -4959,3 +4959,83 @@ def test_c3b_sweep_result_carries_kinds_beside_failed(engine, tmp_path):
         )
     assert [bundle_id for bundle_id, _reason in result.failed] == [first, second]
     assert result.failed_kinds == ["sealed-without-copy", "RuntimeError"]
+
+
+def test_flush_named_t6s_real_builder_event_carries_operator_words(engine, tmp_path, monkeypatch):
+    """The sweep event keeps the real CLI's stderr beside its unchanged message."""
+    from sutradhara.archive_fanout import RemArchiveBuilder
+
+    (first,) = _c3b_due_bundles(engine, tmp_path, 1)
+    rem = tmp_path / "rem"
+    rem.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    rem.chmod(0o755)
+    said = "error: open input /x/m1.bin: Permission denied (os error 13)"
+    monkeypatch.setattr(
+        "sutradhara.rem_archive_cli.run_managed",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=said),
+    )
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda paths, timeout_s: True)
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "sutradhara.archive_sweeper.emit_structured_event",
+        lambda name, **fields: events.append((name, fields)),
+    )
+    with session_scope(engine) as session:
+        result = sweep_bundles(
+            session,
+            backends=_backends(session, _WriteBackend()),
+            builder=RemArchiveBuilder(rem_bin=rem),
+        )
+    (failure,) = [fields for name, fields in events if name == "bundle_sweep_flush_failed"]
+    assert failure.get("said") == said
+    assert failure["bundle_id"] == first
+    assert failure["message"] == result.failed[0][1][:500]
+
+
+@pytest.mark.parametrize("fault", ["pre-claim", "post-failure", "healthy-transient", "plain"])
+def test_flush_named_t9_persisted_observation_marks_only_unwell_share(
+    engine, tmp_path, monkeypatch, fault
+):
+    """Both failed probe sites survive the sweep's persisted job observation."""
+    from sutradhara.jobs.config import WorkerConfig
+    from sutradhara.jobs.engine import submit
+    from sutradhara.jobs.models import Job, JobAttempt
+    from sutradhara.jobs.worker import JobWorker
+
+    (first,) = _c3b_due_bundles(engine, tmp_path, 1)
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.backend.factory.backend_from_row", lambda row: backend)
+    answers = [True, False] if fault == "post-failure" else [fault != "pre-claim"]
+    monkeypatch.setattr(
+        "sutradhara.archive_fanout.probe_share",
+        lambda paths, timeout_s: (answers or [True]).pop(0),
+    )
+    text = "input unavailable (os error 11)" if fault != "plain" else "plain build failure"
+
+    class Builder(LocalArchiveBuilder):
+        def build(self, **kwargs):
+            raise RuntimeError(text)
+
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.bundle_sweep.make_archive_builder", lambda **kw: Builder()
+    )
+    with session_scope(engine) as session:
+        job_id = submit(session, "bundle-sweep", {"max_flushes": 1}).id
+    JobWorker(engine, config=WorkerConfig(executor_workers=1)).drain()
+    with session_scope(engine) as session:
+        job = session.get(Job, job_id)
+        assert job.status == "succeeded"
+        attempt = session.scalars(
+            select(JobAttempt).where(JobAttempt.job_id == job_id).order_by(JobAttempt.id.desc())
+        ).first()
+        observation = attempt.detail["observations"][-1]
+        (failure,) = observation["failures"]
+        if fault in {"pre-claim", "post-failure"}:
+            assert failure.get("share_unwell") is True
+        else:
+            assert "share_unwell" not in failure
+        assert failure["id"] == first
+        assert failure["kind"] == ("RuntimeError" if fault == "plain" else "ShareTransientError")
+        assert failure["reason"] == (
+            "share probe failed before flush claim" if fault == "pre-claim" else text
+        )

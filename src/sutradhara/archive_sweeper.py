@@ -68,6 +68,7 @@ from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
 from sutradhara.jobs.models import Job, JobStatus
 from sutradhara.jobs.worker_lock import held_process_lock_identity, process_lockfile_for
+from sutradhara.rem_archive_cli import operator_words
 from sutradhara.replication import WritableStorageBackend
 from sutradhara.structured_logs import emit_structured_event
 
@@ -87,6 +88,8 @@ class SweepResult:
     # One kind per entry of ``failed``, in the same order: the exception's
     # class name, or ``sealed-without-copy`` (the structured event's reason).
     failed_kinds: list[str] = field(default_factory=list)
+    # One flag per failed entry: only an exception marked by a failed probe.
+    failed_unwell: list[bool] = field(default_factory=list)
 
     @property
     def acted(self) -> int:
@@ -620,11 +623,14 @@ def sweep_bundles(
             # failure, and the CLI exits non-zero.
             result.failed.append((bundle_id, str(exc)))
             result.failed_kinds.append(type(exc).__name__)
+            result.failed_unwell.append(vars(exc).get("_sutradhara_share_unwell") is True)
+            said = operator_words(str(exc))
             emit_structured_event(
                 "bundle_sweep_flush_failed",
                 bundle_id=bundle_id,
                 reason=type(exc).__name__,
                 message=str(exc)[:500],
+                **({"said": said} if said is not None else {}),
             )
             continue
         if not durable_placements(
@@ -637,6 +643,7 @@ def sweep_bundles(
                 message += f": {flush_result.condition_message}"
             result.failed.append((bundle_id, message))
             result.failed_kinds.append("sealed-without-copy")
+            result.failed_unwell.append(False)
             emit_structured_event(
                 "bundle_sweep_flush_failed",
                 bundle_id=bundle_id,

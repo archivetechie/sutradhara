@@ -8,9 +8,11 @@ digest calculation so those workers do not grow separate command contracts.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -162,6 +164,35 @@ def run_rem_archive_build(
         stdout_report=_json_report(completed, failure_label=failure_label),
         manifest_path=manifest_path,
     )
+
+
+def visible_escapes(text: str) -> str:
+    """Show nonprintable characters as inert escapes in operator diagnostics."""
+    return "".join(
+        ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text
+    )
+
+
+def operator_words(text: str) -> str | None:
+    """Extract stderr from the first valid archive CLI formatter record.
+
+    Quoted diagnostic fragments and guidance after that record are not fields.
+    Validate all three literals, fold whitespace, visibly escape nonprintable
+    characters, then limit the operator text.
+    """
+    literal = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
+    for record in re.finditer(
+        rf"command=({literal}) stdout=({literal}) stderr=({literal})", text, re.DOTALL
+    ):
+        try:
+            command, stdout, stderr = (ast.literal_eval(value) for value in record.groups())
+        except (SyntaxError, ValueError):
+            continue
+        if not all(isinstance(value, str) for value in (command, stdout, stderr)):
+            continue
+        words = visible_escapes(" ".join(stderr.split()))[:500]
+        return words or None
+    return None
 
 
 def run_rem_archive_scan(

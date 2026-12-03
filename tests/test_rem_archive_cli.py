@@ -272,3 +272,94 @@ def _write_executable(path: Path) -> Path:
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+# --- FLUSH-NAMED-W: decode only the first complete formatter record -----------
+
+
+def test_operator_words_nested_stderr_is_part_of_the_tool_words():
+    """A stderr= fragment inside stderr is data, including its escaped quotes."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = "error: diagnostic contains stderr='x' and \\\"quoted\\\" detail"
+    text = f"failed: command='rem archive build' stdout='' stderr={stderr!r}"
+    assert operator_words(text) == stderr
+
+
+def test_operator_words_accepts_double_quoted_literals():
+    """All three fields may use double quotes and backslash escapes."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    text = 'failed: command="rem \\"archive\\" build" stdout="" stderr="error: can\'t open\\ninput"'
+    assert operator_words(text) == "error: can't open input"
+
+
+def test_operator_words_empty_stderr_has_no_words():
+    """Empty and whitespace-only stderr do not add a said field."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    for stderr in ("", " \n\t "):
+        assert operator_words(f"command='rem' stdout='' stderr={stderr!r}") is None
+
+
+def test_operator_words_excludes_suffix_and_later_records():
+    """Guidance and another record cannot replace or extend the first stderr."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    text = "command='rem' stdout='' stderr='first error'; supply --key-epoch archive-next"
+    text += " command='later rem' stdout='' stderr='later error'"
+    assert operator_words(text) == "first error"
+
+
+def test_operator_words_reads_engine_last_error_and_folds_before_cutting():
+    """Engine prefixes and traceback suffixes stay out; all whitespace folds."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = " \tfirst\nsecond\r\n" + "x" * 600
+    text = f"RuntimeError: command='rem' stdout='noise' stderr={stderr!r}\n\nTraceback (most recent call last):\n details"
+    assert operator_words(text) == ("first second " + "x" * 600)[:500]
+
+
+def test_operator_words_stderr_alone_is_not_a_record():
+    """A lone stderr field supplies no trustworthy formatter record."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    assert operator_words("stderr='x'") is None
+
+
+# --- FLUSH-NAMED fix round 1 -------------------------------------------------
+
+
+def test_fix1_operator_words_shows_nonprintable_characters_as_escapes():
+    """Decoded controls are inert visible text, while printable Unicode survives."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    stderr = " \tÉrror \x1b[31m\u202e\x07\n details "
+    record = f"command='rem' stdout='' stderr={stderr!r}"
+    assert operator_words(record) == r"Érror \x1b[31m\u202e\x07 details"
+    long_stderr = "x" * 497 + "\x1b" + "end"
+    assert (
+        operator_words(f"command='rem' stdout='' stderr={long_stderr!r}")
+        == ("x" * 497 + r"\x1b" + "end")[:500]
+    )
+
+
+@pytest.mark.parametrize("field", ["command", "stdout", "stderr"])
+def test_fix1_operator_words_skips_malformed_candidates(field):
+    """Every literal must be valid; a malformed candidate cannot hide a later one."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    values = {"command": "'rem'", "stdout": "''", "stderr": "'untrusted'"}
+    values[field] = r"'\N'"
+    malformed = " ".join(f"{name}={value}" for name, value in values.items())
+    valid = "command='rem' stdout='' stderr='valid reason'"
+    assert operator_words(malformed + " " + valid) == "valid reason"
+    empty = "command='rem' stdout='' stderr='  '"
+    assert operator_words(empty + " " + valid) is None
+
+
+def test_fix1_operator_words_rejects_an_invalid_stdout_literal():
+    """An otherwise plausible record is untrusted when its stdout is malformed."""
+    from sutradhara.rem_archive_cli import operator_words
+
+    assert operator_words(r"command='rem' stdout='\N' stderr='untrusted'") is None
