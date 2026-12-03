@@ -51,8 +51,11 @@ from sutradhara.structured_logs import emit_structured_event
 from sutradhara_receive import DATA_DIR_NAME
 from sutradhara_receive.member_name import escape_path_name, escape_path_text
 
-# Bound the daemon's roughly 260 KiB of admission memory per member.
-BUNDLE_MEMBER_LIMIT = 20_000
+# This cap bounds the daemon's roughly 260 KiB of admission memory per member
+# and the build's open files: the archive build holds every input open at once.
+# A share server limits open files per client (16,384 by Samba's default);
+# 8,000 leaves room for other files open on the same share.
+BUNDLE_MEMBER_LIMIT = 8_000
 
 
 class ArchiveBundleError(Exception):

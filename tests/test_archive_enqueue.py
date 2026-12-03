@@ -632,6 +632,61 @@ def _c2_direct_row_tags(root, entries):
     return hashlib.sha256((root / "manifest-sha256.txt").read_bytes()).hexdigest()
 
 
+def test_cap_8000_splits_a_large_delivery_across_batches(tmp_path, monkeypatch):
+    """The window's held-delivery enqueue rolls at 8,000 data members.
+
+    Each resulting batch also keeps the delivery's complete BagIt tag set,
+    including the batch whose archive_id marks it closed to further data.
+    """
+    from sutradhara import archive_bundle, archive_sweeper
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+
+    eng = _c2_cli_catalog(tmp_path, monkeypatch, target=1 << 30)
+    identifier = "cap-8000"
+    files = {f"{index:05d}.bin": bytes([index % 256]) for index in range(8_001)}
+    try:
+        _c2_register_bag(eng, tmp_path / identifier, files)
+        with session_scope(eng) as session:
+            assert session.get(Intake, identifier).retention_state == "held"
+            assert enqueue_held_deliveries(session) == [identifier]
+
+        with session_scope(eng) as session:
+            by_bundle: dict[str, set[str]] = {}
+            for bundle_id, name in session.execute(
+                select(BundleMember.bundle_id, BundleMember.member_path)
+            ):
+                by_bundle.setdefault(bundle_id, set()).add(name)
+            data_names = {obligated_member_name(identifier, name) for name in files}
+            data_counts = {
+                bundle_id: len(names & data_names)
+                for bundle_id, names in by_bundle.items()
+                if names & data_names
+            }
+            assert len(data_counts) == 2, data_counts
+            first = next(
+                bundle_id
+                for bundle_id, names in by_bundle.items()
+                if obligated_member_name(identifier, "00000.bin") in names
+            )
+            last_name = obligated_member_name(identifier, "08000.bin")
+            second = next(
+                bundle_id for bundle_id, names in by_bundle.items() if last_name in names
+            )
+            assert data_counts[first] == 8_000
+            assert data_counts[second] == 1
+            assert max(data_counts.values()) <= 8_000
+            marks = dict(session.execute(select(Bundle.id, Bundle.archive_id)).all())
+            assert marks[first] is not None
+            assert marks[second] is None
+            tags = _c2_tag_names(identifier)
+            assert set(by_bundle) == {first, second}
+            assert by_bundle[first] == (data_names - {last_name}) | tags
+            assert by_bundle[second] == {last_name} | tags
+            assert archive_bundle.BUNDLE_MEMBER_LIMIT == archive_sweeper.BUNDLE_MEMBER_LIMIT == 8000
+    finally:
+        eng.dispose()
+
+
 def test_old_shape_member_is_reenqueued(tmp_path, monkeypatch):
     """A held original with only its former name still needs its canonical member."""
     from sutradhara.archive_enqueue import _held_delivery_selection, enqueue_held_deliveries

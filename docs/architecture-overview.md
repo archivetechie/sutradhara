@@ -271,7 +271,7 @@ The intended flow, each step naming the code that implements it:
    placement converge into one object. Nothing is built at that point.
    `sutra archive bundle sweep` (also the `bundle-sweep` job) is what
    seals: it flushes every accumulator `bundle_due` says is full (at its size
-   target or at 20,000 files) or
+   target or at 8,000 files) or
    overdue — the age arm's only caller — plus the immediately-due funnel
    bundles (include-alone, cloud-blob). A flush claims the bundle
    (`open → flushing`, a guarded compare-and-set carrying the flusher's

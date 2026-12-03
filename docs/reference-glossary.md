@@ -137,7 +137,7 @@ the first `StagingTransform` step, never a tagged `stored_member_path`.
 void-seal empty orphan accumulators (group no live policy derives); queue
 non-empty orphans for flush; then flush every bundle — including open
 funnel bundles, which have no flusher of their own — that is full (at its size
-target or at 20,000 files) or past
+target or at 8,000 files) or past
 `max_age_seconds`. It is the only caller of that age check, so a quiet
 class's bundle seals here or never; a single bundle's flush failure is
 recorded and skipped without stopping the rest of the pass.
