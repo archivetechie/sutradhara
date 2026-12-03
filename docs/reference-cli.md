@@ -166,11 +166,16 @@ row. Empty directories have no member records; stability checks detect changes
 between the watcher's snapshots. Exit 2 means preflight refusal; exit 1 means
 operational failure before confirmed exposure, including any uncertain rename.
 
-After either rename error or destination identity mismatch, nothing is cleaned
-up: the command reports endpoint and wrapper-data types/devices/inodes or absence,
-and says `send this text to the archive administrator`. Before the first rename call it cleans only
-its successfully created exact metadata names and its empty wrapper. No recovery
-command or automatic residue cleanup is provided.
+After a failure adoption removes nothing. Whatever it made stays where it is: the hidden `.adopt-<id>`
+folder, the description files it wrote (complete or not) and, when the folder had already moved, the
+delivery's folder inside it as `data`. When the call that made the hidden folder returned successfully and
+adoption ends with its failure text while the folder is still there, the text names it on a `left in
+place:` line, lists the landing root's hidden entries as a later refusal would, reports the endpoints' and
+`data` directories' types, devices and inodes, absence or lookup errors, and says `send this text to the
+archive administrator`. A Ctrl-C outside the renames ends without that text; the hidden folder is left all
+the same. The console shows a fixed failure message and logs the full text. While a `.adopt-` entry
+remains, each later adoption in that landing root that reaches this check refuses: the command prints the
+listing below; the console shows its fixed refusal.
 
 Every immediate `.adopt-*` residue, including case variants, refuses a new start.
 The listing includes each entry's type/size, its children's names/types/sizes,
@@ -186,8 +191,59 @@ send this listing to the archive administrator
 A wrapper with a real `data` directory reports `real data directory: True`;
 a symlink named `data` reports its own type and does not count as real data.
 Foreign, partial, malformed and empty wrappers are all reported without inferring
-ownership. Send the listing for inspection; do not attempt another adoption
-through the residue or treat it as permission to remove or rename anything.
+ownership. Send the listing to the archive administrator, who clears it as below. Nobody else
+moves or removes anything in the landing root.
+
+#### Clearing a hidden adoption folder
+
+Only the archive administrator clears a hidden entry, and only by moving it, under its own name, into a new hidden
+holding folder in the same landing root; never by deleting it. The listing says what was seen; it does not prove
+whose a folder is or how many copies of a delivery exist. These steps move nothing out of a hidden entry.
+
+1. **Pause adoption and receiving.** For that landing root, wait until no `sutra intake adopt` is running and no
+   Receive is in progress in the console (a running adoption has a hidden folder of its own). Stop every program
+   that sweeps or verifies it: `sutra serve` and `sutra serve-grpc` (their hourly sweep removes stale receives),
+   and `sutra receive sweep`, `sutra receive verify-pending` and the `sutra-receive` client's `sweep`,
+   `sweep-orphans` and `verify-pending`. Stop new launches first, timers included, then let any that is running
+   finish. Restart them after step 5.
+2. **Record what is there.** List the landing root and each entry whose name starts with `.adopt-`, in any case,
+   without following links: `ls -la '<landing root>'`, and `ls -la '<landing root>/<entry>'` for an entry that is a
+   real directory (`d`, not `l`). Note whether each entry holds a real directory named `data`, in any case, and the
+   `Source-Ref` line of a regular `bag-info.txt` if it has one. A real `data` directory may hold a delivery's only
+   copy; nothing in the listing proves whose it is. If a name holds a quote, a backslash or a line break, stop and get help rather than type it.
+3. **Make a holding folder in the landing root.** `mkdir '<landing root>/.held-<YYYY-MM-DD>'`. `mkdir` refuses a
+   name that already exists; if it does, add `-2`, `-3` and so on. The path `mkdir` made is `<holder>` below: write
+   it down, check with `ls -lad '<holder>'` that it is a real directory (`d`), use no other folder, and put nothing
+   else in it.
+4. **Move each hidden entry into it, keeping its name**, with the rename adoption itself uses, which never copies and
+   never replaces. You need the absolute path of the Python of the Sutradhara installation that runs your `sutra`
+   command (ask whoever installed it if you do not know it); `-I` below keeps that Python from loading code from the
+   folder you are in, and if the command reports that it cannot import `sutradhara`, stop. For each entry run
+
+   `'<that Python>' -I -c 'import sys; from sutradhara.handover_fs import rename_noreplace; rename_noreplace(sys.argv[1], sys.argv[2])' '<landing root>/<entry>' '<holder>/<entry>'`
+
+   Do not use `mv`: where a rename fails, `mv` copies and then deletes. Check with `ls -la` that the entry is in
+   `<holder>` and gone from the landing root. On any error, or if a listing is unclear, stop and find which of the two
+   folders holds the entry before anything else: a rename can complete even when it reports an error.
+5. **Confirm the delivery before receiving it again.** Whatever step 2 found, check by hand, without relying on the
+   listing (its line that the adoption did not move a folder says only what it saw), where the delivery is and that
+   it is intact, at a folder outside the landing root. Where step 2 found a real `data` directory, that content is
+   now in `<holder>`: decide where it belongs, and keep the held entry whole until you have. Where it found none,
+   where `Source-Ref` is missing, or where the listing showed an error, adoption may still have moved the folder:
+   find the delivery rather than assume it is at `Source-Ref`. Go on to step 6 only when you have found an intact
+   copy of the delivery in a folder adoption accepts (inside the share, outside the landing root and the other
+   protected roots; adoption refuses any other before it moves anything); if the only copy you know of is in a held
+   entry, stop here.
+6. **Adopt again.** `sutra intake adopt '<folder>' --operator <name> --artifactclass <class>` for the delivery's
+   folder, with the four roots from their options or configuration, or Receive in the console.
+
+Moving every `.adopt-` entry (any case) out of the top of a landing root that can be listed ends this refusal. A
+`.held-` folder does not cause it; the entries in it keep their `.adopt-` names, so registering or accepting one is
+refused; adoption's other checks still apply. Never use a holding folder, or anything in it, as a landing or watch
+root; never point a sweep, an inspection or a resume at it; and never make a link to it or into it. A held entry stays in its holding folder until the administrator has placed its
+content.
+
+Never use `rm` on a hidden adoption entry or on anything inside it.
 
 Directory sync follows wrapper creation, metadata completion and both rename
 parents (destination before source). Unsupported sync warns once. Before the first

@@ -1295,26 +1295,30 @@ def test_adopt_one_hash_per_phase(adopt_site, monkeypatch):
 
 def test_adopt_inventory_drift_before_move(adopt_site, monkeypatch):
     from sutradhara import intake_adopt as adopt
-    from tests.test_intake_adopt import _catalog_rows
+    from tests.test_intake_adopt import _catalog_rows, _tree
 
     site = adopt_site
     real = adopt._sync_directory
     changed = False
+    snapshot = None
 
     def change(path):
-        nonlocal changed
+        nonlocal changed, snapshot
         real(path)
         if path.name.startswith(".adopt-") and not changed:
             (site.source / "late-empty").mkdir()
             changed = True
+            snapshot = (_tree(site.landing), _tree(site.source.parent))
 
     monkeypatch.setattr(adopt, "_sync_directory", change)
-    with pytest.raises(adopt.AdoptionFailed, match="inventory changed"):
+    with pytest.raises(adopt.AdoptionFailed, match="inventory changed") as caught:
         adopt.adopt_intake(site.source, **site.kwargs())
     assert changed
     assert site.source.is_dir()
     assert (site.source / "clip.mov").read_bytes() == b"original bytes"
-    assert list(site.landing.iterdir()) == []
+    assert (_tree(site.landing), _tree(site.source.parent)) == snapshot
+    (wrapper,) = site.landing.iterdir()
+    assert f"left in place: {str(wrapper)!r}" in str(caught.value)
     assert _catalog_rows(site)["intake"] == []
 
 

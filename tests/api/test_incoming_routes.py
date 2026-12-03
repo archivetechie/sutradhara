@@ -1026,7 +1026,7 @@ def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypa
     def rename(source, target):
         calls.append((source, target))
         if len(calls) == 2:
-            raise OSError(errno.EIO, "injected exposure failure", str(source))
+            raise OSError(errno.EPERM, "injected exposure failure", str(source))
         return real(source, target)
 
     monkeypatch.setattr(adopt, "_rename", rename)
@@ -2057,5 +2057,70 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     assert calls == []
     assert _tree(site.share) == before
     assert sorted(os.listdir(site.landing)) == []
+    assert records(site) == []
+    assert_free(app)
+
+
+def test_a12_post_retries_exposure_without_power_loss_warning(client, site, app, monkeypatch):
+    """A transient exposure refusal stays in one Receive and records an adopted result."""
+    body = receive_body(client, site)
+    real = adopt._rename
+    exposure_calls = []
+
+    def rename(source, destination):
+        if source.parent == site.landing:
+            exposure_calls.append((source, destination))
+            if len(exposure_calls) == 1:
+                raise OSError(errno.EIO, "transient exposure refusal", str(source))
+        real(source, destination)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    response = post(client, body).json()
+    assert response["status"] == "adopted"
+    assert response["warning"] is None
+    (record,) = records(site)
+    assert record.intake_id == response["intake_id"]
+    assert record.response_json == response
+    assert record.status == "completed"
+    assert_free(app)
+    assert len(exposure_calls) == 2
+
+
+def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, caplog):
+    """Receive preserves partial metadata and logs its location with a fixed response."""
+    body = receive_body(client, site)
+    real_open = Path.open
+    wrapper = None
+
+    def opened(path, mode="r", *args, **kwargs):
+        nonlocal wrapper
+        if mode == "xb" and path.name == "manifest-sha256.txt":
+            wrapper = path.parent
+            raise OSError(errno.EIO, "injected")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    response = post(client, body)
+    assert wrapper is not None
+    assert wrapper.is_dir()
+    assert {path.name for path in wrapper.iterdir()} == {"bagit.txt", "bag-info.txt"}
+    assert (wrapper / "bagit.txt").is_file()
+    assert (wrapper / "bag-info.txt").is_file()
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "failed",
+        "code": "adoption_failed",
+        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+        "next_action": "Tell the archive administrator before receiving it again.",
+    }
+    assert str(site.base) not in response.text
+    (record,) = [
+        record for record in caplog.records if record.getMessage() == "Incoming adoption failed"
+    ]
+    assert record.exc_info is not None
+    error = record.exc_info[1]
+    assert isinstance(error, adopt.AdoptionFailed)
+    assert f"left in place: {str(wrapper)!r}" in str(error)
+    assert intakes(site) == []
     assert records(site) == []
     assert_free(app)
