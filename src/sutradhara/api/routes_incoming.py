@@ -581,12 +581,31 @@ def _inspect_child(
 
 
 def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved) -> dict[str, Any]:
+    """Build every folder row, including its predicted hand-over destination."""
+    from sutradhara import handover_fs
+    from sutradhara.retention import handover_date_folder
+
+    now = _now()
+    try:
+        # Validate both settings even when a dated ancestor supplies the date.
+        today = handover_fs.date_folder(now)
+        date = handover_date_folder(str(config.incoming.joinpath(*segments)), now) or today
+    except ValueError as exc:
+        setting = str(exc).split(" ", 1)[0]
+        LOG.exception("Incoming configuration failed at %s", setting)
+        _error(503, "incoming_not_configured", f"Check {setting}.")
+    team = (
+        config.team.relative_to(config.share)
+        if config.team.is_relative_to(config.share)
+        else config.team
+    )
     inspection = result.inspection
     state = "refused" if inspection is None else "ready" if result.ready else "still_being_written"
     return {
         "id": "/".join(segments),
         "name": segments[-1],
         "path": config.incoming.relative_to(config.share).joinpath(*segments).as_posix(),
+        "handover_folder": team.joinpath(date).as_posix(),
         "state": state,
         "eligible": state == "ready",
         "size_bytes": inspection.size_bytes if inspection is not None else None,
@@ -647,6 +666,14 @@ def _viewer(request: Request) -> str:
     if not identity.has_capability("can_view"):
         _error(403, "forbidden", "You cannot view incoming folders.")
     return identity.operator_username
+
+
+@router.get("/intake-adoptions/current")
+def current_adoption(request: Request) -> dict[str, Any]:
+    """Read only this app's Receive slot, independently of incoming configuration."""
+    _viewer(request)
+    state: _IncomingState = request.app.state.incoming
+    return {"as_of": _iso(_now()), "adoption": state.adoption()}
 
 
 @router.get("/incoming-folders")
