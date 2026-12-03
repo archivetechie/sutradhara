@@ -2,8 +2,8 @@
 
 Adoption hashes in place, creates only its five description files, then moves
 source and wrapper with two no-replace renames. It never registers or copies
-payloads. Failed renames are observed before retrying; only a confirmed source
-non-move permits cleanup of this run's own description files and wrapper.
+payloads. Failed renames are observed before retrying. After any failure, adoption
+removes nothing and reports the hidden entries for the archive administrator.
 """
 
 from __future__ import annotations
@@ -212,7 +212,7 @@ def _residue_folder(path: Path) -> str:
         return f"an unnamed folder (bag-info.txt: {exc})"
 
 
-def _residue(landing: Path) -> None:
+def _residue_listing(landing: Path) -> list[str]:
     """List hidden entries and describe their payloads without following links."""
     lines = []
     entries: list[os.DirEntry[str]] = []
@@ -267,6 +267,12 @@ def _residue(landing: Path) -> None:
         except OSError as exc:
             lines.append(f"{str(path)!r}: listing error: {exc}")
         lines.append(f"  real data directory: {real_data}")
+    return lines
+
+
+def _residue(landing: Path) -> None:
+    """Refuse hidden adoption entries or listing errors with the shared listing."""
+    lines = _residue_listing(landing)
     if lines:
         raise AdoptionRefused(
             "\n".join([*lines, "send this listing to the archive administrator"]),
@@ -714,12 +720,9 @@ def _adopt_intake(
     except Exception as exc:
         raise AdoptionFailed(f"{exc}\n{_observe(locations)}") from exc
     metadata["Payload-Oxum"] = f"{sum(r.size_bytes for r in receipts)}.{len(receipts)}"
-    owned: list[tuple[Path, tuple[int, int]]] = []
     wrapper_identity: tuple[int, int] | None = None
-    cleanup_errors: list[str] = []
     made_wrapper = False
     called_move = False
-    confirmed_non_move = False
     exposed = False
     warnings: list[str] = []
 
@@ -734,41 +737,12 @@ def _adopt_intake(
                     "directory sync unsupported; pathname durability after power loss is not guaranteed"
                 )
 
-    def cleanup_owned() -> None:
-        """Remove only names still identifying this run's exclusively created objects."""
-        for path, recorded in reversed(owned):
-            try:
-                found = _lstat(path)
-                if (found.st_dev, found.st_ino) != recorded:
-                    cleanup_errors.append(f"{path}: identity changed; left in place")
-                    continue
-                path.unlink()
-            except OSError as exc:
-                cleanup_errors.append(f"{path}: {exc}")
-        if wrapper_identity is None:
-            cleanup_errors.append(f"{wrapper}: identity not recorded; left in place")
-            return
-        try:
-            found = _lstat(wrapper)
-            if (found.st_dev, found.st_ino) != wrapper_identity:
-                cleanup_errors.append(f"{wrapper}: identity changed; left in place")
-                return
-            wrapper.rmdir()
-        except OSError as exc:
-            cleanup_errors.append(f"{wrapper}: {exc}")
-
     def create(name: str, text: str) -> None:
-        """Record each exclusive create's descriptor identity before writing any bytes."""
+        """Check the wrapper identity before exclusively creating a description file."""
         path = wrapper / name
         if _identity(wrapper) != wrapper_identity:
             raise ValueError(f"wrapper identity changed before create: {wrapper}")
         with path.open("xb") as stream:
-            try:
-                found = os.fstat(stream.fileno())
-            except Exception as exc:
-                cleanup_errors.append(f"{path}: identity not recorded: {exc}")
-                raise
-            owned.append((path, (found.st_dev, found.st_ino)))
             stream.write(text.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
@@ -777,19 +751,39 @@ def _adopt_intake(
         """Send progress to the CLI callback and the console's application log."""
         LOG.info(text)
         if notice is not None:
-            notice(text)
+            try:
+                notice(text)
+            except Exception:
+                LOG.warning("adoption notice delivery failed: %s", text, exc_info=True)
 
-    def pre_move() -> tuple[int, int]:
+    def pre_move() -> None:
         """Repeat the admission-time filesystem checks immediately before moving."""
-        if _inventory(source, final / "data") != before:
-            raise ValueError("source inventory changed before move")
-        for root in roots:
-            _real_directory(root)
-        _real_directory(source, code="not_a_folder")
-        _check_roots(source, roots)
-        if _identity(source) != identity:
-            raise ValueError("source identity changed before move")
-        return _identity(source)
+        initial_inventory_drift = False
+        try:
+            if _inventory(source, final / "data") != before:
+                # Preserve the check's own error only for a first inventory drift
+                # while the source is still at its admitted identity.
+                initial_inventory_drift = not called_move and _identity(source) == identity
+                raise ValueError("source inventory changed before move")
+            for root in roots:
+                _real_directory(root)
+            _real_directory(source, code="not_a_folder")
+            _check_roots(source, roots)
+            first = _identity(source)
+            if first != identity or _identity(source) != first:
+                raise ValueError("source identity changed before move")
+        except Exception as exc:
+            if initial_inventory_drift:
+                raise
+            raise AdoptionFailed(f"adoption could not confirm where the folder is; {exc}") from exc
+
+    def pre_exposure() -> None:
+        """Keep the admitted payload and wrapper identities through exposure."""
+        try:
+            if _identity(wrapper) != wrapper_identity or _identity(wrapper / "data") != identity:
+                raise ValueError("wrapper or payload identity changed before exposure")
+        except Exception as exc:
+            raise AdoptionFailed(f"adoption could not confirm where the folder is; {exc}") from exc
 
     def rename_state(
         origin: Path, destination: Path, expected: tuple[int, int], *, source_move: bool
@@ -845,7 +839,6 @@ def _adopt_intake(
         origin: Path, destination: Path, expected: tuple[int, int], *, source_move: bool
     ) -> None:
         """Wait within one rename's bound and act only on a fresh observation."""
-        nonlocal confirmed_non_move
         step = "the source move" if source_move else "the exposure"
         folder = str(source) if source_move else f"{source}, now at {wrapper}/data"
         started: float | None = None
@@ -856,6 +849,17 @@ def _adopt_intake(
         def can_wait() -> bool:
             return started is not None and time.monotonic() + interval <= started + bound
 
+        def wait_interval() -> None:
+            """Clamp the wait to its deadline, using representable sleep chunks."""
+            if started is None:
+                return
+            until = min(started + bound, time.monotonic() + interval)
+            while True:
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    return
+                time.sleep(min(remaining, 60))
+
         def observe() -> str:
             while True:
                 try:
@@ -863,12 +867,10 @@ def _adopt_intake(
                 except Exception as exc:
                     if not is_transient_share_error(exc) or not can_wait():
                         return "unknown"
-                    time.sleep(interval)
+                    wait_interval()
 
         def stop(state: str, *, interrupted: bool = False) -> None:
-            nonlocal confirmed_non_move
-            confirmed_non_move = source_move and state == "not moved"
-            if confirmed_non_move:
+            if source_move and state == "not moved":
                 message = f"the folder was not moved; it is still at {source}"
             elif (state == "not moved" and not source_move) or (
                 state == "moved" and source_move and interrupted
@@ -888,6 +890,7 @@ def _adopt_intake(
         try:
             while True:
                 attempts += 1
+                progress_text = None
                 try:
                     _rename(origin, destination)
                 except Exception as exc:
@@ -915,41 +918,53 @@ def _adopt_intake(
                             if isinstance(exc, OSError) and exc.errno in (errno.EACCES, errno.EBUSY)
                             else f"the share reported {failure}"
                         )
-                        report(
+                        progress_text = (
                             f"{step}: {reason}; a program may have a file or window open inside "
                             f"{folder}; waiting up to {bound:g} s; Ctrl-C stops"
                         )
                         last_progress = failed_at
-                    # The last failed attempt still gets its prescribed observation delay.
-                    # The bound determines whether another attempt is allowed below.
-                    if outcome in ("retryable", "uncertain"):
-                        time.sleep(interval)
-                    state = observe()
-                    if state == "moved":
-                        report(f"{step} was found complete after {failure}")
-                        return
-                    if state != "not moved" or outcome != "retryable" or not can_wait():
-                        stop(state)
-                    if source_move:
-                        try:
-                            pre_move()
-                        except Exception as check:
-                            confirmed_non_move = True
-                            raise AdoptionFailed(
-                                f"the folder was not moved; it is still at {source}; {check}"
-                            ) from check
-                        if not can_wait():
-                            stop(state)
                 else:
                     if _identity(destination) != expected:
                         description = "source" if source_move else "exposure"
                         raise ValueError(f"{description} rename destination identity mismatch")
+                    if not source_move:
+                        try:
+                            if _identity(destination / "data") != identity:
+                                raise ValueError("exposure rename payload identity mismatch")
+                        except Exception as exc:
+                            raise AdoptionFailed(
+                                f"adoption could not confirm where the folder is; {exc}"
+                            ) from exc
                     if started is not None:
                         report(
                             f"{step} succeeded after {attempts} attempts over "
                             f"{time.monotonic() - started:g} s; first failure {first_failure}"
                         )
                     return
+                # Observe outside the rename handler: a lookup error must not inherit
+                # the failed rename as its exception context for transient classification.
+                if outcome in ("retryable", "uncertain"):
+                    wait_interval()
+                state = observe()
+                if progress_text is not None:
+                    report(progress_text)
+                if state == "moved":
+                    report(f"{step} was found complete after {failure}")
+                    return
+                if state != "not moved" or outcome != "retryable" or not can_wait():
+                    stop(state)
+                if source_move:
+                    pre_move()
+                else:
+                    pre_exposure()
+                if not can_wait():
+                    # The checks can consume the bound or change the names. Report
+                    # the location only after observing those names again.
+                    state = observe()
+                    if state == "moved":
+                        report(f"{step} was found complete after {failure}")
+                        return
+                    stop(state)
         except KeyboardInterrupt:
             # This single observation neither waits nor catches a second interrupt.
             try:
@@ -961,11 +976,7 @@ def _adopt_intake(
     try:
         wrapper.mkdir()
         made_wrapper = True
-        try:
-            found = _lstat(wrapper)
-        except Exception as exc:
-            cleanup_errors.append(f"{wrapper}: identity not recorded: {exc}")
-            raise
+        found = _lstat(wrapper)
         wrapper_identity = (found.st_dev, found.st_ino)
         sync(landing_root)
         create("bagit.txt", BAGIT_TEXT)
@@ -991,29 +1002,39 @@ def _adopt_intake(
             + "\n",
         )
         sync(wrapper)
-        identity = pre_move()
+        pre_move()
         called_move = True
         rename_step(source, wrapper / "data", identity, source_move=True)
         sync(wrapper)
         if source.parent != wrapper:
             sync(source.parent)
-        try:
-            exposure_identity = _identity(wrapper)
-        except Exception as exc:
-            raise AdoptionFailed("adoption could not confirm where the folder is") from exc
-        if exposure_identity != wrapper_identity:
-            raise AdoptionFailed("adoption could not confirm where the folder is")
-        rename_step(wrapper, final, exposure_identity, source_move=False)
+        pre_exposure()
+        if wrapper_identity is None:
+            raise AdoptionFailed(
+                "adoption could not confirm where the folder is; wrapper identity not recorded"
+            )
+        rename_step(wrapper, final, wrapper_identity, source_move=False)
         exposed = True
         sync(landing_root)
     except Exception as exc:
         if exposed:
             warnings.append(f"exposed delivery directory sync failed: {exc}")
         else:
-            if (not called_move or confirmed_non_move) and made_wrapper:
-                cleanup_owned()
-            extra = f"\ncleanup observations: {cleanup_errors}" if cleanup_errors else ""
-            raise AdoptionFailed(f"{exc}{extra}\n{_observe(locations)}") from exc
+            lines = [str(exc)]
+            if made_wrapper:
+                try:
+                    _lstat(wrapper)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    lines.append(f"left in place: {str(wrapper)!r} could not be checked: {error}")
+                else:
+                    lines.append(
+                        f"left in place: {str(wrapper)!r} (adoption removes nothing after a failure)"
+                    )
+            lines.extend(_residue_listing(landing_root))
+            lines.append(_observe(locations))
+            raise AdoptionFailed("\n".join(lines)) from exc
     return AdoptionResult(identifier, final, "; ".join(warnings) or None)
 
 
@@ -1032,7 +1053,7 @@ def adopt_intake(
     progress: Callable[[int, int], None] | None = None,
     notice: Callable[[str], None] | None = None,
 ) -> AdoptionResult:
-    """Expose a folder with bounded rename waits and identity-checked non-move cleanup."""
+    """Expose a folder with bounded rename waits, preserving everything after a failure."""
     try:
         return _adopt_intake(
             folder,

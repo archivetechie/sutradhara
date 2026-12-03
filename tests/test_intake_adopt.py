@@ -598,12 +598,15 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
     before = _tree(site.source)
     real = adopt._rename
     calls = []
+    snapshot = None
 
     def rename(source, destination):
+        nonlocal snapshot
         calls.append((source, destination))
         if len(calls) == call:
             if moved:
                 real(source, destination)
+            snapshot = _failure_trees(site)
             raise OSError(error, "injected rename failure")
         real(source, destination)
 
@@ -619,6 +622,8 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
         assert not wrapper.exists()
         assert not site.source.exists()
     else:
+        if call == 1:
+            assert _failure_trees(site) == snapshot
         assert "send this text to the archive administrator" in result.output
         assert "device=" in result.output
         assert "inode=" in result.output
@@ -626,7 +631,8 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
             assert repr(str(source)) in result.output
             assert repr(str(destination)) in result.output
         if call == 1:
-            assert list(site.landing.iterdir()) == []
+            assert {p.name for p in wrapper.iterdir()} == set(FILES)
+            assert f"left in place: {str(wrapper)!r}" in result.output
             assert _tree(site.source) == before
         else:
             assert wrapper.is_dir(), "a failed exposure must preserve the package"
@@ -674,10 +680,13 @@ def test_adopt_directory_sync_boundaries(adopt_site, monkeypatch, boundary, erro
     site = adopt_site
     calls = []
     real = adopt._sync_directory
+    snapshot = None
 
     def sync(path):
+        nonlocal snapshot
         calls.append(path)
         if len(calls) - 1 == boundary:
+            snapshot = _failure_trees(site)
             raise OSError(error, "injected directory sync")
         real(path)
 
@@ -689,7 +698,10 @@ def test_adopt_directory_sync_boundaries(adopt_site, monkeypatch, boundary, erro
     if fatal:
         if boundary < 2:
             assert site.source.is_dir()
-            assert list(site.landing.iterdir()) == []
+            assert _failure_trees(site) == snapshot
+            (wrapper,) = site.landing.iterdir()
+            assert {p.name for p in wrapper.iterdir()} == (set() if boundary == 0 else set(FILES))
+            assert f"left in place: {str(wrapper)!r}" in result.output
         else:
             package = next(site.landing.iterdir())
             assert package.name.startswith(".adopt-")
@@ -816,10 +828,27 @@ def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, m
         real(path)
 
     monkeypatch.setattr(adopt, "_sync_directory", plant)
-    with pytest.raises(adopt.AdoptionFailed, match="send this text to the archive administrator"):
+    with pytest.raises(
+        adopt.AdoptionFailed, match="send this text to the archive administrator"
+    ) as caught:
         adopt.adopt_intake(site.source, **site.kwargs())
     assert conflict.read_bytes() == b"foreign"
-    assert {p.name for p in conflict.parent.iterdir()} == {"manifest-sha256.txt"}
+    wrapper = conflict.parent
+    assert {p.name for p in wrapper.iterdir()} == set(FILES[:3])
+    assert (wrapper / "bagit.txt").read_bytes() == core.BAGIT_TEXT.encode("utf-8")
+    info = core.read_bag_info(wrapper / "bag-info.txt")
+    expected = adopt._metadata(
+        site.source,
+        site.source.name,
+        wrapper.name.removeprefix(".adopt-"),
+        "Ada Human",
+        "original",
+        dt.datetime.fromisoformat(info["Receive-Started"]),
+        1,
+        len(b"original bytes"),
+    )
+    assert (wrapper / "bag-info.txt").read_bytes() == core.bag_info_text(expected).encode("utf-8")
+    assert f"left in place: {str(wrapper)!r}" in str(caught.value)
     assert site.source.is_dir()
     text = _assert_refused(site)
     assert "'manifest-sha256.txt': type=file size=7" in text
@@ -1082,6 +1111,7 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
     before = _tree(site.source)
     real_open, real_sync = Path.open, os.fsync
     target_fds = set()
+    snapshot = None
 
     class Writer:
         def __init__(self, stream):
@@ -1100,8 +1130,10 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
             return getattr(self.stream, key)
 
         def write(self, data):
+            nonlocal snapshot
             if phase == "partial-write":
                 os.write(self.stream.fileno(), data[: max(1, len(data) // 2)])
+                snapshot = _failure_trees(site)
                 raise OSError(errno.EIO, "partial metadata write")
             return self.stream.write(data)
 
@@ -1110,16 +1142,23 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
         return Writer(stream) if path.name == name and mode in ("xb", "wb") else stream
 
     def fsync(fd):
+        nonlocal snapshot
         if fd in target_fds and phase == "file-sync":
+            snapshot = _failure_trees(site)
             raise OSError(errno.EIO, "file sync")
         real_sync(fd)
 
     monkeypatch.setattr(Path, "open", opened)
     monkeypatch.setattr(os, "fsync", fsync)
-    with pytest.raises(adopt.AdoptionFailed, match="send this text to the archive administrator"):
+    with pytest.raises(
+        adopt.AdoptionFailed, match="send this text to the archive administrator"
+    ) as caught:
         adopt.adopt_intake(site.source, **site.kwargs())
     assert _tree(site.source) == before
-    assert list(site.landing.iterdir()) == []
+    assert _failure_trees(site) == snapshot
+    (wrapper,) = site.landing.iterdir()
+    assert {p.name for p in wrapper.iterdir()} == set(FILES[: FILES.index(name) + 1])
+    assert f"left in place: {str(wrapper)!r}" in str(caught.value)
     assert _catalog_rows(site)["intake"] == []
 
 
@@ -1243,8 +1282,7 @@ def test_a13_cleanup_preserves_replaced_objects(adopt_site, monkeypatch, name):
         foreign = wrapper / "bagit.txt"
         assert foreign.is_file()
         assert foreign.read_bytes() == b"foreign bagit"
-        assert "cleanup observations:" in result.output
-        assert str(foreign) in result.output.split("cleanup observations:", 1)[1].split("\n", 1)[0]
+        assert f"left in place: {str(wrapper)!r}" in result.output
     else:
         assert wrapper.is_dir()
     assert _tree(aside) == old_tree
@@ -1312,9 +1350,12 @@ def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
     before = _tree(site.source)
     real = adopt._rename
     calls = []
+    snapshot = None
 
     def rename(source, destination):
+        nonlocal snapshot
         if (source == site.source) == (stage == "source"):
+            snapshot = _failure_trees(site)
             calls.append((source, destination))
             if error == "ValueError":
                 raise ValueError("definite failure")
@@ -1326,7 +1367,9 @@ def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
     assert result.exit_code == 1
     assert len(calls) == 1
     if stage == "source":
-        assert list(site.landing.iterdir()) == []
+        assert _failure_trees(site) == snapshot
+        wrapper = calls[0][1].parent
+        assert f"left in place: {str(wrapper)!r}" in result.output
         assert _tree(site.source) == before
         assert "was not moved; it is still at" in result.output
     else:
@@ -1404,8 +1447,11 @@ def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
     site = adopt_site
     before = _tree(site.source)
     calls = []
+    snapshot = None
 
     def rename(source, destination):
+        nonlocal snapshot
+        snapshot = _failure_trees(site)
         calls.append((source, destination))
         raise OSError(errno.EACCES, "held open")
 
@@ -1414,8 +1460,10 @@ def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) >= 2
     assert all(source == site.source for source, _ in calls)
+    assert _failure_trees(site) == snapshot
     assert "was not moved; it is still at" in result.output
-    assert list(site.landing.iterdir()) == []
+    wrapper = calls[0][1].parent
+    assert f"left in place: {str(wrapper)!r}" in result.output
     assert _tree(site.source) == before
 
 
@@ -1448,8 +1496,11 @@ def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
     """Ctrl-C on a retry observes once and cleans a confirmed non-move."""
     site = adopt_site
     calls = []
+    snapshot = None
 
     def rename(source, destination):
+        nonlocal snapshot
+        snapshot = _failure_trees(site)
         calls.append((source, destination))
         if len(calls) == 1:
             raise OSError(errno.EACCES, "held open")
@@ -1460,8 +1511,10 @@ def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) == 2
     assert all(source == site.source for source, _ in calls)
+    assert _failure_trees(site) == snapshot
     assert "was not moved; it is still at" in result.output
-    assert list(site.landing.iterdir()) == []
+    wrapper = calls[0][1].parent
+    assert f"left in place: {str(wrapper)!r}" in result.output
 
 
 def test_a11b_interrupt_after_exposure(adopt_site, monkeypatch):
@@ -1496,13 +1549,16 @@ def test_a11c_interrupt_wait(adopt_site, monkeypatch):
     # Equal bound and interval must still reach the first observation wait.
     monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "0.01")
     calls, sleeps = [], []
+    snapshot = None
 
     def rename(source, destination):
         calls.append((source, destination))
         raise OSError(errno.EACCES, "held open")
 
     def sleep(seconds):
+        nonlocal snapshot
         sleeps.append(seconds)
+        snapshot = _failure_trees(site)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(adopt, "_rename", rename)
@@ -1511,7 +1567,9 @@ def test_a11c_interrupt_wait(adopt_site, monkeypatch):
     assert len(sleeps) == 1
     assert result.exit_code == 1
     assert len(calls) == 1
-    assert list(site.landing.iterdir()) == []
+    assert _failure_trees(site) == snapshot
+    wrapper = calls[0][1].parent
+    assert f"left in place: {str(wrapper)!r}" in result.output
     assert "was not moved; it is still at" in result.output
 
 
@@ -1522,14 +1580,17 @@ def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
     before = _tree(site.source)
     real = adopt._rename
     calls = []
+    snapshot = None
     aside = site.base / "aside"
     observed = None
 
     def rename(source, destination):
+        nonlocal snapshot
         nonlocal observed
         if (source == site.source) != (outcome == "source-not-moved"):
             real(source, destination)
             return
+        snapshot = _failure_trees(site)
         calls.append((source, destination))
         if outcome == "exposure-moved":
             real(source, destination)
@@ -1543,7 +1604,9 @@ def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
     assert result.exit_code == (0 if outcome == "exposure-moved" else 1), result.output
     if outcome == "source-not-moved":
         assert len(calls) == 1
-        assert list(site.landing.iterdir()) == []
+        assert _failure_trees(site) == snapshot
+        wrapper = calls[0][1].parent
+        assert f"left in place: {str(wrapper)!r}" in result.output
         assert _tree(site.source) == before
         assert "was not moved; it is still at" in result.output
     elif outcome == "exposure-moved":
@@ -1555,3 +1618,460 @@ def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
         assert len(calls) == 1
         assert (_tree(site.share), _tree(aside)) == observed
         assert "could not confirm where the folder is" in result.output
+
+
+def _failure_trees(site):
+    """Record both failure endpoints, including every regular file's bytes."""
+    return _tree(site.landing), _tree(site.source.parent)
+
+
+def _second_adoption_folder(site):
+    """Prepare the later attempt before any failure snapshot is taken."""
+    other = site.source.parent / "Second Folder"
+    other.mkdir()
+    (other / "second.txt").write_bytes(b"another delivery")
+    return other
+
+
+def _assert_adoption_mark(site, other, wrapper, text):
+    """The failure's listing must equal a fresh residue refusal's entire listing."""
+    lines = text.splitlines()
+    mark = f"left in place: {str(wrapper)!r} (adoption removes nothing after a failure)"
+    assert mark in lines
+    start = lines.index(mark) + 1
+    end = next(i for i in range(start, len(lines)) if lines[i].startswith(f"{str(site.source)!r}:"))
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(other, **site.kwargs())
+    assert caught.value.code == "adoption_residue"
+    refusal = str(caught.value).splitlines()
+    assert refusal[-1] == "send this listing to the archive administrator"
+    assert lines[start:end] == refusal[:-1]
+
+
+def test_w2_raised_pre_attempt_recheck(adopt_site, monkeypatch):
+    """A raised first recheck preserves all five files and blocks a later delivery."""
+    site = adopt_site
+    other = _second_adoption_folder(site)
+    before = _tree(site.source)
+    real_inventory = adopt._inventory
+    inventory_calls = 0
+    snapshot = None
+
+    def inventory(*args, **kwargs):
+        nonlocal inventory_calls, snapshot
+        inventory_calls += 1
+        if inventory_calls == 2:
+            snapshot = _failure_trees(site)
+            raise OSError(errno.EIO, "injected")
+        return real_inventory(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert result.exit_code == 1
+    (wrapper,) = site.landing.iterdir()
+    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert _tree(site.source) == before
+    _assert_adoption_mark(site, other, wrapper, result.output)
+
+
+def test_w3_interrupt_retry_recheck(adopt_site, monkeypatch):
+    """An interrupt in the retry recheck leaves every byte and the refusal mark."""
+    site = adopt_site
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "5")
+    other = _second_adoption_folder(site)
+    before = _tree(site.source)
+    real_inventory = adopt._inventory
+    calls = []
+    inventory_calls = 0
+    snapshot = None
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        raise OSError(errno.EACCES, "held open")
+
+    def inventory(*args, **kwargs):
+        nonlocal inventory_calls, snapshot
+        inventory_calls += 1
+        if inventory_calls == 3:
+            snapshot = _failure_trees(site)
+            raise KeyboardInterrupt
+        return real_inventory(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert result.exit_code == 1
+    assert inventory_calls == 3
+    assert len(calls) == 1
+    wrapper = calls[0][1].parent
+    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert _tree(site.source) == before
+    _assert_adoption_mark(site, other, wrapper, result.output)
+
+
+def test_w4_wrapper_substituted_before_identity(adopt_site, monkeypatch):
+    """A replacement recorded as the wrapper survives a later partial creation."""
+    site = adopt_site
+    other = _second_adoption_folder(site)
+    real_mkdir, real_open = Path.mkdir, Path.open
+    aside = site.base / "displaced-wrapper"
+    wrapper = None
+    snapshot = aside_snapshot = None
+
+    def mkdir(path, *args, **kwargs):
+        nonlocal wrapper
+        real_mkdir(path, *args, **kwargs)
+        if path.parent == site.landing and path.name.startswith(".adopt-"):
+            wrapper = path
+            path.rename(aside)
+            real_mkdir(path)
+
+    def opened(path, mode="r", *args, **kwargs):
+        nonlocal snapshot, aside_snapshot
+        if mode == "xb" and path.name == "manifest-sha256.txt":
+            snapshot = _failure_trees(site)
+            aside_snapshot = _tree(aside)
+            raise OSError(errno.EIO, "injected")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(Path, "open", opened)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert _tree(aside) == aside_snapshot
+    assert result.exit_code == 1
+    assert {path.name for path in wrapper.iterdir()} == set(FILES[:2])
+    _assert_adoption_mark(site, other, wrapper, result.output)
+
+
+def test_w5_same_inode_rewrite(adopt_site, monkeypatch):
+    """A same-inode foreign rewrite survives a failed wrapper sync byte for byte."""
+    site = adopt_site
+    other = _second_adoption_folder(site)
+    real_sync = adopt._sync_directory
+    calls = []
+    snapshot = None
+    foreign = b"foreign bagit bytes"
+
+    def sync(path):
+        nonlocal snapshot
+        calls.append(path)
+        if len(calls) == 2:
+            target = path / "bagit.txt"
+            identity = target.stat().st_ino
+            with target.open("r+b") as stream:
+                stream.truncate(0)
+                stream.write(foreign)
+            assert target.stat().st_ino == identity
+            snapshot = _failure_trees(site)
+            raise OSError(errno.EIO, "injected")
+        real_sync(path)
+
+    monkeypatch.setattr(adopt, "_sync_directory", sync)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert result.exit_code == 1
+    wrapper = calls[1]
+    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert (wrapper / "bagit.txt").read_bytes() == foreign
+    _assert_adoption_mark(site, other, wrapper, result.output)
+
+
+@pytest.mark.parametrize("change", ["error", "source-moved", "source-replaced"])
+def test_f1_failed_source_recheck_preserves_metadata(adopt_site, monkeypatch, change):
+    """A retry recheck cannot authorize cleanup using an earlier non-move observation."""
+    site = adopt_site
+    before = _tree(site.source)
+    real_inventory = adopt._inventory
+    calls = []
+    snapshot = None
+    aside = site.base / "original-source"
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        raise OSError(errno.EACCES, "held open")
+
+    def inventory(*args, **kwargs):
+        nonlocal snapshot
+        if calls:
+            if change == "source-moved":
+                site.source.rename(calls[0][1])
+            elif change == "source-replaced":
+                site.source.rename(aside)
+                shutil.copytree(aside, site.source)
+            snapshot = (_tree(site.share), _tree(aside))
+            raise OSError(errno.EIO, "source retry recheck failed")
+        return real_inventory(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    wrapper = calls[0][1].parent
+    assert set(FILES) <= {path.name for path in wrapper.iterdir()}
+    assert (_tree(site.share), _tree(aside)) == snapshot
+    assert len(calls) == 1
+    assert "could not confirm where the folder is" in result.output
+    assert "source retry recheck failed" in result.output
+    assert (
+        _tree(calls[0][1] if change == "source-moved" else aside if aside.exists() else site.source)
+        == before
+    )
+    assert _catalog_rows(site)["intake"] == []
+
+
+@pytest.mark.parametrize("change", ["source-between-reads", "before-exposure", "after-exposure"])
+def test_f2_first_source_identity_and_payload_are_preserved(adopt_site, monkeypatch, change):
+    """Neither a replacement source nor an empty delivery can pass the success path."""
+    site = adopt_site
+    before = _tree(site.source)
+    aside = site.base / "original-payload"
+    real_identity, real_inventory = adopt._identity, adopt._inventory
+    real_rename, real_sync = adopt._rename, adopt._sync_directory
+    real_check_roots = adopt._check_roots
+    inventory_calls = source_reads = 0
+    checked_roots = False
+    calls = []
+
+    def inventory(*args, **kwargs):
+        nonlocal inventory_calls
+        inventory_calls += 1
+        return real_inventory(*args, **kwargs)
+
+    def identity(path):
+        nonlocal source_reads
+        found = real_identity(path)
+        if change == "source-between-reads" and checked_roots and path == site.source:
+            source_reads += 1
+            if source_reads == 1:
+                site.source.rename(aside)
+                site.source.mkdir()
+                (site.source / "foreign.txt").write_bytes(b"replacement source")
+        return found
+
+    def check_roots(*args):
+        nonlocal checked_roots
+        real_check_roots(*args)
+        checked_roots = inventory_calls == 2
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        real_rename(source, destination)
+        if change == "after-exposure" and source.parent == site.landing:
+            (destination / "data").rename(aside)
+
+    def sync(path):
+        real_sync(path)
+        if change == "before-exposure" and calls and path == site.source.parent:
+            calls[0][1].rename(aside)
+
+    monkeypatch.setattr(adopt, "_identity", identity)
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    monkeypatch.setattr(adopt, "_check_roots", check_roots)
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_sync_directory", sync)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1, result.output
+    assert (
+        len(calls) == {"source-between-reads": 0, "before-exposure": 1, "after-exposure": 2}[change]
+    )
+    (package,) = site.landing.iterdir()
+    assert {path.name for path in package.iterdir()} == set(FILES)
+    assert _tree(aside) == before
+    if change == "source-between-reads":
+        assert (site.source / "foreign.txt").read_bytes() == b"replacement source"
+    else:
+        assert not site.source.exists()
+    assert "could not confirm where the folder is" in result.output
+    assert _catalog_rows(site)["intake"] == []
+
+
+@pytest.mark.parametrize("stage", ["source", "exposure"])
+@pytest.mark.parametrize("moved", [False, True], ids=["refused", "reply-lost"])
+def test_f4_notice_failure_cannot_bypass_observation(adopt_site, monkeypatch, caplog, stage, moved):
+    """A broken notice sink still observes, syncs and completes a real adoption."""
+    site = adopt_site
+    before = _tree(site.source)
+    real_rename, real_lstat, real_sync = adopt._rename, adopt._lstat, adopt._sync_directory
+    failed = None
+    observed, notes, synced = set(), [], []
+
+    def rename(source, destination):
+        nonlocal failed
+        if failed is None and (source == site.source) == (stage == "source"):
+            failed = (source, destination)
+            if moved:
+                real_rename(source, destination)
+            raise OSError(errno.EIO, "rename reply lost")
+        real_rename(source, destination)
+
+    def lstat(path):
+        if failed is not None:
+            observed.add(path)
+        return real_lstat(path)
+
+    def sync(path):
+        synced.append(path)
+        real_sync(path)
+
+    def notice(text):
+        notes.append((text, set(observed)))
+        raise RuntimeError("notice sink failed")
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_lstat", lstat)
+    monkeypatch.setattr(adopt, "_sync_directory", sync)
+    result = adopt.adopt_intake(site.source, **site.kwargs(), notice=notice)
+    assert result.path.is_dir()
+    assert _tree(result.path / "data") == before
+    assert result.warning is None
+    assert notes
+    assert all(set(failed) <= seen for _, seen in notes)
+    assert synced[-1] == site.landing
+    assert synced.count(site.landing) == 2
+    assert "adoption notice delivery failed" in caplog.text
+    assert "notice sink failed" in caplog.text
+    assert _catalog_rows(site)["intake"] == []
+
+
+@pytest.mark.parametrize("delay", ["past-deadline", "partial-interval", "large-interval"])
+def test_f5_wait_never_starts_past_deadline(adopt_site, monkeypatch, delay):
+    """Slow retries use only remaining time; accepted huge waits use safe chunks."""
+    site = adopt_site
+    before = _tree(site.source)
+    clock = 100.0
+    snapshot = None
+    sleeps, calls = [], []
+    if delay == "large-interval":
+        monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "1e100")
+        monkeypatch.setenv("SUTRA_ADOPT_RENAME_INTERVAL_SECONDS", "1e100")
+
+    def monotonic():
+        return clock
+
+    def sleep(seconds):
+        nonlocal clock, snapshot
+        sleeps.append((clock, seconds))
+        if delay == "large-interval":
+            # Exercise the first platform-safe chunk without a real enormous wait.
+            snapshot = _failure_trees(site)
+            raise KeyboardInterrupt
+        clock += seconds
+
+    def rename(source, destination):
+        nonlocal clock, snapshot
+        calls.append((source, destination))
+        if len(calls) == 2:
+            clock = 101.0 if delay == "past-deadline" else 100.495
+        snapshot = _failure_trees(site)
+        raise OSError(errno.EACCES, "held open")
+
+    monkeypatch.setattr(adopt, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep))
+    monkeypatch.setattr(adopt, "_rename", rename)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1
+    if delay == "past-deadline":
+        assert len(sleeps) == 1
+        assert len(calls) == 2
+    elif delay == "partial-interval":
+        assert len(sleeps) == 2
+        assert sleeps[-1][1] == pytest.approx(0.005)
+        assert all(start < 100.5 and seconds <= 100.5 - start for start, seconds in sleeps)
+        assert len(calls) == 2
+    else:
+        assert 0 < sleeps[0][1] <= 60
+        assert len(sleeps) == 1
+        assert len(calls) == 1
+    assert _tree(site.source) == before
+    assert _failure_trees(site) == snapshot
+    wrapper = calls[0][1].parent
+    assert f"left in place: {str(wrapper)!r}" in result.output
+    assert "was not moved; it is still at" in result.output
+    assert _catalog_rows(site)["intake"] == []
+
+
+def test_f6_lookup_failure_does_not_inherit_rename_errno(adopt_site, monkeypatch):
+    """A permanent lookup failure after EIO is unknown immediately, without a retry."""
+    site = adopt_site
+    before = _tree(site.source)
+    real_rename, real_lstat = adopt._rename, adopt._lstat
+    calls = []
+    lookup_failed = False
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "transient rename failure")
+        real_rename(source, destination)
+
+    def lstat(path):
+        nonlocal lookup_failed
+        if calls and not lookup_failed and path == site.source:
+            lookup_failed = True
+            raise PermissionError(errno.EACCES, "permanent observation failure")
+        return real_lstat(path)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_lstat", lstat)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1, result.output
+    assert len(calls) == 1
+    assert lookup_failed
+    assert "could not confirm where the folder is" in result.output
+    (wrapper,) = site.landing.iterdir()
+    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert _tree(site.source) == before
+    assert _catalog_rows(site)["intake"] == []
+
+
+def test_w1_stale_observation_across_notice(adopt_site, monkeypatch):
+    """A move during notice delivery invalidates the earlier non-move observation."""
+    site = adopt_site
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "5")
+    other = _second_adoption_folder(site)
+    before = _tree(site.source)
+    real_inventory, real_rename = adopt._inventory, adopt._rename
+    calls = []
+    notices = []
+    inventory_calls = 0
+    snapshot = None
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise OSError(errno.EACCES, "held open")
+        real_rename(source, destination)
+
+    def inventory(*args, **kwargs):
+        nonlocal inventory_calls
+        inventory_calls += 1
+        return real_inventory(*args, **kwargs)
+
+    def notice(text):
+        nonlocal snapshot
+        notices.append(text)
+        if len(notices) == 1:
+            site.source.rename(calls[0][1])
+            snapshot = _failure_trees(site)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    with pytest.raises(adopt.AdoptionFailed) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs(), notice=notice)
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert inventory_calls == 3
+    assert len(calls) == 1
+    wrapper = calls[0][1].parent
+    assert {path.name for path in wrapper.iterdir()} == {*FILES, "data"}
+    assert _tree(wrapper / "data") == before
+    text = str(caught.value)
+    assert "adoption could not confirm where the folder is" in text
+    assert "the folder was not moved" not in text
+    _assert_adoption_mark(site, other, wrapper, text)

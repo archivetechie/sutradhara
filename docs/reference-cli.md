@@ -166,11 +166,15 @@ row. Empty directories have no member records; stability checks detect changes
 between the watcher's snapshots. Exit 2 means preflight refusal; exit 1 means
 operational failure before confirmed exposure, including any uncertain rename.
 
-After either rename error or destination identity mismatch, nothing is cleaned
-up: the command reports endpoint and wrapper-data types/devices/inodes or absence,
-and says `send this text to the archive administrator`. Before the first rename call it cleans only
-its successfully created exact metadata names and its empty wrapper. No recovery
-command or automatic residue cleanup is provided.
+After a failure adoption removes nothing. Whatever it made stays where it is: the hidden `.adopt-<id>` folder, the
+description files it wrote (complete or not) and, when the folder had already moved, the delivery's folder inside
+it as `data`. When adoption ends with its failure text and the hidden folder is still there, the text names it on a
+`left in place:` line, lists the landing root's hidden entries as a later refusal would, reports the endpoints' and
+`data` directories' types, devices and inodes, absence or lookup errors, and says `send this text to the archive
+administrator`. A Ctrl-C outside the renames ends without that text; the hidden folder is left all the same. The
+console shows a fixed failure message and logs the full text. While a `.adopt-` entry remains, each later adoption
+in that landing root that reaches this check refuses: the command prints the listing below; the console shows its
+fixed refusal.
 
 Every immediate `.adopt-*` residue, including case variants, refuses a new start.
 The listing includes each entry's type/size, its children's names/types/sizes,
@@ -186,8 +190,43 @@ send this listing to the archive administrator
 A wrapper with a real `data` directory reports `real data directory: True`;
 a symlink named `data` reports its own type and does not count as real data.
 Foreign, partial, malformed and empty wrappers are all reported without inferring
-ownership. Send the listing for inspection; do not attempt another adoption
-through the residue or treat it as permission to remove or rename anything.
+ownership. Send the listing to the archive administrator, who clears it as below. Nobody else
+moves or removes anything in the landing root.
+
+#### Clearing a hidden adoption folder
+
+Only the archive administrator clears a hidden entry, and only by moving it aside whole, never by deleting it. The
+listing says what was seen; it does not prove whose a folder is or how many copies of a delivery exist. These
+steps move nothing out of a hidden entry.
+
+1. **Pause adoption.** Wait until no `sutra intake adopt` is running and no Receive is in progress in the console
+   for that landing root (a running adoption has a hidden folder of its own), and start none until these steps are
+   done.
+2. **Check first for a delivery's only copy.** List the landing root and each entry whose name starts with
+   `.adopt-`, in any case, without following links: `ls -la '<landing root>'`, and `ls -la '<landing root>/<entry>'`
+   for an entry that is a real directory (`d`, not `l`). A real directory named `data`, in any case, inside an entry
+   is a delivery's content and may be its only copy; a `Source-Ref` line in a regular `bag-info.txt` says where
+   adoption found it. If a name holds a quote, a backslash or a line break, stop and get help rather than type it.
+3. **Check the holding folder.** Choose a holding folder the site keeps for set-aside material, outside the share,
+   landing, team, restored and previews roots, on the same mount as the landing root:
+   `stat -c '%d %m' '<landing root>' '<holding folder>'` must print the same line twice (device and mount point). If
+   it does not, or there is no such folder, stop and leave every entry where it is: a move between mounts copies and
+   then deletes.
+4. **Move each hidden entry aside, whole.** `mv -n -T '<landing root>/<entry>' '<holding folder>/<YYYY-MM-DD>-<entry>'`
+   (within one mount this is a rename; `mv` moves a link itself, never its target). Then check with `ls -la` that
+   the entry is in the holding folder and gone from the landing root. On any error, or if the new name is taken,
+   stop.
+5. **Decide about the delivery.** If step 2 found no real `data` directory in the entry, adoption had not moved the
+   delivery: check that the folder at its `Source-Ref` is the intact delivery before adopting it again. If step 2
+   found one, the delivery's content is in the moved entry: keep the entry whole, decide by hand where that content
+   belongs, and check it, before anyone receives that delivery again.
+6. **Adopt again.** `sutra intake adopt '<folder>' --operator <name> --artifactclass <class>` for the delivery's
+   folder, with the four roots from their options or configuration, or Receive in the console.
+
+Moving every `.adopt-` entry (any case) out of a landing root that can be listed ends this refusal; other hidden
+names do not cause it, and adoption's other checks still apply.
+
+Never use `rm` on a hidden adoption entry or on anything inside it.
 
 Directory sync follows wrapper creation, metadata completion and both rename
 parents (destination before source). Unsupported sync warns once. Before the first
