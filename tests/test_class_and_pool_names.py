@@ -76,6 +76,7 @@ def test_both_writers_put_artifact_class_ninth(monkeypatch: pytest.MonkeyPatch, 
             file_count=1,
             total_bytes=5,
             skipped_count=0,
+            zone=dt.UTC,
         )
     )
     assert text == committed

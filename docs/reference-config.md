@@ -77,7 +77,7 @@ even when incoming is empty.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SUTRA_WINDOW_TIMEZONE` | `Asia/Kolkata` | The site's IANA time zone. The archive window and its report read their clock in it, and the hand-over names a delivery's date folder by the day its receive started in this zone. (`site_zone.py`) |
+| `SUTRA_WINDOW_TIMEZONE` | `Asia/Kolkata` | The site's IANA time zone. The archive window and its report read their clock in it; a delivery received on the server is dated in it (its intake id, and its bag's `Bagging-Date`, `Bagging-Timezone` and `Receive-Started`); and the hand-over names a delivery's date folder by the day its receive started in this zone. A receive run by hand on another computer uses that computer's zone and writes its UTC offset (for example `+05:30`) as `Bagging-Timezone`. (`site_zone.py`) |
 | `SUTRA_HANDOVER_DATE_FORMAT` | `%Y-%b-%d` | Name of the date folder a backed-up delivery is moved into: `<team root>/<date folder>/<name>`. Only `%Y`, `%m`, `%d`, `%b`, `%%` and literal text are allowed; `%b` is the English three-letter month in every locale; the result must be a folder name the share stores as written. (`handover_fs.py`) |
 
 A delivery received from below `SUTRA_INCOMING_ROOT` takes its date folder

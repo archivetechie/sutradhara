@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -69,19 +70,29 @@ FIXTURE_EXCLUDED_FILES = {"receive.log", "verify.json"}
 
 
 def build_corpus(work_root: Path) -> dict[str, Any]:
-    """Return the complete current receive contract corpus."""
+    """Return the complete receive corpus with edge labels pinned to UTC on every host."""
 
-    work_root.mkdir(parents=True, exist_ok=True)
-    return {
-        "public_api": public_api_snapshot(),
-        "strings": string_fixtures(work_root / "strings"),
-        "writer_outputs": writer_output_fixtures(work_root / "writers"),
-        "shared_encodings": shared_encoding_fixtures(work_root / "shared"),
-        "receive_bags": receive_bag_fixtures(work_root / "bags"),
-        "validate_mismatch": validate_mismatch_fixtures(work_root / "validate"),
-        "cli_matrix": cli_matrix_fixtures(work_root / "cli"),
-        "verify_sidecars": verify_sidecar_fixtures(work_root / "verify-sidecars"),
-    }
+    original_zone = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        work_root.mkdir(parents=True, exist_ok=True)
+        return {
+            "public_api": public_api_snapshot(),
+            "strings": string_fixtures(work_root / "strings"),
+            "writer_outputs": writer_output_fixtures(work_root / "writers"),
+            "shared_encodings": shared_encoding_fixtures(work_root / "shared"),
+            "receive_bags": receive_bag_fixtures(work_root / "bags"),
+            "validate_mismatch": validate_mismatch_fixtures(work_root / "validate"),
+            "cli_matrix": cli_matrix_fixtures(work_root / "cli"),
+            "verify_sidecars": verify_sidecar_fixtures(work_root / "verify-sidecars"),
+        }
+    finally:
+        if original_zone is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = original_zone
+        time.tzset()
 
 
 def write_corpus(corpus: Mapping[str, Any], fixture_root: Path = DEFAULT_FIXTURE_ROOT) -> None:
@@ -254,6 +265,7 @@ def writer_output_fixtures(work_root: Path) -> dict[str, Any]:
         file_count=1,
         total_bytes=len(payload),
         skipped_count=0,
+        zone=dt.UTC,
     )
     result = write_bagit_files(bag, entries={"clip%.mov": digest}, metadata=metadata)
 
@@ -268,8 +280,28 @@ def writer_output_fixtures(work_root: Path) -> dict[str, Any]:
     )
     package_tar = package_result.intake_dir / "data" / "GOLDEN.fcpbundle.tar"
     package_index = read_package_index(package_result.intake_dir / PACKAGE_INDEX_NAME)
+    date_cases = [
+        (dt.datetime(2026, 12, 1, 19, 0, tzinfo=dt.UTC), 19800),
+        (dt.datetime(2026, 12, 1, 19, 0, tzinfo=dt.UTC), 0),
+        (dt.datetime(2026, 12, 1, 19, 0, tzinfo=dt.UTC), -28800),
+        (dt.datetime(2026, 7, 1, 6, 59, 59, 999999, tzinfo=dt.UTC), -25200),
+        (dt.datetime(2026, 12, 1, 18, 38, 50, tzinfo=dt.UTC), 19270),
+        (dt.datetime(2026, 12, 1, 0, 10, tzinfo=dt.UTC), -1521),
+    ]
     return {
         "schema_version": 1,
+        "bag_date_labels": [
+            {
+                "unix_nanos": (instant - dt.datetime(1970, 1, 1, tzinfo=dt.UTC))
+                // dt.timedelta(microseconds=1)
+                * 1000,
+                "offset_seconds": offset_seconds,
+                "labels": receive_core._bag_date_labels(
+                    instant, dt.timezone(dt.timedelta(seconds=offset_seconds))
+                ),
+            }
+            for instant, offset_seconds in date_cases
+        ],
         "constants": {
             "RECEIVE_VERSION": RECEIVE_VERSION,
             "RECEIVE_PACKAGE": RECEIVE_PACKAGE,

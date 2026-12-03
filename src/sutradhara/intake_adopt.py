@@ -23,9 +23,9 @@ from sqlalchemy.orm import Session
 
 from sutradhara import handover_fs
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
-from sutradhara.delivery_bag import _receive_start_labels
 from sutradhara.grpc.servicer import _mint_intake_id
 from sutradhara.grpc.store import GrpcIntake
+from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
     BAG_PROFILE,
     ReceiveError,
@@ -407,12 +407,12 @@ def _metadata(
     operator: str,
     artifactclass: str,
     now: dt.datetime,
+    zone: dt.tzinfo,
     count: int,
     size: int,
 ) -> dict[str, str]:
     # Adoption's start, in site time: Bagging-Date is the site date. The labels
     # join before the round-trip check below, so that guard covers them.
-    started_at, site_labels = _receive_start_labels(now)
     metadata = bag_info_metadata(
         intake_id=identifier,
         source_kind="share",
@@ -420,12 +420,12 @@ def _metadata(
         source_ref=str(source),
         artifactclass=artifactclass,
         label=label,
-        started_at=started_at,
+        started_at=now,
         file_count=count,
         total_bytes=size,
         skipped_count=0,
+        zone=zone,
     )
-    metadata.update(site_labels)
     if not operator:
         raise AdoptionRefused("operator must not be empty", code="configuration")
     for name in ("Operator", "Artifact-Class", "Label", "Source-Ref"):
@@ -511,7 +511,7 @@ def inspect_folder(
             "operator slug yields an unsafe intake id or exceeds 200 UTF-8 bytes",
             code="configuration",
         )
-    _metadata(source, label, identifier, operator, artifactclass, now, 0, 0)
+    _metadata(source, label, identifier, operator, artifactclass, now, dt.UTC, 0, 0)
     payload_root = landing_root / identifier / "data"
     # The probing call keeps its two-argument form; the keyword goes only with a listing.
     rows = (
@@ -577,6 +577,7 @@ def _adopt_intake(
     source = _real_directory(folder, code="not_a_folder")
     _check_roots(source, roots)
     try:
+        zone = site_zone()
         identifier = _mint_intake_id(operator, now, landing_root, engine)
     except (OSError, RuntimeError, ValueError) as exc:
         raise AdoptionRefused(f"cannot mint intake id: {exc}", code="configuration") from exc
@@ -615,6 +616,7 @@ def _adopt_intake(
         operator,
         artifactclass,
         now,
+        zone,
         0,
         0,
     )

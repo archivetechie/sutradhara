@@ -14,7 +14,7 @@ use sutradhara_receive::{
     BAG_PROFILE, BAGIT_TEXT, CANONICALIZATION_VERSION, INTAKE_ID_ALPHABET, INTAKE_ID_SUFFIX_LENGTH,
     PACKAGE_GLOBS, PACKAGE_PROFILE_HASH, PACKAGE_PROFILE_VERSION, PackageIndexPackage,
     RECEIVE_PACKAGE, RECEIVE_VERSION, ReceiveOptions, SourcePlanDigestEntry, VerifyMode,
-    bag_info_text, bagit_manifest_text, build_package_index, build_package_tar,
+    bag_date_labels, bag_info_text, bagit_manifest_text, build_package_index, build_package_tar,
     canonical_device_rel_path, canonicalize_manifest_path, canonicalize_raw_path_components,
     derive_card_id, escape_member_name, hash_payload_tree, hash_payload_tree_with_policy,
     manifest_digest, manifest_mismatch, plan_payload_units, read_manifest_sha256, receive_source,
@@ -74,6 +74,26 @@ fn string_fixtures_match_python_contract() {
 #[test]
 fn writer_text_fixtures_match_python_contract() {
     let fixture = read_fixture("writer_outputs.json");
+    for case in fixture["bag_date_labels"].as_array().unwrap() {
+        let start = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
+            case["unix_nanos"].as_i64().unwrap(),
+        ))
+        .unwrap();
+        let offset = time::UtcOffset::from_whole_seconds(
+            i32::try_from(case["offset_seconds"].as_i64().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let labels = bag_date_labels(start, offset);
+        assert_eq!(
+            json!({
+                "Bagging-Date": labels.bagging_date,
+                "Bagging-Timezone": labels.bagging_timezone,
+                "Receive-Started": labels.receive_started,
+            }),
+            case["labels"],
+            "{case:#?}"
+        );
+    }
     let constants = &fixture["constants"];
     assert_eq!(
         RECEIVE_VERSION,
@@ -506,6 +526,78 @@ fn cli_resume_uses_existing_receiving_intake() {
     assert_eq!(payload["intake_id"], intake_id);
     assert_eq!(payload["file_count"], 1);
     assert!(validate_bag(&intake_dir).valid());
+    let bag_info = fs::read_to_string(intake_dir.join("bag-info.txt")).unwrap();
+    assert!(
+        bag_info
+            .lines()
+            .any(|line| line.starts_with("Bagging-Timezone: "))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_resume_keeps_the_recorded_start() {
+    // UTC at resume makes the recorded +05:30 distinguishable from a new clock reading.
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let landing = temp.path().join("landing");
+    let intake_id = "resume-cli";
+    let intake_dir = landing.join(intake_id);
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(intake_dir.join("data")).unwrap();
+    fs::write(source.join("clip.mov"), b"video").unwrap();
+    fs::write(
+        intake_dir.join(".receiving.json"),
+        serde_json::to_string_pretty(&json!({
+            "artifactclass": "camera-original",
+            "canonicalization_version": CANONICALIZATION_VERSION,
+            "intake_id": intake_id,
+            "label": null,
+            "landing": landing,
+            "operator": "Original Op",
+            "receive_version": RECEIVE_VERSION,
+            "source": source,
+            "source_kind": "card",
+            "source_ref": null,
+            "started_at": "2026-06-18T12:00:00+00:00",
+            "bagging_date": "2026-06-18",
+            "bagging_timezone": "+05:30",
+            "receive_started": "2026-06-18T17:30:00+05:30",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_sutra-receive"))
+        .env("TZ", "UTC")
+        .args([
+            "run",
+            "--resume",
+            intake_id,
+            "--landing",
+            landing.to_str().unwrap(),
+            "--source-kind",
+            "card",
+            "--operator",
+            "ignored",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let sentinel: Value =
+        serde_json::from_str(&fs::read_to_string(intake_dir.join("intake.json")).unwrap()).unwrap();
+    assert_eq!(sentinel["created_at"], "2026-06-18T12:00:00+00:00");
+    let bag_info = fs::read_to_string(intake_dir.join("bag-info.txt")).unwrap();
+    for label in [
+        "Bagging-Date: 2026-06-18",
+        "Bagging-Timezone: +05:30",
+        "Receive-Started: 2026-06-18T17:30:00+05:30",
+    ] {
+        assert!(bag_info.lines().any(|line| line == label), "{bag_info}");
+    }
+    assert!(validate_bag(&intake_dir).valid());
 }
 
 #[cfg(unix)]
@@ -573,6 +665,25 @@ fn cli_new_receive_dates_its_id_in_the_computers_zone() {
             "{zone}: {intake_id} is neither {before} nor {after}"
         );
         assert!(landing.join(&intake_id).join("intake.json").is_file());
+        let bag_info = fs::read_to_string(landing.join(&intake_id).join("bag-info.txt")).unwrap();
+        let labels: BTreeMap<_, _> = bag_info
+            .lines()
+            .map(|line| line.split_once(": ").unwrap())
+            .collect();
+        assert_eq!(
+            labels["Bagging-Timezone"],
+            if hours == 0 { "+00:00" } else { "+05:30" }
+        );
+        let expected_minute = format!(
+            "{}-{}-{}T{}:{}",
+            &intake_id[..4],
+            &intake_id[4..6],
+            &intake_id[6..8],
+            &intake_id[9..11],
+            &intake_id[11..13]
+        );
+        assert_eq!(&labels["Receive-Started"][..16], expected_minute);
+        assert_eq!(labels["Bagging-Date"], &labels["Receive-Started"][..10]);
     }
 }
 
@@ -1053,6 +1164,8 @@ fn receive_options(name: &str) -> ReceiveOptions {
         intake_id: format!("fixture-{name}"),
         created_at: "2026-06-18T12:34:56+00:00".to_string(),
         bagging_date: "2026-06-18".to_string(),
+        bagging_timezone: "+00:00".to_string(),
+        receive_started: "2026-06-18T12:34:56+00:00".to_string(),
         source_kind: "card".to_string(),
         operator: "Op Name".to_string(),
         source_ref: Some("SRC".to_string()),
@@ -1142,6 +1255,11 @@ fn normalize_intake_id(value: &str) -> String {
 fn bag_info_metadata() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("Bagging-Date".to_string(), "2026-06-18".to_string()),
+        ("Bagging-Timezone".to_string(), "+00:00".to_string()),
+        (
+            "Receive-Started".to_string(),
+            "2026-06-18T12:34:56+00:00".to_string(),
+        ),
         ("Payload-Oxum".to_string(), "5.1".to_string()),
         (
             "Bag-Software-Agent".to_string(),

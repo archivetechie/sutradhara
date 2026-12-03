@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
+from zoneinfo import ZoneInfo
 
 from sutradhara_receive.member_name import (
     MemberNameError,
@@ -406,6 +407,7 @@ def receive_source(
     atomic_observer: AtomicWriteObserver | None = None,
     after_copy_hook: Callable[[Path, tuple[FileReceipt, ...]], None] | None = None,
     intake_id_minter: Callable[[str, dt.datetime, Path], str] | None = None,
+    zone: dt.tzinfo | None = None,
 ) -> ReceiveResult:
     """Receive one source tree into a contract-compliant landing intake.
 
@@ -415,7 +417,8 @@ def receive_source(
     explicit and must name a prior sentinel-less intake whose `.receiving.json`
     records the original source and parameters. Sources are treated as read-only
     and must be quiescent: each regular file is stat-guarded before and after the
-    read.
+    read. The bag is dated in `zone` (by default this computer's zone); the id's
+    zone stays the minter's.
     """
 
     verify = _normalize_verify_mode(verify)
@@ -435,9 +438,12 @@ def receive_source(
             atomic_observer=atomic_observer,
             after_copy_hook=after_copy_hook,
             intake_id_minter=intake_id_minter,
+            zone=zone,
         )
 
     started_at = now or _utcnow()
+    created_at = started_at.isoformat()
+    date_labels = _bag_date_labels(started_at, zone)
     landing_root = Path(landing).resolve()
     landing_root.mkdir(parents=True, exist_ok=True)
     _fsync_dir(landing_root)
@@ -462,6 +468,9 @@ def receive_source(
             artifactclass=artifactclass,
             label=label,
             started_at=started_at,
+            bagging_date=date_labels["Bagging-Date"],
+            bagging_timezone=date_labels["Bagging-Timezone"],
+            receive_started=date_labels["Receive-Started"],
         )
         _atomic_write_json(intake_dir / ".receiving.json", receiving, observer=atomic_observer)
         events.append(f"started intake {intake_id} from {source_root}")
@@ -480,6 +489,20 @@ def receive_source(
         source_ref = _optional_str(receiving.get("source_ref"))
         artifactclass = str(receiving.get("artifactclass") or artifactclass)
         label = _optional_str(receiving.get("label"))
+        recorded = tuple(
+            receiving.get(key)
+            for key in ("started_at", "bagging_date", "bagging_timezone", "receive_started")
+        )
+        # A partial or old record falls back as a whole to this run's start.
+        if all(isinstance(value, str) and value for value in recorded):
+            created_at, bagging_date, bagging_timezone, receive_started = cast(
+                tuple[str, str, str, str], recorded
+            )
+            date_labels = {
+                "Bagging-Date": bagging_date,
+                "Bagging-Timezone": bagging_timezone,
+                "Receive-Started": receive_started,
+            }
         events.append(f"resumed intake {intake_id} from {source_root}")
 
     data_root = intake_dir / DATA_DIR_NAME
@@ -525,21 +548,24 @@ def receive_source(
         )
         _write_receive_log(intake_dir / "receive.log", events, observer=atomic_observer)
 
+        metadata = bag_info_metadata(
+            intake_id=intake_id,
+            source_kind=source_kind,
+            operator=operator,
+            source_ref=source_ref,
+            artifactclass=artifactclass,
+            label=label,
+            started_at=started_at,
+            file_count=len(receipts),
+            total_bytes=total_bytes,
+            skipped_count=len(rejected),
+            zone=zone,
+        )
+        metadata.update(date_labels)
         bag_files = write_bagit_files(
             intake_dir,
             entries=entries,
-            metadata=bag_info_metadata(
-                intake_id=intake_id,
-                source_kind=source_kind,
-                operator=operator,
-                source_ref=source_ref,
-                artifactclass=artifactclass,
-                label=label,
-                started_at=started_at,
-                file_count=len(receipts),
-                total_bytes=total_bytes,
-                skipped_count=len(rejected),
-            ),
+            metadata=metadata,
             extra_tag_files=extra_tag_files,
             observer=atomic_observer,
         )
@@ -553,7 +579,7 @@ def receive_source(
             "intake_id": intake_id,
             "status": "complete",
             "bag_profile": BAG_PROFILE,
-            "created_at": started_at.isoformat(),
+            "created_at": created_at,
         }
         _atomic_write_json(intake_dir / "intake.json", sentinel, observer=atomic_observer)
         _fsync_dir(intake_dir)
@@ -598,8 +624,14 @@ def _receive_source_native(
     atomic_observer: AtomicWriteObserver | None,
     after_copy_hook: Callable[[Path, tuple[FileReceipt, ...]], None] | None,
     intake_id_minter: Callable[[str, dt.datetime, Path], str] | None,
+    zone: dt.tzinfo | None = None,
 ) -> ReceiveResult:
+    """Receive through Rust, dating the bag in `zone` (default: this computer's zone).
+
+    The id's zone stays the minter's; Rust restores a complete recorded start on resume.
+    """
     started_at = now or _utcnow()
+    date_labels = _bag_date_labels(started_at, zone)
     landing_root = Path(landing).resolve()
     landing_root.mkdir(parents=True, exist_ok=True)
     _fsync_dir(landing_root)
@@ -620,7 +652,9 @@ def _receive_source_native(
                     landing_root,
                     intake_id,
                     started_at.isoformat(),
-                    started_at.date().isoformat(),
+                    date_labels["Bagging-Date"],
+                    date_labels["Bagging-Timezone"],
+                    date_labels["Receive-Started"],
                     source_kind,
                     operator,
                     source_ref,
@@ -1280,6 +1314,21 @@ def read_bag_info(path: str | Path) -> dict[str, str]:
     return result
 
 
+def _bag_date_labels(started_at: dt.datetime, zone: dt.tzinfo | None) -> dict[str, str]:
+    """Date a receive's bag from one aware instant in the caller's or computer's zone."""
+    if started_at.tzinfo is None or started_at.utcoffset() is None:
+        raise ValueError("a receive's start needs a time that carries its time zone")
+    local = started_at.astimezone(zone)
+    receive_started = local.isoformat(timespec="seconds")
+    return {
+        "Bagging-Date": local.date().isoformat(),
+        "Bagging-Timezone": (
+            zone.key if isinstance(zone, ZoneInfo) and zone.key else receive_started[19:]
+        ),
+        "Receive-Started": receive_started,
+    }
+
+
 def bag_info_metadata(
     *,
     intake_id: str,
@@ -1292,11 +1341,12 @@ def bag_info_metadata(
     file_count: int,
     total_bytes: int,
     skipped_count: int,
+    zone: dt.tzinfo | None = None,
 ) -> dict[str, str]:
-    """Return the BagIt metadata labels that are authoritative for intake."""
+    """Return authoritative BagIt metadata, dated in `zone` (default: this computer's zone)."""
 
     return {
-        "Bagging-Date": started_at.date().isoformat(),
+        **_bag_date_labels(started_at, zone),
         "Payload-Oxum": f"{total_bytes}.{file_count}",
         "Bag-Software-Agent": f"sutradhara-receive/{RECEIVE_VERSION}",
         "Receive-Package": RECEIVE_PACKAGE,
@@ -2804,7 +2854,11 @@ def _receiving_payload(
     artifactclass: str,
     label: str | None,
     started_at: dt.datetime,
+    bagging_date: str,
+    bagging_timezone: str,
+    receive_started: str,
 ) -> dict[str, Any]:
+    """Record receive parameters and all four start texts for an eventual resume."""
     return {
         "intake_id": intake_id,
         "source": str(source),
@@ -2815,6 +2869,9 @@ def _receiving_payload(
         "artifactclass": artifactclass,
         "label": label,
         "started_at": started_at.isoformat(),
+        "bagging_date": bagging_date,
+        "bagging_timezone": bagging_timezone,
+        "receive_started": receive_started,
         "receive_version": RECEIVE_VERSION,
         "canonicalization_version": CANONICALIZATION_VERSION,
     }

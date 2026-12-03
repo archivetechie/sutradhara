@@ -17,8 +17,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from sutradhara.delivery_bag import _receive_start_labels
 from sutradhara.grpc.store import GrpcIntake
+from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
     BAG_PROFILE,
     CANONICALIZATION_VERSION,
@@ -72,8 +72,10 @@ def assemble_committed_bag(
     total_bytes = sum(int(item.bytes) for item in files)
     file_count = len(manifest_entries)
     started_at = _aware(row.created_at)
-    # The stream's first start, in site time: Bagging-Date is the site date.
-    started_at, site_labels = _receive_start_labels(started_at)
+    try:
+        zone: dt.tzinfo = site_zone()
+    except ValueError:
+        zone = dt.UTC
     metadata = bag_info_metadata(
         intake_id=row.intake_id,
         source_kind=row.source_kind,
@@ -85,8 +87,8 @@ def assemble_committed_bag(
         file_count=file_count,
         total_bytes=total_bytes,
         skipped_count=int(receive_facts.skipped_count),
+        zone=zone,
     )
-    metadata.update(site_labels)
     write_bagit_files(
         intake_dir,
         entries=manifest_entries,
@@ -104,7 +106,7 @@ def assemble_committed_bag(
         "intake_id": row.intake_id,
         "status": "complete",
         "bag_profile": BAG_PROFILE,
-        "created_at": dt.datetime.now(dt.UTC).isoformat(),
+        "created_at": started_at.isoformat(),
         "transport": "grpc-stream",
     }
     _atomic_write_json(intake_dir / "intake.json", sentinel)

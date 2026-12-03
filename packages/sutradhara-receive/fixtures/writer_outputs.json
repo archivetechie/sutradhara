@@ -1,9 +1,65 @@
 {
+  "bag_date_labels": [
+    {
+      "labels": {
+        "Bagging-Date": "2026-12-02",
+        "Bagging-Timezone": "+05:30",
+        "Receive-Started": "2026-12-02T00:30:00+05:30"
+      },
+      "offset_seconds": 19800,
+      "unix_nanos": 1796151600000000000
+    },
+    {
+      "labels": {
+        "Bagging-Date": "2026-12-01",
+        "Bagging-Timezone": "+00:00",
+        "Receive-Started": "2026-12-01T19:00:00+00:00"
+      },
+      "offset_seconds": 0,
+      "unix_nanos": 1796151600000000000
+    },
+    {
+      "labels": {
+        "Bagging-Date": "2026-12-01",
+        "Bagging-Timezone": "-08:00",
+        "Receive-Started": "2026-12-01T11:00:00-08:00"
+      },
+      "offset_seconds": -28800,
+      "unix_nanos": 1796151600000000000
+    },
+    {
+      "labels": {
+        "Bagging-Date": "2026-06-30",
+        "Bagging-Timezone": "-07:00",
+        "Receive-Started": "2026-06-30T23:59:59-07:00"
+      },
+      "offset_seconds": -25200,
+      "unix_nanos": 1782889199999999000
+    },
+    {
+      "labels": {
+        "Bagging-Date": "2026-12-02",
+        "Bagging-Timezone": "+05:21:10",
+        "Receive-Started": "2026-12-02T00:00:00+05:21:10"
+      },
+      "offset_seconds": 19270,
+      "unix_nanos": 1796150330000000000
+    },
+    {
+      "labels": {
+        "Bagging-Date": "2026-11-30",
+        "Bagging-Timezone": "-00:25:21",
+        "Receive-Started": "2026-11-30T23:44:39-00:25:21"
+      },
+      "offset_seconds": -1521,
+      "unix_nanos": 1796083800000000000
+    }
+  ],
   "bagit_writer": {
-    "bag-info.txt": "Bagging-Date: 2026-06-18\nPayload-Oxum: 5.1\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: bag-001\nOperator: op\nSource-Kind: card\nSource-Ref: A001\nArtifact-Class: camera-original\nLabel: shoot\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\n",
+    "bag-info.txt": "Bagging-Date: 2026-06-18\nPayload-Oxum: 5.1\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: bag-001\nOperator: op\nSource-Kind: card\nSource-Ref: A001\nArtifact-Class: camera-original\nLabel: shoot\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\nBagging-Timezone: +00:00\nReceive-Started: 2026-06-18T12:34:56+00:00\n",
     "bagit.txt": "BagIt-Version: 1.0\nTag-File-Character-Encoding: UTF-8\n",
     "manifest-sha256.txt": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  data/clip%25.mov\n",
-    "tagmanifest-sha256.txt": "71d2e05298fdb79076c29a2e87b8d14f07709d66b034c2a4c9e99740372df0e2  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\ndbe7ac145d965b0cd43d0f04c3a1d943569e60239cabc8023859e83c70654a2e  manifest-sha256.txt\n"
+    "tagmanifest-sha256.txt": "f7fd561ff5e96ed1120385f70d1fb05285acf9396a3adb0dcbf968d380c1cb63  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\ndbe7ac145d965b0cd43d0f04c3a1d943569e60239cabc8023859e83c70654a2e  manifest-sha256.txt\n"
   },
   "constants": {
     "BAG_PROFILE": "bagit-1.0",

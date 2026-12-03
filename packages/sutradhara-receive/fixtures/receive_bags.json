@@ -5,7 +5,7 @@
         {
           "kind": "text",
           "path": "bag-info.txt",
-          "text": "Bagging-Date: 2026-06-18\nPayload-Oxum: 9.2\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: <INTAKE-ID>\nOperator: Op Name\nSource-Kind: card\nSource-Ref: SRC\nArtifact-Class: camera-original\nLabel: fixture\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\n"
+          "text": "Bagging-Date: 2026-06-18\nPayload-Oxum: 9.2\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: <INTAKE-ID>\nOperator: Op Name\nSource-Kind: card\nSource-Ref: SRC\nArtifact-Class: camera-original\nLabel: fixture\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\nBagging-Timezone: +00:00\nReceive-Started: 2026-06-18T12:34:56+00:00\n"
         },
         {
           "kind": "text",
@@ -37,7 +37,7 @@
         {
           "kind": "text",
           "path": "tagmanifest-sha256.txt",
-          "text": "5ef7a2f164136b3df3f8cbfec55bef00f67d1cf2f9d363d4b952b48064023bdf  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\n97c4ea9b31f6c2fe8f8a9e705667b728293e26ba9bef764da20ddbc6c3b4cef5  manifest-sha256.txt\n"
+          "text": "a81d4cf8f857d1331a7b33cd6da87d5e741eaea39ff195cd2ae7dedc9a5e9e4d  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\n97c4ea9b31f6c2fe8f8a9e705667b728293e26ba9bef764da20ddbc6c3b4cef5  manifest-sha256.txt\n"
         }
       ],
       "name": "mixed-files",
@@ -69,7 +69,7 @@
         {
           "kind": "text",
           "path": "bag-info.txt",
-          "text": "Bagging-Date: 2026-06-18\nPayload-Oxum: 10240.1\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: <INTAKE-ID>\nOperator: Op Name\nSource-Kind: card\nSource-Ref: SRC\nArtifact-Class: camera-original\nLabel: fixture\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\n"
+          "text": "Bagging-Date: 2026-06-18\nPayload-Oxum: 10240.1\nBag-Software-Agent: sutradhara-receive/receive-v2\nReceive-Package: sutradhara-receive/0.1.0\nIntake-Id: <INTAKE-ID>\nOperator: Op Name\nSource-Kind: card\nSource-Ref: SRC\nArtifact-Class: camera-original\nLabel: fixture\nCanonicalization-Version: receive-bagit-path-v2\nPackage-Profile-Version: package-tar-v1\nPackage-Profile-Hash: fc87e5e8ad47962fa800b2d2e7fac6ae1da148f142319a4c32efca1ed392ef3c\nSkipped-Count: 0\nBagging-Timezone: +00:00\nReceive-Started: 2026-06-18T12:34:56+00:00\n"
         },
         {
           "kind": "text",
@@ -100,7 +100,7 @@
         {
           "kind": "text",
           "path": "tagmanifest-sha256.txt",
-          "text": "104d0a9d029e8f93383edd15fdcab60d69c981d5b6965258e64aa11b5fc68545  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\n9fdcf871fa709d940ea55b73d93d93412f9d08f4a51867d3fe4c605212e5d0a0  manifest-sha256.txt\ne0b1bec0d169093735e4a1a50417d23a152f69b5f877002dc5df7d8e0be053bc  package-index.json\n"
+          "text": "817d0425a8d4ca79ea921a1843e993f6025fd005457e718c4c3f1576a3019caa  bag-info.txt\n1712ecfb074bf29c4188ad3421032509159a09739fd604f8fe57038b4ddefcc9  bagit.txt\n9fdcf871fa709d940ea55b73d93d93412f9d08f4a51867d3fe4c605212e5d0a0  manifest-sha256.txt\ne0b1bec0d169093735e4a1a50417d23a152f69b5f877002dc5df7d8e0be053bc  package-index.json\n"
         }
       ],
       "name": "package-with-symlink",

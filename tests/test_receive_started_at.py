@@ -24,11 +24,12 @@ from sutradhara.catalog.session import session_scope
 from sutradhara.cli.main import cli
 from sutradhara.grpc.store import GrpcIntake
 from sutradhara.site_zone import site_zone
-from sutradhara_receive import ReceiveError, receive_source
+from sutradhara_receive import ReceiveError, core, receive_source
 from sutradhara_receive.core import format_intake_id
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 from tests.test_intake_watch import c1_committed_bag as c1_committed_bag
+from tests.test_receive_dates import computer_zone as computer_zone
 
 _ZONE_SETTING = "SUTRA_WINDOW_TIMEZONE"
 OLD = "20261201-ops-0123456789abcdef0123456789abcdef"
@@ -137,7 +138,7 @@ def test_adopted_folder_gets_its_sentinel_time(
 
 
 def test_grpc_delivery_gets_the_stream_start_not_the_sentinel(c1_committed_bag) -> None:
-    """(ii) The gRPC row holds the stream's first start; the sentinel holds the assembly time."""
+    """(ii) The sentinel holds the stream's first start; registration takes the row's."""
     bag = c1_committed_bag
     with session_scope(bag.engine) as session:
         delivery = session.get(GrpcIntake, bag.intake_id)
@@ -145,7 +146,12 @@ def test_grpc_delivery_gets_the_stream_start_not_the_sentinel(c1_committed_bag) 
         stream_start = _utc(delivery.created_at)
     assembled = _sentinel_time(bag.root)
     assert stream_start is not None
-    assert assembled > stream_start, "the sentinel is written after the stream started"
+    assert assembled == stream_start, "the sentinel holds the stream's start"
+    sentinel_path = bag.root / "intake.json"
+    sentinel = json.loads(sentinel_path.read_text())
+    assembled = stream_start + dt.timedelta(seconds=1)
+    sentinel["created_at"] = assembled.isoformat()
+    sentinel_path.write_text(json.dumps(sentinel))
     events = _watch(bag.landing, bag.cache)
     assert [event["event"] for event in events] == ["intake-registered"]
     assert _start(bag.engine, bag.intake_id) == stream_start
@@ -157,8 +163,75 @@ def test_grpc_delivery_gets_the_stream_start_not_the_sentinel(c1_committed_bag) 
         assert session.get(Intake, bag.intake_id).receive_started_at == before
 
 
-def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -> None:
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+def test_a_resume_keeps_its_first_start(
+    adopt_site, tmp_path: Path, monkeypatch, computer_zone, native: bool
+) -> None:
+    """A resumed receive preserves all four recorded start texts and registers the first start."""
+    if not native:
+        monkeypatch.setattr(core, "_native", None)
+    else:
+        assert core._native is not None
+    computer_zone("Asia/Kolkata")
+    site = adopt_site
+    source = tmp_path / "card"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"video")
+    crashed = []
+
+    def crash_once(_payload: Path, _receipts: tuple[Any, ...]) -> None:
+        if not crashed:
+            crashed.append(True)
+            raise ReceiveError("simulated crash")
+
+    with pytest.raises(ReceiveError):
+        receive_source(
+            source,
+            landing=site.landing,
+            source_kind="card",
+            operator="op",
+            artifactclass="original",
+            now=dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.UTC),
+            after_copy_hook=crash_once,
+            intake_id_minter=_site_minter,
+        )
+    failed_id = "20261201-1530-op-kmtx"
+    receiving = json.loads((site.landing / failed_id / ".receiving.json").read_text())
+    assert receiving["started_at"] == "2026-12-01T10:00:00+00:00"
+    assert receiving["bagging_date"] == "2026-12-01"
+    assert receiving["bagging_timezone"] == "+05:30"
+    assert receiving["receive_started"] == "2026-12-01T15:30:00+05:30"
+
+    resumed = receive_source(
+        None,
+        landing=site.landing,
+        source_kind="card",
+        operator="ignored",
+        resume=failed_id,
+        now=dt.datetime(2026, 12, 1, 19, 0, tzinfo=dt.UTC),
+    )
+
+    assert resumed.intake_id == failed_id
+    sentinel = json.loads(resumed.sentinel_path.read_text())
+    assert sentinel["created_at"] == "2026-12-01T10:00:00+00:00"
+    lines = resumed.bag_info_path.read_text().splitlines()
+    assert "Bagging-Date: 2026-12-01" in lines
+    assert "Bagging-Timezone: +05:30" in lines
+    assert "Receive-Started: 2026-12-01T15:30:00+05:30" in lines
+    events = _watch(site.landing, site.previews)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    assert _start(site.engine, failed_id) == dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.UTC)
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+def test_a_resume_without_its_record_keeps_the_resumes_time(
+    adopt_site, tmp_path: Path, monkeypatch, native: bool
+) -> None:
     """(iii) A resume rewrites the sentinel's time: one that left the id's day is not counted."""
+    if not native:
+        monkeypatch.setattr(core, "_native", None)
+    else:
+        assert core._native is not None
     site = adopt_site
     source = tmp_path / "card"
     source.mkdir()
@@ -184,6 +257,11 @@ def test_resume_on_another_utc_day_stores_no_start(adopt_site, tmp_path: Path) -
     failed_id = next(
         path.name for path in site.landing.iterdir() if path.name.startswith("20261201-")
     )
+    receiving_path = site.landing / failed_id / ".receiving.json"
+    receiving = json.loads(receiving_path.read_text())
+    for key in ("bagging_date", "bagging_timezone", "receive_started"):
+        receiving.pop(key, None)
+    receiving_path.write_text(json.dumps(receiving))
     resumed = receive_source(
         None,
         landing=site.landing,
