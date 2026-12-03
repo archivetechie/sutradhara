@@ -723,19 +723,19 @@ def _clear_incoming(intake_dir: Path) -> None:
             if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
                 return
             raise
+        try:
+            try:
+                incoming_fd = open_incoming(intake_fd, incoming)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            try:
+                clear_incoming(incoming_fd, incoming)
+            finally:
+                os.close(incoming_fd)
+        finally:
+            os.close(intake_fd)
     finally:
         os.close(landing_fd)
-    try:
-        try:
-            incoming_fd = open_incoming(intake_fd, incoming)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        try:
-            clear_incoming(incoming_fd, incoming)
-        finally:
-            os.close(incoming_fd)
-    finally:
-        os.close(intake_fd)
 
 
 def _append_receipt(

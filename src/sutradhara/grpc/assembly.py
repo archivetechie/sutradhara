@@ -98,23 +98,23 @@ def assemble_committed_bag(
     landing_fd = os.open(intake_dir.parent, os.O_PATH | os.O_DIRECTORY)
     try:
         intake_fd = open_child_directory(landing_fd, intake_dir.name, intake_dir)
+        try:
+            try:
+                incoming_fd = open_incoming(intake_fd, incoming)
+            except FileNotFoundError:
+                with suppress(FileExistsError):
+                    os.mkdir(".incoming", dir_fd=intake_fd)
+                incoming_fd = open_incoming(intake_fd, incoming)
+            try:
+                clear_incoming(incoming_fd, incoming)
+                with suppress(OSError):
+                    os.fsync(incoming_fd)
+            finally:
+                os.close(incoming_fd)
+        finally:
+            os.close(intake_fd)
     finally:
         os.close(landing_fd)
-    try:
-        try:
-            incoming_fd = open_incoming(intake_fd, incoming)
-        except FileNotFoundError:
-            with suppress(FileExistsError):
-                os.mkdir(".incoming", dir_fd=intake_fd)
-            incoming_fd = open_incoming(intake_fd, incoming)
-        try:
-            clear_incoming(incoming_fd, incoming)
-            with suppress(OSError):
-                os.fsync(incoming_fd)
-        finally:
-            os.close(incoming_fd)
-    finally:
-        os.close(intake_fd)
 
     sentinel = {
         "intake_id": row.intake_id,

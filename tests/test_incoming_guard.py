@@ -7,6 +7,7 @@ surviving content before logs, so a warning cannot conceal a destructive cleanup
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import logging
 import os
 from collections.abc import Iterator
@@ -17,6 +18,7 @@ from sqlalchemy import Engine
 
 from sutradhara._proto import intake_pb2
 from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.grpc import server as server_module
 from sutradhara.grpc import servicer as servicer_module
 from sutradhara.grpc import store
 from sutradhara.grpc.incoming import TEMP_NAME, new_temp_name
@@ -324,3 +326,78 @@ def test_g7_upload_uses_shared_name(receive, monkeypatch: pytest.MonkeyPatch) ->
 
     service.UploadFile(chunks(), context)
     assert observed
+
+
+def test_g8_sweep_skips_replaced_incoming(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A different real directory must not inherit the pre-open sweep decision."""
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    landing = tmp_path / "landing"
+    incoming = landing / "I1" / ".incoming"
+    incoming.mkdir(parents=True)
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / OLD_TEMP).write_bytes(b"replacement partial")
+    _age(replacement / OLD_TEMP)
+    original = tmp_path / "original"
+    real_open = server_module.open_incoming
+    swapped = False
+
+    def swap_before_open(parent_fd: int, path: Path, *, log_entry: bool = True) -> int:
+        nonlocal swapped
+        assert path == incoming
+        incoming.rename(original)
+        replacement.rename(incoming)
+        swapped = True
+        return real_open(parent_fd, path, log_entry=log_entry)
+
+    monkeypatch.setattr(server_module, "open_incoming", swap_before_open)
+
+    sweep_landing_once(landing)
+
+    assert (incoming / OLD_TEMP).read_bytes() == b"replacement partial"
+    assert swapped
+    assert _warnings(caplog) == [f"incoming guard left a link in place: {incoming}"]
+
+
+def test_g9_listing_closes_child_when_parent_close_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inject a parent-close error without leaking test-owned descriptors."""
+    intake_dir = tmp_path / "landing" / "I1"
+    (intake_dir / ".incoming").mkdir(parents=True)
+    real_open_child = servicer_module.open_child_directory
+    real_close = os.close
+    opened: dict[str, int] = {}
+    closed: list[int] = []
+    raised = False
+
+    def record_child(parent_fd: int, name: str, path: Path) -> int:
+        child_fd = real_open_child(parent_fd, name, path)
+        opened.update(parent=parent_fd, child=child_fd)
+        return child_fd
+
+    def fail_parent_close(fd: int) -> None:
+        nonlocal raised
+        real_close(fd)
+        closed.append(fd)
+        if fd == opened.get("parent") and not raised:
+            raised = True
+            raise OSError(errno.EIO, "parent close failed")
+
+    monkeypatch.setattr(servicer_module, "open_child_directory", record_child)
+    monkeypatch.setattr(servicer_module.os, "close", fail_parent_close)
+
+    try:
+        with pytest.raises(OSError, match="parent close failed"):
+            servicer_module._clear_incoming(intake_dir)
+
+        assert raised
+        assert opened["child"] in closed
+        with pytest.raises(OSError, match="Bad file descriptor") as child_error:
+            os.fstat(opened["child"])
+        assert child_error.value.errno == errno.EBADF
+    finally:
+        if "child" in opened and opened["child"] not in closed:
+            real_close(opened["child"])

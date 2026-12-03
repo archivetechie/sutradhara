@@ -184,6 +184,9 @@ def sweep_landing_once(
                     except (FileNotFoundError, NotADirectoryError):
                         continue
                     try:
+                        if not os.path.samestat(st, os.fstat(incoming_fd)):
+                            log_link(incoming)
+                            continue
                         clear_incoming(incoming_fd, incoming, cutoff=cutoff)
                     finally:
                         os.close(incoming_fd)
