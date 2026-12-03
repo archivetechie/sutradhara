@@ -952,6 +952,13 @@ def _adopt_intake(
                     report(f"{step} was found complete after {failure}")
                     return
                 if state != "not moved" or outcome != "retryable" or not can_wait():
+                    if progress_text is not None and state == "not moved":
+                        try:
+                            state = rename_state(
+                                origin, destination, expected, source_move=source_move
+                            )
+                        except Exception:
+                            state = "unknown"
                     stop(state)
                 if source_move:
                     pre_move()

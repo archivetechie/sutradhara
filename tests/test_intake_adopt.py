@@ -1345,7 +1345,7 @@ def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
     "error", [errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EEXIST, "ValueError"]
 )
 def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
-    """A definite failure never retries; cleanup follows a confirmed source non-move."""
+    """A definite failure never retries and removes nothing."""
     site = adopt_site
     before = _tree(site.source)
     real = adopt._rename
@@ -1443,7 +1443,7 @@ def test_a5_error_after_real_rename(adopt_site, monkeypatch, stage):
 
 
 def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
-    """A source that never moved remains intact and its owned metadata is removed."""
+    """A source that never moved remains intact, and so does the metadata."""
     site = adopt_site
     before = _tree(site.source)
     calls = []
@@ -1493,7 +1493,7 @@ def test_a10_cifs_without_server_inodes(adopt_site, monkeypatch):
 
 
 def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
-    """Ctrl-C on a retry observes once and cleans a confirmed non-move."""
+    """Ctrl-C on a retry observes once and removes nothing."""
     site = adopt_site
     calls = []
     snapshot = None
@@ -2073,5 +2073,54 @@ def test_w1_stale_observation_across_notice(adopt_site, monkeypatch):
     assert _tree(wrapper / "data") == before
     text = str(caught.value)
     assert "adoption could not confirm where the folder is" in text
+    assert "the folder was not moved" not in text
+    _assert_adoption_mark(site, other, wrapper, text)
+
+
+def test_w7_move_during_last_notice(adopt_site, monkeypatch):
+    """A move during the last notice preserves the payload without a stale location claim."""
+    site = adopt_site
+    monkeypatch.setenv("SUTRA_ADOPT_RENAME_WAIT_SECONDS", "5")
+    other = _second_adoption_folder(site)
+    before = _tree(site.source)
+    real_rename = adopt._rename
+    calls = []
+    notices = []
+    clock = 100.0
+    snapshot = None
+
+    def monotonic():
+        return clock
+
+    def sleep(seconds):
+        nonlocal clock
+        clock += seconds
+
+    def rename(source, destination):
+        calls.append((source, destination))
+        if len(calls) == 1:
+            raise OSError(errno.EACCES, "held open")
+        real_rename(source, destination)
+
+    def notice(text):
+        nonlocal clock, snapshot
+        notices.append(text)
+        if len(notices) == 1:
+            site.source.rename(calls[0][1])
+            snapshot = _failure_trees(site)
+            clock += 10
+
+    monkeypatch.setattr(adopt, "time", SimpleNamespace(monotonic=monotonic, sleep=sleep))
+    monkeypatch.setattr(adopt, "_rename", rename)
+    with pytest.raises(adopt.AdoptionFailed) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs(), notice=notice)
+    assert snapshot is not None
+    assert _failure_trees(site) == snapshot
+    assert len(calls) == 1
+    wrapper = calls[0][1].parent
+    assert {path.name for path in wrapper.iterdir()} == {*FILES, "data"}
+    assert _tree(wrapper / "data") == before
+    text = str(caught.value)
+    assert text.splitlines()[0].startswith("adoption could not confirm where the folder is")
     assert "the folder was not moved" not in text
     _assert_adoption_mark(site, other, wrapper, text)
