@@ -360,7 +360,9 @@ def test_w5_good_night_flushes_due_batches_one_job_at_a_time(engine, tmp_path, m
     held_under_lock: list[bool] = []
     night.on_enqueue = lambda: held_under_lock.append(_lock_is_held(night.lock_path))
 
+    before = night.now()
     result = night.cli()
+    after = night.now()
 
     assert result.exit_code == 0, (result.output, result.exception)
     assert result.output.splitlines() == ["deadline"]
@@ -373,7 +375,9 @@ def test_w5_good_night_flushes_due_batches_one_job_at_a_time(engine, tmp_path, m
     assert (line["repaired"], line["rolled"], line["blocked_repairs"]) == ([], [], [])
     assert (line["failed"], line["enqueue_errors"]) == ([], [])
     assert line["last_tape"] == "0f" * 16
-    assert line["date"] == night.now().astimezone(SITE).strftime("%Y-%m-%d")
+    started_at = dt.datetime.fromisoformat(line["started_at"])
+    assert before <= started_at <= after
+    assert line["date"] == started_at.astimezone(SITE).strftime("%Y-%m-%d")
     for key in ("started_at", "ended_at", "until"):
         assert dt.datetime.fromisoformat(line[key]).utcoffset() == dt.timedelta(0)
     assert line["ended_at"] >= line["until"] > line["started_at"]
