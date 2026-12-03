@@ -411,8 +411,8 @@ def test_the_ids_day_is_read_in_the_zone_setting(
 def test_a_later_registration_never_overwrites_the_start(adopt_site, tmp_path: Path) -> None:
     """The start is written once: a quarantined delivery, repaired and registered, keeps it.
 
-    A resume rewrites the sentinel's time with its own start, on the same UTC day
-    here, so registration's rule would count the later time if it were asked again.
+    This test supplies a repaired or legacy sentinel carrying a later start on the
+    same UTC day; registration must preserve the original catalog start.
     """
     site = adopt_site
     source = tmp_path / "card"
