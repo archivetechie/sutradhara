@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
@@ -48,6 +49,7 @@ from sutradhara.jobs.models import LIVE_JOB_STATUS_VALUES, Job
 from sutradhara.jobs.reconcilers.profiles import known_profile_names
 from sutradhara.receive_novelty import work_suppression_safe
 from sutradhara.replication import ReplicationPolicyMissing
+from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
     BAG_INFO_NAME,
     DATA_DIR_NAME,
@@ -933,11 +935,16 @@ def _upsert_intake(
     return intake
 
 
+_UTC_DATED_ID_TAIL = re.compile(r"[0-9a-f]{32}")
+
+
 def _intake_id_day(intake_id: str) -> dt.date | None:
     """The day an intake id names: eight digits forming a valid date, then a hyphen.
 
-    Every minter dates its id from the receive's first start in UTC and every
-    resume keeps the id. Only the prefix is read: the rest of the id is not checked.
+    A server path dates its id from the receive's first start in the site's zone, an edge
+    program in its computer's zone, and every resume keeps the id; an id in the older
+    form was dated in UTC (``_intake_id_zone``). Only the prefix is read: the rest
+    of the id is not checked.
     """
     head = intake_id[:8]
     if len(intake_id) < 9 or intake_id[8] != "-" or not (head.isascii() and head.isdigit()):
@@ -948,11 +955,25 @@ def _intake_id_day(intake_id: str) -> dt.date | None:
         return None
 
 
-def _sentinel_receive_start(intake_id: str, sentinel: Mapping[str, Any]) -> dt.datetime | None:
-    """``intake.json``'s ``created_at``, counted only in UTC and on the id's day.
+def _intake_id_zone(intake_id: str) -> dt.tzinfo:
+    """The zone an intake id's day is in.
 
-    A resume rewrites that time with its own start, so a value that left the day
-    the id names is not the first start, and neither is one the id cannot vouch for.
+    An id whose last hyphen-separated part is 32 lower-case hexadecimal digits is
+    in the older form, which every minter dated in UTC; any other id is dated in
+    the site's zone. An invalid zone setting raises ``ValueError``.
+    """
+    if _UTC_DATED_ID_TAIL.fullmatch(intake_id.rsplit("-", 1)[-1]):
+        return dt.UTC
+    return site_zone()
+
+
+def _sentinel_receive_start(intake_id: str, sentinel: Mapping[str, Any]) -> dt.datetime | None:
+    """``intake.json``'s ``created_at``, counted only when written in UTC and on the id's day.
+
+    The day is read in the zone the id was dated in (``_intake_id_zone``). A resume
+    rewrites that time with its own start, so a value that left the day the id names is
+    not the first start, and neither is one the id cannot vouch for. Under an invalid
+    zone setting an id dated in the site's zone cannot be compared: nothing is counted.
     """
     day = _intake_id_day(intake_id)
     written = sentinel.get("created_at")
@@ -962,7 +983,13 @@ def _sentinel_receive_start(intake_id: str, sentinel: Mapping[str, Any]) -> dt.d
         parsed = dt.datetime.fromisoformat(written)
     except ValueError:
         return None
-    if parsed.utcoffset() != dt.timedelta(0) or parsed.date() != day:
+    if parsed.utcoffset() != dt.timedelta(0):
+        return None
+    try:
+        zone = _intake_id_zone(intake_id)
+    except ValueError:
+        return None
+    if parsed.astimezone(zone).date() != day:
         return None
     return parsed.astimezone(dt.UTC)
 

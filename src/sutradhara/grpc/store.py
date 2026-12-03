@@ -223,10 +223,14 @@ def insert_intake(
     source_ref: str | None,
     label: str | None,
     landing_root: str,
+    created_at: dt.datetime | None = None,
 ) -> GrpcIntake:
-    """Insert a fresh streaming intake in ``streaming`` state."""
+    """Insert a fresh streaming intake in ``streaming`` state.
 
-    now = _utcnow()
+    StartIntake passes the instant it read for the id, so the id and the row name one start.
+    """
+
+    now = created_at if created_at is not None else _utcnow()
     row = GrpcIntake(
         intake_id=intake_id,
         operator=operator,

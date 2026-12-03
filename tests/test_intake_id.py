@@ -176,6 +176,30 @@ def test_start_intake_dates_id_in_site_zone(
     assert dt.datetime.fromisoformat(receiving["started_at"]).utcoffset() == dt.timedelta(0)
 
 
+def test_the_stream_row_takes_the_ids_reading(
+    start_site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The id, row timestamps and receiving marker all use the stream's first clock reading."""
+    monkeypatch.delenv(ZONE_VARIABLE, raising=False)
+    first = dt.datetime(2026, 12, 1, 18, 29, 59, 999999, tzinfo=dt.UTC)
+    later = dt.datetime(2026, 12, 1, 18, 30, 0, 1, tzinfo=dt.UTC)
+    _pin_start_clock(monkeypatch, first)
+    monkeypatch.setattr(store, "_utcnow", lambda: later)
+
+    intake_id = _start(start_site)
+
+    assert intake_id.startswith("20261201-2359-ada-")
+    with session_scope(start_site.engine) as session:
+        row = session.get(store.GrpcIntake, intake_id)
+        assert row is not None
+        for timestamp in (row.created_at, row.updated_at):
+            if timestamp.tzinfo is None:
+                timestamp = timestamp.replace(tzinfo=dt.UTC)
+            assert timestamp == first
+    receiving = json.loads((start_site.landing / intake_id / ".receiving.json").read_text())
+    assert receiving["started_at"] == first.isoformat()
+
+
 @pytest.mark.parametrize("plant", ["intake", "grpc_intake", "landing", "dangling"])
 def test_start_intake_skips_a_taken_id(
     start_site: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, plant: str
