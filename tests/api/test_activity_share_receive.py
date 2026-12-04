@@ -12,7 +12,9 @@ import json
 import os
 import shutil
 import stat
+import sys
 import threading
+import traceback
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -21,6 +23,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import operators, visitors
+from sqlalchemy.sql.selectable import CompoundSelect, Select, Subquery
 
 from sutradhara import intake_adopt as adopt
 from sutradhara.api import activity
@@ -447,7 +451,10 @@ def test_t1f_twenty_newest_failures(client, site, app, monkeypatch):
         assert post(client, body).json() == {"status": "failed", **FAILURE}
     failed = app.state.incoming.share_receive()["failed"]
     assert [entry["intake_id"] for entry in failed] == identifiers[1:]
-    assert {row["intakeId"] for row in rows(client)} == set(identifiers[1:])
+    actual = rows(client)
+    assert {row["intakeId"] for row in actual} == set(identifiers[1:])
+    assert len(actual) == 20
+    assert all(row["status"] == "receive_failed" for row in actual)
 
 
 @pytest.mark.parametrize("kind", ["running", "failed", "nullable", "off-day", "stale", "notes"])
@@ -562,9 +569,14 @@ def test_t2g_grpc_new_wire_keys(world):
         "fifo-sentinel",
     ],
 )
-def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, damage):
+def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, caplog, damage):
     _, client, root, _ = world
-    bad = plant(root)
+    identifier = "00010101-ada-001" if damage == "overflow-start" else ID
+    bad = plant(
+        root,
+        identifier,
+        created=dt.datetime(1, 1, 1, tzinfo=dt.UTC) if damage == "overflow-start" else NOW,
+    )
     plant(root, OTHER)
     attempted = []
     path = bad / (
@@ -607,26 +619,33 @@ def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, damage):
         path.write_text("[]", encoding="utf-8")
     elif damage == "deep-sentinel":
         path.write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")
-    else:
-        from sutradhara import intake
-
-        real_start = intake._sentinel_receive_start
-
-        def overflow(identifier, sentinel):
-            if identifier == ID:
-                raise OverflowError("injected zone conversion overflow")
-            return real_start(identifier, sentinel)
-
-        monkeypatch.setattr(intake, "_sentinel_receive_start", overflow)
+    elif damage == "overflow-start":
+        # A UTC start on the id's day underflows when converted one hour west.
+        monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Etc/GMT+1")
+        caplog.set_level("DEBUG", logger=activity.__name__)
     actual = rows(client)
     by_id = {row["intakeId"]: row for row in actual}
     assert OTHER in by_id, "T2 damage: healthy sibling missing"
     assert by_id[OTHER] == expected(OTHER)
     assert attempted == [], "a guarded reader attempted to open the FIFO"
     if damage in {"no-bag", "overflow-sidecar", "fifo-sidecar", "fifo-bag"}:
-        assert ID not in by_id
+        assert identifier not in by_id
     else:
-        assert by_id[ID] == expected(started=None)
+        assert by_id[identifier] == expected(identifier, started=None)
+    if damage == "overflow-start":
+        errors = [
+            record.exc_info
+            for record in caplog.records
+            if record.name == activity.__name__
+            and record.args == (bad,)
+            and record.exc_info
+            and isinstance(record.exc_info[1], OverflowError)
+        ]
+        assert len(errors) == 1, "the real sentinel zone conversion must overflow"
+        assert any(
+            frame.name == "_sentinel_receive_start" and "parsed.astimezone(zone)" in frame.line
+            for frame in traceback.extract_tb(errors[0][2])
+        )
 
 
 def test_t2l_marker_lookup_errors_are_indeterminate(world, monkeypatch, caplog):
@@ -641,14 +660,27 @@ def test_t2l_marker_lookup_errors_are_indeterminate(world, monkeypatch, caplog):
     assert OTHER in {row["intakeId"] for row in rows(client)}, "T2(l): healthy sibling missing"
     real_stat = Path.stat
     fired = set()
+    injected, received = {}, {}
+    real_debug = activity.logger.debug
+
+    def handler(message, *args, **kwargs):
+        if message == "indeterminate share marker at %s" and kwargs.get("exc_info"):
+            identifier = args[0].parent.name
+            error = sys.exc_info()[1]
+            if identifier in injected and error is injected[identifier]:
+                received[identifier] = error
+        return real_debug(message, *args, **kwargs)
 
     def loop(path, *args, **kwargs):
         if path.parent.name in {ID, keep, terminal} and path.name == TERMINAL_MARKERS[0]:
             fired.add(path.parent.name)
-            raise OSError(errno.ELOOP, "loop", str(path))
+            error = OSError(errno.ELOOP, "loop", str(path))
+            injected[path.parent.name] = error
+            raise error
         return real_stat(path, *args, **kwargs)
 
     caplog.set_level("DEBUG", logger=activity.__name__)
+    monkeypatch.setattr(activity.logger, "debug", handler)
     monkeypatch.setattr(Path, "stat", loop)
     actual = {row["intakeId"]: row for row in rows(client)}
     assert OTHER in actual
@@ -656,6 +688,8 @@ def test_t2l_marker_lookup_errors_are_indeterminate(world, monkeypatch, caplog):
     assert keep in actual
     assert terminal not in actual
     assert fired == {ID, keep, terminal}
+    assert set(received) == {ID, keep, terminal}
+    assert received == injected, "each marker error must reach its own handler"
     handled = [record.exc_info[1] for record in caplog.records if record.exc_info]
     assert any(isinstance(exc, OSError) and exc.errno == errno.ELOOP for exc in handled)
 
@@ -682,6 +716,29 @@ def test_t2l_directory_identity_errors_at_all_steps(world, monkeypatch, caplog):
     memory(app, "open8", failures=("close6", "close7a", "close8", "memory-unaffected"))
     real_lstat, real_stat = Path.lstat, Path.stat
     directory_calls, marker_rounds, fired = {}, {}, set()
+    injected, received = {}, {}
+    real_debug = activity.logger.debug
+    handlers = {
+        "open2": "failed to identify share directory %s",
+        "close6": "failed share marker identity at %s",
+        "close7a": "failed final share directory check at %s",
+        "absent7a": "failed final share directory check at %s",
+        "close8": "failed memory share directory check at %s",
+        "open8": "failed memory share directory check at %s",
+    }
+
+    def handler(message, *args, **kwargs):
+        if args and isinstance(args[0], Path) and kwargs.get("exc_info"):
+            path = args[0]
+            error = sys.exc_info()[1]
+            if (
+                path.parent == root
+                and path.name in injected
+                and message == handlers[path.name]
+                and error is injected[path.name]
+            ):
+                received[path.name] = error
+        return real_debug(message, *args, **kwargs)
 
     def directory(path, *args, **kwargs):
         if path.parent == root and path.name in cases:
@@ -689,7 +746,9 @@ def test_t2l_directory_identity_errors_at_all_steps(world, monkeypatch, caplog):
             directory_calls[path.name] = count
             if count == cases[path.name][0]:
                 fired.add(path.name)
-                raise OSError(errno.ELOOP, "loop", str(path))
+                error = OSError(errno.ELOOP, "loop", str(path))
+                injected[path.name] = error
+                raise error
         return real_lstat(path, *args, **kwargs)
 
     def marker(path, *args, **kwargs):
@@ -702,11 +761,16 @@ def test_t2l_directory_identity_errors_at_all_steps(world, monkeypatch, caplog):
         return real_stat(path, *args, **kwargs)
 
     caplog.set_level("DEBUG", logger=activity.__name__)
+    monkeypatch.setattr(activity.logger, "debug", handler)
     monkeypatch.setattr(Path, "lstat", directory)
     monkeypatch.setattr(Path, "stat", marker)
-    actual = {row["intakeId"]: row for row in rows(client)}
+    raw = rows(client)
+    assert sum(row["intakeId"] == "close8" for row in raw) == 1
+    actual = {row["intakeId"]: row for row in raw}
     assert OTHER in actual
     assert fired == set(cases)
+    assert set(received) == set(cases)
+    assert received == injected, "each directory error must reach its step handler"
     assert "open2" not in actual
     assert "absent7a" not in actual
     assert actual["open8"]["checkPass"] == 1
@@ -719,7 +783,8 @@ def test_t2l_directory_identity_errors_at_all_steps(world, monkeypatch, caplog):
     )
 
 
-def test_t2m_501_candidates_bound_and_both_owner_tables(world):
+def test_t2m_501_candidates_bound_and_both_owner_tables(world, tmp_path, monkeypatch):
+    """Check every ownership execution before crediting its ids to either table."""
     app, client, root, engine = world
     identifiers = [f"20261204-ada-{index:04d}" for index in range(501)]
     for identifier in identifiers:
@@ -738,15 +803,24 @@ def test_t2m_501_candidates_bound_and_both_owner_tables(world):
         )
     grpc(engine, root, identifiers[499], age=20)
     statements = []
+    ownership_active = False
+    real_owned = activity._owned_share_ids
+
+    def ownership(*args, **kwargs):
+        nonlocal ownership_active
+        ownership_active = True
+        try:
+            return real_owned(*args, **kwargs)
+        finally:
+            ownership_active = False
 
     def observe(conn, cursor, statement, parameters, context, executemany):
-        if (
-            "UNION ALL" in statement.upper()
-            and "grpc_intake" in statement
-            and "intake" in statement
-        ):
-            statements.append((statement, tuple(parameters)))
+        if ownership_active:
+            assert not executemany
+            assert context.compiled is not None
+            statements.append((statement, tuple(parameters), context.compiled.statement))
 
+    monkeypatch.setattr(activity, "_owned_share_ids", ownership)
     event.listen(app.state.engine, "before_cursor_execute", observe)
     try:
         actual = rows(client)
@@ -759,14 +833,38 @@ def test_t2m_501_candidates_bound_and_both_owner_tables(world):
     assert statements
     coverage = {"intake": set(), "grpc_intake": set()}
     evidence = []
-    for statement, parameters in statements:
+    for statement, parameters, query in statements:
         candidates = set(parameters) & set(identifiers)
         assert len(parameters) <= 500
         assert statement.lstrip().upper().startswith("SELECT")
-        # The predicate must test both arms. Every bound candidate therefore
-        # reaches each owner table, irrespective of whether that table owns it.
-        assert "intake.intake_id" in statement
-        assert "grpc_intake.intake_id" in statement
+        assert isinstance(query, Select)
+        sources = query.get_final_froms()
+        assert len(sources) == 1
+        assert isinstance(sources[0], Subquery)
+        owners = sources[0]
+        assert isinstance(owners.element, CompoundSelect)
+        assert owners.element.keyword.value == "UNION ALL"
+        arms = owners.element.selects
+        assert len(arms) == 2
+        # Compare complete qualified names: intake is a suffix of grpc_intake.
+        assert [tuple(str(column) for column in arm.selected_columns) for arm in arms] == [
+            ("intake.intake_id",),
+            ("grpc_intake.intake_id",),
+        ]
+        predicates = [
+            node
+            for node in visitors.iterate(query)
+            if getattr(node, "operator", None) is operators.in_op
+        ]
+        assert len(predicates) == 1, "T2(m): ownership must have exactly one IN predicate"
+        assert tuple(query._where_criteria) == (predicates[0],), (
+            "T2(m): ownership IN must be the single outer predicate over both owner tables"
+        )
+        assert all(not arm._where_criteria for arm in arms)
+        assert predicates[0].left.compare(owners.c.intake_id)
+        assert len(query.selected_columns) == 1
+        assert next(iter(query.selected_columns)).compare(owners.c.intake_id)
+        # Only the validated outer predicate checks every bound id in both arms.
         for table in coverage:
             coverage[table].update(candidates)
         evidence.append(
@@ -778,7 +876,8 @@ def test_t2m_501_candidates_bound_and_both_owner_tables(world):
         )
     assert coverage["intake"] == set(identifiers)
     assert coverage["grpc_intake"] == set(identifiers)
-    (Path(os.environ["TMPDIR"]) / "t2m.json").write_text(
+    evidence_path = tmp_path / "t2m.json"
+    evidence_path.write_text(
         json.dumps(
             {
                 "executions": evidence,
@@ -788,6 +887,7 @@ def test_t2m_501_candidates_bound_and_both_owner_tables(world):
         ),
         encoding="utf-8",
     )
+    print(f"T2(m) evidence: {evidence_path}")
 
 
 @pytest.mark.parametrize(
@@ -986,12 +1086,14 @@ def readonly_get(world):
     }
 
 
-def test_t4_positive_pass2_get_is_read_only(world):
+def test_t4_positive_pass2_get_is_read_only(world, tmp_path):
     actual, evidence = readonly_get(world)
     assert actual["intakes"] == [expected()], "T4: positive pass-2 row missing"
-    (Path(os.environ["TMPDIR"]) / "t4.json").write_text(
+    evidence_path = tmp_path / "t4.json"
+    evidence_path.write_text(
         json.dumps({"row": actual["intakes"][0], **evidence}), encoding="utf-8"
     )
+    print(f"T4 evidence: {evidence_path}")
 
 
 def test_pass2_get_preserves_catalogue_counts_and_share_files(world):
