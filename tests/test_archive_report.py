@@ -1436,6 +1436,7 @@ def test_fix1_report_shares_a_failed_log_read(
 def test_cam_t10_camera_proxy_count(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.test_preview_selection import _add_intake, _camera_pair
 
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
     engine = make_engine(world.url)
     try:
         with session_scope(engine) as session:
@@ -1458,3 +1459,49 @@ def test_cam_t10_camera_proxy_count(world: _World, monkeypatch: pytest.MonkeyPat
     ]
     monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", "[]")
     assert "camera proxies given no preview" not in world.render()
+
+
+# --- D-CAM-PROXY-1-1 F4e: section 6 sorts by rule name, not configuration order ---------
+
+
+def test_cam_f4e_camera_proxy_rules_in_name_order(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_preview_selection import _add_intake, _add_item
+
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": name,
+                    "proxy_folder": folder,
+                    "proxy_name": "{stem}S##",
+                    "original_folder": "CLIP",
+                    "original_name": "{stem}",
+                }
+                for name, folder in (("zeta", "SUB"), ("alpha", "ALT"))
+            ]
+        ),
+    )
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            intake = _add_intake(session, "two-rules-camera")
+            for folder, stem in (("SUB", "A"), ("ALT", "B")):
+                _add_item(session, intake, f"{folder}/{stem}S03.MP4", 2_000_000)
+                _add_item(session, intake, f"CLIP/{stem}.MP4", 20_000_000)
+    finally:
+        engine.dispose()
+    lines = world.render().splitlines()
+    start = lines.index("6. Previews")
+    end = lines.index("7. Integrity")
+    section = lines[start:end]
+    free = next(
+        i for i, line in enumerate(section) if line.startswith("  free space of the preview store:")
+    )
+    assert section[free - 3 : free] == [
+        "  camera proxies given no preview, by the current rules:",
+        "    alpha: 1 file(s)",
+        "    zeta: 1 file(s)",
+    ]

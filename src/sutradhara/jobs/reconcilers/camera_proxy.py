@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from functools import cache
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from sutradhara.catalog.models import AssetDerivation, IngestItem
@@ -42,13 +42,18 @@ class CameraProxyRulesError(ValueError):
 _DEFAULT = (CameraProxyRule("sony-sub", "SUB", "{stem}S##", "CLIP", "{stem}"),)
 
 
+def _reject_json_constant(value: str) -> None:
+    """Reject the non-JSON numeric constants accepted by Python's decoder by default."""
+    raise ValueError(f"non-JSON constant {value}")
+
+
 @cache
 def load_camera_proxy_rules(raw: str | None) -> tuple[CameraProxyRule, ...]:
     """Validate and parse once per distinct setting value; never read the environment here."""
     if raw is None or raw == "":
         return _DEFAULT
     try:
-        value = json.loads(raw)
+        value = json.loads(raw, parse_constant=_reject_json_constant)
     except (ValueError, RecursionError) as exc:
         raise CameraProxyRulesError(_PREFIX + "expected a JSON array of rule objects") from exc
     if not isinstance(value, list):
@@ -134,6 +139,12 @@ def _matching_rules(path: str, rules: tuple[CameraProxyRule, ...]) -> tuple[_Cam
     return tuple(matches)
 
 
+def _original_base_pattern(base: str) -> str:
+    """A LIKE superset of a received original base, with all wildcard text escaped."""
+    escaped = base.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"%/{escaped}.%"
+
+
 def _present_rules(
     session: Session,
     intake_id: str,
@@ -147,21 +158,34 @@ def _present_rules(
     exactly, folds only the configured sibling folder, and enforces size and
     distinctness per occurrence. Two indexes avoid rescanning the intake for
     every proxy and rule; neither index depends on an artifact class.
+    For one occurrence, SQL also narrows size and the possible original bases;
+    many occurrences share the original intake-wide statement.
     """
     if not matches:
         return {}
     by_parent: dict[tuple[tuple[str, ...], str], list[tuple[int, int]]] = {}
     by_folder: dict[tuple[tuple[str, ...], str, str], list[tuple[int, int]]] = {}
-    rows = session.execute(
-        select(IngestItem.id, IngestItem.as_received_path, IngestItem.size_bytes).where(
-            IngestItem.intake_id == intake_id,
-            IngestItem.size_bytes >= minimum_size,
-            ~select(AssetDerivation.id)
-            .where(AssetDerivation.derived_item_id == IngestItem.id)
-            .correlate(IngestItem)
-            .exists(),
-        )
+    statement = select(IngestItem.id, IngestItem.as_received_path, IngestItem.size_bytes).where(
+        IngestItem.intake_id == intake_id,
+        IngestItem.size_bytes >= minimum_size,
+        ~select(AssetDerivation.id)
+        .where(AssetDerivation.derived_item_id == IngestItem.id)
+        .correlate(IngestItem)
+        .exists(),
     )
+    if len(matches) == 1:
+        proxy_size, candidates = next(iter(matches.values()))
+        bases = sorted({candidate.original_base for candidate in candidates})
+        statement = statement.where(
+            IngestItem.size_bytes > proxy_size,
+            or_(
+                *(
+                    IngestItem.as_received_path.ilike(_original_base_pattern(base), escape="!")
+                    for base in bases
+                )
+            ),
+        )
+    rows = session.execute(statement)
     for item_id, path, size in rows:
         parts = tuple(path.split("/"))
         if parts[-1].startswith("._") or media_kind_for_path(path) != MediaKind.VIDEO:

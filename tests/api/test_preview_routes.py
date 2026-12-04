@@ -1556,6 +1556,7 @@ def test_cam_t9_camera_proxy_reason_and_facts(
 ) -> None:
     from sutradhara.jobs.reconcilers import profiles
 
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
     monkeypatch.setitem(
         profiles.PROFILES,
         ("private-camera", "seg-preview"),
