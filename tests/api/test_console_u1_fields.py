@@ -283,7 +283,8 @@ def _fake_host(monkeypatch, tmp_path):
     return host, proc, sys, clock
 
 
-def _network(proc, sys, interfaces):
+def _network(proc, sys, interfaces, *, virtual=()):
+    """Write counters and sysfs state, removing device entries for virtual links."""
     lines = [
         "Inter-| Receive | Transmit",
         " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed",
@@ -293,6 +294,12 @@ def _network(proc, sys, interfaces):
         root = sys / "class" / "net" / name
         root.mkdir(exist_ok=True)
         (root / "operstate").write_text(state + "\n")
+        device = root / "device"
+        if name in virtual:
+            if device.exists():
+                device.rmdir()
+        else:
+            device.mkdir(exist_ok=True)
     (proc / "net" / "dev").write_text("\n".join(lines) + "\n")
 
 
@@ -322,6 +329,50 @@ def test_host_memory_defaults(api_engine, monkeypatch, tmp_path):
             "sent_bytes_per_second": None,
         }
         for name in ("alpha", "zeta")
+    ]
+
+
+def test_host_default_network_keeps_only_device_backed_links(api_engine, monkeypatch, tmp_path):
+    """Up links without a device are omitted regardless of their names."""
+    _, proc, sys, _ = _fake_host(monkeypatch, tmp_path)
+    interfaces = {
+        "zeta": (1000, 2000, "up"),
+        "docker0": (1, 2, "up"),
+        "veth1a2b": (3, 4, "up"),
+        "br-0f3c": (5, 6, "up"),
+        "lan9": (7, 8, "up"),
+        "alpha": (400, 800, "up"),
+    }
+    # Rewriting a backed link as virtual must remove its previous device entry.
+    _network(proc, sys, interfaces)
+    _network(proc, sys, interfaces, virtual=("docker0", "veth1a2b", "br-0f3c", "lan9"))
+    host = _host_response(_resources(api_engine))
+    assert [row["interface"] for row in host["network"]] == ["alpha", "zeta"]
+
+
+def test_host_configured_network_keeps_virtual_links(api_engine, monkeypatch, tmp_path):
+    """Configured links keep their order and labels without needing a device."""
+    _, proc, sys, _ = _fake_host(monkeypatch, tmp_path)
+    _network(
+        proc,
+        sys,
+        {
+            "zeta": (1000, 2000, "up"),
+            "docker0": (1, 2, "up"),
+            "veth1a2b": (3, 4, "up"),
+            "br-0f3c": (5, 6, "up"),
+            "lan9": (7, 8, "up"),
+            "alpha": (400, 800, "up"),
+            "bond0": (9, 10, "up"),
+        },
+        virtual=("docker0", "veth1a2b", "br-0f3c", "lan9", "bond0"),
+    )
+    monkeypatch.setenv("SUTRA_CONSOLE_NETWORK", "bond0=LAN;docker0=Docker;alpha=Office")
+    host = _host_response(_resources(api_engine))
+    assert [(row["interface"], row["label"]) for row in host["network"]] == [
+        ("bond0", "LAN"),
+        ("docker0", "Docker"),
+        ("alpha", "Office"),
     ]
 
 

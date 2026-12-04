@@ -80,7 +80,7 @@ def _warn_once(key: tuple[str, str], message: str, *args: object) -> None:
 
 
 def _interfaces(counters: dict[str, tuple[int, int]]) -> list[tuple[str, str]]:
-    """Keep configured order/labels, or discover sorted, up non-loopback links."""
+    """Keep configured order/labels, or discover sorted, up, device-backed non-loopback links."""
     raw = os.environ.get("SUTRA_CONSOLE_NETWORK")
     if raw is not None:
         configured = []
@@ -110,7 +110,8 @@ def _interfaces(counters: dict[str, tuple[int, int]]) -> list[tuple[str, str]]:
         if interface == "lo":
             continue
         try:
-            if (SYS_ROOT / "class" / "net" / interface / "operstate").read_text().strip() == "up":
+            root = SYS_ROOT / "class" / "net" / interface
+            if (root / "device").exists() and (root / "operstate").read_text().strip() == "up":
                 selected.append((interface, interface))
         except OSError:
             continue
