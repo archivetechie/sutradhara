@@ -22,7 +22,7 @@ in the hdcache/placement helpers.
 |---|---|---|
 | `SUTRADHARA_DB_URL` | `sqlite:///./sutradhara.db` | SQLAlchemy URL of the catalog database. The default is a SQLite file in the current working directory, so long-lived deployments should always set this. Alembic resolves the same variable (`alembic/env.py`). SQLite writer engines use WAL, foreign-key enforcement, a 30-second busy timeout, and `synchronous=FULL` because retention, enrollment, and idempotency records are not rebuildable from storage backends. The worker requires WAL and refuses startup if the engine reports another journal mode. (`catalog/session.py`) |
 | `REM_BIN` | see below | Path to the Remanence `rem` CLI used for REM-OBJECT sealing, opening, and archive builds. Resolution order: an explicit `--rem-bin` flag, then `REM_BIN`, then `rem` on `PATH`, then `~/remanence/target/release/rem`. A missing binary raises `FileNotFoundError` with that list. (`rem_archive_cli.py:resolve_rem_bin`) |
-| `SUTRA_BUNDLE_WORK_DIR` | unset or empty (the temporary directory) | Absolute existing directory, not itself a symbolic link, with no `..` component, in which flushes, repairs and REM batch restores' materialization make their work folders and a worker's start-up sweep looks for leftovers. A plaintext REM artifact with an object id, built there and written through the Remanence adapter, is handed to the daemon by path. The directory must be one of the daemon's `local_source_roots` or beneath one, spelled as there, on the same mount as the daemon's spool, with no link or mount crossing below the root. Worker and daemon must see the path alike and run as the same user; a worker with `PrivateTmp=true` needs a shared location outside its private temporary directory. An invalid setting fails the operation when it reaches the folder maker, before creating its work folder, naming the setting; the worker's start-up sweep reports it. A directory outside the daemon's roots is refused by the daemon at the first append. (`work_dirs.py`) |
+| `SUTRA_BUNDLE_WORK_DIR` | unset or empty (the temporary directory) | Absolute existing directory, not itself a symbolic link, with no `..` component, in which flushes, repairs and REM batch restores' materialization make their work folders and a worker's start-up sweep looks for leftovers. When set, it must not be at or beneath `SUTRA_SHARE_ROOT`, `SUTRA_INCOMING_ROOT`, `SUTRADHARA_RETENTION_TOMBSTONE_ROOT`, `SUTRA_RECEIVE_LANDING_ROOT` or a `SUTRADHARA_RETENTION_LANDING_ROOTS` entry, nor at or beneath `/replica/landing`, where deliveries are moved or removed whole. Not checked: a landing or share given only on a command line (`--landing-root`, `--share-root`, `--landing`), a landing recorded on an older intake, a hand-over team root outside `SUTRA_SHARE_ROOT`, and, when `SUTRA_RECEIVE_LANDING_ROOT` is set empty with no retention landing or tombstone setting, the current directory retention then uses. A plaintext REM artifact with an object id, built there and written through the Remanence adapter, is handed to the daemon by path. The directory must be one of the daemon's `local_source_roots` or beneath one, spelled as there, on the same mount as the daemon's spool, with no link or mount crossing below the root. Worker and daemon must see the path alike and run as the same user; a worker with `PrivateTmp=true` needs a shared location outside its private temporary directory. An invalid setting fails the operation when it reaches the folder maker, before creating its work folder, naming the setting; the worker's start-up sweep reports it. A directory outside the daemon's roots is refused by the daemon at the first append. (`work_dirs.py`) |
 | `SUTRADHARA_KEY_REGISTRY_DIR` | `/var/lib/replica/sutradhara-key-registry` | Root of the local REM-ENCRYPT X-Wing epoch registry. Create it with service-user ownership and mode `0700`; hot-domain raw 32-byte seed files and JSON state are `0600`, while non-secret REMR public files are `0644`. Recovery epochs are public-only imports: their private half must never be placed here. Retiring an epoch never deletes retained key material. (`keys/registry.py`) |
 | `SUTRADHARA_CACHE_ROOT` | `/var/lib/replica/cache` | Derivation cache root where transcode/index outputs are written before archiving. `sutra reconcile --cache-root` overrides it for one run. (`jobs/config.py:derivation_cache_root`) |
 | `SUTRADHARA_STATE_DIR` | unset | Where the worker's single-instance lock file goes for non-file database URLs: `$SUTRADHARA_STATE_DIR/worker-locks`, else `$XDG_STATE_HOME/sutradhara/worker-locks`, else `~/.local/state/sutradhara/worker-locks`. SQLite file URLs ignore this and lock next to the database file (`<database>.worker.lock`). (`jobs/worker_lock.py`) |
@@ -65,9 +65,11 @@ when old encrypted objects must remain readable.
 | `SUTRA_ADOPT_RENAME_WAIT_SECONDS` | `600` | Finite positive decimal seconds to wait for each adoption rename, separately, in CLI adoption and console Receive. (`intake_adopt.py`) |
 | `SUTRA_ADOPT_RENAME_INTERVAL_SECONDS` | `5` | Finite positive decimal seconds between rename observations; must not exceed the wait bound. Used by CLI adoption and console Receive. (`intake_adopt.py`) |
 
-`sutra serve` reads these settings for the console on each request, including
-all three required roots: `SUTRA_SHARE_ROOT`, `SUTRA_RECEIVE_LANDING_ROOT` and
-`SUTRA_RESTORED_ROOT`. Console incoming routes require an explicit absolute
+`sutra serve` reads the incoming-folder settings for the console on each request,
+including all four required roots: `SUTRA_INCOMING_ROOT`, `SUTRA_SHARE_ROOT`,
+`SUTRA_RECEIVE_LANDING_ROOT` and `SUTRA_RESTORED_ROOT`.
+`SUTRA_ADOPT_RENAME_WAIT_SECONDS` and `SUTRA_ADOPT_RENAME_INTERVAL_SECONDS` are read
+when an adoption starts. Console incoming routes require an explicit absolute
 `SUTRA_RECEIVE_LANDING_ROOT`; the legacy Receive API's default above does not
 apply. The previews root is `jobs.config.derivation_cache_root()`: the resolved
 `SUTRADHARA_CACHE_ROOT`, or its default `/var/lib/replica/cache`. All roots must
@@ -98,7 +100,10 @@ from the nearest folder above it, below that root, whose name is a date in
 this format; otherwise from the site's day of its receive's start, or from the
 day its intake id names. `sutra retention handover run` and `sutra retention
 handover date-folders` refuse an invalid zone, format or incoming root before
-they write anything. `sutra retention handover date-folders` prints its plan;
+they write anything. The console's `GET /api/ui/incoming-folders` and
+`GET /api/ui/incoming-folders/{folder_id}` answer 503 `incoming_not_configured`,
+naming the setting, while `SUTRA_WINDOW_TIMEZONE` or `SUTRA_HANDOVER_DATE_FORMAT`
+is invalid. `sutra retention handover date-folders` prints its plan;
 with `--apply` it moves hand-overs that lie directly in the team root into
 their date folders, keeping each folder's name.
 

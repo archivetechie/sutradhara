@@ -971,9 +971,10 @@ def _sentinel_receive_start(intake_id: str, sentinel: Mapping[str, Any]) -> dt.d
     """``intake.json``'s ``created_at``, counted only when written in UTC and on the id's day.
 
     The day is read in the zone the id was dated in (``_intake_id_zone``). A resume
-    rewrites that time with its own start, so a value that left the day the id names is
-    not the first start, and neither is one the id cannot vouch for. Under an invalid
-    zone setting an id dated in the site's zone cannot be compared: nothing is counted.
+    keeps the first start when its receiving record holds all four start fields;
+    an older or partial record takes the resume's own start. A value off the id's
+    day, or one the id cannot vouch for, is not counted. Under an invalid zone
+    setting an id dated in the site's zone cannot be compared: nothing is counted.
     """
     day = _intake_id_day(intake_id)
     written = sentinel.get("created_at")

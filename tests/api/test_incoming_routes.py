@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import json
+import logging
 import os
 import re
 import shutil
@@ -155,6 +156,7 @@ def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
 
 
 def test_folder_contents_redacts_oserror_and_undecodable_name(client, site, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     nested = site.source / "nested"
     nested.mkdir()
     bad = os.fsdecode(b"bad-\xff")
@@ -2125,3 +2127,92 @@ def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, capl
     assert intakes(site) == []
     assert records(site) == []
     assert_free(app)
+
+
+def test_u11_list_refusal_logs_one_info_line(client, site, caplog):
+    """The Receive list treats a folder-content refusal as an ordinary answer."""
+    (site.source / "data").mkdir()
+    caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
+    response = client.get(LIST)
+    assert response.status_code == 200
+    row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+    assert_refused(row, "folder_contents")
+    records = [record for record in caplog.records if record.name == incoming.LOG.name]
+    assert not any(record.levelno >= logging.ERROR for record in records)
+    (record,) = [record for record in records if record.levelno == logging.INFO]
+    assert "folder_contents" in record.getMessage()
+    assert record.exc_info is None
+    assert "\n" not in record.getMessage()
+
+
+def test_u11_post_refusal_logs_one_info_line(client, site, monkeypatch, caplog):
+    """Receive keeps a refusal's code and multiline detail in one INFO record."""
+    body = receive_body(client, site)
+
+    def refuse(*args, **kwargs):
+        raise adopt.AdoptionRefused("first line\nsecond line", code="name_taken")
+
+    monkeypatch.setattr(adopt, "adopt_intake", refuse)
+    caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
+    caplog.clear()
+    response = post(client, body)
+    assert response.status_code == 200
+    assert response.json()["status"] == "refused"
+    assert response.json()["code"] == "name_taken"
+    records = [record for record in caplog.records if record.name == incoming.LOG.name]
+    assert not any(record.levelno >= logging.ERROR for record in records)
+    (record,) = [record for record in records if record.levelno == logging.INFO]
+    assert all(text in record.getMessage() for text in ("name_taken", "first line", "second line"))
+    assert record.exc_info is None
+    assert "\n" not in record.getMessage()
+
+
+@pytest.mark.parametrize("endpoint", ["list", "post"])
+@pytest.mark.parametrize("kind", ["cause", "configuration", "adoption_residue"])
+def test_u11_fault_refusal_keeps_traceback(client, site, monkeypatch, caplog, endpoint, kind):
+    """A refusal backed by a fault, configuration or residue keeps its traceback."""
+    body = receive_body(client, site) if endpoint == "post" else None
+    code = "folder_contents" if kind == "cause" else kind
+
+    def refuse(*args, **kwargs):
+        if kind == "cause":
+            try:
+                raise OSError(errno.EIO, "injected")
+            except OSError as exc:
+                raise adopt.AdoptionRefused("injected refusal", code=code) from exc
+        raise adopt.AdoptionRefused("injected refusal", code=code)
+
+    monkeypatch.setattr(adopt, "inspect_folder" if endpoint == "list" else "adopt_intake", refuse)
+    caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
+    caplog.clear()
+    response = client.get(LIST) if endpoint == "list" else post(client, body)
+    assert response.status_code == 200
+    if endpoint == "list":
+        row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+        assert_refused(row, code)
+    else:
+        assert response.json()["status"] == "refused"
+        assert response.json()["code"] == code
+    records = [record for record in caplog.records if record.name == incoming.LOG.name]
+    (record,) = records
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], adopt.AdoptionRefused)
+
+
+def test_u11_inspection_fault_keeps_traceback(client, site, monkeypatch, caplog):
+    """An unexpected inspection exception remains an ERROR with a traceback."""
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(adopt, "inspect_folder", fail)
+    caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
+    response = client.get(LIST)
+    assert response.status_code == 200
+    row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+    assert_refused(row, "refused")
+    (record,) = [record for record in caplog.records if record.name == incoming.LOG.name]
+    assert record.levelno == logging.ERROR
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)
