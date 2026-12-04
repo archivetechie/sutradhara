@@ -12,12 +12,14 @@ import shutil
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from queue import Queue
 from types import SimpleNamespace
 from urllib.parse import quote
 
 import pytest
+from fastapi.exceptions import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -2327,3 +2329,936 @@ def test_u11_inspection_fault_keeps_traceback(client, site, monkeypatch, caplog)
     assert record.levelno == logging.ERROR
     assert record.exc_info is not None
     assert isinstance(record.exc_info[1], RuntimeError)
+
+
+# INCOMING-WARM: production-loop samples, controlled only after publication or at waits.
+
+
+@pytest.fixture
+def watch_site(site, monkeypatch):
+    """Keep the incoming test tree free of the fixture's protected landing directory."""
+    site.landing = site.landing.rename(site.share / site.landing.name)
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(site.landing))
+    return site
+
+
+def _iw_thread():
+    return threading.current_thread().name == "sutra-incoming-watch"
+
+
+@contextmanager
+def _iw_loop(monkeypatch, app, *, depth=2, pause=0, interval=60, wait=None):
+    """Hold each real pass after its record; tests explicitly release the next pass."""
+    driver = SimpleNamespace(passes=Queue(), releases=Queue(), waits=[], errors=[])
+
+    def controlled(stop, seconds):
+        driver.waits.append(seconds)
+        try:
+            if wait is not None:
+                answer = wait(stop, seconds)
+                if answer is not None:
+                    return answer
+            if seconds == interval:
+                driver.passes.put(len(driver.waits))
+                driver.releases.get(timeout=15)
+            return stop.is_set()
+        except BaseException as exc:
+            driver.errors.append(exc)
+            raise
+
+    monkeypatch.setattr(incoming, "_watch_wait", controlled)
+    driver.stop, driver.thread = incoming.start_incoming_watch_loop(
+        app, incoming._WatchSettings(depth, pause, interval)
+    )
+    try:
+        yield driver
+    finally:
+        driver.stop.set()
+        driver.releases.put(None)
+        driver.thread.join(10)
+        assert not driver.thread.is_alive()
+        assert not driver.errors, driver.errors
+
+
+def _iw_pass(driver):
+    """A positive witness: the pass has published all samples and logged its outcome."""
+    return driver.passes.get(timeout=10)
+
+
+def _iw_records(caplog, prefix="Incoming watch pass:"):
+    return [
+        record
+        for record in caplog.records
+        if record.name == incoming.LOG.name and record.getMessage().startswith(prefix)
+    ]
+
+
+def _iw_publications(monkeypatch, app):
+    store = app.state.incoming.settle
+    original = store.inspected
+    publications = []
+
+    def inspected(root, name, number, revision, now, seconds):
+        ready = original(root, name, number, revision, now, seconds)
+        publications.append(("watch" if _iw_thread() else "request", name, revision, now, ready))
+        return ready
+
+    monkeypatch.setattr(store, "inspected", inspected)
+    return publications
+
+
+def _iw_policy(site, team):
+    with Session(site.engine) as session, session.begin():
+        session.get(ArtifactClassPolicyRecord, "original").handover_team_root = str(team)
+
+
+def _iw_levels(monkeypatch):
+    levels = []
+    original = incoming._sample_level
+
+    def sample(config, store, above, *args, **kwargs):
+        if _iw_thread():
+            levels.append(above)
+        return original(config, store, above, *args, **kwargs)
+
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    return levels
+
+
+def _iw_preflights(monkeypatch):
+    calls = []
+    configure, dates = incoming._configuration, incoming._check_handover_date_settings
+
+    def configuration(engine, *, log=True):
+        if _iw_thread():
+            assert log is False
+            calls.append("configuration")
+        return configure(engine, log=log)
+
+    def date_settings(*, log=True):
+        if _iw_thread():
+            assert log is False
+            calls.append("date")
+        return dates(log=log)
+
+    monkeypatch.setattr(incoming, "_configuration", configuration)
+    monkeypatch.setattr(incoming, "_check_handover_date_settings", date_settings)
+    return calls
+
+
+def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatch, caplog):
+    """T1: the watcher seeds depth two; GETs still inventory and Receive still adopts."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    root = site.source.parent
+    dated = root / "Date"
+    dated.mkdir()
+    delivery = site.source.rename(dated / "Delivery")
+    sibling = root / "Sibling"
+    sibling.mkdir()
+    (sibling / "clip.mov").write_bytes(b"finished sibling")
+    cold_root = site.share / "cold-incoming"
+    shutil.copytree(root, cold_root)
+    cold_app = create_app(site.engine, ensure_schema=False)
+    real_inventory = adopt._inventory
+    inventories = []
+
+    def inventory(source, *args, **kwargs):
+        inventories.append(Path(source))
+        return real_inventory(source, *args, **kwargs)
+
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        (record,) = _iw_records(caplog)
+        assert "end=complete" in record.getMessage()
+        print("T1 pass record: " + record.getMessage())
+        advance(60)
+        inventories.clear()
+        top = children(client)
+        assert inventories.count(sibling) == 1
+        assert top["Sibling"]["state"] == "ready"
+        assert top["Sibling"]["eligible"] is True
+        inventories.clear()
+        inside = children(client, "Date")
+        assert inventories.count(delivery) == 1
+        selected = inside["Date/Delivery"]
+        assert selected["state"] == "ready"
+        assert selected["eligible"] is True
+        assert (
+            post(client, nested_body(selected["id"], selected["revision"])).json()["status"]
+            == "adopted"
+        )
+        assert not delivery.exists()
+    monkeypatch.setenv("SUTRA_INCOMING_ROOT", str(cold_root))
+    with TestClient(cold_app, headers=auth_headers("viewer")) as cold:
+        cold_top = children(cold)
+        cold_inside = children(cold, "Date")
+    assert cold_top["Sibling"]["state"] == "still_being_written"
+    assert cold_inside["Date/Delivery"]["state"] == "still_being_written"
+    assert cold_top["Sibling"]["eligible"] is False
+    assert cold_inside["Date/Delivery"]["eligible"] is False
+
+
+def test_iw_t2_growing_copy_never_borrows_an_old_clock(watch_site, app, client, monkeypatch):
+    """T2: all five samples are timed; both POSTs take their own fresh revision."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    publications = _iw_publications(monkeypatch, app)
+    calls = []
+    monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+    payload = site.source / "clip.mov"
+    payload.write_bytes(b"copy at t")
+    advance(1)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        first = app.state.incoming.settle.entries[site.source.parent, site.source.name]
+        advance(29)
+        payload.write_bytes(b"copy grew at t+30")
+        advance(31)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        second = app.state.incoming.settle.entries[site.source.parent, site.source.name]
+        assert second.revision != first.revision
+        assert (second.first_seen - first.first_seen).total_seconds() == 60
+        advance(1)
+        row = children(client)[site.source.name]
+        assert row["state"] == "still_being_written"
+        first_body = nested_body(site.source.name, second.revision)
+        first_post = post(client, first_body).json()
+        assert first_post["code"] == "still_being_written"
+        advance(33)
+        second_body = nested_body(site.source.name, second.revision)
+        assert second_body["idempotency_key"] != first_body["idempotency_key"]
+        assert post(client, second_body).json()["code"] == "still_being_written"
+        assert calls == []
+        assert [(actor, name) for actor, name, *_ in publications] == [
+            ("watch", site.source.name),
+            ("watch", site.source.name),
+            ("request", site.source.name),
+            ("request", site.source.name),
+            ("request", site.source.name),
+        ]
+        origin = first.first_seen - dt.timedelta(seconds=1)
+        assert [(stamp - origin).total_seconds() for _, _, _, stamp, _ in publications] == [
+            1,
+            61,
+            62,
+            62,
+            95,
+        ]
+        for left in publications:
+            for right in publications:
+                if left[2] == right[2]:
+                    assert abs((left[3] - right[3]).total_seconds()) < 60
+        assert all(not ready for *_, ready in publications)
+
+
+@pytest.mark.parametrize(
+    ("arm", "code"),
+    [("old", "folder_changed"), ("new", "still_being_written"), ("denied", "folder_contents")],
+)
+def test_iw_t2_post_first_after_change(watch_site, app, client, monkeypatch, arm, code):
+    """The first request after a change is the POST, even when the watcher had made it ready."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    publications = _iw_publications(monkeypatch, app)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        advance(60)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert publications[-1][-1] is True
+        old_revision = publications[-1][2]
+        (site.source / "clip.mov").write_bytes(b"changed after ready")
+        # Compute the selected new revision without taking a route/store observation.
+        new_revision = adopt.inspect_folder(
+            site.source, label=site.source.name, **site.kwargs()
+        ).revision
+        if arm == "denied":
+            spy_opens(monkeypatch, site, deny=site.source / "clip.mov")
+        calls = []
+        monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
+        before = len(publications)
+        result = post(
+            client, nested_body(site.source.name, old_revision if arm == "old" else new_revision)
+        ).json()
+        assert result["code"] == code
+        assert calls == []
+        assert len(publications) == before + (arm != "denied")
+        entry = app.state.incoming.settle.entries[site.source.parent, site.source.name]
+        assert entry.revision == (None if arm == "denied" else new_revision)
+
+
+def test_iw_t3_receive_interrupts_after_pacing(watch_site, app, client, monkeypatch, caplog):
+    """T3(i), T4(f): a Receive wins inside pacing; retry follows disposal in this pass."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=0)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    site.source = site.source.rename(site.source.parent / "Z-receive")
+    survivor = site.source.parent / "A-survivor"
+    survivor.mkdir()
+    (survivor / "f").write_bytes(b"survives")
+    body = receive_body(client, site)
+    entered, release = threading.Event(), threading.Event()
+    real_adopt = adopt.adopt_intake
+    state = app.state.incoming
+    trace, resolutions, during_receive, enumerations, level_engines = [], [], [], [], []
+    received = []
+    real_sample, real_engine, real_resolve, real_enumerate = (
+        incoming._sample_level,
+        incoming.make_read_only_engine,
+        incoming._resolve,
+        incoming._enumerate,
+    )
+    sampling = [False]
+
+    def adoption(*args, **kwargs):
+        entered.set()
+        assert release.wait(12)
+        return real_adopt(*args, **kwargs)
+
+    def sample(*args, **kwargs):
+        sampling[0] = _iw_thread()
+        try:
+            return real_sample(*args, **kwargs)
+        finally:
+            sampling[0] = False
+
+    def engine(url):
+        built = real_engine(url)
+        if _iw_thread() and sampling[0]:
+            level_engines.append(built)
+            original = built.dispose
+
+            def dispose():
+                original()
+                trace.append(("dispose", built))
+
+            monkeypatch.setattr(built, "dispose", dispose)
+        return built
+
+    def resolve(config, segments, *args, **kwargs):
+        if _iw_thread():
+            resolutions.append(segments)
+            with state.state_lock:
+                if state.current is not None:
+                    during_receive.append(segments)
+        return real_resolve(config, segments, *args, **kwargs)
+
+    def enumerate_level(config, parent=()):
+        if _iw_thread():
+            enumerations.append(parent)
+        return real_enumerate(config, parent)
+
+    monkeypatch.setattr(adopt, "adopt_intake", adoption)
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    monkeypatch.setattr(incoming, "make_read_only_engine", engine)
+    monkeypatch.setattr(incoming, "_resolve", resolve)
+    monkeypatch.setattr(incoming, "_enumerate", enumerate_level)
+    preflights = _iw_preflights(monkeypatch)
+    started_receive = [False]
+    slot_witness = []
+    with ExitStack() as requests:
+
+        def wait(stop, seconds):
+            trace.append(("wait", seconds))
+            if seconds == 7 and not started_receive[0]:
+                started_receive[0] = True
+                assert resolutions == [(survivor.name,)]
+                received.append(requests.enter_context(call_thread(lambda: post(client, body))))
+                assert entered.wait(10)
+                with state.state_lock:
+                    assert state.current is not None
+                return False
+            if seconds == 1:
+                slot_witness.append(True)
+                assert level_engines
+                assert trace[-2] == ("dispose", level_engines[0])
+                with state.state_lock:
+                    assert state.current is not None
+                assert during_receive == [], (
+                    "watcher resolved a child while the POST owned the slot"
+                )
+                release.set()
+                requests.close()
+                assert_free(app)
+                return False
+            return None
+
+        try:
+            with _iw_loop(monkeypatch, app, depth=1, pause=7, wait=wait) as driver:
+                _iw_pass(driver)
+                assert during_receive == [], (
+                    "watcher resolved a child while the POST owned the slot"
+                )
+                assert slot_witness == [True]
+                assert received[0][0].json()["status"] == "adopted"
+                assert enumerations == [(), ()]
+                assert resolutions == [(survivor.name,), (survivor.name,)]
+                assert driver.waits == [7, 1, 60]
+                assert len(level_engines) == 2
+                assert preflights == ["configuration", "date", "configuration", "date"]
+                assert state.settle.entries[site.source.parent, site.source.name].revision is None
+                (record,) = _iw_records(caplog)
+                assert "end=complete" in record.getMessage()
+                assert "receive_restarts=1" in record.getMessage()
+        finally:
+            release.set()
+
+
+def test_iw_t3_zero_pause_still_waits_each_busy_poll(watch_site, app, monkeypatch):
+    """T3(ii): a zero pacing setting cannot spin on an occupied Receive slot."""
+    pin_clock(monkeypatch, settle=60)
+    state = app.state.incoming
+    with state.state_lock:
+        state.current = {"test": "occupied"}
+    actual_lock = state.state_lock
+    busy_polls = []
+
+    class ObservedLock:
+        def __enter__(self):
+            actual_lock.acquire()
+            if _iw_thread():
+                busy_polls.append(state.current is not None)
+
+        def __exit__(self, *args):
+            actual_lock.release()
+
+    monkeypatch.setattr(state, "state_lock", ObservedLock())
+    polls = []
+    preflights = _iw_preflights(monkeypatch)
+
+    def wait(stop, seconds):
+        if seconds == 1:
+            assert preflights == []
+            with actual_lock:
+                assert state.current is not None
+                polls.append(True)
+                if len(polls) == 3:
+                    state.current = None
+            return False
+        return None
+
+    try:
+        with _iw_loop(monkeypatch, app, depth=1, pause=0, wait=wait) as driver:
+            _iw_pass(driver)
+            assert len(polls) == 3
+            assert driver.waits == [1, 1, 1, 60]
+            assert busy_polls.count(True) == driver.waits.count(1)
+            assert busy_polls == [True, True, True, False, False]
+            assert preflights == ["configuration", "date"]
+            assert (watch_site.source.parent, watch_site.source.name) in state.settle.entries
+    finally:
+        with state.state_lock:
+            state.current = None
+
+
+@pytest.mark.parametrize(("kind", "seconds"), [("slot", 1), ("pacing", 7), ("interval", 60)])
+def test_iw_t3_stop_alone_releases_wait(watch_site, app, monkeypatch, caplog, kind, seconds):
+    """T3(iii): witness wait entry, then release it only through the loop's stop event."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    another = site.source.parent / "Another"
+    another.mkdir()
+    (another / "f").write_bytes(b"another")
+    state = app.state.incoming
+    if kind == "slot":
+        with state.state_lock:
+            state.current = {"test": "occupied"}
+    entered = threading.Event()
+    levels = _iw_levels(monkeypatch)
+    publications = _iw_publications(monkeypatch, app)
+    returned = []
+
+    def wait(stop, duration):
+        if duration == seconds:
+            entered.set()
+            returned.append(stop.wait())
+            return returned[-1]
+        return False
+
+    try:
+        with _iw_loop(monkeypatch, app, depth=1, pause=7, wait=wait) as driver:
+            assert entered.wait(10)
+            snapshot = list(levels), list(publications), list(driver.waits)
+            driver.stop.set()
+            driver.thread.join(5)
+            assert not driver.thread.is_alive()
+            assert returned == [True]
+            assert (levels, publications, driver.waits) == snapshot
+            records = _iw_records(caplog)
+            assert len(records) == 1
+            assert ("end=complete" if kind == "interval" else "end=stop") in records[0].getMessage()
+    finally:
+        with state.state_lock:
+            state.current = None
+
+
+def _iw_tree(site, *, nested_b=True):
+    """Two sorted parents; A's grandchild witnesses breadth-first traversal."""
+    root = site.source.parent
+    shutil.rmtree(site.source)
+    (root / "A" / "A1").mkdir(parents=True)
+    (root / "A" / "A1" / "f").write_bytes(b"first delivery")
+    target = root / "B" / "B1" if nested_b else root / "B"
+    target.mkdir(parents=True)
+    (target / "f").write_bytes(b"later delivery")
+    return root
+
+
+def test_iw_t4a_queued_link_is_refused_before_scanning(watch_site, app, monkeypatch, caplog):
+    """A queued id is re-located; replacing it with a link cannot enter its target."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    root = _iw_tree(site)
+    publications = _iw_publications(monkeypatch, app)
+    real_sample, real_scan, real_locate = incoming._sample_level, os.scandir, incoming._locate
+    moved, scans, located = [], [], []
+
+    def sample(config, store, above, *args, **kwargs):
+        outcome = real_sample(config, store, above, *args, **kwargs)
+        if above == () and not moved:
+            target = (root / "A").rename(site.share / "outside")
+            (root / "A").symlink_to(target, target_is_directory=True)
+            moved.append(target)
+        return outcome
+
+    def scan(path):
+        if moved:
+            scans.append(Path(path))
+        return real_scan(path)
+
+    def locate(config, above, *args):
+        result = real_locate(config, above, *args)
+        located.append((above, result))
+        return result
+
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    monkeypatch.setattr(incoming.os, "scandir", scan)
+    monkeypatch.setattr(incoming, "_locate", locate)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        assert moved
+        assert located[0][0] == ("A",)
+        assert located[0][1].code == "not_a_folder"
+        assert located[0][1].hidden is True
+        assert not any(
+            path == root / "A"
+            or (root / "A") in path.parents
+            or path == moved[0]
+            or moved[0] in path.parents
+            for path in scans
+        )
+        assert any(actor == "watch" and name == "B/B1" for actor, name, *_ in publications)
+        assert "end=complete" in _iw_records(caplog)[0].getMessage()
+
+
+def test_iw_t4b1_configuration_change_ends_pass(watch_site, app, monkeypatch, caplog):
+    """Red proof 1: a queued ordinary level is protected before its own config read."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    root = _iw_tree(site)
+    real_sample, real_config, real_scan = (
+        incoming._sample_level,
+        incoming._configuration,
+        os.scandir,
+    )
+    moved, reads, scans = [], [], []
+
+    def sample(config, store, above, *args, **kwargs):
+        outcome = real_sample(config, store, above, *args, **kwargs)
+        if above == ():
+            _iw_policy(site, root / "A")
+            moved.append(True)
+        return outcome
+
+    def configure(engine, *, log=True):
+        config = real_config(engine, log=log)
+        reads.append((bool(moved), config.team))
+        return config
+
+    def scan(path):
+        if moved:
+            scans.append(Path(path))
+        return real_scan(path)
+
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    monkeypatch.setattr(incoming, "_configuration", configure)
+    monkeypatch.setattr(incoming.os, "scandir", scan)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        assert reads == [(False, site.team), (True, root / "A")], (
+            "configuration must be read anew for the queued level"
+        )
+        assert scans == [], "no level may be scanned after the observed configuration change"
+        (record,) = _iw_records(caplog)
+        assert "end=configuration_change" in record.getMessage()
+        assert len(_iw_records(caplog, "Incoming watch configuration_change")) == 1
+
+
+def test_iw_t4b2_protected_result_is_never_queued(watch_site, app, monkeypatch, caplog):
+    """Red proof 2: inspection refuses after preflight; restoring policy must not queue it."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    root = _iw_tree(site)
+    publications = _iw_publications(monkeypatch, app)
+    inspect, resolve, sample, locate = (
+        adopt.inspect_folder,
+        incoming._resolve,
+        incoming._sample_level,
+        incoming._locate,
+    )
+    refusals, located, restored = [], [], []
+
+    def inspect_changed(path, **kwargs):
+        if _iw_thread() and Path(path) == root / "A":
+            _iw_policy(site, root / "A")
+        return inspect(path, **kwargs)
+
+    def resolve_child(config, child, *args, **kwargs):
+        result = resolve(config, child, *args, **kwargs)
+        if _iw_thread() and child == ("A",):
+            refusals.append(result)
+        return result
+
+    def sample_level(config, store, above, *args, **kwargs):
+        outcome = sample(config, store, above, *args, **kwargs)
+        if above == ():
+            _iw_policy(site, site.team)
+            restored.append(True)
+        return outcome
+
+    def locate_level(config, above, *args):
+        located.append(above)
+        return locate(config, above, *args)
+
+    monkeypatch.setattr(adopt, "inspect_folder", inspect_changed)
+    monkeypatch.setattr(incoming, "_resolve", resolve_child)
+    monkeypatch.setattr(incoming, "_sample_level", sample_level)
+    monkeypatch.setattr(incoming, "_locate", locate_level)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        assert restored == [True]
+        (refusal,) = refusals
+        assert refusal.code == "protected_area"
+        assert refusal.hidden is False
+        assert ("A",) not in located, (
+            "_locate must never be attempted for a child refused protected_area"
+        )
+        assert ("B",) in located
+        assert any(actor == "watch" and name == "B/B1" for actor, name, *_ in publications)
+        assert "end=complete" in _iw_records(caplog)[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (HTTPException(409, {"error": "injected"}), "http_409_injected"),
+        (RuntimeError("injected level failure"), "exception_RuntimeError"),
+    ],
+)
+def test_iw_t4c_level_exception_keeps_later_sibling(
+    watch_site, app, monkeypatch, caplog, error, code
+):
+    """Red proof 3: exceptions escape sampling but a later sibling's child is published."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    _iw_tree(site)
+    publications = _iw_publications(monkeypatch, app)
+    original = incoming._sample_level
+    raised = []
+
+    def sample(config, store, above, *args, **kwargs):
+        if above == ("A",):
+            raised.append(len(publications))
+            raise error
+        return original(config, store, above, *args, **kwargs)
+
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        assert len(raised) == 1
+        assert any(
+            actor == "watch" and name == "B/B1" for actor, name, *_ in publications[raised[0] :]
+        ), "later sibling child must be published before the inter-pass wait"
+        warnings = _iw_records(caplog, "Incoming watch level")
+        assert len(warnings) == 1
+        assert warnings[0].levelno == logging.WARNING
+        assert code in warnings[0].getMessage()
+        assert bool(warnings[0].exc_info) is isinstance(error, RuntimeError)
+        assert _iw_records(caplog, "Incoming watch pass_failure") == []
+        assert "end=complete" in _iw_records(caplog)[0].getMessage()
+
+
+def test_iw_t4c_later_configuration_failure_ends_pass(watch_site, app, monkeypatch, caplog):
+    """Preflight failures end the pass, and a failed configuration skips the date check."""
+    site = watch_site
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    _iw_tree(site)
+    publications = _iw_publications(monkeypatch, app)
+    config, date = incoming._configuration, incoming._check_handover_date_settings
+    calls = []
+
+    def configure(engine, *, log=True):
+        assert log is False
+        calls.append("configuration")
+        if calls.count("configuration") == 2:
+            raise HTTPException(
+                503, {"error": "incoming_not_configured", "detail": "Check SUTRA_INCOMING_ROOT."}
+            )
+        return config(engine, log=log)
+
+    def dates(*, log=True):
+        assert log is False
+        calls.append("date")
+        return date(log=log)
+
+    monkeypatch.setattr(incoming, "_configuration", configure)
+    monkeypatch.setattr(incoming, "_check_handover_date_settings", dates)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        assert calls == ["configuration", "date", "configuration"]
+        assert [name for _, name, *_ in publications] == ["A", "B"]
+        assert "end=configuration_failure" in _iw_records(caplog)[0].getMessage()
+        assert len(_iw_records(caplog, "Incoming watch configuration_failure")) == 1
+        assert not _iw_records(caplog, "Incoming watch level")
+
+
+@pytest.mark.parametrize("seam", ["_configuration", "_check_handover_date_settings"])
+def test_iw_t4c_unexpected_preflight_failure_recovers(watch_site, app, monkeypatch, caplog, seam):
+    """The outer pass handler alone logs unexpected preflight failures, then retries."""
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    publications = _iw_publications(monkeypatch, app)
+    original = getattr(incoming, seam)
+    calls = []
+
+    def fail_once(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("unexpected preflight failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(incoming, seam, fail_once)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        assert publications == []
+        assert "end=pass_failure" in _iw_records(caplog)[0].getMessage()
+        (warning,) = _iw_records(caplog, "Incoming watch pass_failure")
+        assert warning.levelno == logging.WARNING
+        assert warning.exc_info
+        assert not _iw_records(caplog, "Incoming watch level")
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert any(actor == "watch" for actor, *_ in publications)
+        assert "end=complete" in _iw_records(caplog)[-1].getMessage()
+        assert calls == [{"log": False}, {"log": False}]
+
+
+def test_iw_t4d_failure_suppression_resets_after_recovery(watch_site, app, monkeypatch, caplog):
+    """Identical failed levels log once until that level completes successfully."""
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    _iw_tree(watch_site)
+    original = incoming._sample_level
+    failing = [True]
+
+    def sample(config, store, above, *args, **kwargs):
+        if above == ("A",) and failing[0]:
+            raise RuntimeError("repeat level failure")
+        return original(config, store, above, *args, **kwargs)
+
+    monkeypatch.setattr(incoming, "_sample_level", sample)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert len(_iw_records(caplog, "Incoming watch level")) == 1
+        failing[0] = False
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert (watch_site.source.parent, "A/A1") in app.state.incoming.settle.entries
+        failing[0] = True
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert len(_iw_records(caplog, "Incoming watch level")) == 2
+        assert len(_iw_records(caplog)) == 4
+
+
+@pytest.mark.parametrize(
+    ("setting", "bad"),
+    [
+        ("SUTRA_INCOMING_ARTIFACTCLASS", "missing-class"),
+        ("SUTRA_HANDOVER_DATE_FORMAT", "%Q"),
+        ("SUTRA_WINDOW_TIMEZONE", "Invalid/Zone"),
+    ],
+)
+def test_iw_t4e_invalid_configuration_seeds_nothing(
+    watch_site, app, client, monkeypatch, caplog, setting, bad
+):
+    """Two invalid passes span the settle period; repair's first GET still starts cold."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    previous = os.environ.get(setting)
+    monkeypatch.setenv(setting, bad)
+    publications = _iw_publications(monkeypatch, app)
+    key = site.source.parent, site.source.name
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        advance(60)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert key not in app.state.incoming.settle.entries
+        assert publications == []
+        records = _iw_records(caplog)
+        assert len(records) == 2
+        assert all("end=configuration_failure" in record.getMessage() for record in records)
+        (warning,) = _iw_records(caplog, "Incoming watch configuration_failure")
+        assert warning.levelno == logging.WARNING
+        assert setting in warning.getMessage()
+        assert not any(
+            "Incoming configuration failed" in record.getMessage() for record in caplog.records
+        )
+        if previous is None:
+            monkeypatch.delenv(setting)
+        else:
+            monkeypatch.setenv(setting, previous)
+        row = children(client)[site.source.name]
+        assert row["state"] == "still_being_written"
+        assert row["eligible"] is False
+        assert len(publications) == 1
+        assert publications[0][0] == "request"
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert publications[-1][0] == "watch"
+        assert "end=complete" in _iw_records(caplog)[-1].getMessage()
+        assert len(_iw_records(caplog, "Incoming watch configuration_failure")) == 1
+
+
+@pytest.mark.parametrize(
+    ("depth", "expected"), [(3, [(), ("A",), ("B",), ("A", "A1")]), (2, [(), ("A",), ("B",)])]
+)
+def test_iw_t4g_breadth_first_depth_and_preflight_order(
+    watch_site, app, monkeypatch, depth, expected
+):
+    """T4(f,g): one configuration/date pair per level, in breadth-first order."""
+    pin_clock(monkeypatch, settle=60)
+    _iw_tree(watch_site, nested_b=False)
+    levels = _iw_levels(monkeypatch)
+    preflights = _iw_preflights(monkeypatch)
+    with _iw_loop(monkeypatch, app, depth=depth) as driver:
+        _iw_pass(driver)
+        assert levels == expected
+        assert preflights == [item for _ in expected for item in ("configuration", "date")]
+        assert driver.waits == [60]
+
+
+def test_iw_t4h_refused_enterable_parent_is_sampled(watch_site, app, monkeypatch):
+    """A refused parent inventory does not hide an ordinary delivery inside it."""
+    pin_clock(monkeypatch, settle=60)
+    root = _iw_tree(watch_site)
+    (root / "A" / "bad-link").symlink_to(root / "B" / "B1" / "f")
+    original = incoming._resolve
+    results = []
+    publications = _iw_publications(monkeypatch, app)
+
+    def resolve(config, child, *args, **kwargs):
+        result = original(config, child, *args, **kwargs)
+        if child == ("A",):
+            results.append(result)
+        return result
+
+    monkeypatch.setattr(incoming, "_resolve", resolve)
+    with _iw_loop(monkeypatch, app) as driver:
+        _iw_pass(driver)
+        (result,) = results
+        assert result.code == "folder_contents"
+        assert result.hidden is False
+        assert any(actor == "watch" and name == "A/A1" for actor, name, *_ in publications)
+
+
+def test_iw_t4i_restart_has_its_own_clock_and_zero_is_immediate(watch_site, app, monkeypatch):
+    """Each app starts without settle history, and zero retains first-sample readiness."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    publications = _iw_publications(monkeypatch, app)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        assert publications[-1][-1] is False
+        advance(60)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert publications[-1][-1] is True
+    restarted = create_app(site.engine, ensure_schema=False)
+    assert restarted.state.incoming.settle.entries == {}
+    new_publications = _iw_publications(monkeypatch, restarted)
+    with _iw_loop(monkeypatch, restarted, depth=1) as driver:
+        _iw_pass(driver)
+        assert new_publications[-1][-1] is False
+        advance(60)
+        driver.releases.put(None)
+        _iw_pass(driver)
+        assert new_publications[-1][-1] is True
+    monkeypatch.setenv("SUTRA_INCOMING_SETTLE_SECONDS", "0")
+    immediate = create_app(site.engine, ensure_schema=False)
+    immediate_publications = _iw_publications(monkeypatch, immediate)
+    with _iw_loop(monkeypatch, immediate, depth=1) as driver:
+        _iw_pass(driver)
+        assert len(immediate_publications) == 1
+        assert immediate_publications[0][-1] is True
+
+
+def test_iw_t5_operator_refusal_preserves_viewer_clock(watch_site, app, client, monkeypatch):
+    """A real operator-dependent refusal publishes no inspection and cannot reset the age."""
+    site = watch_site
+    advance = pin_clock(monkeypatch, settle=60)
+    row = children(client)[site.source.name]
+    assert row["state"] == "still_being_written"
+    key = site.source.parent, site.source.name
+    seeded = app.state.incoming.settle.entries[key]
+    advance(30)
+    monkeypatch.setattr(incoming, "_WATCH_OPERATOR", "a" * 182)
+    publications = _iw_publications(monkeypatch, app)
+    resolve, inspect = incoming._resolve, adopt.inspect_folder
+    results, refusals = [], []
+
+    def resolve_child(config, child, *args, **kwargs):
+        result = resolve(config, child, *args, **kwargs)
+        if _iw_thread() and child == (site.source.name,):
+            results.append(result)
+        return result
+
+    def inspect_child(path, **kwargs):
+        try:
+            return inspect(path, **kwargs)
+        except adopt.AdoptionRefused as exc:
+            if _iw_thread():
+                refusals.append((Path(path), kwargs["operator"], exc.code))
+            raise
+
+    monkeypatch.setattr(incoming, "_resolve", resolve_child)
+    monkeypatch.setattr(adopt, "inspect_folder", inspect_child)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+        (result,) = results
+        assert result.code == "configuration"
+        assert result.inspection is None
+        assert refusals == [(site.source, "a" * 182, "configuration")]
+        assert publications == []
+        stored = app.state.incoming.settle.entries[key]
+        assert stored.first_seen == seeded.first_seen
+        assert stored.revision == seeded.revision
+        advance(30)
+        valid = children(client)[site.source.name]
+        assert valid["state"] == "ready"
+        assert valid["eligible"] is True
+        assert publications[-1][0] == "request"

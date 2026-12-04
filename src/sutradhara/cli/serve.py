@@ -8,6 +8,7 @@ held by ``DeviceService.Connect``.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import threading
 from pathlib import Path
@@ -17,6 +18,7 @@ import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
 from sutradhara.api.app import create_app
+from sutradhara.api.routes_incoming import _MAX_DEPTH, _WatchSettings, start_incoming_watch_loop
 from sutradhara.catalog.session import create_all, make_engine
 from sutradhara.cli._server_shutdown import ServerShutdown
 from sutradhara.cli.api import (
@@ -38,6 +40,29 @@ from sutradhara.grpc.server import (
     start_registry_sweep_loop,
     start_sweep_loop,
 )
+
+
+def _incoming_watch_settings() -> _WatchSettings:
+    """Validate the optional watcher settings before acquiring server resources."""
+    values = []
+    for setting, default, minimum, maximum in (
+        ("SUTRA_INCOMING_WATCH_DEPTH", 2, 1, _MAX_DEPTH),
+        ("SUTRA_INCOMING_WATCH_PAUSE_SECONDS", 1, 0, 60),
+        ("SUTRA_INCOMING_WATCH_INTERVAL_SECONDS", 60, 1, 3600),
+    ):
+        raw = os.environ.get(setting, str(default))
+        try:
+            if re.fullmatch(r"[0-9]+", raw) is None:
+                raise ValueError("not an unsigned decimal integer")
+            value = int(raw)
+            if not minimum <= value <= maximum:
+                raise ValueError("out of range")
+        except ValueError:
+            raise click.UsageError(
+                f"{setting} must be an unsigned decimal integer from {minimum} to {maximum}."
+            ) from None
+        values.append(value)
+    return _WatchSettings(*values)
 
 
 @click.command("serve")
@@ -117,17 +142,21 @@ def serve_cmd(
     readback_problem = readback.options_error(readback_root, readback_events)
     if readback_problem is not None:
         raise click.UsageError(readback_problem)
+    watch_settings = _incoming_watch_settings()
 
     parts: GrpcServerParts | None = None
     sweep_stop: threading.Event | None = None
     sweep_thread: threading.Thread | None = None
     registry_stop: threading.Event | None = None
     registry_thread: threading.Thread | None = None
+    watch_stop: threading.Event | None = None
+    watch_thread: threading.Thread | None = None
     sock: socket.socket | None = None
     gate = ServerShutdown()
 
     def run_body() -> None:
         nonlocal parts, sweep_stop, sweep_thread, registry_stop, registry_thread, sock
+        nonlocal watch_stop, watch_thread
         engine = make_engine()
         create_all(engine)
         registry = ConnectedDeviceRegistry()
@@ -174,6 +203,9 @@ def serve_cmd(
         if gate.check_pending():
             return
         registry_stop, registry_thread = start_registry_sweep_loop(registry)
+        if gate.check_pending():
+            return
+        watch_stop, watch_thread = start_incoming_watch_loop(app, watch_settings)
         if gate.check_pending():
             return
         click.echo(f"serving gRPC intake/control on {grpc_bind}:{grpc_port}")
@@ -232,11 +264,19 @@ def serve_cmd(
                                         registry_stop.set()
                                 finally:
                                     try:
-                                        if sweep_thread is not None:
-                                            sweep_thread.join(timeout=5)
+                                        if watch_stop is not None:
+                                            watch_stop.set()
                                     finally:
-                                        if registry_thread is not None:
-                                            registry_thread.join(timeout=5)
+                                        try:
+                                            if sweep_thread is not None:
+                                                sweep_thread.join(timeout=5)
+                                        finally:
+                                            try:
+                                                if registry_thread is not None:
+                                                    registry_thread.join(timeout=5)
+                                            finally:
+                                                if watch_thread is not None:
+                                                    watch_thread.join(timeout=5)
         click.echo("stopped: gRPC drained, restore service stopped")
     finally:
         gate.restore()

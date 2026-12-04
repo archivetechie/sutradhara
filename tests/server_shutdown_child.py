@@ -119,6 +119,10 @@ def main() -> None:
         module.start_registry_sweep_loop = wrap_acquisition(
             module.start_registry_sweep_loop, "entered-registry-sweep"
         )
+        if module_name == "serve":
+            module.start_incoming_watch_loop = wrap_acquisition(
+                module.start_incoming_watch_loop, "entered-incoming-watch"
+            )
 
     original_http_startup = uvicorn.Server.startup
     original_http_run = uvicorn.Server.run
