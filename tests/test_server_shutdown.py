@@ -30,9 +30,16 @@ from sutradhara.grpc import ca, store
 
 STOPPED = "stopped: gRPC drained, restore service stopped"
 CHILD = Path(__file__).with_name("server_shutdown_child.py")
+WATCH_SETTINGS = (
+    ("SUTRA_INCOMING_WATCH_DEPTH", "depth", 2, 1, 8),
+    ("SUTRA_INCOMING_WATCH_PAUSE_SECONDS", "pause_seconds", 1, 0, 60),
+    ("SUTRA_INCOMING_WATCH_INTERVAL_SECONDS", "interval_seconds", 60, 1, 3600),
+)
 
 
 def _child_case(tmp_path, monkeypatch, route, scenario):
+    for setting, *_ in WATCH_SETTINGS:
+        monkeypatch.delenv(setting, raising=False)
     # Short names are necessary for Unix sockets. Each invocation owns its PKI,
     # database, control files, logs and process; nothing uses deployment state.
     root = Path(tempfile.mkdtemp(prefix="sd-", dir=tmp_path))
@@ -185,10 +192,13 @@ def _child_case(tmp_path, monkeypatch, route, scenario):
                     "entered-grpc-start",
                     "entered-landing-sweep",
                     "entered-registry-sweep",
+                    "entered-incoming-watch",
                     "entered-http",
                     "inside-serving-wait",
                 )
             )  # A5
+        elif route in ("fd", "tcp"):
+            assert (root / "entered-incoming-watch").exists()
     finally:
         timings.setdefault(phase, time.monotonic() - phase_start)
         for name in ("setup", "readiness", "stop_control", "exit"):
@@ -484,6 +494,14 @@ def _exercise(
                     args += ["--sign-csr", str(tmp_path / "test.csr"), "--token", "test-token"]
                 args += list(admin_extra)
             else:
+                patch.setenv("SUTRA_INCOMING_WATCH_DEPTH", "3")
+                patch.setenv("SUTRA_INCOMING_WATCH_PAUSE_SECONDS", "7")
+                patch.setenv("SUTRA_INCOMING_WATCH_INTERVAL_SECONDS", "93")
+                patch.setattr(
+                    module,
+                    "start_incoming_watch_loop",
+                    acquire("incoming.watch", sweeps("incoming"), "incoming"),
+                )
                 patch.setattr(module, "create_app", acquire("create_app", app))
                 patch.setattr(module, "_bind_unix_socket", bind)
                 patch.setattr(module, "validate_tcp_host", acquire("validate_tcp_host", None))
@@ -538,10 +556,10 @@ def _expected_cleanup(owned, *, failed_stop=False):
         if not failed_stop:
             trace += [("grpc.wait", (), {})]
         trace += [("restore.stop", (), {})]
-    for name in ("landing", "registry"):
+    for name in ("landing", "registry", "incoming"):
         if name in owned:
             trace += [(f"{name}.set", (), {})]
-    for name in ("landing", "registry"):
+    for name in ("landing", "registry", "incoming"):
         if name in owned:
             trace += [(f"{name}.join", (), {"timeout": 5})]
     return trace
@@ -658,7 +676,8 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
     later_start_calls = [
         name
         for name in witness.calls
-        if name in ("grpc.start", "landing.sweep", "registry.sweep", "Config", "run")
+        if name
+        in ("grpc.start", "landing.sweep", "registry.sweep", "incoming.watch", "Config", "run")
     ]
     assert later_start_calls == []
     _assert_result(witness)
@@ -706,6 +725,7 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
             boundaries += ["announcement.grpc"]
         else:
             boundaries.insert(2, "create_app")
+            boundaries.append("incoming.watch")
             if route == "fd":
                 boundaries += ["fd.bind"]
             boundaries += ["announcement.http"]
@@ -731,6 +751,7 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
                     "run",
                     "grpc.wait_for_termination",
                 )
+                + (("incoming.watch",) if route in ("fd", "tcp") else ())
             )
             expected_owned = set()
             if boundary not in ("factory", "landing.mkdir"):
@@ -738,13 +759,22 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
             if boundary in (
                 "landing.sweep",
                 "registry.sweep",
+                "incoming.watch",
                 "fd.bind",
                 "announcement.http",
                 "announcement.grpc",
             ):
                 expected_owned.add("landing")
-            if boundary in ("registry.sweep", "fd.bind", "announcement.http", "announcement.grpc"):
+            if boundary in (
+                "registry.sweep",
+                "incoming.watch",
+                "fd.bind",
+                "announcement.http",
+                "announcement.grpc",
+            ):
                 expected_owned.add("registry")
+            if route != "grpc" and boundary in ("incoming.watch", "fd.bind", "announcement.http"):
+                expected_owned.add("incoming")
             if route == "fd" and boundary in ("fd.bind", "announcement.http"):
                 expected_owned.add("fd")
             assert row.owned == expected_owned, (route, boundary)
@@ -756,7 +786,7 @@ def test_shutdown_cleanup_and_failures(tmp_path, monkeypatch):
     error = RuntimeError("saved fd close failure")
     witness = _exercise(tmp_path, monkeypatch, failures={"fd.close": error}, inject="fd.unlink")
     cleanup_trace = witness.trace
-    expected_trace = _expected_cleanup({"parts", "fd", "landing", "registry"})
+    expected_trace = _expected_cleanup({"parts", "fd", "landing", "registry", "incoming"})
     assert cleanup_trace == expected_trace
     _assert_result(witness, error)
     for route in ("fd", "tcp", "grpc"):
@@ -764,7 +794,9 @@ def test_shutdown_cleanup_and_failures(tmp_path, monkeypatch):
         operations = [
             name
             for name, _, _ in _expected_cleanup(
-                {"parts", "landing", "registry"} | ({"fd"} if route == "fd" else set())
+                {"parts", "landing", "registry"}
+                | ({"fd"} if route == "fd" else set())
+                | ({"incoming"} if route != "grpc" else set())
             )
         ]
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -811,7 +843,7 @@ def test_shutdown_restores_handlers(tmp_path, monkeypatch):
             "landing.sweep",
             "registry.sweep",
             "restore.stop",
-        ):
+        ) + (("incoming.watch",) if route != "grpc" else ()):
             error = RuntimeError(f"failure at {point}")
             row = _exercise(tmp_path, monkeypatch, route, failures={point: error})
             _assert_result(row, error)
@@ -1058,3 +1090,113 @@ def test_shutdown_server_handoff_and_wait(tmp_path, monkeypatch):
             == [((), {"timeout": 0.5})] * expected_waits
         )
         assert "attach.before" not in row.calls
+
+
+@pytest.mark.parametrize(
+    ("value", "setting", "field", "default", "low", "high"),
+    [
+        (value, *setting)
+        for value in (
+            None,
+            "low",
+            "high",
+            "",
+            "below",
+            "above",
+            "+1",
+            "1.5",
+            " 1",
+            "1e3",
+            "inf",
+            "nan",
+        )
+        for setting in WATCH_SETTINGS
+    ]
+    + [pytest.param("leading_zeroes", *WATCH_SETTINGS[0], id="depth-leading-zeroes")],
+)
+def test_incoming_watch_settings_before_startup(
+    tmp_path, monkeypatch, setting, field, default, low, high, value
+):
+    """T6(a): real serve rejects invalid settings before installing handlers."""
+    from sutradhara.cli import serve
+    from sutradhara.cli.main import cli
+
+    for name, *_ in WATCH_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+    raw = {
+        "low": str(low),
+        "high": str(high),
+        "below": str(low - 1),
+        "above": str(high + 1),
+        "leading_zeroes": "0" * 4400 + "2",
+    }.get(value, value)
+    if raw is not None:
+        monkeypatch.setenv(setting, raw)
+    calls = []
+    sentinel = RuntimeError("reached engine acquisition")
+
+    def engine():
+        calls.append("engine")
+        raise sentinel
+
+    monkeypatch.setattr(serve, "make_engine", engine)
+    monkeypatch.setattr(serve.ServerShutdown, "install", lambda self: calls.append("install"))
+    monkeypatch.setattr(serve.ServerShutdown, "restore", lambda self: calls.append("restore"))
+    result = CliRunner().invoke(cli, ["serve", "--landing-root", str(tmp_path / "landing")])
+    if value in (None, "low", "high", "leading_zeroes"):
+        assert result.exception is sentinel
+        assert calls == ["install", "engine", "restore"]
+        parsed = serve._incoming_watch_settings()
+        expected = 2 if value == "leading_zeroes" else default if raw is None else int(raw)
+        for name, attr, fallback, *_ in WATCH_SETTINGS:
+            assert getattr(parsed, attr) == (expected if name == setting else fallback)
+        assert getattr(parsed, field) == expected
+    else:
+        assert result.exit_code == 2
+        assert setting in result.output
+        assert calls == []
+
+
+@pytest.mark.parametrize("route", ["fd", "tcp"])
+def test_incoming_watch_serve_lifecycle(tmp_path, monkeypatch, route):
+    """T6(b): acquire exactly once for uvicorn's app; stop every loop before joining."""
+    from sutradhara.api.routes_incoming import _WatchSettings
+
+    row = _exercise(tmp_path, monkeypatch, route)
+    _assert_result(row)
+    assert row.arguments.get("incoming.watch") == [((row.app, _WatchSettings(3, 7, 93)), {})]
+    assert row.arguments["incoming.watch"][0][0][0] is row.app
+    assert row.arguments["Config"][0][0][0] is row.app
+    assert (
+        row.calls.index("registry.sweep")
+        < row.calls.index("incoming.watch")
+        < row.calls.index("Config")
+    )
+    for boundary, has_watcher in (("registry.sweep", False), ("incoming.watch", True)):
+        stopped = _exercise(tmp_path, monkeypatch, route, inject=boundary)
+        _assert_result(stopped)
+        assert ("incoming" in stopped.owned) is has_watcher
+        assert "Config" not in stopped.calls
+    for operation in (
+        None,
+        "restore.stop",
+        "landing.set",
+        "registry.set",
+        "incoming.set",
+        "landing.join",
+        "registry.join",
+        "incoming.join",
+    ):
+        error = RuntimeError(f"failed {operation}") if operation else None
+        row = _exercise(
+            tmp_path, monkeypatch, route, failures={operation: error} if operation else {}
+        )
+        _assert_result(row, error)
+        names = [name for name, _, _ in row.trace]
+        first_join = min(
+            names.index(f"{name}.join") for name in ("landing", "registry", "incoming")
+        )
+        assert all(
+            names.index(f"{name}.set") < first_join for name in ("landing", "registry", "incoming")
+        )
+        assert names[-1] == "incoming.join"

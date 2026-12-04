@@ -17,7 +17,9 @@ import os
 import re
 import stat
 import threading
-from collections.abc import Iterator
+import time
+from collections import deque
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +50,7 @@ _FOLDER_REFUSALS = frozenset(
 )
 # A folder id names at most this many levels beneath the incoming root.
 _MAX_DEPTH = 8
+_WATCH_OPERATOR = "sutradhara-watch"
 _REFUSALS = {
     "folder_missing": (
         "This folder cannot be selected from the incoming folder.",
@@ -286,7 +289,7 @@ def _read_engine(app_engine: Engine) -> Iterator[Engine]:
             LOG.exception("Incoming read-only engine disposal failed")
 
 
-def _configuration(app_engine: Engine) -> _Configuration:
+def _configuration(app_engine: Engine, *, log: bool = True) -> _Configuration:
     setting = "SUTRA_INCOMING_ROOT"
     try:
         paths = {}
@@ -356,7 +359,8 @@ def _configuration(app_engine: Engine) -> _Configuration:
             seconds,
         )
     except Exception:
-        LOG.exception("Incoming configuration failed at %s", setting)
+        if log:
+            LOG.exception("Incoming configuration failed at %s", setting)
         _error(503, "incoming_not_configured", f"Check {setting}.")
 
 
@@ -679,7 +683,7 @@ def _viewer(request: Request) -> str:
     return identity.operator_username
 
 
-def _check_handover_date_settings() -> None:
+def _check_handover_date_settings(*, log: bool = True) -> None:
     """Reject invalid date settings before reading any incoming level, even an empty one."""
     from sutradhara import handover_fs
 
@@ -687,7 +691,8 @@ def _check_handover_date_settings() -> None:
         handover_fs.date_folder(_now())
     except ValueError as exc:
         setting = str(exc).split(" ", 1)[0]
-        LOG.exception("Incoming configuration failed at %s", setting)
+        if log:
+            LOG.exception("Incoming configuration failed at %s", setting)
         _error(503, "incoming_not_configured", f"Check {setting}.")
 
 
@@ -697,6 +702,271 @@ def current_adoption(request: Request) -> dict[str, Any]:
     _viewer(request)
     state: _IncomingState = request.app.state.incoming
     return {"as_of": _iso(_now()), "adoption": state.adoption()}
+
+
+def _sample_level(
+    config: _Configuration,
+    store: _SettleStore,
+    above: tuple[str, ...],
+    parent: str | None,
+    operator: str,
+    app_engine: Engine,
+    on_child: Callable[[tuple[str, ...], _Resolved], None],
+    *,
+    admit: Callable[[bool], str | None] | None = None,
+) -> str:
+    """Publish one listing's observations, closing its engine before any early return.
+
+    The route builds each row in the callback; a background sampler can instead
+    collect child ids and interrupt admission without changing the settle rule.
+    """
+    number = store.reserve_listing()
+    names = _enumerate(config, above)
+    if names is None:
+        return "failed"
+    store.absent(config.incoming, names, number, parent)
+    with _read_engine(app_engine) as engine:
+        first = True
+        for name in sorted(names, key=lambda name: (name.casefold(), name)):
+            # Row 6: a name that cannot be an id, or one a level too deep, is omitted.
+            if not _valid_id(name) or len(above) == _MAX_DEPTH:
+                continue
+            if admit is not None:
+                outcome = admit(first)
+                if outcome is not None:
+                    return outcome
+            first = False
+            child = (*above, name)
+            # Sampling moves nothing, so leave out the open of every payload file;
+            # the detail and a Receive keep it, as does adoption itself.
+            result = _resolve(
+                config, child, names, operator, name, engine, store, number, open_probe=False
+            )
+            on_child(child, result)
+    return "completed"
+
+
+@dataclass(frozen=True)
+class _WatchSettings:
+    """Bounded settings parsed once by the merged server's command."""
+
+    depth: int
+    pause_seconds: int
+    interval_seconds: int
+
+
+def _watch_wait(stop: threading.Event, seconds: float) -> bool:
+    """Keep every watcher wait interruptible through one testable seam."""
+    return stop.wait(seconds)
+
+
+def start_incoming_watch_loop(
+    app: FastAPI, settings: _WatchSettings
+) -> tuple[threading.Event, threading.Thread]:
+    """Warm this app's settle store through the same observations as a listing.
+
+    Each breadth-first level revalidates configuration and yields to Receives.
+    Queued ids are provisional until their parent completes; an interrupted
+    parent is enumerated again after releasing its read engine.
+    """
+    state: _IncomingState = app.state.incoming
+    app_engine: Engine = app.state.engine
+    stop = threading.Event()
+
+    def run() -> None:
+        # One entry per level, remembering codes until that level completes.
+        failures: dict[tuple[str, ...], set[str]] = {}
+        configuration_failures: set[str] = set()
+        while not stop.is_set():
+            started = time.monotonic()
+            attempted = completed = sampled = restarts = failed = vanished = 0
+            slot_seconds = pacing_seconds = 0.0
+            reason = "complete"
+            visited: set[tuple[str, ...]] = set()
+            baseline: tuple[Path, frozenset[Path]] | None = None
+            pending: deque[tuple[tuple[str, ...], bool]] = deque([((), False)])
+
+            def admit(first: bool) -> str | None:
+                nonlocal pacing_seconds
+                if not first and settings.pause_seconds:
+                    before = time.monotonic()
+                    stopped = _watch_wait(stop, settings.pause_seconds)
+                    pacing_seconds += time.monotonic() - before
+                    if stopped:
+                        return "stopped"
+                # The check follows the wait. No lock spans a wait or filesystem work.
+                with state.state_lock:
+                    if stop.is_set():
+                        return "stopped"
+                    if state.current is not None:
+                        return "interrupted"
+                return None
+
+            try:
+                first_level = True
+                while pending:
+                    above, retry = pending.popleft()
+                    admission = admit(first_level or retry)
+                    first_level = False
+                    while admission == "interrupted":
+                        before = time.monotonic()
+                        stopped = _watch_wait(stop, 1.0)
+                        slot_seconds += time.monotonic() - before
+                        if stopped:
+                            admission = "stopped"
+                            break
+                        admission = admit(True)
+                    if admission == "stopped":
+                        reason = "stop"
+                        break
+                    attempted += 1
+                    visited.add(above)
+                    # Preflight is deliberately outside the level's exception handler.
+                    try:
+                        config = _configuration(app_engine, log=False)
+                        _check_handover_date_settings(log=False)
+                    except HTTPException as exc:
+                        # FastAPI accepts structured details despite the inherited str stub.
+                        detail: Any = exc.detail
+                        setting = (
+                            re.fullmatch(r"Check ([A-Z][A-Z0-9_]*)\.", detail.get("detail", ""))
+                            if exc.status_code == 503
+                            and isinstance(detail, dict)
+                            and detail.get("error") == "incoming_not_configured"
+                            else None
+                        )
+                        if setting is None:
+                            raise
+                        key = setting[1]
+                        if key not in configuration_failures:
+                            LOG.warning("Incoming watch configuration_failure: Check %s.", key)
+                            configuration_failures.add(key)
+                        reason = "configuration_failure"
+                        break
+                    current = config.incoming, frozenset(config.protected)
+                    if baseline is None:
+                        baseline = current
+                    elif current != baseline:
+                        LOG.info("Incoming watch configuration_change before level %r", above)
+                        reason = "configuration_change"
+                        break
+
+                    children: list[tuple[str, ...]] = []
+
+                    def on_child(
+                        child: tuple[str, ...],
+                        result: _Resolved,
+                        *,
+                        queued: list[tuple[str, ...]] = children,
+                    ) -> None:
+                        nonlocal sampled
+                        sampled += 1
+                        if (
+                            not result.hidden
+                            and result.code != "protected_area"
+                            and len(child) < settings.depth
+                        ):
+                            queued.append(child)
+
+                    code = "unreadable"
+                    exc_info: BaseException | None = None
+                    try:
+                        failure = (
+                            _locate(config, above, state.settle, state.settle.reserve_listing())
+                            if above
+                            else None
+                        )
+                        if failure is not None:
+                            outcome = "failed"
+                            code = failure.code or "refused"
+                        else:
+                            outcome = _sample_level(
+                                config,
+                                state.settle,
+                                above,
+                                "/".join(above) if above else None,
+                                _WATCH_OPERATOR,
+                                app_engine,
+                                on_child,
+                                admit=admit,
+                            )
+                    except Exception as exc:
+                        outcome = "failed"
+                        if isinstance(exc, HTTPException):
+                            error_detail: Any = exc.detail
+                            detail_code = (
+                                error_detail.get("error", "unknown")
+                                if isinstance(error_detail, dict)
+                                else "unknown"
+                            )
+                            code = (
+                                "incoming_unavailable"
+                                if exc.status_code == 503 and detail_code == "incoming_unavailable"
+                                else f"http_{exc.status_code}_{detail_code}"
+                            )
+                        else:
+                            code = f"exception_{type(exc).__name__}"
+                            exc_info = exc
+                    try:
+                        if outcome == "completed":
+                            completed += 1
+                            failures.pop(above, None)
+                            pending.extend((child, False) for child in children)
+                        elif outcome == "interrupted":
+                            restarts += 1
+                            pending.appendleft((above, True))
+                        elif outcome == "stopped":
+                            reason = "stop"
+                            break
+                        else:
+                            if code == "folder_missing":
+                                vanished += 1
+                            else:
+                                failed += 1
+                                codes = failures.setdefault(above, set())
+                                if code not in codes:
+                                    LOG.warning(
+                                        "Incoming watch level %r failed: %s",
+                                        above,
+                                        code,
+                                        exc_info=exc_info,
+                                    )
+                                    codes.add(code)
+                    finally:
+                        exc_info = None
+                    if stop.is_set():
+                        reason = "stop"
+                        break
+            except Exception:
+                LOG.warning("Incoming watch pass_failure", exc_info=True)
+                reason = "pass_failure"
+            if stop.is_set():
+                reason = "stop"
+            if reason == "complete":
+                failures = {level: codes for level, codes in failures.items() if level in visited}
+                configuration_failures.clear()
+            LOG.info(
+                "Incoming watch pass: end=%s duration_seconds=%.6f levels_attempted=%d "
+                "levels_completed=%d children_sampled=%d receive_restarts=%d "
+                "receive_wait_seconds=%.6f pacing_wait_seconds=%.6f "
+                "levels_failed=%d levels_vanished=%d",
+                reason,
+                time.monotonic() - started,
+                attempted,
+                completed,
+                sampled,
+                restarts,
+                slot_seconds,
+                pacing_seconds,
+                failed,
+                vanished,
+            )
+            if reason == "stop" or _watch_wait(stop, settings.interval_seconds):
+                return
+
+    thread = threading.Thread(target=run, name="sutra-incoming-watch", daemon=True)
+    thread.start()
+    return stop, thread
 
 
 @router.get("/incoming-folders")
@@ -717,25 +987,24 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
             if failure.hidden:
                 _error(404, "not_found", "This incoming folder was not found.")
             _error(503, "incoming_unavailable", "The incoming folder could not be read.")
-    number = state.settle.reserve_listing()
-    names = _enumerate(config, above)
-    if names is None:
+    folders: list[dict[str, Any]] = []
+
+    def on_child(child: tuple[str, ...], result: _Resolved) -> None:
+        if not result.hidden:
+            folders.append(_folder(config, child, result))
+
+    outcome = _sample_level(
+        config,
+        state.settle,
+        above,
+        parent,
+        operator,
+        request.app.state.engine,
+        on_child,
+        admit=None,
+    )
+    if outcome == "failed":
         _error(503, "incoming_unavailable", "The incoming folder could not be read.")
-    state.settle.absent(config.incoming, names, number, parent)
-    folders = []
-    with _read_engine(request.app.state.engine) as engine:
-        for name in sorted(names, key=lambda name: (name.casefold(), name)):
-            # Row 6: a name that cannot be an id, or one a level too deep, is omitted.
-            if not _valid_id(name) or len(above) == _MAX_DEPTH:
-                continue
-            child = (*above, name)
-            # The listing moves nothing, so it leaves out the open of every file on each
-            # poll; the detail and a Receive keep it, as does adoption itself.
-            result = _resolve(
-                config, child, names, operator, name, engine, state.settle, number, open_probe=False
-            )
-            if not result.hidden:
-                folders.append(_folder(config, child, result))
     return {
         "as_of": _iso(_now()),
         "settle_seconds": config.settle_seconds,
