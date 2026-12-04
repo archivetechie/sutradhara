@@ -1360,6 +1360,60 @@ def test_fix1_report_escapes_controls_in_legacy_text_fallback(world: _World) -> 
     assert r"stop \x1b[31m" in world.section("2. What to do")
 
 
+def test_u11_b_t4_report_escapes_condition_and_delivery_text(
+    world: _World, preview_profile: None
+) -> None:
+    """Stored daemon text, delivery labels and purge holds stay printable."""
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            batch = world._batch(session, "batch-escape-0008", copy=False)
+            world._condition(
+                session,
+                "bundle_copy",
+                batch,
+                "backoff",
+                reason="daemon\x1b[31m",
+                message="refused\u202e\x07",
+                attempt_count=2,
+            )
+            (preview,) = world._delivery(
+                session, "d-escape-preview", RetentionState.HELD, label="Control preview"
+            )
+            preview_id = preview.id
+            world._condition(
+                session,
+                "derivation",
+                make_target_key(preview_id, "transcode"),
+                "blocked",
+                message="preview\x07 refused",
+            )
+            world._delivery(
+                session, "d-escape-released", RetentionState.RELEASED, label="Released\x07 label"
+            )
+            world._event(
+                session,
+                "staging_purge_held",
+                "d-escape-released",
+                {"reasons": ["destination\x1b[31m"]},
+            )
+    finally:
+        engine.dispose()
+
+    text = world.render()
+    for control in ("\x1b", "\u202e", "\x07"):
+        assert control not in text
+    batches = world.section("3. Batches", text)
+    start = batches.index("batch-escape: backoff, attempts 2")
+    assert batches[start + 1] == r"daemon\x1b[31m: refused\u202e\x07"
+    previews = world.section("6. Previews", text)
+    start = previews.index(f"blocked: item {preview_id} of Control preview (d-escape-preview)")
+    assert previews[start + 1] == r"preview\x07 refused"
+    held = world.section("5. Deliveries held", text)
+    start = held.index(r"Released\x07 label (d-escape-released): released, waiting for hand-over")
+    assert held[start + 1] == r"reason: destination\x1b[31m"
+
+
 def test_fix1_newest_window_outside_the_week_is_shown(world: _World) -> None:
     """Section 2's named failure always has its window and reason in section 1."""
     line = world.line(

@@ -1965,6 +1965,73 @@ def _settle_pending(night, bundle_id):
     )
 
 
+def _settle_once_failing_builder(night: _Night, bundle_id: str, text: str) -> list[str]:
+    """Retain one share failure across the worker's builder factories."""
+    calls: list[str] = []
+    remaining = [True]
+
+    class Builder(LocalArchiveBuilder):
+        def build(self, *, bundle, **kwargs):
+            calls.append(bundle.id)
+            if bundle.id == bundle_id and remaining:
+                remaining.pop()
+                raise RuntimeError(text)
+            return super().build(bundle=bundle, **kwargs)
+
+    night.builder = Builder
+    return calls
+
+
+def test_u11_b_t5_share_strike_survives_settling_until_verified_repair(
+    engine, tmp_path, monkeypatch
+):
+    """A share strike survives the readiness watch and clears after repair."""
+    from tests.test_media_settle import OPERATION, RAW_REFUSAL
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _settling_night(engine, tmp_path, monkeypatch)
+    _named_healthy_probes(monkeypatch)
+    said = "input temporarily unavailable (os error 11)"
+    text = "wrapper context " + "x" * 500 + " " + _named_record(said)
+    calls = _settle_once_failing_builder(night, batch, text)
+    real_window = archive_window._Window
+    live_nights = []
+
+    def capture_window(*args, **kwargs):
+        window = real_window(*args, **kwargs)
+        live_nights.append(window.night)
+        return window
+
+    monkeypatch.setattr(archive_window, "_Window", capture_window)
+
+    def pending():
+        assert night.returned_nights == []
+        (live,) = live_nights
+        strike = live.strikes[batch]
+        assert (strike.tries, strike.text, strike.said) == (1, text, said)
+        # The first build failed before a write; the second reached the daemon
+        # and consumed the settling refusal before this watch started.
+        assert calls == [batch, batch]
+        assert _kinds(night) == ["bundle-sweep", "bundle-sweep"]
+        assert night.backend.writes == ["pool-w0"]
+        assert night.backend.refuse["pool-w0"] == []
+        _settle_pending(night, batch)
+
+    night.backend.refuse["pool-w0"] = [RAW_REFUSAL]
+    night.backend.answers = [("ready", pending)]
+    result = night.run(seconds=1200)
+
+    assert result.line["share_waits"] == {"flush": 1}
+    assert night.backend.watch_calls == [(OPERATION, "ready")]
+    assert len(_settle_repairs(night)) == 1
+    assert result.line["repaired"] == [batch]
+    assert result.line["failed"] == []
+    assert night.returned_nights[-1].strikes == {}
+    assert night.returned_nights[-1].settling == {}
+    assert night.verified(batch)
+    assert calls == [batch, batch, batch]
+
+
 def test_media_settle_t4_ready_rebuilds_once(engine, tmp_path, monkeypatch):
     from tests.test_media_settle import OPERATION, RAW_REFUSAL
 

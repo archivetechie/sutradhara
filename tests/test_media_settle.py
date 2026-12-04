@@ -56,6 +56,78 @@ def test_media_settle_t1_matching_and_id(text, operation, state):
     assert settling_operation_id(text.replace(operation, operation.upper())) == operation
 
 
+@pytest.mark.parametrize("state", ["media_initializing", "becoming_ready"])
+def test_u11_b_t1_active_conflicts_use_first_operation(state):
+    """Form C retains its first conflict's operation when several are listed."""
+    from sutradhara.media_readiness import is_settling, settling_operation_id
+
+    text = (
+        "Remanence OpenWriteSession at 'unix:/var/lib/remanence/rem.sock' failed: "
+        "FAILED_PRECONDITION: open write session blocked by active media-readiness fence "
+        "library=DEC418146K_LL01 drive=0x0001 barcode=B10001L9: "
+        f"operation={OPERATION} state={state} sense=02/04/01 "
+        "drive=0x0001 barcode=B10001L9 quarantine=mrq-first; "
+        f"operation={SECOND_OPERATION} state={state} "
+        "drive=0x0001 barcode=B10001L9 quarantine=mrq-second; "
+        "run `rem tape wait-ready --library DEC418146K_LL01 --wait --json`"
+    )
+    assert is_settling(text)
+    assert settling_operation_id(text) == OPERATION
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        (
+            "Remanence write session at 'unix:/var/lib/remanence/rem.sock' failed: "
+            "FAILED_PRECONDITION: local_source_path /srv/elsewhere/"
+            f"media-readiness fence state=media_initializing operation={OPERATION}/b-0001.rem "
+            "is not beneath any daemon.local_source_roots directory"
+        ),
+        (
+            "Remanence write session at 'unix:/var/lib/remanence/rem.sock' failed: "
+            "FAILED_PRECONDITION: cannot link local_source_path /var/lib/sutradhara/work/"
+            f"media-readiness fence state=media_initializing operation={OPERATION}/b-0001.rem "
+            "into the spool /var/lib/remanence/spool: Permission denied (os error 13)"
+        ),
+        (
+            "Remanence write session at 'unix:/var/lib/remanence/rem.sock' failed: "
+            "FAILED_PRECONDITION: local_source_path /srv/elsewhere/"
+            "FAILED_PRECONDITION: open write session blocked by media-readiness fence "
+            "state=becoming_ready/b-0001.rem is not beneath any daemon.local_source_roots directory"
+        ),
+        (
+            "Remanence write session at 'unix:/var/lib/remanence/rem.sock' failed: "
+            "RESOURCE_EXHAUSTED: append spool is full: /test/spool/"
+            "FAILED_PRECONDITION: open write session blocked by media-readiness fence "
+            "state=becoming_ready ran out of space after 262144 bytes of this object; "
+            "no tape was written"
+        ),
+        (
+            "no attempt landed FAILED_PRECONDITION: open write session blocked by "
+            "media-readiness fence state=media_initializing"
+        ),
+        RAW_REFUSAL.replace("FAILED_PRECONDITION: ", "UNAVAILABLE: ").replace(
+            "'unix:/var/lib/remanence/rem.sock'", "'x'"
+        ),
+    ],
+    ids=[
+        "outside-root",
+        "link-denied",
+        "status-in-path",
+        "spool-path",
+        "no-wrapper",
+        "unavailable",
+    ],
+)
+def test_u11_b_t2_only_daemon_fence_refusals_settle(text):
+    """Quoted paths and status words cannot introduce a readiness refusal."""
+    from sutradhara.media_readiness import is_settling, settling_operation_id
+
+    assert not is_settling(text)
+    assert settling_operation_id(text) is None
+
+
 @pytest.mark.parametrize("text", [HISTORICAL_REFUSAL, ACTIVE_REFUSAL])
 @pytest.mark.parametrize("state", ["transport_unknown", "timeout_unknown", "aborted_unknown"])
 def test_media_settle_t1_other_states_are_not_settling(text, state):
@@ -73,7 +145,7 @@ def test_media_settle_t1_other_states_are_not_settling(text, state):
 def test_media_settle_t1_absent_or_invalid_first_id(suffix):
     from sutradhara.media_readiness import is_settling, settling_operation_id
 
-    text = f"media-readiness fence state=media_initializing {suffix}"
+    text = f"Remanence OpenWriteSession at 'x' failed: FAILED_PRECONDITION: open write session blocked by media-readiness fence state=media_initializing {suffix}"
     assert is_settling(text)
     assert settling_operation_id(text) is None
     assert not is_settling(f"state=media_initializing operation={OPERATION}")
