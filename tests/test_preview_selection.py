@@ -1888,13 +1888,16 @@ def test_cam_g1_base_count_boundary(
 
 
 @pytest.mark.parametrize("pattern_bytes", [1000, 1001])
+@pytest.mark.parametrize("unit", ["é", "%"])
 def test_cam_g1_pattern_utf8_byte_boundary(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, pattern_bytes: int
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, pattern_bytes: int, unit: str
 ) -> None:
-    """Count encoded bytes, including the escaped LIKE framing, rather than characters."""
-    # %/ + C0001 + .% contributes nine bytes. "%" escapes to two bytes, so measuring before escaping would differ.
+    """Count the escaped pattern's encoded bytes, rather than characters or the unescaped base."""
+    # %/ + C0001 + .% contributes nine bytes. Each unit is two bytes in the pattern: "é" is one
+    # character of two UTF-8 bytes (catches counting characters); "%" is escaped to "!%" (catches
+    # measuring before escaping).
     prefix_bytes = pattern_bytes - 9
-    prefix = "%" * (prefix_bytes // 2) + ("x" if prefix_bytes % 2 else "")
+    prefix = unit * (prefix_bytes // 2) + ("x" if prefix_bytes % 2 else "")
     monkeypatch.setenv(
         "SUTRADHARA_CAMERA_PROXY_RULES", _camera_setting_with_later_original([prefix + "{stem}"])
     )
