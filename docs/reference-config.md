@@ -87,7 +87,7 @@ app's in-memory Receive slot; it does not require the incoming configuration.
 | Variable | Default | Purpose |
 |---|---|---|
 | `SUTRA_CONSOLE_HOST_NAME` | machine's short host name | Machine label in `GET /api/ui/resources`'s `host` figures. Read on every request. (`api/host_figures.py`) |
-| `SUTRA_CONSOLE_NETWORK` | up interfaces except `lo`, sorted and labelled by interface name | `iface=Label;iface=Label`: network interfaces to show, preserving order and labels. Read on every request. Missing configured interfaces are omitted and logged once; a malformed entry gives an empty network list and logs once. Rates are bytes per second against the process's previous reading, or null on the first reading or after more than 600 seconds. `host` is null when Linux memory figures cannot be read. (`api/host_figures.py`) |
+| `SUTRA_CONSOLE_NETWORK` | up interfaces backed by a device (`/sys/class/net/<iface>/device`), except `lo`, sorted and labelled by interface name; virtual interfaces (Docker's `docker0`, `veth*`, `br-*`, and typically software bridges, bond masters and VLAN interfaces: any interface without its own `device` entry) are left out: name them here to show them | `iface=Label;iface=Label`: network interfaces to show, preserving order and labels. Read on every request. Missing configured interfaces are omitted and logged once; a malformed entry gives an empty network list and logs once. Rates are bytes per second against the process's previous reading, or null on the first reading or after more than 600 seconds. `host` is null when Linux memory figures cannot be read. (`api/host_figures.py`) |
 
 ### Hand-over
 
