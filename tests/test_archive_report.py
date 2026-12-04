@@ -1428,3 +1428,33 @@ def test_fix1_report_shares_a_failed_log_read(
     for section in ("1. Period and windows", "2. What to do", "8. Untaped and the rate"):
         assert world.section(section, text) == ["unavailable: OSError"]
     assert "sealed in the period:" in text
+
+
+# --- CAM-PROXY-1 T10: section 6 counts skips under the current rules --------------------
+
+
+def test_cam_t10_camera_proxy_count(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_preview_selection import _add_intake, _camera_pair
+
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            intake = _add_intake(session, "camera")
+            _camera_pair(session, intake)
+    finally:
+        engine.dispose()
+    lines = world.render().splitlines()
+    start = lines.index("6. Previews")
+    end = lines.index("7. Integrity")
+    section = lines[start:end]
+    free = next(
+        i for i, line in enumerate(section) if line.startswith("  free space of the preview store:")
+    )
+    # render() prefixes every body line with two section spaces. The rule
+    # line must retain its own two spaces in addition to that framing.
+    assert section[free - 2 : free] == [
+        "  camera proxies given no preview, by the current rules:",
+        "    sony-sub: 1 file(s)",
+    ]
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", "[]")
+    assert "camera proxies given no preview" not in world.render()

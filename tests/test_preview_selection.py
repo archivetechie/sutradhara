@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
+import json
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -136,6 +137,14 @@ def _row_counts(session: Session) -> tuple[int, ...]:
     return tuple(
         session.scalar(select(func.count()).select_from(model)) or 0
         for model in (IngestItem, AssetDerivation, Copy, LogicalAsset)
+    )
+
+
+def _camera_pair(session: Session, intake: Intake) -> tuple[IngestItem, IngestItem]:
+    """CAM-PROXY-1's received pair, with unequal catalogue sizes."""
+    return (
+        _add_item(session, intake, "card/M4ROOT/SUB/C0001S03.MP4", 2_000_000),
+        _add_item(session, intake, "card/M4ROOT/CLIP/C0001.MP4", 20_000_000),
     )
 
 
@@ -736,6 +745,31 @@ def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch
             )
             assert remaining, "plain entries do not depend on the window"
             assert [pair for pair in remaining if _is_preview_mode(pair[1])] == [], with_deadline
+
+
+def test_cam_t7_one_funnel_keeps_plain_entries(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two readers drop only the paired proxy's preview-mode entry."""
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        orphan = _add_item(session, intake, "card/M4ROOT/SUB/C0002S03.MP4", 2_000_000)
+        mixed = _add_intake(session, "mixed-camera", profile="n1-mixed")
+        mixed_proxy, _ = _camera_pair(session, mixed)
+        preview = profiles.PROFILES[SEG_KEY][0]
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert derivation_entries_for_item(session, original) == (preview,)
+        assert derivation_entries_for_item(session, orphan) == (preview,)
+        assert derivation_entries_for_item(session, mixed_proxy) == (MIXED_PLAIN,)
+        pairs = derivation_entries_for_intake(session, intake)
+        assert not any(item_id == proxy.id for item_id, _ in pairs)
+        assert (original.id, preview) in pairs
+        assert (orphan.id, preview) in pairs
+        mixed_pairs = derivation_entries_for_intake(session, mixed)
+        assert (mixed_proxy.id, MIXED_PLAIN) in mixed_pairs
+        assert (mixed_proxy.id, MIXED_PREVIEW) not in mixed_pairs
 
 
 def test_t6_grouped_statement_count_does_not_grow(engine: Engine) -> None:
@@ -1428,3 +1462,195 @@ def test_t29_grouped_reader_with_leading_dots(
             assert derivation_entries_for_intake(session, intake, now=T0) == _per_item_pairs(
                 session, intake
             )
+
+
+# --- CAM-PROXY-1: the camera pair goes through the existing funnel --------------------
+
+
+def test_cam_t2_per_item(engine: Engine) -> None:
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+        from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+        _set_state(session, intake, RetentionState.HANDED_OVER)
+        assert camera_proxy_rule(session, proxy) == "sony-sub", "independent of the window"
+        assert camera_proxy_rule(session, original) is None
+
+
+def test_cam_t3_grouped(engine: Engine) -> None:
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        skips: dict[int, str] = {}
+        assert derivation_entries_for_intake(session, intake, camera_proxy_skips=skips) == [
+            (original.id, profiles.PROFILES[SEG_KEY][0])
+        ]
+        assert skips == {proxy.id: "sony-sub"}
+
+
+@pytest.mark.parametrize(
+    "absence",
+    [
+        "no-clip",
+        "derived",
+        "other-intake",
+        "same-size",
+        "smaller",
+        "stem-case",
+        "ancestor-case",
+        "other-ancestor",
+        "not-video",
+    ],
+)
+def test_cam_t4_absent_original(engine: Engine, absence: str) -> None:
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(
+            session,
+            intake,
+            "card/M4ROOT/SUB/c0001S03.MP4"
+            if absence == "stem-case"
+            else "card/M4ROOT/SUB/C0001S03.MP4",
+            2_000_000,
+        )
+        if absence != "no-clip":
+            original_intake = (
+                _add_intake(session, "elsewhere") if absence == "other-intake" else intake
+            )
+            path = {
+                "ancestor-case": "card/m4root/CLIP/C0001.MP4",
+                "other-ancestor": "other/M4ROOT/CLIP/C0001.MP4",
+                "not-video": "card/M4ROOT/CLIP/C0001.txt",
+            }.get(absence, "card/M4ROOT/CLIP/C0001.MP4")
+            size = {"same-size": 2_000_000, "smaller": 1_000_000}.get(absence, 20_000_000)
+            original = _add_item(session, original_intake, path, size)
+            if absence == "derived":
+                session.add(
+                    AssetDerivation(
+                        source_item_id=proxy.id, derived_item_id=original.id, kind="test"
+                    )
+                )
+                session.flush()
+        entry = profiles.PROFILES[SEG_KEY][0]
+        assert derivation_entries_for_item(session, proxy) == (entry,)
+        assert (proxy.id, entry) in derivation_entries_for_intake(session, intake)
+
+
+@pytest.mark.parametrize(
+    ("proxy_path", "original_path", "unprofiled"),
+    [
+        ("XDROOT/Sub/C0001S03.MP4", "XDROOT/Clip/C0001.MXF", False),
+        ("sub/C0001S03.MP4", "CLIP/C0001.MP4", False),
+        ("card/M4ROOT/SUB/C0001S01.MP4", "card/M4ROOT/CLIP/C0001.MP4", False),
+        ("card/M4ROOT/SUB/C0001S03.MP4", "card/M4ROOT/CLIP/C0001.MP4", True),
+        ("SUB/A%_S03.MP4", "CLIP/A%_.MOV", False),
+        ("SUB/A\nBS03.MP4", "CLIP/A\nB.MP4", False),
+    ],
+    ids=["xdroot", "top-level", "s01", "unprofiled", "wildcards", "newline"],
+)
+def test_cam_t5_layouts(
+    engine: Engine, proxy_path: str, original_path: str, unprofiled: bool
+) -> None:
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(session, intake, proxy_path, 2_000_000)
+        original = _add_item(session, intake, original_path, 20_000_000)
+        if unprofiled:
+            original.artifactclass = "unprofiled"
+            session.flush()
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert not any(i == proxy.id for i, _ in derivation_entries_for_intake(session, intake))
+
+
+@pytest.mark.parametrize("which", ["proxy", "original"], ids=["t6a-proxy", "t6b-original"])
+def test_cam_t6_dot(engine: Engine, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": "dot",
+                    "proxy_folder": "DCIM",
+                    "proxy_name": "{stem}_proxy",
+                    "original_folder": ".",
+                    "original_name": "{stem}",
+                }
+            ]
+        ),
+    )
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(session, intake, "DCIM/A_proxy.MP4", 2_000_000)
+        original = _add_item(session, intake, "DCIM/A.MP4", 20_000_000)
+        if which == "proxy":
+            assert derivation_entries_for_item(session, proxy) == ()
+            assert not any(i == proxy.id for i, _ in derivation_entries_for_intake(session, intake))
+        else:
+            assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+            assert (original.id, profiles.PROFILES[SEG_KEY][0]) in derivation_entries_for_intake(
+                session, intake
+            )
+
+
+def test_cam_t11_obligated_hold(engine: Engine) -> None:
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        _, original = _camera_pair(session, intake)
+        _add_condition(session, make_target_key(original.id, "transcode"), "satisfied")
+        assert retention._obligated_profile_holds(session, intake) == []
+
+
+def test_cam_t12_presence_statement_counts(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = [
+        {
+            "name": name,
+            "proxy_folder": "SUB",
+            "proxy_name": "{stem}S##",
+            "original_folder": "CLIP",
+            "original_name": "{stem}",
+        }
+        for name in ("first", "second")
+    ]
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", json.dumps(rules))
+    # Hold the window's answer fixed so total per-item statement differences
+    # witness presence alone, whether selection stops before or after it.
+    monkeypatch.setattr(derivation, "_window_open", lambda *a, **kw: True)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        nonmatch = _add_item(session, intake, "normal.MP4", 2_000_000)
+        with _Statements(engine) as without:
+            assert derivation_entries_for_intake(
+                session, intake, with_window=False, camera_proxy_skips={}
+            ) == [(nonmatch.id, profiles.PROFILES[SEG_KEY][0])]
+        proxies = []
+        for index in range(4):
+            proxies.append(_add_item(session, intake, f"SUB/C{index}S03.MP4", 2_000_000))
+            _add_item(session, intake, f"CLIP/C{index}.MP4", 20_000_000)
+        skips: dict[int, str] = {}
+        with _Statements(engine) as with_matches:
+            derivation_entries_for_intake(
+                session, intake, with_window=False, camera_proxy_skips=skips
+            )
+        assert skips == {proxy.id: "first" for proxy in proxies}
+        assert len(with_matches.seen) == len(without.seen) + 1
+
+        for item, extra in ((proxies[0], 1), (nonmatch, 0)):
+            with monkeypatch.context() as disabled:
+                disabled.setenv("SUTRADHARA_CAMERA_PROXY_RULES", "[]")
+                with _Statements(engine) as base:
+                    assert derivation_entries_for_item(session, item) == profiles.PROFILES[SEG_KEY]
+            with _Statements(engine) as enabled:
+                selected = derivation_entries_for_item(session, item)
+            assert selected == (() if extra else profiles.PROFILES[SEG_KEY])
+            assert len(enabled.seen) == len(base.seen) + extra
+
+        from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+        for item, count in ((proxies[0], 1), (nonmatch, 0)):
+            with _Statements(engine) as direct:
+                reason = camera_proxy_rule(session, item)
+            assert reason == ("first" if count else None)
+            assert len(direct.seen) == count

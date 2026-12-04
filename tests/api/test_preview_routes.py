@@ -124,7 +124,9 @@ def test_items_status(
     calls = []
 
     def spy(session: Session, intake: Any, **kwargs: Any) -> Any:
-        assert kwargs == {"with_window": False}
+        assert set(kwargs) == {"with_window", "camera_proxy_skips"}
+        assert kwargs["with_window"] is False
+        assert isinstance(kwargs["camera_proxy_skips"], dict)
         result = real(session, intake, **kwargs)
         calls.append({i for i, _ in result})
         return result
@@ -1544,3 +1546,73 @@ def test_containment_root_resolution_error(
         _error(
             client.get(playable[key], headers=VIEW), 404, "not_found", "No preview is available."
         )
+
+
+# --- CAM-PROXY-1 T9: the console reason follows fact and privacy precedence ------------
+
+
+def test_cam_t9_camera_proxy_reason_and_facts(
+    api_engine: Engine, client: TestClient, cache_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.jobs.reconcilers import profiles
+
+    monkeypatch.setitem(
+        profiles.PROFILES,
+        ("private-camera", "seg-preview"),
+        profiles.PROFILES[("pre-archive-backup", "seg-preview")],
+    )
+    with Session(api_engine) as session:
+        intake = _intake(session, "delivery")
+        proxies = {}
+        for name in ("skip", "orphan", "own", "donor", "denied"):
+            item = _add_item(
+                session,
+                intake,
+                f"card/M4ROOT/SUB/{name}S03.MP4",
+                2_000_000,
+                content=name.encode(),
+            )
+            proxies[name] = item.id
+            if name != "orphan":
+                _add_item(session, intake, f"card/M4ROOT/CLIP/{name}.MP4", 20_000_000)
+            if name in ("own", "denied"):
+                _preview(item, cache_root)
+            if name == "denied":
+                item.artifactclass = "private-camera"
+        donor_intake = _intake(session, "donor-delivery")
+        donor = _add_item(session, donor_intake, "donor.MP4", 2_000_000, content=b"donor")
+        _preview(donor, cache_root)
+        donor_digest = donor.logical_asset_hash.hex()
+        session.commit()
+    _restrict(api_engine, artifactclass="private-camera")
+    rows = {row["id"]: row for row in _page(client)["items"]}
+    skipped = rows[str(proxies["skip"])]["preview"]
+    assert skipped["reason"] == "camera_proxy"
+    assert skipped == {
+        "status": "no_preview_by_design",
+        "reason": "camera_proxy",
+        "url": None,
+        "rule": "sony-sub",
+    }
+    assert rows[str(proxies["orphan"])]["preview"] == {
+        "status": "unavailable",
+        "reason": "not_made",
+        "url": None,
+    }
+    assert rows[str(proxies["own"])]["preview"] == {
+        "status": "ready",
+        "reason": None,
+        "url": f"/api/ui/previews/{proxies['own']}",
+    }
+    assert rows[str(proxies["donor"])]["preview"] == {
+        "status": "ready",
+        "reason": None,
+        "url": f"/api/ui/previews/by-sha256/{donor_digest}",
+    }
+    assert rows[str(proxies["denied"])]["preview"] == {
+        "status": "unavailable",
+        "reason": "restricted",
+        "url": None,
+    }
+    for name in ("own", "donor", "denied"):
+        assert "rule" not in rows[str(proxies[name])]["preview"]

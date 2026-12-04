@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.orm import Session, joinedload, lazyload
@@ -27,6 +28,12 @@ from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.reconcilers import profiles as _profiles
+from sutradhara.jobs.reconcilers.camera_proxy import (
+    _CameraProxyMatch,
+    _matching_rules,
+    _present_rules,
+    load_camera_proxy_rules,
+)
 from sutradhara.jobs.reconcilers.conditions import OBSERVED_MISSING, OBSERVED_PRESENT
 from sutradhara.jobs.reconcilers.profiles import DerivationEntry, entries_for
 from sutradhara.jobs.reconcilers.registry import Reconciler, TargetObservation, register_reconciler
@@ -279,6 +286,20 @@ def intake_window_memo() -> Iterator[None]:
         _WINDOW_MEMO.reset(token)
 
 
+def camera_proxy_rule(session: Session, item: IngestItem) -> str | None:
+    """Name the first matching rule with an original present, whatever the preview window."""
+    rules = load_camera_proxy_rules(os.environ.get("SUTRADHARA_CAMERA_PROXY_RULES"))
+    matches = _matching_rules(item.as_received_path, rules)
+    if not matches:
+        return None
+    return _present_rules(
+        session,
+        item.intake_id,
+        {item.id: (item.size_bytes, matches)},
+        minimum_size=_PREVIEW_MIN_BYTES,
+    ).get(item.id)
+
+
 def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[DerivationEntry, ...]:
     """Select the prepared-profile entries wanted for one item, in their declared order."""
     intake = item.intake
@@ -295,6 +316,7 @@ def derivation_entries_for_item(session: Session, item: IngestItem) -> tuple[Der
         ),
         suppression_safe=lambda: work_suppression_safe(session, item),
         is_original=lambda: _is_original(session, item.id),
+        camera_proxy=lambda: camera_proxy_rule(session, item),
         window_open=lambda: _window_open(session, intake, now=_utcnow(), with_deadline=True),
     )
 
@@ -306,6 +328,7 @@ def derivation_entries_for_intake(
     now: dt.datetime | None = None,
     with_deadline: bool = True,
     with_window: bool = True,
+    camera_proxy_skips: dict[int, str] | None = None,
 ) -> list[tuple[int, DerivationEntry]]:
     """Select the wanted entries of every original of one intake, as ``(item id, entry)``.
 
@@ -318,6 +341,8 @@ def derivation_entries_for_intake(
     hand-over attempt and the clock), so the answer is what the rule wants of
     the intake's originals whenever it is asked, as the morning report reads a
     delivery already handed over.
+    ``camera_proxy_skips`` receives the rule name for each original whose
+    preview-mode entry the camera rule drops, independently of the window.
     """
 
     profile_name = intake.requested_profile
@@ -371,6 +396,33 @@ def derivation_entries_for_intake(
         else lambda: True
     )
     profile_entries = _ProfileEntries(profile_name)
+    camera_answers: dict[int, str] | None = None
+
+    def camera_rule_for_row(item_id: int) -> str | None:
+        """On first demand, read presence for all eligible matching rows together."""
+        nonlocal camera_answers
+        if camera_answers is None:
+            rules = load_camera_proxy_rules(os.environ.get("SUTRADHARA_CAMERA_PROXY_RULES"))
+            matches: dict[int, tuple[int, tuple[_CameraProxyMatch, ...]]] = {}
+            for candidate_id, path, size, artifactclass, _disposition, asset_hash in rows:
+                occurrence = _Occurrence(path, size, artifactclass, asset_hash)
+                if (
+                    path.rsplit("/", 1)[-1].startswith("._")
+                    or size < _PREVIEW_MIN_BYTES
+                    or not any(_is_preview_mode(entry) for entry in profile_entries.of(occurrence))
+                ):
+                    continue
+                matched = _matching_rules(path, rules)
+                if matched:
+                    matches[candidate_id] = (size, matched)
+            camera_answers = _present_rules(
+                session, intake.intake_id, matches, minimum_size=_PREVIEW_MIN_BYTES
+            )
+        rule = camera_answers.get(item_id)
+        if rule is not None and camera_proxy_skips is not None:
+            camera_proxy_skips[item_id] = rule
+        return rule
+
     pairs: list[tuple[int, DerivationEntry]] = []
     for item_id, as_received_path, size_bytes, artifactclass, disposition, asset_hash in rows:
         entries = _select_entries(
@@ -380,6 +432,7 @@ def derivation_entries_for_intake(
             suppression_safe=partial(_row_suppression_safe, session, item_id, disposition),
             # The statement above reads originals only.
             is_original=lambda: True,
+            camera_proxy=partial(camera_rule_for_row, item_id),
             window_open=window_open,
         )
         pairs.extend((item_id, entry) for entry in entries)
@@ -393,6 +446,7 @@ def _select_entries(
     *,
     suppression_safe: Callable[[], bool],
     is_original: Callable[[], bool],
+    camera_proxy: Callable[[], str | None],
     window_open: Callable[[], bool],
 ) -> tuple[DerivationEntry, ...]:
     """The selection rule, one body for the per-item and the grouped reader.
@@ -401,9 +455,10 @@ def _select_entries(
     for the item. A preview-mode entry is kept for an original (an item no
     derivation edge names as its output) of at least 1,000,000 bytes whose
     name does not start with ``._``, while the intake's window is open, unless
-    the content is safely durable and already has a recorded preview. Each of
-    the three callables is asked at most once, and for a preview-mode entry
-    only after the name and the size.
+    the content is safely durable and already has a recorded preview. A paired
+    camera proxy is excluded before the window is asked. Each callable is
+    asked at most once, and for a preview-mode entry only after the name and
+    the size.
     """
 
     candidates = profile_entries.of(occurrence)
@@ -411,6 +466,7 @@ def _select_entries(
         return ()
     safe = _once(suppression_safe)
     original = _once(is_original)
+    camera = _once(camera_proxy)
     window = _once(window_open)
     kept: list[DerivationEntry] = []
     for entry in candidates:
@@ -423,6 +479,8 @@ def _select_entries(
         if occurrence.size_bytes < _PREVIEW_MIN_BYTES:
             continue
         if not original():
+            continue
+        if camera() is not None:
             continue
         if not window():
             continue
@@ -470,12 +528,15 @@ class _ProfileEntries:
         return kind
 
 
-def _once(read: Callable[[], bool]) -> Callable[[], bool]:
+_ReadValue = TypeVar("_ReadValue")
+
+
+def _once(read: Callable[[], _ReadValue]) -> Callable[[], _ReadValue]:
     """Return a callable that asks ``read`` on its first call and repeats the answer."""
 
-    answers: list[bool] = []
+    answers: list[_ReadValue] = []
 
-    def cached() -> bool:
+    def cached() -> _ReadValue:
         if not answers:
             answers.append(read())
         return answers[0]

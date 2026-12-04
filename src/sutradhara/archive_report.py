@@ -411,20 +411,34 @@ class _Report:
         )
         return out
 
-    def _wanted_previews(self, intake: Intake, *, with_window: bool) -> dict[str, int]:
+    def _wanted_previews(
+        self,
+        intake: Intake,
+        *,
+        with_window: bool,
+        camera_proxy_skips: dict[int, str] | None = None,
+    ) -> dict[str, int]:
         """Map the funnel's wanted preview targets of an intake's originals to item ids."""
         return {
             make_target_key(item_id, entry.job_kind): item_id
             for item_id, entry in derivation_entries_for_intake(
-                self.session, intake, now=self.now, with_window=with_window
+                self.session,
+                intake,
+                now=self.now,
+                with_window=with_window,
+                camera_proxy_skips=camera_proxy_skips,
             )
             if any(fact.kind == _PREVIEW_FACT for fact in entry.produces)
         }
 
-    def _preview_states(self, intake: Intake) -> list[tuple[int, int, str, Any]]:
+    def _preview_states(
+        self, intake: Intake, *, camera_proxy_skips: dict[int, str] | None = None
+    ) -> list[tuple[int, int, str, Any]]:
         """Each wanted preview in its window: item id, bytes, condition state, its row."""
         session = self.session
-        wanted = self._wanted_previews(intake, with_window=True)
+        wanted = self._wanted_previews(
+            intake, with_window=True, camera_proxy_skips=camera_proxy_skips
+        )
         ids = sorted(set(wanted.values()))
         sizes: dict[int, int] = {}
         for index in range(0, len(ids), _IN_CHUNK):
@@ -547,6 +561,7 @@ class _Report:
         sizes: Counter[str] = Counter()
         oldest: dict[str, dt.datetime] = {}
         blocked: list[str] = []
+        camera_proxies: Counter[str] = Counter()
         for intake in self.session.scalars(
             select(Intake)
             .where(
@@ -555,7 +570,10 @@ class _Report:
             )
             .order_by(Intake.intake_id)
         ):
-            for item_id, size, state, row in self._preview_states(intake):
+            camera_proxy_skips: dict[int, str] = {}
+            for item_id, size, state, row in self._preview_states(
+                intake, camera_proxy_skips=camera_proxy_skips
+            ):
                 files[state] += 1
                 sizes[state] += size
                 if row is None or state == CONDITION_SATISFIED:
@@ -568,6 +586,7 @@ class _Report:
                         f"blocked: item {item_id} of {_delivery(intake.intake_id, intake)}"
                     )
                     blocked.append(f"  {row.message or 'no message'}")
+            camera_proxies.update(camera_proxy_skips.values())
         out = ["previews waiting, by state:"]
         for state in sorted(files):
             text = f"  {state}: {files[state]} file(s), {_size(sizes[state])}"
@@ -582,6 +601,11 @@ class _Report:
             free = _size(usage.f_bavail * usage.f_frsize)
         except OSError:
             free = "unknown"
+        if camera_proxies:
+            out.append("camera proxies given no preview, by the current rules:")
+            out.extend(
+                f"  {rule}: {camera_proxies[rule]} file(s)" for rule in sorted(camera_proxies)
+            )
         out.append(f"free space of the preview store: {free}")
         return out
 
