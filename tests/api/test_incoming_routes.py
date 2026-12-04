@@ -433,6 +433,22 @@ def test_store_inflight_observation_absent_from_newer_listing():
     assert store.inflight == {}
 
 
+def test_store_missing_folder_tombstones_first_inflight_inspection():
+    """A newer membership report fences a folder's first unfinished inspection."""
+    store = incoming._SettleStore()
+    key = Path("/incoming"), "folder"
+    t0 = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    with store.observation(*key) as obs:
+        listing = store.reserve_listing()
+        store.refused(*key, listing, "folder_missing", known=False)
+        assert not store.inspected(*key, obs, "A", t0, 300)
+        entry = store.entries.get(key)
+    with store.observation(*key) as fresh:
+        assert not store.inspected(*key, fresh, "A", t0 + dt.timedelta(seconds=300), 300)
+    assert entry == incoming._Settled(listing, None, None)
+    assert store.inflight == {}
+
+
 def test_store_late_identical_success_needs_current_settled_revision():
     store = incoming._SettleStore()
     key = Path("/incoming"), "folder"
@@ -488,7 +504,6 @@ def test_unknown_detail_ids_do_not_grow_store(client, app):
         "adoption_residue",
         "unreadable",
         "id_collision",
-        "folder_changed",
         "busy",
         "refused",
         "name_invalid",
@@ -506,7 +521,9 @@ def test_store_transient_refusals_preserve_age(code):
     assert store.entries[key] == entry
 
 
-@pytest.mark.parametrize("code", ["not_a_folder", "folder_contents", "location", "protected_area"])
+@pytest.mark.parametrize(
+    "code", ["not_a_folder", "folder_contents", "location", "protected_area", "folder_changed"]
+)
 def test_store_folder_refusals_reset_age(code):
     store = incoming._SettleStore()
     key = Path("/incoming"), "folder"
@@ -518,6 +535,100 @@ def test_store_folder_refusals_reset_age(code):
     assert store.entries[key] == incoming._Settled(second, None, None)
     with store.observation(*key) as third:
         assert not store.inspected(*key, third, "same", now + dt.timedelta(seconds=500), 300)
+
+
+def test_post_folder_changed_restarts_settle_period(client, site, app, monkeypatch):
+    """Adoption's revision refusal resets age even when the original inventory returns."""
+    advance = pin_clock(monkeypatch)
+    body = receive_body(client, site)
+    advance(300)
+    assert folder(client, site)["state"] == "ready"
+    real_inspect = adopt.inspect_folder
+    real_adopt = adopt.adopt_intake
+    late = site.source / "late.txt"
+    mutations = []
+    calls = []
+
+    def change(*args, **kwargs):
+        result = real_inspect(*args, **kwargs)
+        if not mutations:
+            late.write_bytes(b"arrived after inspection")
+            mutations.append(late)
+        return result
+
+    def receive(*args, **kwargs):
+        calls.append(kwargs)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "inspect_folder", change)
+    monkeypatch.setattr(adopt, "adopt_intake", receive)
+    assert post(client, body).json() == {
+        "status": "refused",
+        **incoming._refusal("folder_changed"),
+    }
+    assert len(calls) == 1
+    late.unlink()
+    assert post(client, body).json() == {
+        "status": "refused",
+        **incoming._refusal("still_being_written", settle_seconds=300),
+    }
+    assert len(calls) == 1
+    advance(300)
+    assert post(client, body).json()["status"] == "adopted"
+    assert len(calls) == 2
+    assert_free(app)
+
+
+def test_post_adoption_failed_restarts_settle_period(client, site, app, monkeypatch, caplog):
+    """A real hash-receipt mismatch resets age after the original inventory returns."""
+    advance = pin_clock(monkeypatch)
+    body = receive_body(client, site)
+    advance(300)
+    assert folder(client, site)["state"] == "ready"
+    real_hash = adopt.hash_payload_tree
+    real_adopt = adopt.adopt_intake
+    late = site.source / "late.txt"
+    hashes = []
+    calls = []
+
+    def hash_payload(source, *args, **kwargs):
+        if not hashes:
+            hashes.append(source)
+            late.write_bytes(b"arrived while hashing")
+            try:
+                return real_hash(source, *args, **kwargs)
+            finally:
+                late.unlink()
+        return real_hash(source, *args, **kwargs)
+
+    def receive(*args, **kwargs):
+        calls.append(kwargs)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "hash_payload_tree", hash_payload)
+    monkeypatch.setattr(adopt, "adopt_intake", receive)
+    response = post(client, body)
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "failed",
+        "code": "adoption_failed",
+        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+        "next_action": "Tell the archive administrator before receiving it again.",
+    }
+    (record,) = [
+        record for record in caplog.records if record.getMessage() == "Incoming adoption failed"
+    ]
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], adopt.AdoptionFailed)
+    assert "hash receipts do not match the complete source inventory" in str(record.exc_info[1])
+    assert hashes == [site.source]
+    assert len(calls) == 1
+    assert post(client, body).json() == {
+        "status": "refused",
+        **incoming._refusal("still_being_written", settle_seconds=300),
+    }
+    assert len(calls) == 1
+    assert_free(app)
 
 
 @pytest.mark.parametrize("stage", ["child_lstat", "protection", "inspection"])

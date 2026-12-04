@@ -43,7 +43,9 @@ router = APIRouter(prefix="/api/ui")
 LOG = logging.getLogger(__name__)
 # Keep a route-local seam: adoption's lstat remains independently injectable.
 _lstat = os.lstat
-_FOLDER_REFUSALS = frozenset({"not_a_folder", "folder_contents", "location", "protected_area"})
+_FOLDER_REFUSALS = frozenset(
+    {"not_a_folder", "folder_contents", "location", "protected_area", "folder_changed"}
+)
 # A folder id names at most this many levels beneath the incoming root.
 _MAX_DEPTH = 8
 _REFUSALS = {
@@ -197,14 +199,16 @@ class _SettleStore:
             self.entries[key] = _Settled(number, None, None)
 
     def refused(self, root: Path, name: str, number: int, code: str, *, known: bool) -> None:
-        """A refusal about the folder itself covers its id only; a vanished or adopted
-        folder (`folder_missing`) covers its id and every key beneath it."""
+        """A refusal about the folder itself, a Receive refused because the folder
+        changed during adoption, or a failed Receive (recorded as `folder_changed`)
+        covers its id only; `folder_missing` covers its id and every key beneath it.
+        """
         key = (root, name)
         with self.lock:
             if code in _FOLDER_REFUSALS:
                 self._tombstone(key, number)
             elif code == "folder_missing":
-                if known or key in self.entries:
+                if known or key in self.entries or key in self.inflight:
                     self._tombstone(key, number)
                 prefix = name + "/"
                 for other in self.entries.keys() | self.inflight.keys():
@@ -938,6 +942,9 @@ def _receive_worker(
                     return _post_refusal(exc.code, problems=exc.problems)
                 except adopt.AdoptionFailed:
                     LOG.exception("Incoming adoption failed")
+                    state.settle.refused(
+                        config.incoming, body.folder_id, number, "folder_changed", known=True
+                    )
                     return {
                         "status": "failed",
                         "code": "adoption_failed",

@@ -111,9 +111,14 @@ A listing's `ready` applies to the viewer and the folder's own name. It does
 not apply the share's naming rule. Receive inspects again with the operator
 and chosen name and applies the naming rule to that chosen name. Readiness
 tracks names, kinds, sizes and modification times, not file contents. A change
-restarts the settle period; a server restart forgets it. A replacement with an
-identical inventory retains its age. Writers must leave the folder and its
-parent unchanged during adoption.
+the console records restarts the settle period: a different inventory, a
+disappearance, a refusal about the folder itself, or a Receive whose adoption
+finds the folder changed since its inspection or fails for any reason. A result
+is recorded only when it is newer than what the console already holds for that
+folder, and an inspection already in progress when a change is recorded can
+still publish a time read before it. An identical inventory keeps its age only
+while no change has been recorded for the folder in between. A server restart
+forgets it. Writers must leave the folder and its parent unchanged during adoption.
 
 <!-- code-anchor: src/sutradhara/resource_control.py @ 747b3c2 -->
 ## Resource control
