@@ -22,6 +22,8 @@ from sutradhara.intake import media_kind_for_path
 
 _PREFIX = "SUTRADHARA_CAMERA_PROXY_RULES: "
 _FIELDS = {"name", "proxy_folder", "proxy_name", "original_folder", "original_name"}
+_MAX_LIKE_BASES = 32
+_MAX_LIKE_PATTERN_BYTES = 1_000
 
 
 @dataclass(frozen=True)
@@ -145,6 +147,27 @@ def _original_base_pattern(base: str) -> str:
     return f"%/{escaped}.%"
 
 
+def _safe_original_base_patterns(bases: set[str]) -> tuple[str, ...] | None:
+    """Use LIKE only within bounded SQL depth, pattern size and UTF-8 binding limits.
+
+    None omits the entire optional LIKE filter; Python still checks all rules.
+    These are query safety bounds, not restrictions on accepted configuration.
+    """
+    if len(bases) > _MAX_LIKE_BASES:
+        return None
+    patterns = []
+    for base in sorted(bases):
+        pattern = _original_base_pattern(base)
+        try:
+            encoded = pattern.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if len(encoded) > _MAX_LIKE_PATTERN_BYTES:
+            return None
+        patterns.append(pattern)
+    return tuple(patterns)
+
+
 def _present_rules(
     session: Session,
     intake_id: str,
@@ -158,8 +181,8 @@ def _present_rules(
     exactly, folds only the configured sibling folder, and enforces size and
     distinctness per occurrence. Two indexes avoid rescanning the intake for
     every proxy and rule; neither index depends on an artifact class.
-    For one occurrence, SQL also narrows size and the possible original bases;
-    many occurrences share the original intake-wide statement.
+    For one occurrence, SQL always narrows size and, when safe, the possible
+    original bases; many occurrences share the original intake-wide statement.
     """
     if not matches:
         return {}
@@ -175,16 +198,19 @@ def _present_rules(
     )
     if len(matches) == 1:
         proxy_size, candidates = next(iter(matches.values()))
-        bases = sorted({candidate.original_base for candidate in candidates})
-        statement = statement.where(
-            IngestItem.size_bytes > proxy_size,
-            or_(
-                *(
-                    IngestItem.as_received_path.ilike(_original_base_pattern(base), escape="!")
-                    for base in bases
-                )
-            ),
+        statement = statement.where(IngestItem.size_bytes > proxy_size)
+        patterns = _safe_original_base_patterns(
+            {candidate.original_base for candidate in candidates}
         )
+        if patterns is not None:
+            statement = statement.where(
+                or_(
+                    *(
+                        IngestItem.as_received_path.ilike(pattern, escape="!")
+                        for pattern in patterns
+                    )
+                )
+            )
     rows = session.execute(statement)
     for item_id, path, size in rows:
         parts = tuple(path.split("/"))

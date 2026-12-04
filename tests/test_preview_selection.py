@@ -1684,6 +1684,8 @@ def test_cam_f2_presence_returns_only_candidates(
         original = _add_item(session, intake, "CLIP/A%_!.MP4", 20_000_000)
         # Only an unescaped LIKE would admit this video; it is not the exact base.
         _add_item(session, intake, "CLIP/AwildX!.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/Awild_!.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/A%X!.MP4", 20_000_000)
         # Also exclude a matching base that is not larger than the proxy.
         _add_item(session, intake, "CLIP/A%_!.MOV", 2_000_000)
         for index in range(40):
@@ -1815,3 +1817,114 @@ def test_cam_f4d_equal_templates_do_not_pair_an_item_with_itself(
         assert derivation_entries_for_intake(session, intake) == [
             (item.id, profiles.PROFILES[SEG_KEY][0])
         ]
+
+
+# --- D-CAM-PROXY-1-2: optional SQL narrowing must be safe for every accepted rule --------
+
+
+def _camera_setting_with_later_original(absent_templates: list[str]) -> str:
+    """Accepted matching rules whose last rule alone has an original on the card."""
+    return json.dumps(
+        [
+            {
+                "name": f"absent-{index}",
+                "proxy_folder": "SUB",
+                "proxy_name": "{stem}S##",
+                "original_folder": "CLIP",
+                "original_name": template,
+            }
+            for index, template in enumerate(absent_templates)
+        ]
+        + [
+            {
+                "name": "present",
+                "proxy_folder": "SUB",
+                "proxy_name": "{stem}S##",
+                "original_folder": "CLIP",
+                "original_name": "{stem}",
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("hazard", ["many-bases", "long-pattern", "surrogate"])
+def test_cam_g1_unsafe_like_still_finds_later_original(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, hazard: str
+) -> None:
+    """The per-item funnel must work even when optional SQL LIKE cannot be used."""
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    templates = {
+        "many-bases": [f"missing-{index}-{{stem}}" for index in range(1000)],
+        # Sort before the present base so SQL cannot short-circuit past the hazard.
+        "long-pattern": ["A" * 50_001 + "{stem}"],
+        "surrogate": ["\ud800{stem}"],
+    }[hazard]
+    # json.dumps writes the surrogate as a JSON escape, not an invalid UTF-8 setting.
+    raw = _camera_setting_with_later_original(templates)
+    if hazard == "surrogate":
+        assert r"\ud800" in raw
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", raw)
+    with Session(engine) as session:
+        intake = _add_intake(session, "unsafe-like-camera")
+        proxy, original = _camera_pair(session, intake)
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert camera_proxy_rule(session, proxy) == "present"
+        assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+
+
+@pytest.mark.parametrize("bases", [32, 33])
+def test_cam_g1_base_count_boundary(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, bases: int
+) -> None:
+    """At 32 bases narrow the read; at 33 omit LIKE, retaining the strict size filter."""
+    templates = [f"missing-{index}-{{stem}}" for index in range(bases - 1)]
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES", _camera_setting_with_later_original(templates)
+    )
+    _camera_presence_boundary_rows(
+        session_engine=engine, monkeypatch=monkeypatch, narrowed=bases == 32
+    )
+
+
+@pytest.mark.parametrize("pattern_bytes", [1000, 1001])
+def test_cam_g1_pattern_utf8_byte_boundary(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, pattern_bytes: int
+) -> None:
+    """Count encoded bytes, including the escaped LIKE framing, rather than characters."""
+    # %/ + C0001 + .% contributes nine bytes. Use multibyte template text.
+    prefix_bytes = pattern_bytes - 9
+    prefix = "é" * (prefix_bytes // 2) + ("x" if prefix_bytes % 2 else "")
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES", _camera_setting_with_later_original([prefix + "{stem}"])
+    )
+    _camera_presence_boundary_rows(
+        session_engine=engine, monkeypatch=monkeypatch, narrowed=pattern_bytes == 1000
+    )
+
+
+def _camera_presence_boundary_rows(
+    *, session_engine: Engine, monkeypatch: pytest.MonkeyPatch, narrowed: bool
+) -> None:
+    """Measure the one actual column result and pin both fallback and size semantics."""
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    with Session(session_engine) as session:
+        intake = _add_intake(session, "like-boundary-camera")
+        proxy, original = _camera_pair(session, intake)
+        unrelated = _add_item(session, intake, "CLIP/unrelated.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/equal-size.MP4", 2_000_000)
+        session.flush()
+        returned: list[set[int]] = []
+        execute = session.execute
+
+        def counted(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            result = execute(statement, *args, **kwargs).freeze()
+            returned.append({row[0] for row in result()})
+            return result()
+
+        with monkeypatch.context() as read_patch:
+            read_patch.setattr(session, "execute", counted)
+            assert camera_proxy_rule(session, proxy) == "present"
+        assert returned == [{original.id} if narrowed else {original.id, unrelated.id}], returned
+        assert derivation_entries_for_item(session, proxy) == ()
