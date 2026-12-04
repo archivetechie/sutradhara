@@ -53,6 +53,11 @@ from tests.bundle_group_helpers import bundle_kwargs
 
 INTAKE_KEYS = {
     "journey_stage",
+    "stage_started_at",
+    "stage_due_at",
+    "copy_index",
+    "copy_count",
+    "stage_detail",
     "tape_written_at",
     "tape_checked_at",
     "tape_media_ids",

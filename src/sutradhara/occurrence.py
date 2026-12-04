@@ -132,6 +132,18 @@ def _required_pools_for_intakes(session: Session, intakes: Sequence[Intake]) -> 
 
 def _covering_query(required: Any) -> Any:
     """The single copy-qualification predicate, correlated to an original/pool."""
+    return _copy_health_filter(
+        _placed_copy_query(required, Bundle.status == "sealed"),
+        require_verified=True,
+    )
+
+
+def _placed_copy_query(required: Any, bundle_status: Any) -> Any:
+    """Share placement identity without conferring health or checked qualification.
+
+    The journey may read committed flushing placements. Coverage supplies its
+    original sealed predicate and applies its unchanged health filter above.
+    """
     name = _stored_name()
     member = (
         select(BundleMember.id)
@@ -144,7 +156,7 @@ def _covering_query(required: Any) -> Any:
         .correlate(IngestItem, AssetLocator)
         .exists()
     )
-    return _copy_health_filter(
+    return (
         select(Copy.id)
         .select_from(AssetLocator)
         .join(Copy, Copy.id == AssetLocator.copy_id)
@@ -158,11 +170,10 @@ def _covering_query(required: Any) -> Any:
             (Copy.pool_id + "") == required.c.pool_id,
             (Copy.backend_id + 0) == required.c.backend_id,
             Copy.bundle_id == AssetLocator.bundle_id,
-            Bundle.status == "sealed",
+            bundle_status,
             member,
         )
-        .correlate(IngestItem, required),
-        require_verified=True,
+        .correlate(IngestItem, required)
     )
 
 
@@ -171,13 +182,10 @@ def occurrence_coverage(session: Session, intake: Intake) -> OccurrenceCoverage:
     return _occurrence_coverages(session, (intake,))[intake.intake_id]
 
 
-def _occurrence_coverages(
-    session: Session, intakes: Sequence[Intake]
-) -> dict[str, OccurrenceCoverage]:
-    """Count original coverage for a page using the same classification for single reads."""
-    required = _required_pools_for_intakes(session, intakes)
+def _matching_members() -> Any:
+    """Match a delivery original by digest, class and delivery-qualified member name."""
     name = _stored_name()
-    members = (
+    return (
         select(BundleMember.id)
         .join(Bundle, Bundle.id == BundleMember.bundle_id)
         .where(
@@ -189,10 +197,14 @@ def _occurrence_coverages(
         )
         .correlate(IngestItem)
     )
+
+
+def _quarantined_members(members: Any) -> Any:
+    """Apply the original quarantine EXISTS to the caller's matching-member Select."""
     quarantined_members = func.json_each(
         Bundle.review_summary, "$.quarantined_members"
     ).table_valued("value")
-    quarantine = members.where(
+    return members.where(
         Bundle.status == "held",
         select(literal(1))
         .select_from(quarantined_members)
@@ -205,6 +217,15 @@ def _occurrence_coverages(
         .correlate(Bundle, BundleMember)
         .exists(),
     ).exists()
+
+
+def _occurrence_coverages(
+    session: Session, intakes: Sequence[Intake]
+) -> dict[str, OccurrenceCoverage]:
+    """Count original coverage for a page using the same classification for single reads."""
+    required = _required_pools_for_intakes(session, intakes)
+    members = _matching_members()
+    quarantine = _quarantined_members(members)
     pools = (
         select(literal(1))
         .select_from(required)
