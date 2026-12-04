@@ -1116,6 +1116,37 @@ def test_m4_deliveries_held_with_every_hold(world: _World) -> None:
     assert section[-1] == note
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected_line"),
+    [
+        (
+            "handover-rename:EBUSY",
+            "reason: handover-rename:EBUSY: Folder in use on the share; will retry.",
+        ),
+        (
+            "handover-rename:EACCES",
+            "reason: handover-rename:EACCES: The file server refused the move: usually a file or window open inside the folder, otherwise a rights problem; will retry.",
+        ),
+    ],
+)
+def test_m4_handover_wait_reason(world: _World, reason: str, expected_line: str) -> None:
+    """The newest released-delivery hold names the rename wait and keeps its code."""
+    engine = make_engine(world.url)
+    try:
+        with Session(engine) as session, session.begin():
+            world._event(
+                session, "staging_purge_held", "d-released", {"reasons": [reason]}, hours_ago=1
+            )
+    finally:
+        engine.dispose()
+    section = world.section("5. Deliveries held")
+    released = section.index("released, waiting for hand-over: 1")
+    assert section[released + 1 : released + 3] == [
+        "Wednesday (d-released): released, waiting for hand-over",
+        expected_line,
+    ]
+
+
 # --- M5: previews -------------------------------------------------------------------
 
 

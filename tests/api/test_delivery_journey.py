@@ -55,6 +55,14 @@ TEXT = {
         "The last hand-over attempt could not choose a safe folder name from the delivery's label or number.",
         "Ask the archive administrator.",
     ),
+    "EBUSY": (
+        "Folder in use on the share; will retry.",
+        "Nothing to do now: the next hand-over pass tries again. If it stays held, close any file or window open inside the folder.",
+    ),
+    "EACCES": (
+        "The file server refused the move: usually a file or window open inside the folder, otherwise a rights problem; will retry.",
+        "Close any file or window open inside the folder. If it stays held, ask the archive administrator to check the rights.",
+    ),
     "other": (
         "The hand-over has not been confirmed.",
         "Ask the archive administrator to review the recorded reason.",
@@ -116,6 +124,8 @@ def _both(client: TestClient, intake_id: str) -> dict[str, Any]:
         ("checked", "tape_checked", None, True, True),
         ("released", "on_tape", None, True, False),
         ("released-held", "needs_attention", "handover_held", True, False),
+        ("held-EBUSY", "needs_attention", "handover_held", True, False),
+        ("held-EACCES", "needs_attention", "handover_held", True, False),
         ("held-unsafe-name", "needs_attention", "handover_held", True, False),
         ("held-other", "needs_attention", "handover_held", True, False),
         ("hold-equal", "on_tape", None, True, False),
@@ -187,6 +197,8 @@ def test_stage_table(
                         else "unknown /secret/path"
                     )
                 )
+                if case in {"held-EBUSY", "held-EACCES"}:
+                    reason = f"handover-rename:{case.removeprefix('held-')}"
                 # The higher event id wins this tie. A newer purge hold cannot win.
                 _event(
                     session,
@@ -234,6 +246,9 @@ def test_stage_table(
             holds = (
                 [f"handover-destination:{text_key}"] if text_key != "other" else ["unknown <path>"]
             )
+            if case in {"held-EBUSY", "held-EACCES"}:
+                text_key = case.removeprefix("held-")
+                holds = [f"handover-rename:{text_key}"]
         reason, next_action = TEXT[text_key]
         expected_attention = {
             "code": code,

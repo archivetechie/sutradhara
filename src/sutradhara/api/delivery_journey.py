@@ -31,6 +31,7 @@ from sutradhara.occurrence import (
     _covering_copy_ids_for_intakes,
     _occurrence_coverages,
 )
+from sutradhara.retention import HANDOVER_WAITS
 
 logger = logging.getLogger(__name__)
 _MEDIA_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
@@ -53,6 +54,7 @@ _ATTENTION = {
     ),
 }
 _HOLD_ATTENTION = {
+    **HANDOVER_WAITS,
     "handover-destination:taken": (
         "The last hand-over attempt found a destination name in use.",
         "Ask the archive administrator to check the destination before anything is moved.",
