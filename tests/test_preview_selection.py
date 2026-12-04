@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import hashlib
+import json
 import os
 import sqlite3
 from collections.abc import Iterator
@@ -136,6 +137,14 @@ def _row_counts(session: Session) -> tuple[int, ...]:
     return tuple(
         session.scalar(select(func.count()).select_from(model)) or 0
         for model in (IngestItem, AssetDerivation, Copy, LogicalAsset)
+    )
+
+
+def _camera_pair(session: Session, intake: Intake) -> tuple[IngestItem, IngestItem]:
+    """CAM-PROXY-1's received pair, with unequal catalogue sizes."""
+    return (
+        _add_item(session, intake, "card/M4ROOT/SUB/C0001S03.MP4", 2_000_000),
+        _add_item(session, intake, "card/M4ROOT/CLIP/C0001.MP4", 20_000_000),
     )
 
 
@@ -736,6 +745,32 @@ def test_t6_one_rule_two_readers(engine: Engine, monkeypatch: pytest.MonkeyPatch
             )
             assert remaining, "plain entries do not depend on the window"
             assert [pair for pair in remaining if _is_preview_mode(pair[1])] == [], with_deadline
+
+
+def test_cam_t7_one_funnel_keeps_plain_entries(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two readers drop only the paired proxy's preview-mode entry."""
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    monkeypatch.setitem(profiles.PROFILES, MIXED_KEY, (MIXED_PREVIEW, MIXED_PLAIN))
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        orphan = _add_item(session, intake, "card/M4ROOT/SUB/C0002S03.MP4", 2_000_000)
+        mixed = _add_intake(session, "mixed-camera", profile="n1-mixed")
+        mixed_proxy, _ = _camera_pair(session, mixed)
+        preview = profiles.PROFILES[SEG_KEY][0]
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert derivation_entries_for_item(session, original) == (preview,)
+        assert derivation_entries_for_item(session, orphan) == (preview,)
+        assert derivation_entries_for_item(session, mixed_proxy) == (MIXED_PLAIN,)
+        pairs = derivation_entries_for_intake(session, intake)
+        assert not any(item_id == proxy.id for item_id, _ in pairs)
+        assert (original.id, preview) in pairs
+        assert (orphan.id, preview) in pairs
+        mixed_pairs = derivation_entries_for_intake(session, mixed)
+        assert (mixed_proxy.id, MIXED_PLAIN) in mixed_pairs
+        assert (mixed_proxy.id, MIXED_PREVIEW) not in mixed_pairs
 
 
 def test_t6_grouped_statement_count_does_not_grow(engine: Engine) -> None:
@@ -1428,3 +1463,468 @@ def test_t29_grouped_reader_with_leading_dots(
             assert derivation_entries_for_intake(session, intake, now=T0) == _per_item_pairs(
                 session, intake
             )
+
+
+# --- CAM-PROXY-1: the camera pair goes through the existing funnel --------------------
+
+
+def test_cam_t2_per_item(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+        from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+        _set_state(session, intake, RetentionState.HANDED_OVER)
+        assert camera_proxy_rule(session, proxy) == "sony-sub", "independent of the window"
+        assert camera_proxy_rule(session, original) is None
+
+
+def test_cam_t3_grouped(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy, original = _camera_pair(session, intake)
+        skips: dict[int, str] = {}
+        assert derivation_entries_for_intake(session, intake, camera_proxy_skips=skips) == [
+            (original.id, profiles.PROFILES[SEG_KEY][0])
+        ]
+        assert skips == {proxy.id: "sony-sub"}
+
+
+@pytest.mark.parametrize(
+    "absence",
+    [
+        "no-clip",
+        "derived",
+        "other-intake",
+        "same-size",
+        "smaller",
+        "stem-case",
+        "ancestor-case",
+        "other-ancestor",
+        "not-video",
+    ],
+)
+def test_cam_t4_absent_original(
+    engine: Engine, absence: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(
+            session,
+            intake,
+            "card/M4ROOT/SUB/c0001S03.MP4"
+            if absence == "stem-case"
+            else "card/M4ROOT/SUB/C0001S03.MP4",
+            2_000_000,
+        )
+        if absence != "no-clip":
+            original_intake = (
+                _add_intake(session, "elsewhere") if absence == "other-intake" else intake
+            )
+            path = {
+                "ancestor-case": "card/m4root/CLIP/C0001.MP4",
+                "other-ancestor": "other/M4ROOT/CLIP/C0001.MP4",
+                "not-video": "card/M4ROOT/CLIP/C0001.txt",
+            }.get(absence, "card/M4ROOT/CLIP/C0001.MP4")
+            size = {"same-size": 2_000_000, "smaller": 1_000_000}.get(absence, 20_000_000)
+            original = _add_item(session, original_intake, path, size)
+            if absence == "derived":
+                session.add(
+                    AssetDerivation(
+                        source_item_id=proxy.id, derived_item_id=original.id, kind="test"
+                    )
+                )
+                session.flush()
+        entry = profiles.PROFILES[SEG_KEY][0]
+        assert derivation_entries_for_item(session, proxy) == (entry,)
+        assert (proxy.id, entry) in derivation_entries_for_intake(session, intake)
+
+
+@pytest.mark.parametrize(
+    ("proxy_path", "original_path", "unprofiled"),
+    [
+        ("XDROOT/Sub/C0001S03.MP4", "XDROOT/Clip/C0001.MXF", False),
+        ("sub/C0001S03.MP4", "CLIP/C0001.MP4", False),
+        ("card/M4ROOT/SUB/C0001S01.MP4", "card/M4ROOT/CLIP/C0001.MP4", False),
+        ("card/M4ROOT/SUB/C0001S03.MP4", "card/M4ROOT/CLIP/C0001.MP4", True),
+        ("SUB/A%_S03.MP4", "CLIP/A%_.MOV", False),
+        ("SUB/A\nBS03.MP4", "CLIP/A\nB.MP4", False),
+    ],
+    ids=["xdroot", "top-level", "s01", "unprofiled", "wildcards", "newline"],
+)
+def test_cam_t5_layouts(
+    engine: Engine,
+    proxy_path: str,
+    original_path: str,
+    unprofiled: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(session, intake, proxy_path, 2_000_000)
+        original = _add_item(session, intake, original_path, 20_000_000)
+        if unprofiled:
+            original.artifactclass = "unprofiled"
+            session.flush()
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert not any(i == proxy.id for i, _ in derivation_entries_for_intake(session, intake))
+
+
+@pytest.mark.parametrize("which", ["proxy", "original"], ids=["t6a-proxy", "t6b-original"])
+def test_cam_t6_dot(engine: Engine, monkeypatch: pytest.MonkeyPatch, which: str) -> None:
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": "dot",
+                    "proxy_folder": "DCIM",
+                    "proxy_name": "{stem}_proxy",
+                    "original_folder": ".",
+                    "original_name": "{stem}",
+                }
+            ]
+        ),
+    )
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        proxy = _add_item(session, intake, "DCIM/A_proxy.MP4", 2_000_000)
+        original = _add_item(session, intake, "DCIM/A.MP4", 20_000_000)
+        if which == "proxy":
+            assert derivation_entries_for_item(session, proxy) == ()
+            assert not any(i == proxy.id for i, _ in derivation_entries_for_intake(session, intake))
+        else:
+            assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+            assert (original.id, profiles.PROFILES[SEG_KEY][0]) in derivation_entries_for_intake(
+                session, intake
+            )
+
+
+def test_cam_t11_obligated_hold(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        _, original = _camera_pair(session, intake)
+        _add_condition(session, make_target_key(original.id, "transcode"), "satisfied")
+        assert retention._obligated_profile_holds(session, intake) == []
+
+
+def test_cam_t12_presence_statement_counts(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    rules = [
+        {
+            "name": name,
+            "proxy_folder": "SUB",
+            "proxy_name": "{stem}S##",
+            "original_folder": "CLIP",
+            "original_name": "{stem}",
+        }
+        for name in ("first", "second")
+    ]
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", json.dumps(rules))
+    # Hold the window's answer fixed so total per-item statement differences
+    # witness presence alone, whether selection stops before or after it.
+    monkeypatch.setattr(derivation, "_window_open", lambda *a, **kw: True)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera")
+        nonmatch = _add_item(session, intake, "normal.MP4", 2_000_000)
+        with _Statements(engine) as without:
+            assert derivation_entries_for_intake(
+                session, intake, with_window=False, camera_proxy_skips={}
+            ) == [(nonmatch.id, profiles.PROFILES[SEG_KEY][0])]
+        proxies = []
+        for index in range(4):
+            proxies.append(_add_item(session, intake, f"SUB/C{index}S03.MP4", 2_000_000))
+            _add_item(session, intake, f"CLIP/C{index}.MP4", 20_000_000)
+        skips: dict[int, str] = {}
+        with _Statements(engine) as with_matches:
+            derivation_entries_for_intake(
+                session, intake, with_window=False, camera_proxy_skips=skips
+            )
+        assert skips == {proxy.id: "first" for proxy in proxies}
+        assert len(with_matches.seen) == len(without.seen) + 1
+
+        for item, extra in ((proxies[0], 1), (nonmatch, 0)):
+            with monkeypatch.context() as disabled:
+                disabled.setenv("SUTRADHARA_CAMERA_PROXY_RULES", "[]")
+                with _Statements(engine) as base:
+                    assert derivation_entries_for_item(session, item) == profiles.PROFILES[SEG_KEY]
+            with _Statements(engine) as enabled:
+                selected = derivation_entries_for_item(session, item)
+            assert selected == (() if extra else profiles.PROFILES[SEG_KEY])
+            assert len(enabled.seen) == len(base.seen) + extra
+
+        from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+        for item, count in ((proxies[0], 1), (nonmatch, 0)):
+            with _Statements(engine) as direct:
+                reason = camera_proxy_rule(session, item)
+            assert reason == ("first" if count else None)
+            assert len(direct.seen) == count
+
+
+# --- D-CAM-PROXY-1-1 F2: narrow one occurrence's own column presence read ---------------
+
+
+def test_cam_f2_presence_returns_only_candidates(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count actual result rows; literal %, _ and the LIKE escape must stay literal."""
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "camera-candidates")
+        proxy = _add_item(session, intake, "SUB/A%_!S03.MP4", 2_000_000)
+        original = _add_item(session, intake, "CLIP/A%_!.MP4", 20_000_000)
+        # Only an unescaped LIKE would admit this video; it is not the exact base.
+        _add_item(session, intake, "CLIP/AwildX!.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/Awild_!.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/A%X!.MP4", 20_000_000)
+        # Also exclude a matching base that is not larger than the proxy.
+        _add_item(session, intake, "CLIP/A%_!.MOV", 2_000_000)
+        for index in range(40):
+            _add_item(session, intake, f"CLIP/unrelated-{index}.MP4", 20_000_000)
+        session.flush()
+        returned: list[list[int]] = []
+        execute = session.execute
+
+        def counted(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            # freeze() returns an equivalent reusable result after we count its
+            # actual column rows, without relying on SQL spelling or predicates.
+            result = execute(statement, *args, **kwargs).freeze()
+            returned.append([row[0] for row in result()])
+            return result()
+
+        monkeypatch.setattr(session, "execute", counted)
+        assert camera_proxy_rule(session, proxy) == "sony-sub"
+        assert returned == [[original.id]], returned
+        # With the exact original removed, the wildcard decoy cannot suppress it.
+        session.delete(original)
+        session.flush()
+        returned.clear()
+        assert camera_proxy_rule(session, proxy) is None
+        assert returned == [[]], returned
+
+
+# --- D-CAM-PROXY-1-1 F4: explicit rule and presence edge cases --------------------------
+
+
+def test_cam_f4a_later_present_rule_wins(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": name,
+                    "proxy_folder": "SUB",
+                    "proxy_name": "{stem}S##",
+                    "original_folder": "CLIP",
+                    "original_name": original_name,
+                }
+                for name, original_name in (("first", "missing-{stem}"), ("later", "{stem}"))
+            ]
+        ),
+    )
+    with Session(engine) as session:
+        intake = _add_intake(session, "fallback-camera")
+        proxy, original = _camera_pair(session, intake)
+        assert camera_proxy_rule(session, proxy) == "later"
+        assert derivation_entries_for_item(session, proxy) == ()
+        skips: dict[int, str] = {}
+        assert derivation_entries_for_intake(session, intake, camera_proxy_skips=skips) == [
+            (original.id, profiles.PROFILES[SEG_KEY][0])
+        ]
+        assert skips == {proxy.id: "later"}
+
+
+def test_cam_f4b_apple_double_is_not_an_original(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": "apple",
+                    "proxy_folder": "SUB",
+                    "proxy_name": "{stem}S##",
+                    "original_folder": "CLIP",
+                    "original_name": "._{stem}",
+                }
+            ]
+        ),
+    )
+    with Session(engine) as session:
+        intake = _add_intake(session, "apple-camera")
+        proxy = _add_item(session, intake, "SUB/C0001S03.MP4", 2_000_000)
+        _add_item(session, intake, "CLIP/._C0001.MP4", 20_000_000)
+        assert camera_proxy_rule(session, proxy) is None
+        assert derivation_entries_for_item(session, proxy) == profiles.PROFILES[SEG_KEY]
+        assert derivation_entries_for_intake(session, intake) == [
+            (proxy.id, profiles.PROFILES[SEG_KEY][0])
+        ]
+
+
+def test_cam_f4c_proxy_digits_are_ascii(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES", raising=False)
+    with Session(engine) as session:
+        intake = _add_intake(session, "unicode-camera")
+        proxy = _add_item(session, intake, "SUB/C0001S0٣.MP4", 2_000_000)
+        _add_item(session, intake, "CLIP/C0001.MP4", 20_000_000)
+        assert camera_proxy_rule(session, proxy) is None
+        assert derivation_entries_for_item(session, proxy) == profiles.PROFILES[SEG_KEY]
+        assert (proxy.id, profiles.PROFILES[SEG_KEY][0]) in derivation_entries_for_intake(
+            session, intake
+        )
+
+
+def test_cam_f4d_equal_templates_do_not_pair_an_item_with_itself(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES",
+        json.dumps(
+            [
+                {
+                    "name": "equal",
+                    "proxy_folder": "DCIM",
+                    "proxy_name": "{stem}",
+                    "original_folder": ".",
+                    "original_name": "{stem}",
+                }
+            ]
+        ),
+    )
+    with Session(engine) as session:
+        intake = _add_intake(session, "equal-camera")
+        item = _add_item(session, intake, "DCIM/A.MP4", 2_000_000)
+        assert camera_proxy_rule(session, item) is None
+        assert derivation_entries_for_item(session, item) == profiles.PROFILES[SEG_KEY]
+        assert derivation_entries_for_intake(session, intake) == [
+            (item.id, profiles.PROFILES[SEG_KEY][0])
+        ]
+
+
+# --- D-CAM-PROXY-1-2: optional SQL narrowing must be safe for every accepted rule --------
+
+
+def _camera_setting_with_later_original(absent_templates: list[str]) -> str:
+    """Accepted matching rules whose last rule alone has an original on the card."""
+    return json.dumps(
+        [
+            {
+                "name": f"absent-{index}",
+                "proxy_folder": "SUB",
+                "proxy_name": "{stem}S##",
+                "original_folder": "CLIP",
+                "original_name": template,
+            }
+            for index, template in enumerate(absent_templates)
+        ]
+        + [
+            {
+                "name": "present",
+                "proxy_folder": "SUB",
+                "proxy_name": "{stem}S##",
+                "original_folder": "CLIP",
+                "original_name": "{stem}",
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("hazard", ["many-bases", "long-pattern", "surrogate"])
+def test_cam_g1_unsafe_like_still_finds_later_original(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, hazard: str
+) -> None:
+    """The per-item funnel must work even when optional SQL LIKE cannot be used."""
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    templates = {
+        "many-bases": [f"missing-{index}-{{stem}}" for index in range(1000)],
+        # Sort before the present base so SQL cannot short-circuit past the hazard.
+        "long-pattern": ["A" * 50_001 + "{stem}"],
+        "surrogate": ["\ud800{stem}"],
+    }[hazard]
+    # json.dumps writes the surrogate as a JSON escape, not an invalid UTF-8 setting.
+    raw = _camera_setting_with_later_original(templates)
+    if hazard == "surrogate":
+        assert r"\ud800" in raw
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", raw)
+    with Session(engine) as session:
+        intake = _add_intake(session, "unsafe-like-camera")
+        proxy, original = _camera_pair(session, intake)
+        assert derivation_entries_for_item(session, proxy) == ()
+        assert camera_proxy_rule(session, proxy) == "present"
+        assert derivation_entries_for_item(session, original) == profiles.PROFILES[SEG_KEY]
+
+
+@pytest.mark.parametrize("bases", [32, 33])
+def test_cam_g1_base_count_boundary(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, bases: int
+) -> None:
+    """At 32 bases narrow the read; at 33 omit LIKE, retaining the strict size filter."""
+    templates = [f"missing-{index}-{{stem}}" for index in range(bases - 1)]
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES", _camera_setting_with_later_original(templates)
+    )
+    _camera_presence_boundary_rows(
+        session_engine=engine, monkeypatch=monkeypatch, narrowed=bases == 32
+    )
+
+
+@pytest.mark.parametrize("pattern_bytes", [1000, 1001])
+def test_cam_g1_pattern_utf8_byte_boundary(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, pattern_bytes: int
+) -> None:
+    """Count encoded bytes, including the escaped LIKE framing, rather than characters."""
+    # %/ + C0001 + .% contributes nine bytes. Use multibyte template text.
+    prefix_bytes = pattern_bytes - 9
+    prefix = "é" * (prefix_bytes // 2) + ("x" if prefix_bytes % 2 else "")
+    monkeypatch.setenv(
+        "SUTRADHARA_CAMERA_PROXY_RULES", _camera_setting_with_later_original([prefix + "{stem}"])
+    )
+    _camera_presence_boundary_rows(
+        session_engine=engine, monkeypatch=monkeypatch, narrowed=pattern_bytes == 1000
+    )
+
+
+def _camera_presence_boundary_rows(
+    *, session_engine: Engine, monkeypatch: pytest.MonkeyPatch, narrowed: bool
+) -> None:
+    """Measure the one actual column result and pin both fallback and size semantics."""
+    from sutradhara.jobs.reconcilers.derivation import camera_proxy_rule
+
+    with Session(session_engine) as session:
+        intake = _add_intake(session, "like-boundary-camera")
+        proxy, original = _camera_pair(session, intake)
+        unrelated = _add_item(session, intake, "CLIP/unrelated.MP4", 20_000_000)
+        _add_item(session, intake, "CLIP/equal-size.MP4", 2_000_000)
+        session.flush()
+        returned: list[set[int]] = []
+        execute = session.execute
+
+        def counted(statement: Any, *args: Any, **kwargs: Any) -> Any:
+            result = execute(statement, *args, **kwargs).freeze()
+            returned.append({row[0] for row in result()})
+            return result()
+
+        with monkeypatch.context() as read_patch:
+            read_patch.setattr(session, "execute", counted)
+            assert camera_proxy_rule(session, proxy) == "present"
+        assert returned == [{original.id} if narrowed else {original.id, unrelated.id}], returned
+        assert derivation_entries_for_item(session, proxy) == ()

@@ -1608,3 +1608,38 @@ def test_t35_jobs_run_refuses_before_version_and_root(
     assert delivery.fact("clip.mov") is None
     condition = delivery.condition("clip.mov")
     assert (condition.condition, condition.reason) == (CONDITION_BACKOFF, "superseded")
+
+
+# --- CAM-PROXY-1 T8: a queued camera proxy is superseded at the start check ------------
+
+
+def test_cam_t8_queued_proxy_is_superseded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SUTRADHARA_FAKE_TRANSCODE", "1")
+    monkeypatch.setenv("SUTRADHARA_CAMERA_PROXY_RULES", "[]")
+    proxy = "card/M4ROOT/SUB/C0001S03.MP4"
+    original = "card/M4ROOT/CLIP/C0001.MP4"
+    delivery = _deliver(tmp_path, {proxy: b"p" * 2_000_000, original: b"o" * 20_000_000})
+    try:
+        delivery.reconcile()
+        with Session(delivery.engine) as session:
+            job = session.scalars(
+                select(Job).where(
+                    Job.recon_target_key == make_target_key(delivery.items[proxy], "transcode")
+                )
+            ).one()
+            assert job.status == JobStatus.PENDING
+            assert job.params["ingest_item_id"] == delivery.items[proxy]
+            item = session.get(IngestItem, job.params["ingest_item_id"])
+            assert item is not None
+            assert item.as_received_path == proxy
+            job_id = job.id
+        monkeypatch.delenv("SUTRADHARA_CAMERA_PROXY_RULES")
+        outcomes = {outcome.job_id: outcome.result for outcome in delivery.drain()}
+        assert outcomes[job_id].superseded is True
+        assert outcomes[job_id].ok is False
+        assert not delivery.final(proxy).exists()
+        assert not delivery.partial(proxy).exists()
+        assert delivery.fact(proxy) is None
+        assert delivery.condition(proxy).reason == "superseded"
+    finally:
+        delivery.engine.dispose()

@@ -181,7 +181,13 @@ def _cursor(intake_id: str, video: bool, item: IngestItem) -> str:
 
 
 def _item_payload(
-    session: Session, intake: Intake, item: IngestItem, wanted: set[int], identity: Identity
+    session: Session,
+    intake: Intake,
+    item: IngestItem,
+    wanted: set[int],
+    identity: Identity,
+    *,
+    camera_proxy_skips: dict[int, str],
 ) -> dict[str, object]:
     url = None
     reason = None
@@ -211,15 +217,20 @@ def _item_payload(
         status, reason = "no_preview_by_design", "apple_double"
     elif item.size_bytes < _PREVIEW_MIN_BYTES:
         status, reason = "no_preview_by_design", "below_size_floor"
+    elif item.id in camera_proxy_skips:
+        status, reason = "no_preview_by_design", "camera_proxy"
     else:
         status, reason = "unavailable", "not_made"
+    preview = {"status": status, "reason": reason, "url": url}
+    if reason == "camera_proxy":
+        preview["rule"] = camera_proxy_skips[item.id]
     return {
         "id": str(item.id),
         "virtual_path": sanitize_text(item.virtual_path),
         "size_bytes": item.size_bytes,
         "content_sha256": item.logical_asset_hash.hex(),
         "preview_available": status == "ready",
-        "preview": {"status": status, "reason": reason, "url": url},
+        "preview": preview,
     }
 
 
@@ -232,9 +243,12 @@ def get_items(request: Request, intake_id: str) -> JSONResponse:
         intake = session.get(Intake, intake_id)
         if intake is None:
             _error(404, "not_found", "No such delivery.")
+        camera_proxy_skips: dict[int, str] = {}
         wanted = {
             item_id
-            for item_id, entry in derivation_entries_for_intake(session, intake, with_window=False)
+            for item_id, entry in derivation_entries_for_intake(
+                session, intake, with_window=False, camera_proxy_skips=camera_proxy_skips
+            )
             if any(fact.kind == "preview-v1" for fact in entry.produces)
         }
         query = select(IngestItem).where(_original_predicate(intake))
@@ -255,7 +269,10 @@ def get_items(request: Request, intake_id: str) -> JSONResponse:
             _cursor(intake_id, video, matches[limit - 1]) if len(matches) > limit else None
         )
         payload = [
-            _item_payload(session, intake, item, wanted, identity) for item in matches[:limit]
+            _item_payload(
+                session, intake, item, wanted, identity, camera_proxy_skips=camera_proxy_skips
+            )
+            for item in matches[:limit]
         ]
     return JSONResponse({"items": payload, "next_cursor": next_cursor}, headers=_PRIVATE)
 
