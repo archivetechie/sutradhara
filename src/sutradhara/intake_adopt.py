@@ -642,6 +642,7 @@ def _adopt_intake(
     expected_revision: str | None = None,
     progress: Callable[[int, int], None] | None = None,
     notice: Callable[[str], None] | None = None,
+    minted: Callable[[str], None] | None = None,
 ) -> AdoptionResult:
     """Admit and expose an ordinary folder, using a caller-supplied read-only engine."""
     bound, interval, storage_kind = _rename_settings()
@@ -713,6 +714,8 @@ def _adopt_intake(
         )
     identity = _identity(source)
     locations = (source, wrapper, final, wrapper / "data", final / "data")
+    if minted is not None:
+        minted(identifier)
     try:
         receipts = hash_payload_tree(source, reject_native_packages=True, progress=progress)
         actual = [(r.relpath, r.size_bytes) for r in receipts]
@@ -1061,6 +1064,7 @@ def adopt_intake(
     expected_revision: str | None = None,
     progress: Callable[[int, int], None] | None = None,
     notice: Callable[[str], None] | None = None,
+    minted: Callable[[str], None] | None = None,
 ) -> AdoptionResult:
     """Expose a folder with bounded rename waits, preserving everything after a failure."""
     try:
@@ -1077,6 +1081,7 @@ def adopt_intake(
             expected_revision=expected_revision,
             progress=progress,
             notice=notice,
+            minted=minted,
         )
     except (AdoptionRefused, AdoptionFailed):
         raise

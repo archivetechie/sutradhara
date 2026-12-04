@@ -43,6 +43,11 @@ from sutradhara.jobs.config import derivation_cache_root
 
 router = APIRouter(prefix="/api/ui")
 LOG = logging.getLogger(__name__)
+ADOPTION_FAILED_ATTENTION = {
+    "code": "adoption_failed",
+    "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
+    "next_action": "Tell the archive administrator before receiving it again.",
+}
 # Keep a route-local seam: adoption's lstat remains independently injectable.
 _lstat = os.lstat
 _FOLDER_REFUSALS = frozenset(
@@ -245,6 +250,7 @@ class _IncomingState:
         self.inflight: dict[tuple[str, str], str] = {}
         self.completed: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
         self.current: dict[str, Any] | None = None
+        self.failed: deque[dict[str, Any]] = deque(maxlen=20)
         self.settle = _SettleStore()
 
     def adoption(self) -> dict[str, Any] | None:
@@ -253,8 +259,35 @@ class _IncomingState:
                 return None
             return {
                 key: self.current[key]
-                for key in ("folder_id", "name", "started_at", "bytes_done", "bytes_total")
+                for key in (
+                    "folder_id",
+                    "name",
+                    "started_at",
+                    "bytes_done",
+                    "bytes_total",
+                    "intake_id",
+                )
             }
+
+    def share_receive(self) -> dict[str, Any]:
+        """Copy the live identified slot and bounded failures under the existing lock."""
+        with self.state_lock:
+            live = None
+            if self.current is not None and self.current.get("intake_id") is not None:
+                live = {
+                    key: self.current[key]
+                    for key in (
+                        "folder_id",
+                        "name",
+                        "started_at",
+                        "bytes_done",
+                        "bytes_total",
+                        "intake_id",
+                        "operator",
+                        "artifactclass",
+                    )
+                }
+            return {"live": live, "failed": [dict(entry) for entry in self.failed]}
 
 
 def install_default_state(app: FastAPI) -> None:
@@ -1164,6 +1197,16 @@ def _receive_worker(
             return {}
         state.current["started"] = True
     response = None
+    adoption_failed = False
+
+    def minted(identifier: str) -> None:
+        with state.state_lock:
+            if state.current is not None and state.current["token"] is token:
+                state.current["intake_id"] = identifier
+                state.failed = deque(
+                    (entry for entry in state.failed if entry["intake_id"] != identifier),
+                    maxlen=20,
+                )
 
     def progress(done: int, total: int) -> None:
         with state.state_lock:
@@ -1196,6 +1239,7 @@ def _receive_worker(
                         label=name,
                         expected_revision=body.revision,
                         progress=progress,
+                        minted=minted,
                     )
                 except adopt.AdoptionRefused as exc:
                     if exc.__cause__ is None and exc.code not in {
@@ -1214,12 +1258,8 @@ def _receive_worker(
                     state.settle.refused(
                         config.incoming, body.folder_id, number, "folder_changed", known=True
                     )
-                    return {
-                        "status": "failed",
-                        "code": "adoption_failed",
-                        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-                        "next_action": "Tell the archive administrator before receiving it again.",
-                    }
+                    adoption_failed = True
+                    return {"status": "failed", **ADOPTION_FAILED_ATTENTION}
             # A fresh number once adoption has returned: the folder, and all beneath it, left.
             with state.settle.observation(config.incoming, body.folder_id) as number:
                 state.settle.refused(
@@ -1236,10 +1276,27 @@ def _receive_worker(
             return response
     finally:
         # Independent of the engine context: disposal failure must not retain ownership.
+        failed_at = _iso(_now()) if adoption_failed else None
         with state.state_lock:
             if response is not None:
                 state.completed[key] = (request_hash, response)
             if state.current is not None and state.current["token"] is token:
+                identifier = state.current["intake_id"]
+                if adoption_failed and identifier is not None:
+                    state.failed = deque(
+                        (entry for entry in state.failed if entry["intake_id"] != identifier),
+                        maxlen=20,
+                    )
+                    state.failed.append(
+                        {
+                            "intake_id": identifier,
+                            "name": state.current["name"],
+                            "operator": state.current["operator"],
+                            "artifactclass": state.current["artifactclass"],
+                            "started_at": state.current["started_at"],
+                            "failed_at": failed_at,
+                        }
+                    )
                 state.inflight.pop(key, None)
                 state.current = None
 
@@ -1289,6 +1346,9 @@ async def receive_incoming(request: Request, body: _ReceiveRequest) -> dict[str,
             "started": False,
             "bytes_done": None,
             "bytes_total": None,
+            "intake_id": None,
+            "operator": key[0],
+            "artifactclass": config.artifactclass,
         }
     try:
         return await anyio.to_thread.run_sync(

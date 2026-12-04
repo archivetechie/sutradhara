@@ -6,6 +6,7 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
@@ -14,6 +15,13 @@ from sutradhara.grpc import store as grpc_store
 from tests.api.conftest import auth_headers, make_api_app
 
 BERLIN_SUMMER = dt.timezone(dt.timedelta(hours=2))
+
+
+@pytest.fixture(autouse=True)
+def _pin_activity_landing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "activity-landing"
+    root.mkdir()
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(root))
 
 
 def test_activity_route_viewer_gets_contract_shape(api_engine: Engine, tmp_path: Path) -> None:
@@ -66,6 +74,8 @@ def test_activity_route_viewer_gets_contract_shape(api_engine: Engine, tmp_path:
                 "errors": [],
                 "journeyStage": None,
                 "progress": None,
+                "checkPass": None,
+                "attention": None,
             }
         ],
     }
