@@ -128,6 +128,26 @@ def test_u11_b_t2_only_daemon_fence_refusals_settle(text):
     assert settling_operation_id(text) is None
 
 
+@pytest.mark.parametrize("first_settles", [True, False], ids=["first-fence", "first-other"])
+def test_u11_b_t2_first_complete_wrapper_wins(first_settles):
+    """With two complete wrappers, only the first one's refusal is read."""
+    from sutradhara.media_readiness import is_settling, settling_operation_id
+
+    fence = (
+        "Remanence OpenWriteSession at 'unix:/var/lib/remanence/rem.sock' failed: "
+        "FAILED_PRECONDITION: open write session blocked by media-readiness fence "
+        "state=media_initializing operation={op} "
+    )
+    other = (
+        "Remanence OpenWriteSession at 'unix:/var/lib/remanence/rem.sock' failed: "
+        "UNAVAILABLE: connection refused; "
+    )
+    first = fence.format(op=OPERATION) if first_settles else other
+    text = first + fence.format(op=SECOND_OPERATION)
+    assert is_settling(text) is first_settles
+    assert settling_operation_id(text) == (OPERATION if first_settles else None)
+
+
 @pytest.mark.parametrize("text", [HISTORICAL_REFUSAL, ACTIVE_REFUSAL])
 @pytest.mark.parametrize("state", ["transport_unknown", "timeout_unknown", "aborted_unknown"])
 def test_media_settle_t1_other_states_are_not_settling(text, state):
