@@ -572,7 +572,14 @@ def _inspect_child(
         )
         return _Resolved(inspection=inspection)
     except Exception as exc:
-        LOG.exception("Incoming inspection refused or failed")
+        if (
+            isinstance(exc, adopt.AdoptionRefused)
+            and exc.__cause__ is None
+            and exc.code not in {"configuration", "adoption_residue"}
+        ):
+            LOG.info("Incoming inspection refused (%s): %r", exc.code, str(exc))
+        else:
+            LOG.exception("Incoming inspection refused or failed")
         if _vanished(child):
             return _Resolved(code="folder_missing", hidden=True)
         if isinstance(exc, adopt.AdoptionRefused):
@@ -918,7 +925,13 @@ def _receive_worker(
                         progress=progress,
                     )
                 except adopt.AdoptionRefused as exc:
-                    LOG.exception("Incoming adoption refused")
+                    if exc.__cause__ is None and exc.code not in {
+                        "configuration",
+                        "adoption_residue",
+                    }:
+                        LOG.info("Incoming adoption refused (%s): %r", exc.code, str(exc))
+                    else:
+                        LOG.exception("Incoming adoption refused")
                     state.settle.refused(
                         config.incoming, body.folder_id, number, exc.code, known=True
                     )

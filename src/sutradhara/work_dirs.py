@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
+from sutradhara.api.sources import DEFAULT_LANDING_ROOT as _DEFAULT_GRPC_LANDING_ROOT
 from sutradhara.structured_logs import emit_structured_event
 
 _MARKER = ".sutradhara-work"
@@ -38,6 +39,24 @@ def _work_root() -> Path:
             "SUTRA_BUNDLE_WORK_DIR must be an absolute existing directory "
             f"that is not a symbolic link and has no '..' component, not {value!r}"
         )
+    areas = [("default gRPC landing", _DEFAULT_GRPC_LANDING_ROOT)]
+    for setting in (
+        "SUTRA_RECEIVE_LANDING_ROOT",
+        "SUTRADHARA_RETENTION_LANDING_ROOTS",
+        "SUTRADHARA_RETENTION_TOMBSTONE_ROOT",
+        "SUTRA_INCOMING_ROOT",
+        "SUTRA_SHARE_ROOT",
+    ):
+        raw = os.environ.get(setting, "")
+        values = raw.split(os.pathsep) if setting == "SUTRADHARA_RETENTION_LANDING_ROOTS" else [raw]
+        areas.extend((setting, Path(area)) for area in values if area)
+    real_root = Path(os.path.realpath(root))
+    for setting, area in areas:
+        real_area = Path(os.path.realpath(area))
+        if real_root.is_relative_to(real_area):
+            raise ValueError(
+                f"SUTRA_BUNDLE_WORK_DIR must not be at or beneath {setting} ({area}), not {value!r}"
+            )
     return root
 
 

@@ -721,3 +721,107 @@ def test_fix1_dotdot_setting_is_rejected(
         ]
     assert sorted(tmp_path.rglob("*")) == before
     assert sorted(temp_root.rglob("*")) == temporary_before
+
+
+_U11_AREA_SOURCES = (
+    "SUTRADHARA_RETENTION_LANDING_ROOTS",
+    "SUTRA_RECEIVE_LANDING_ROOT",
+    "SUTRADHARA_RETENTION_TOMBSTONE_ROOT",
+    "SUTRA_INCOMING_ROOT",
+    "SUTRA_SHARE_ROOT",
+    "default gRPC landing",
+)
+
+
+def _u11_delivery_area(tmp_path, monkeypatch, source):
+    """Isolate the protected-area union, including a default the base lacks a seam for."""
+    for setting in _U11_AREA_SOURCES[:-1]:
+        monkeypatch.delenv(setting, raising=False)
+    default = tmp_path / "default-landing"
+    monkeypatch.setattr(work_dirs, "_DEFAULT_GRPC_LANDING_ROOT", default, raising=False)
+    area = default if source == "default gRPC landing" else tmp_path / source.lower()
+    area.mkdir()
+    if source == "SUTRADHARA_RETENTION_LANDING_ROOTS":
+        first = tmp_path / "first-retention-landing"
+        monkeypatch.setenv(source, os.pathsep.join((str(first), str(area))))
+    elif source != "default gRPC landing":
+        monkeypatch.setenv(source, str(area))
+    if source in ("SUTRA_RECEIVE_LANDING_ROOT", "default gRPC landing"):
+        monkeypatch.setenv("SUTRADHARA_RETENTION_LANDING_ROOTS", str(tmp_path / "other-retention"))
+    if source == "default gRPC landing":
+        monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(tmp_path / "other-receive"))
+    return area
+
+
+@pytest.mark.parametrize("source", _U11_AREA_SOURCES)
+@pytest.mark.parametrize("placement", ["equal", "beneath", "parent-link"])
+def test_u11_delivery_area_refuses_work_root(tmp_path, monkeypatch, source, placement):
+    """No explicit work directory may live at or beneath any delivery area."""
+    area = _u11_delivery_area(tmp_path, monkeypatch, source)
+    if placement == "equal":
+        root = area
+    else:
+        (area / "work").mkdir()
+        parent = area
+        if placement == "parent-link":
+            parent = tmp_path / "outside-link"
+            parent.symlink_to(area, target_is_directory=True)
+        root = parent / "work"
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
+    with (
+        pytest.raises(ValueError, match="SUTRA_BUNDLE_WORK_DIR") as caught,
+        work_dirs.bundle_work_dir("sutradhara-bundle-u11-"),
+    ):
+        pass
+    assert "SUTRA_BUNDLE_WORK_DIR" in str(caught.value)
+    assert source in str(caught.value)
+    assert str(area) in str(caught.value)
+    assert list(tmp_path.rglob("sutradhara-bundle-*")) == []
+
+
+@pytest.mark.parametrize("source", _U11_AREA_SOURCES)
+def test_u11_delivery_area_sibling_is_accepted(tmp_path, monkeypatch, source):
+    """A sibling is outside the protected area even with the same parent."""
+    area = _u11_delivery_area(tmp_path, monkeypatch, source)
+    root = tmp_path / "work"
+    root.mkdir()
+    assert root.parent == area.parent
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
+    with work_dirs.bundle_work_dir("sutradhara-bundle-u11-") as raw:
+        assert Path(raw).parent == root
+        assert Path(raw).is_dir()
+    assert list(root.iterdir()) == []
+
+
+def test_u11_sweep_leaves_work_in_delivery_area(tmp_path, monkeypatch, events):
+    """An invalid work setting leaves marked leftovers untouched and reports why."""
+    source = "SUTRA_RECEIVE_LANDING_ROOT"
+    area = _u11_delivery_area(tmp_path, monkeypatch, source)
+    root = area / "work"
+    root.mkdir()
+    leftover = _marked(root / "sutradhara-bundle-leftover")
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
+    assert work_dirs.sweep_leftover_work_dirs() == []
+    assert leftover.is_dir()
+    (event,) = events
+    assert event[0] == "bundle_work_dir_left"
+    assert event[1]["reason"] == "invalid-setting"
+    assert event[1]["path"] == str(root)
+    assert all(text in event[1]["error"] for text in ("SUTRA_BUNDLE_WORK_DIR", source, str(area)))
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_u11_default_tempdir_inside_delivery_area_is_unchanged(tmp_path, monkeypatch, value):
+    """Only an explicit nonempty setting is subject to the delivery-area guard."""
+    area = _u11_delivery_area(tmp_path, monkeypatch, "SUTRA_RECEIVE_LANDING_ROOT")
+    root = area / "temporary"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    if value is None:
+        monkeypatch.delenv("SUTRA_BUNDLE_WORK_DIR", raising=False)
+    else:
+        monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", value)
+    with work_dirs.bundle_work_dir("sutradhara-bundle-u11-") as raw:
+        assert Path(raw).parent == root
+        assert Path(raw).is_dir()
+    assert list(root.iterdir()) == []
