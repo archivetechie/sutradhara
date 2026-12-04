@@ -607,7 +607,8 @@ class _Report:
         if camera_proxies:
             out.append("camera proxies given no preview, by the current rules:")
             out.extend(
-                f"  {rule}: {camera_proxies[rule]} file(s)" for rule in sorted(camera_proxies)
+                f"  {_display(rule)}: {camera_proxies[rule]} file(s)"
+                for rule in sorted(camera_proxies)
             )
         out.append(f"free space of the preview store: {free}")
         return out

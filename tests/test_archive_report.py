@@ -1534,7 +1534,7 @@ def test_cam_f4e_camera_proxy_rules_in_name_order(
                     "original_folder": "CLIP",
                     "original_name": "{stem}",
                 }
-                for name, folder in (("zeta", "SUB"), ("alpha", "ALT"))
+                for name, folder in (("zeta", "SUB"), ("alpha", "ALT"), ("cam-----end", "PRX"))
             ]
         ),
     )
@@ -1542,7 +1542,7 @@ def test_cam_f4e_camera_proxy_rules_in_name_order(
     try:
         with session_scope(engine) as session:
             intake = _add_intake(session, "two-rules-camera")
-            for folder, stem in (("SUB", "A"), ("ALT", "B")):
+            for folder, stem in (("SUB", "A"), ("ALT", "B"), ("PRX", "C")):
                 _add_item(session, intake, f"{folder}/{stem}S03.MP4", 2_000_000)
                 _add_item(session, intake, f"CLIP/{stem}.MP4", 20_000_000)
     finally:
@@ -1554,8 +1554,12 @@ def test_cam_f4e_camera_proxy_rules_in_name_order(
     free = next(
         i for i, line in enumerate(section) if line.startswith("  free space of the preview store:")
     )
-    assert section[free - 3 : free] == [
+    # A valid rule name with a run of five hyphens is shortened, so the kit's pack keeps the line.
+    shown = section[free - 4 : free]
+    assert shown == [
         "  camera proxies given no preview, by the current rules:",
         "    alpha: 1 file(s)",
+        "    cam---end: 1 file(s)",
         "    zeta: 1 file(s)",
     ]
+    assert [line for line in shown if KIT_DROPS.search(line)] == []
