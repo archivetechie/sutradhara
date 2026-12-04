@@ -780,10 +780,11 @@ def test_u11_delivery_area_refuses_work_root(tmp_path, monkeypatch, source, plac
 
 
 @pytest.mark.parametrize("source", _U11_AREA_SOURCES)
-def test_u11_delivery_area_sibling_is_accepted(tmp_path, monkeypatch, source):
-    """A sibling is outside the protected area even with the same parent."""
+@pytest.mark.parametrize("sibling", ["work", "<area>2"])
+def test_u11_delivery_area_sibling_is_accepted(tmp_path, monkeypatch, source, sibling):
+    """A sibling is outside the protected area even with the same parent or a shared name prefix."""
     area = _u11_delivery_area(tmp_path, monkeypatch, source)
-    root = tmp_path / "work"
+    root = tmp_path / (area.name + "2" if sibling == "<area>2" else sibling)
     root.mkdir()
     assert root.parent == area.parent
     monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(root))
@@ -825,3 +826,12 @@ def test_u11_default_tempdir_inside_delivery_area_is_unchanged(tmp_path, monkeyp
         assert Path(raw).parent == root
         assert Path(raw).is_dir()
     assert list(root.iterdir()) == []
+
+
+def test_default_landing_roots_agree():
+    """The work-root guard's default landing area is the one the gRPC server commands default to."""
+    from sutradhara.api import sources
+    from sutradhara.grpc import server
+
+    assert work_dirs._DEFAULT_GRPC_LANDING_ROOT == sources.DEFAULT_LANDING_ROOT
+    assert sources.DEFAULT_LANDING_ROOT == server.DEFAULT_LANDING_ROOT
