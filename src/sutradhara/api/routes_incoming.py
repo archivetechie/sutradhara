@@ -907,36 +907,41 @@ def start_incoming_watch_loop(
                         else:
                             code = f"exception_{type(exc).__name__}"
                             exc_info = exc
-                    if outcome == "completed":
-                        completed += 1
-                        failures.pop(above, None)
-                        pending.extend((child, False) for child in children)
-                    elif outcome == "interrupted":
-                        restarts += 1
-                        pending.appendleft((above, True))
-                    elif outcome == "stopped":
-                        reason = "stop"
-                        break
-                    else:
-                        if code == "folder_missing":
-                            vanished += 1
+                    try:
+                        if outcome == "completed":
+                            completed += 1
+                            failures.pop(above, None)
+                            pending.extend((child, False) for child in children)
+                        elif outcome == "interrupted":
+                            restarts += 1
+                            pending.appendleft((above, True))
+                        elif outcome == "stopped":
+                            reason = "stop"
+                            break
                         else:
-                            failed += 1
-                            codes = failures.setdefault(above, set())
-                            if code not in codes:
-                                LOG.warning(
-                                    "Incoming watch level %r failed: %s",
-                                    above,
-                                    code,
-                                    exc_info=exc_info,
-                                )
-                                codes.add(code)
+                            if code == "folder_missing":
+                                vanished += 1
+                            else:
+                                failed += 1
+                                codes = failures.setdefault(above, set())
+                                if code not in codes:
+                                    LOG.warning(
+                                        "Incoming watch level %r failed: %s",
+                                        above,
+                                        code,
+                                        exc_info=exc_info,
+                                    )
+                                    codes.add(code)
+                    finally:
+                        exc_info = None
                     if stop.is_set():
                         reason = "stop"
                         break
             except Exception:
                 LOG.warning("Incoming watch pass_failure", exc_info=True)
                 reason = "pass_failure"
+            if stop.is_set():
+                reason = "stop"
             if reason == "complete":
                 failures = {level: codes for level, codes in failures.items() if level in visited}
                 configuration_failures.clear()

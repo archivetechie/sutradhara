@@ -2412,21 +2412,23 @@ def _iw_policy(site, team):
         session.get(ArtifactClassPolicyRecord, "original").handover_team_root = str(team)
 
 
-def _iw_levels(monkeypatch):
+def _iw_levels(monkeypatch, *, trace=None):
     levels = []
     original = incoming._sample_level
 
     def sample(config, store, above, *args, **kwargs):
         if _iw_thread():
             levels.append(above)
+            if trace is not None:
+                trace.append(("sample", above))
         return original(config, store, above, *args, **kwargs)
 
     monkeypatch.setattr(incoming, "_sample_level", sample)
     return levels
 
 
-def _iw_preflights(monkeypatch):
-    calls = []
+def _iw_preflights(monkeypatch, *, trace=None):
+    calls = [] if trace is None else trace
     configure, dates = incoming._configuration, incoming._check_handover_date_settings
 
     def configuration(engine, *, log=True):
@@ -2613,16 +2615,19 @@ def test_iw_t3_receive_interrupts_after_pacing(watch_site, app, client, monkeypa
         incoming._enumerate,
     )
     sampling = [False]
+    attempts = []
 
     def adoption(*args, **kwargs):
         entered.set()
         assert release.wait(12)
         return real_adopt(*args, **kwargs)
 
-    def sample(*args, **kwargs):
+    def sample(config, store, above, *args, **kwargs):
         sampling[0] = _iw_thread()
+        if sampling[0]:
+            attempts.append(("sample", above))
         try:
-            return real_sample(*args, **kwargs)
+            return real_sample(config, store, above, *args, **kwargs)
         finally:
             sampling[0] = False
 
@@ -2657,7 +2662,7 @@ def test_iw_t3_receive_interrupts_after_pacing(watch_site, app, client, monkeypa
     monkeypatch.setattr(incoming, "make_read_only_engine", engine)
     monkeypatch.setattr(incoming, "_resolve", resolve)
     monkeypatch.setattr(incoming, "_enumerate", enumerate_level)
-    preflights = _iw_preflights(monkeypatch)
+    _iw_preflights(monkeypatch, trace=attempts)
     started_receive = [False]
     slot_witness = []
     with ExitStack() as requests:
@@ -2699,7 +2704,14 @@ def test_iw_t3_receive_interrupts_after_pacing(watch_site, app, client, monkeypa
                 assert resolutions == [(survivor.name,), (survivor.name,)]
                 assert driver.waits == [7, 1, 60]
                 assert len(level_engines) == 2
-                assert preflights == ["configuration", "date", "configuration", "date"]
+                assert attempts == [
+                    "configuration",
+                    "date",
+                    ("sample", ()),
+                    "configuration",
+                    "date",
+                    ("sample", ()),
+                ]
                 assert state.settle.entries[site.source.parent, site.source.name].revision is None
                 (record,) = _iw_records(caplog)
                 assert "end=complete" in record.getMessage()
@@ -2772,11 +2784,12 @@ def test_iw_t3_stop_alone_releases_wait(watch_site, app, monkeypatch, caplog, ki
     levels = _iw_levels(monkeypatch)
     publications = _iw_publications(monkeypatch, app)
     returned = []
+    real_wait = incoming._watch_wait
 
     def wait(stop, duration):
         if duration == seconds:
             entered.set()
-            returned.append(stop.wait())
+            returned.append(real_wait(stop, duration))
             return returned[-1]
         return False
 
@@ -3153,12 +3166,15 @@ def test_iw_t4g_breadth_first_depth_and_preflight_order(
     """T4(f,g): one configuration/date pair per level, in breadth-first order."""
     pin_clock(monkeypatch, settle=60)
     _iw_tree(watch_site, nested_b=False)
-    levels = _iw_levels(monkeypatch)
-    preflights = _iw_preflights(monkeypatch)
+    attempts = []
+    levels = _iw_levels(monkeypatch, trace=attempts)
+    _iw_preflights(monkeypatch, trace=attempts)
     with _iw_loop(monkeypatch, app, depth=depth) as driver:
         _iw_pass(driver)
         assert levels == expected
-        assert preflights == [item for _ in expected for item in ("configuration", "date")]
+        assert attempts == [
+            item for above in expected for item in ("configuration", "date", ("sample", above))
+        ]
         assert driver.waits == [60]
 
 
@@ -3262,3 +3278,31 @@ def test_iw_t5_operator_refusal_preserves_viewer_clock(watch_site, app, client, 
         assert valid["state"] == "ready"
         assert valid["eligible"] is True
         assert publications[-1][0] == "request"
+
+
+def test_iw_f1_preflight_stop_wins_pass_reason(watch_site, app, monkeypatch, caplog):
+    """An in-pass stop wins over a configuration failure without hiding its diagnostic."""
+    pin_clock(monkeypatch, settle=60)
+    caplog.set_level(logging.INFO, logger=incoming.LOG.name)
+    monkeypatch.delenv("SUTRA_INCOMING_ROOT")
+    original = incoming._configuration
+    stops = Queue()
+    reads = []
+
+    def configuration(engine, *, log=True):
+        reads.append(log)
+        stops.get(timeout=10).set()
+        return original(engine, log=log)
+
+    monkeypatch.setattr(incoming, "_configuration", configuration)
+    with _iw_loop(monkeypatch, app, depth=1, wait=lambda stop, seconds: stop.is_set()) as driver:
+        stops.put(driver.stop)
+        driver.thread.join(5)
+        assert not driver.thread.is_alive()
+        assert reads == [False]
+        (record,) = _iw_records(caplog)
+        assert "end=stop" in record.getMessage()
+        (warning,) = _iw_records(caplog, "Incoming watch configuration_failure")
+        assert warning.levelno == logging.WARNING
+        assert "Check SUTRA_INCOMING_ROOT." in warning.getMessage()
+        assert driver.waits == []

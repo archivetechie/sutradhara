@@ -744,7 +744,6 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
                     "grpc.start",
                     "landing.sweep",
                     "registry.sweep",
-                    "incoming.watch",
                     "fd.bind",
                     "Config",
                     "load_app",
@@ -752,6 +751,7 @@ def test_shutdown_pending_boundaries(tmp_path, monkeypatch):
                     "run",
                     "grpc.wait_for_termination",
                 )
+                + (("incoming.watch",) if route in ("fd", "tcp") else ())
             )
             expected_owned = set()
             if boundary not in ("factory", "landing.mkdir"):
@@ -1092,9 +1092,27 @@ def test_shutdown_server_handoff_and_wait(tmp_path, monkeypatch):
         assert "attach.before" not in row.calls
 
 
-@pytest.mark.parametrize(("setting", "field", "default", "low", "high"), WATCH_SETTINGS)
 @pytest.mark.parametrize(
-    "value", [None, "low", "high", "", "below", "above", "+1", "1.5", " 1", "1e3", "inf", "nan"]
+    ("value", "setting", "field", "default", "low", "high"),
+    [
+        (value, *setting)
+        for value in (
+            None,
+            "low",
+            "high",
+            "",
+            "below",
+            "above",
+            "+1",
+            "1.5",
+            " 1",
+            "1e3",
+            "inf",
+            "nan",
+        )
+        for setting in WATCH_SETTINGS
+    ]
+    + [pytest.param("leading_zeroes", *WATCH_SETTINGS[0], id="depth-leading-zeroes")],
 )
 def test_incoming_watch_settings_before_startup(
     tmp_path, monkeypatch, setting, field, default, low, high, value
@@ -1105,9 +1123,13 @@ def test_incoming_watch_settings_before_startup(
 
     for name, *_ in WATCH_SETTINGS:
         monkeypatch.delenv(name, raising=False)
-    raw = {"low": str(low), "high": str(high), "below": str(low - 1), "above": str(high + 1)}.get(
-        value, value
-    )
+    raw = {
+        "low": str(low),
+        "high": str(high),
+        "below": str(low - 1),
+        "above": str(high + 1),
+        "leading_zeroes": "0" * 4400 + "2",
+    }.get(value, value)
     if raw is not None:
         monkeypatch.setenv(setting, raw)
     calls = []
@@ -1121,15 +1143,14 @@ def test_incoming_watch_settings_before_startup(
     monkeypatch.setattr(serve.ServerShutdown, "install", lambda self: calls.append("install"))
     monkeypatch.setattr(serve.ServerShutdown, "restore", lambda self: calls.append("restore"))
     result = CliRunner().invoke(cli, ["serve", "--landing-root", str(tmp_path / "landing")])
-    if value in (None, "low", "high"):
+    if value in (None, "low", "high", "leading_zeroes"):
         assert result.exception is sentinel
         assert calls == ["install", "engine", "restore"]
         parsed = serve._incoming_watch_settings()
+        expected = 2 if value == "leading_zeroes" else default if raw is None else int(raw)
         for name, attr, fallback, *_ in WATCH_SETTINGS:
-            assert getattr(parsed, attr) == (
-                int(raw) if name == setting and raw is not None else fallback
-            )
-        assert getattr(parsed, field) == (default if raw is None else int(raw))
+            assert getattr(parsed, attr) == (expected if name == setting else fallback)
+        assert getattr(parsed, field) == expected
     else:
         assert result.exit_code == 2
         assert setting in result.output

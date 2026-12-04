@@ -54,7 +54,7 @@ def _incoming_watch_settings() -> _WatchSettings:
         try:
             if re.fullmatch(r"[0-9]+", raw) is None:
                 raise ValueError("not an unsigned decimal integer")
-            value = int(raw)
+            value = int(raw.lstrip("0") or "0")
             if not minimum <= value <= maximum:
                 raise ValueError("out of range")
         except ValueError:
