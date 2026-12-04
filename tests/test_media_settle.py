@@ -130,7 +130,7 @@ def test_u11_b_t2_only_daemon_fence_refusals_settle(text):
 
 @pytest.mark.parametrize("first_settles", [True, False], ids=["first-fence", "first-other"])
 def test_u11_b_t2_first_complete_wrapper_wins(first_settles):
-    """With two complete wrappers, only the first one's refusal is read."""
+    """Two complete wrappers: a settling first gives its own operation; a non-fence first never settles."""
     from sutradhara.media_readiness import is_settling, settling_operation_id
 
     fence = (
