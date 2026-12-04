@@ -1,18 +1,51 @@
 """Recognise Remanence's temporary media-readiness fence refusals.
 
-The window and the copy-projection funnel share these fragments so a settling
-tape can be watched without rebuilding a sealed batch or counting a failed try.
+The window and the copy-projection funnel share this match so a settling tape
+can be watched without rebuilding a sealed batch or counting a failed try. Only
+the first backend wrapper can introduce the FAILED_PRECONDITION fence refusal;
+state and operation tokens are read from the remainder of that refusal.
+
+Text before the wrapper is Sutradhara's own prefix and configuration (pool name).
+An endpoint whose repr uses double quotes, or an action phrase containing
+anything other than ASCII letter-words separated by single spaces, never
+matches: the safe direction is to count the failure.
+
+A whole forged wrapper sentence in, for example, a configured path cannot be
+distinguished. Neither can a genuine write-session wrapper whose non-RPC
+exception's str(exc) begins with the status and fence phrase. Closing these
+residuals needs the daemon's remanence-readiness-operation-bin trailing metadata
+carried into the condition record, beyond this text-only match. The daemon's
+appended wait-outcome branch first needs to preserve that metadata too.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
+
+_WRAPPER = re.compile(r"Remanence [A-Za-z.]+(?: [A-Za-z.]+)* at '[^']*' failed: ")
+_FENCE = re.compile(
+    r"FAILED_PRECONDITION: [A-Za-z]+(?: [A-Za-z]+)* (?:is )?blocked by "
+    r"(?:active )?media-readiness fence "
+)
+
+
+def _refusal_tokens(text: str) -> list[str]:
+    """Read only the refusal immediately following the first backend wrapper."""
+    wrapper = _WRAPPER.search(text)
+    if wrapper is None:
+        return []
+    detail = text[wrapper.end() :]
+    fence = _FENCE.match(detail)
+    return [] if fence is None else detail[fence.end() :].split()
 
 
 def is_settling(text: str) -> bool:
-    """Match either refusal form, using only the fence and retryable states."""
-    return "media-readiness fence" in text and (
-        "state=media_initializing" in text or "state=becoming_ready" in text
+    """Match any settling state token after the backend's own fence refusal."""
+    return any(
+        token.startswith(("state=", "media_readiness_state="))
+        and token.partition("=")[2].rstrip(":;,") in ("media_initializing", "becoming_ready")
+        for token in _refusal_tokens(text)
     )
 
 
@@ -20,10 +53,10 @@ def settling_operation_id(text: str) -> str | None:
     """Return the first operation value as a canonical UUID, only if settling."""
     if not is_settling(text):
         return None
-    _, marker, tail = text.partition("operation=")
-    if not marker or not tail or tail[0].isspace():
-        return None
-    try:
-        return str(uuid.UUID(tail.split(maxsplit=1)[0]))
-    except (ValueError, IndexError):
-        return None
+    for token in _refusal_tokens(text):
+        if token.startswith("operation="):
+            try:
+                return str(uuid.UUID(token.partition("=")[2]))
+            except ValueError:
+                return None
+    return None

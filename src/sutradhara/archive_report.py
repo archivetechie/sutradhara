@@ -324,7 +324,10 @@ class _Report:
             out.append(f"  {_short(bundle_id)}: {row.condition}, attempts {row.attempt_count}")
             # On its own line: a message the pack's filter drops must not take
             # the batch's line with it.
-            out.append(f"    {row.reason or 'no reason'}: {row.message or 'no message'}")
+            out.append(
+                f"    {_display(row.reason or 'no reason')}: "
+                f"{_display(row.message or 'no message')}"
+            )
             if row.condition == CONDITION_BLOCKED:
                 out.append(
                     "    after the cause is fixed: sutra reconcile bundle_copy --reopen-blocked"
@@ -510,7 +513,7 @@ class _Report:
             ).first()
             if newest is not None:
                 reasons = (newest.detail or {}).get("reasons") or []
-                out.extend(f"    reason: {reason}" for reason in reasons)
+                out.extend(f"    reason: {_display(reason)}" for reason in reasons)
             skipped_seen |= self._skipped(intake, out)
         if skipped_seen:
             out.append(
@@ -567,7 +570,7 @@ class _Report:
                     blocked.append(
                         f"blocked: item {item_id} of {_delivery(intake.intake_id, intake)}"
                     )
-                    blocked.append(f"  {row.message or 'no message'}")
+                    blocked.append(f"  {_display(row.message or 'no message')}")
         out = ["previews waiting, by state:"]
         for state in sorted(files):
             text = f"  {state}: {files[state]} file(s), {_size(sizes[state])}"
@@ -891,7 +894,8 @@ def _failure_lines(line: _WindowLine) -> list[str]:
 def _delivery(intake_id: str | None, intake: Intake | None) -> str:
     """A delivery by the handle that survives the pack's filter, then its id."""
     label = None if intake is None else intake.label
-    return f"{label or _short(intake_id or 'unknown delivery')} ({intake_id})"
+    handle = _display(label) if label else _short(intake_id or "unknown delivery")
+    return f"{handle} ({intake_id})"
 
 
 def _short(identifier: str) -> str:
