@@ -72,7 +72,7 @@ from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import occurrence_coverage
 from sutradhara.rem_archive_cli import visible_escapes
-from sutradhara.retention import retention_status
+from sutradhara.retention import HANDOVER_WAITS, retention_status
 
 _PREVIEW_FACT = "preview-v1"
 _BUNDLE_COPY_DOMAIN = "bundle_copy"
@@ -527,7 +527,11 @@ class _Report:
             ).first()
             if newest is not None:
                 reasons = (newest.detail or {}).get("reasons") or []
-                out.extend(f"    reason: {_display(reason)}" for reason in reasons)
+                for reason in reasons:
+                    text = _display(reason)
+                    if isinstance(reason, str) and reason in HANDOVER_WAITS:
+                        text += f": {HANDOVER_WAITS[reason][0]}"
+                    out.append(f"    reason: {text}")
             skipped_seen |= self._skipped(intake, out)
         if skipped_seen:
             out.append(

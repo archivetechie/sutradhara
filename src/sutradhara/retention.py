@@ -1572,6 +1572,19 @@ def _share_hold(exc: BaseException, prefix: str) -> str:
     return f"{prefix}:{exc}"
 
 
+# Operator-facing text for rename holds that the hand-over retries each pass.
+HANDOVER_WAITS: dict[str, tuple[str, str]] = {
+    "handover-rename:EBUSY": (
+        "Folder in use on the share; will retry.",
+        "Nothing to do now: the next hand-over pass tries again. If it stays held, close any file or window open inside the folder.",
+    ),
+    "handover-rename:EACCES": (
+        "The file server refused the move: usually a file or window open inside the folder, otherwise a rights problem; will retry.",
+        "Close any file or window open inside the folder. If it stays held, ask the archive administrator to check the rights.",
+    ),
+}
+
+
 def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | None, list[str]]:
     """G4's checks of the held folder and the team root, then G3's items 2-5."""
     holds: list[str] = []
