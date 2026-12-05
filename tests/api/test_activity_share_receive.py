@@ -375,7 +375,7 @@ def assert_start_observations(label, observations, expected):
 
 
 def test_s3_ta_one_start_through_catalogue(client, site, monkeypatch):
-    """A production Receive keeps adoption's instant across six API observations."""
+    """Report six API starts plus sentinel and column against adoption's instant."""
     pin_clocks(monkeypatch)
     body = receive_body(client, site)
     proofs = []
@@ -392,10 +392,10 @@ def test_s3_ta_one_start_through_catalogue(client, site, monkeypatch):
             release.set()
     assert output[0].json()["status"] == "adopted"
     observations.update(finish_share_watch(site, monkeypatch, identifier, proofs))
-    sentinel = _sentinel_time(site.landing / identifier)
+    observations["sentinel"] = _sentinel_time(site.landing / identifier).isoformat()
     stored = _start(site.engine, identifier)
-    assert len(observations) == 6
-    assert sentinel == stored == ADOPTION
+    observations["stored"] = stored.isoformat() if stored is not None else None
+    assert len(observations) == 8
     assert all(before == after for before, after in proofs), "GETs changed rows or delivery files"
     assert_start_observations("TA", observations, ADOPTION)
 
@@ -600,6 +600,8 @@ def test_t1e_republished_id_removes_old_failure(client, site, app, monkeypatch):
 
 def test_t1e_successful_retry_has_its_own_start(client, site, app, monkeypatch):
     """A reused id publishes a new attempt instant and carries it through real registration."""
+    # Both attempts must stay on the forced ID's 4 December day.
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "UTC")
     pin_clocks(monkeypatch)
     body = receive_body(client, site)
     monkeypatch.setattr(adopt, "_mint_intake_id", lambda *args: ID)

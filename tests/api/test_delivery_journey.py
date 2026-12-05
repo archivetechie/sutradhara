@@ -166,6 +166,8 @@ def _receive_events(payload: dict[str, Any]) -> list[str]:
 )
 def test_s3_catalogue_receive_start_sources(api_engine, tmp_path, monkeypatch, kind, stored, grpc):
     """Both catalogue routes project one stored start; gRPC always wins for Mac rows."""
+    # The midnight-UTC sentinel must be valid on the ID's 1 December day.
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "UTC")
     identifier = "20261201-ada-s3"
     root = tmp_path / "landing"
     child = root / identifier
