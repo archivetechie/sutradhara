@@ -1,8 +1,8 @@
 """Read-model query for the operator-console activity view.
 
-The activity API is a monitoring surface over durable gRPC receive state. It
-does not create catalog rows or add new storage; fields without an existing
-durable source are returned as ``None`` so the console can render them honestly.
+The activity API monitors durable gRPC receives and current share Receives.
+Share rows are rebuilt from worker snapshots and landing files on every request;
+catalogue ownership and validated markers resolve them without adding storage.
 """
 
 from __future__ import annotations
@@ -10,15 +10,23 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import stat
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, union_all
 
+from sutradhara import intake
 from sutradhara.api.routes_devices import _receive_progress_payload
+from sutradhara.api.routes_incoming import ADOPTION_FAILED_ATTENTION
+from sutradhara.catalog.models import Intake
 from sutradhara.catalog.session import make_session_factory
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.status import intake_status
+from sutradhara.intake_watch import TERMINAL_MARKERS
+from sutradhara.verification_progress import VERIFICATION_PROGRESS_NAME, read_verification_progress
+from sutradhara_receive import ReceiveError, read_bag_info
 
 MAX_ACTIVITY_ROWS = 200
 MIN_ACTIVITY_DAYS = 1
@@ -41,8 +49,10 @@ def read_activity(
     days: int = 7,
     now: dt.datetime | None = None,
     progress_registry: ReceiveProgressRegistry | None = None,
+    share_receive: dict[str, Any] | None = None,
+    landing_root: Path | None = None,
 ) -> dict[str, object]:
-    """Return the ``GET /api/activity`` read model from durable receive state."""
+    """Return durable gRPC activity and this poll's current share observations."""
 
     if days < MIN_ACTIVITY_DAYS or days > MAX_ACTIVITY_DAYS:
         raise ValueError(f"days must be between {MIN_ACTIVITY_DAYS} and {MAX_ACTIVITY_DAYS}")
@@ -68,11 +78,17 @@ def read_activity(
         reverse=True,
     )
     modeled_rows = [_activity_row(row) for row, _started in ordered_window]
-    intakes = modeled_rows[:MAX_ACTIVITY_ROWS]
+    share_rows, memory_order = _share_activity_rows(engine, share_receive, landing_root)
+    intakes = _merge_activity_rows(modeled_rows, share_rows, memory_order)
+    grpc_by_id = {row.intake_id: row for row, _started in ordered_window}
     registry = progress_registry if progress_registry is not None else ReceiveProgressRegistry()
     # Use the status already observed for this row, and read progress only after
     # the cap. The existing helper owns all ledger/live/sidecar counter semantics.
-    for (row, _started), item in zip(ordered_window[:MAX_ACTIVITY_ROWS], intakes, strict=True):
+    for item in intakes:
+        identifier = str(item["intakeId"])
+        if identifier not in grpc_by_id:
+            continue
+        row = grpc_by_id[identifier]
         status = str(item["status"])
         stage = (
             "copying_in"
@@ -127,6 +143,8 @@ def _activity_row(row: grpc_store.GrpcIntake) -> dict[str, object]:
         "bytesTotal": receipt_bytes,
         "bytesReceived": receipt_bytes,
         "errors": errors,
+        "checkPass": None,
+        "attention": None,
     }
 
 
@@ -246,3 +264,280 @@ def _aware(value: dt.datetime) -> dt.datetime:
 
 def _iso(value: dt.datetime) -> str:
     return _aware(value).isoformat()
+
+
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    """Observe a real directory, preserving lookup errors for the calling step."""
+    found = path.lstat()
+    if not stat.S_ISDIR(found.st_mode):
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _marker_observation(path: Path, identity: tuple[int, int]) -> str:
+    """Validate positive markers against this step's opening directory identity.
+
+    An error on one marker does not hide a later positive marker. Identity
+    lookup errors propagate so disk and memory callers can apply their distinct
+    dispositions without turning an indeterminate lookup into absence.
+    """
+    indeterminate = False
+    for name in TERMINAL_MARKERS:
+        try:
+            (path / name).stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.debug("indeterminate share marker at %s", path / name, exc_info=True)
+            indeterminate = True
+        else:
+            return "terminal" if _directory_identity(path) == identity else "replaced"
+    return "indeterminate" if indeterminate else "absent"
+
+
+def _share_start(path: Path) -> str | None:
+    """Apply the catalogue's sentinel start rule; damage leaves an undated row."""
+    try:
+        if not stat.S_ISREG((path / "intake.json").stat().st_mode):
+            return None
+        start = intake._sentinel_receive_start(path.name, intake._read_json(path / "intake.json"))
+        return _iso(start) if start is not None else None
+    except Exception:
+        logger.debug("failed to date share delivery at %s", path, exc_info=True)
+        return None
+
+
+def _share_row(
+    identifier: str,
+    *,
+    label: str | None,
+    operator: str | None,
+    artifactclass: str | None,
+    started_at: str | None,
+    check_pass: int,
+    bytes_done: int | None = None,
+    bytes_total: int | None = None,
+    failed: bool = False,
+    failed_at: str | None = None,
+) -> dict[str, Any]:
+    """Build the fixed share wire shape for this request's observation."""
+    return {
+        "intakeId": identifier,
+        "batchLabel": label,
+        "sourceLabel": "share",
+        "deviceId": None,
+        "operator": operator,
+        "artifactclass": artifactclass,
+        "status": "receive_failed"
+        if failed and check_pass == 1
+        else "check_failed"
+        if failed
+        else "verifying",
+        "startedAt": started_at,
+        "completedAt": failed_at,
+        "bytesTotal": bytes_total,
+        "bytesReceived": None,
+        "errors": [],
+        "journeyStage": "needs_attention" if failed else "checking",
+        "checkPass": check_pass,
+        "progress": None
+        if failed
+        else {
+            "bytesReceived": None,
+            "bytesTotal": None,
+            "verificationBytesVerified": bytes_done,
+            "verificationBytesTotal": bytes_total,
+        },
+        "attention": (
+            dict(ADOPTION_FAILED_ATTENTION)
+            if check_pass == 1
+            else {
+                "code": "receive_check_failed",
+                "reason": "The second check of this delivery failed; it is retried automatically.",
+                "next_action": "If it keeps failing, ask the archive administrator.",
+            }
+        )
+        if failed
+        else None,
+    }
+
+
+def _owned_share_ids(engine: Engine, candidates: set[str]) -> set[str]:
+    """Read both owner tables afresh with at most 500 total binds per statement."""
+    if not candidates:
+        return set()
+    identifiers = sorted(candidates)
+    owners = union_all(select(Intake.intake_id), select(grpc_store.GrpcIntake.intake_id)).subquery()
+    owned: set[str] = set()
+    with make_session_factory(engine)() as session:
+        for offset in range(0, len(identifiers), 500):
+            chunk = identifiers[offset : offset + 500]
+            owned.update(
+                session.scalars(select(owners.c.intake_id).where(owners.c.intake_id.in_(chunk)))
+            )
+    return owned
+
+
+def _share_activity_rows(
+    engine: Engine,
+    share_receive: dict[str, Any] | None,
+    landing_root: Path | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Rebuild share candidates in scan order, retaining nothing beyond this GET."""
+    live = share_receive.get("live") if share_receive is not None else None
+    failures = sorted(
+        share_receive.get("failed", []) if share_receive is not None else [],
+        key=lambda item: item["failed_at"],
+        reverse=True,
+    )
+    memory_order = ([live["intake_id"]] if live is not None else []) + [
+        entry["intake_id"] for entry in failures
+    ]
+    disk: dict[str, tuple[Path, tuple[int, int], dict[str, Any]]] = {}
+    terminal: set[str] = set()
+    children: list[Path] = []
+    if landing_root is not None:
+        try:
+            children = list(landing_root.iterdir())
+        except OSError:
+            logger.debug("failed to list share landing root %s", landing_root, exc_info=True)
+    for child in children:
+        # (1)-(2): inspect the entry itself, never a symlink target.
+        if child.name.startswith("."):
+            continue
+        try:
+            identity = _directory_identity(child)
+        except OSError:
+            logger.debug("failed to identify share directory %s", child, exc_info=True)
+            continue
+        if identity is None:
+            continue
+        # (3)-(4): stationary nonregular inputs must never reach a reader.
+        try:
+            if not stat.S_ISREG((child / VERIFICATION_PROGRESS_NAME).stat().st_mode):
+                continue
+            progress = read_verification_progress(child)
+            if progress is None or progress.state not in {"running", "failed"}:
+                continue
+            if not stat.S_ISREG((child / "bag-info.txt").stat().st_mode):
+                continue
+            labels = read_bag_info(child / "bag-info.txt")
+            if labels.get("Source-Kind") != "share" or labels.get("Intake-Id") != child.name:
+                continue
+        except (OSError, ReceiveError, ValueError, OverflowError, RecursionError, TypeError):
+            logger.debug("failed to read share candidate %s", child, exc_info=True)
+            continue
+        # (5): sentinel damage affects the date only.
+        started = _share_start(child)
+        # (6): only a marker with a matching identity is terminal evidence.
+        try:
+            observation = _marker_observation(child, identity)
+        except OSError:
+            logger.debug("failed share marker identity at %s", child, exc_info=True)
+            continue
+        if observation == "terminal":
+            terminal.add(child.name)
+        if observation != "absent":
+            continue
+        disk[child.name] = (
+            child,
+            identity,
+            _share_row(
+                child.name,
+                label=labels.get("Label") or None,
+                operator=labels.get("Operator") or None,
+                artifactclass=labels.get("Artifact-Class") or None,
+                started_at=started,
+                check_pass=2,
+                bytes_done=progress.bytes_verified,
+                bytes_total=progress.bytes_total,
+                failed=progress.state == "failed",
+            ),
+        )
+
+    # (7): the fresh ownership read includes memory even after a failed listing.
+    owned = _owned_share_ids(engine, set(disk) | set(memory_order))
+    disk = {
+        identifier: candidate for identifier, candidate in disk.items() if identifier not in owned
+    }
+    # (7a): recheck markers after the query, then close an all-absent observation.
+    for identifier, (child, identity, _row) in list(disk.items()):
+        try:
+            observation = _marker_observation(child, identity)
+            if observation == "terminal":
+                terminal.add(identifier)
+            if observation == "absent" and _directory_identity(child) == identity:
+                continue
+        except OSError:
+            logger.debug("failed final share directory check at %s", child, exc_info=True)
+        del disk[identifier]
+    # (8): direct memory lookups do not depend on root enumeration or a sidecar.
+    if landing_root is not None:
+        for identifier in dict.fromkeys(memory_order):
+            if identifier in owned:
+                continue
+            child = landing_root / identifier
+            try:
+                identity = _directory_identity(child)
+                if identifier in disk and identity != disk[identifier][1]:
+                    del disk[identifier]
+                if identity is None:
+                    continue
+                observation = _marker_observation(child, identity)
+                if observation == "terminal":
+                    terminal.add(identifier)
+                elif observation == "replaced":
+                    disk.pop(identifier, None)
+            except OSError:
+                logger.debug("failed memory share directory check at %s", child, exc_info=True)
+    winners: dict[str, dict[str, Any]] = {}
+    if live is not None:
+        winners[live["intake_id"]] = _share_row(
+            live["intake_id"],
+            label=live["name"],
+            operator=live["operator"],
+            artifactclass=live["artifactclass"],
+            started_at=live["started_at"],
+            check_pass=1,
+            bytes_done=live["bytes_done"],
+            bytes_total=live["bytes_total"],
+        )
+    for entry in reversed(failures):
+        winners[entry["intake_id"]] = _share_row(
+            entry["intake_id"],
+            label=entry["name"],
+            operator=entry["operator"],
+            artifactclass=entry["artifactclass"],
+            started_at=entry["started_at"],
+            check_pass=1,
+            failed=True,
+            failed_at=entry["failed_at"],
+        )
+    winners.update({identifier: candidate[2] for identifier, candidate in disk.items()})
+    excluded = owned | terminal
+    return (
+        {identifier: row for identifier, row in winners.items() if identifier not in excluded},
+        memory_order,
+    )
+
+
+def _merge_activity_rows(
+    grpc_rows: list[dict[str, object]],
+    share_rows: dict[str, dict[str, Any]],
+    memory_order: list[str],
+) -> list[dict[str, object]]:
+    """Reserve each eligible memory id's winner before filling and capping the page."""
+    grpc_by_id = {str(row["intakeId"]): row for row in grpc_rows}
+    order = dict.fromkeys(
+        [
+            identifier
+            for identifier in memory_order
+            if identifier in grpc_by_id or identifier in share_rows
+        ]
+        + sorted(share_rows)
+        + list(grpc_by_id)
+    )
+    return [
+        grpc_by_id[identifier] if identifier in grpc_by_id else share_rows[identifier]
+        for identifier in list(order)[:MAX_ACTIVITY_ROWS]
+    ]

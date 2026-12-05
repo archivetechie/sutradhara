@@ -127,6 +127,8 @@ def test_activity_read_model_materializes_contract_fields_and_aggregates(
         "errors",
         "journeyStage",
         "progress",
+        "checkPass",
+        "attention",
     }
     assert intakes[0]["sourceLabel"] == "mac-2"
     assert intakes[0]["operator"] == "other"
@@ -148,6 +150,8 @@ def test_activity_read_model_materializes_contract_fields_and_aggregates(
         "errors": [],
         "journeyStage": None,
         "progress": None,
+        "checkPass": None,
+        "attention": None,
     }
 
 

@@ -7,6 +7,7 @@ from functools import partial
 import anyio
 from fastapi import APIRouter, HTTPException, Request
 
+from sutradhara.api import sources
 from sutradhara.api.activity import MAX_ACTIVITY_DAYS, MIN_ACTIVITY_DAYS, read_activity
 from sutradhara.api.identity import Identity, parse_identity
 
@@ -24,6 +25,7 @@ async def get_activity(request: Request, days: int = 7) -> dict[str, object]:
             "bad_request",
             f"days must be between {MIN_ACTIVITY_DAYS} and {MAX_ACTIVITY_DAYS}",
         )
+    incoming = getattr(request.app.state, "incoming", None)
     return await anyio.to_thread.run_sync(
         partial(
             read_activity,
@@ -31,6 +33,8 @@ async def get_activity(request: Request, days: int = 7) -> dict[str, object]:
             days=days,
             now=getattr(request.app.state, "activity_now", None),
             progress_registry=getattr(request.app.state, "grpc_progress_registry", None),
+            share_receive=incoming.share_receive() if incoming is not None else None,
+            landing_root=sources.landing_root(),
         )
     )
 
