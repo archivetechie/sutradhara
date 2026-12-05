@@ -475,7 +475,11 @@ def _inventory(
         lines.append(f"{max(0, len(other_names) - 50)} additional offending paths")
         raise AdoptionRefused(
             "\n".join(lines),
-            code="folder_contents",
+            code=(
+                "empty"
+                if errors == {".": {"source contains no regular file"}} and not shared_lines
+                else "folder_contents"
+            ),
             problems=tuple(sorted(set(errors) | shared_paths)),
         )
     return tuple(sorted(rows))

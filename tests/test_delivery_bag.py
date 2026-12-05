@@ -49,7 +49,11 @@ from sutradhara_receive import (
 )
 from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import client as client
-from tests.api.test_incoming_routes import post, receive_body
+from tests.api.test_incoming_routes import (
+    post,
+    queue_result,
+    receive_body,
+)
 from tests.api.test_incoming_routes import site as site
 from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag, _install_class
 from tests.test_archive_flush_map import _WriteBackend
@@ -178,8 +182,8 @@ def test_t1_adopt_writes_the_same_labels_from_its_now(
         adopt, "dt", SimpleNamespace(UTC=dt.UTC, timedelta=dt.timedelta, datetime=Pinned)
     )
     response = post(client, body)
-    assert response.status_code == 200, response.text
-    intake_id = response.json()["intake_id"]
+    assert response.status_code == 202, response.text
+    intake_id = queue_result(response)["intake_id"]
     # The id names the site's day and time of the same instant.
     assert intake_id.startswith(id_start)
     package = site.landing / intake_id
@@ -199,8 +203,11 @@ def test_t1_adopt_under_an_invalid_zone_is_refused_before_any_write(client, site
     monkeypatch.setenv(_ZONE_SETTING, "Nowhere/Zone")
     before = sorted(path.name for path in site.landing.iterdir())
     response = post(client, body)
-    assert response.status_code == 200, response.text
-    assert (response.json()["status"], response.json()["code"]) == ("refused", "configuration")
+    assert response.status_code == 202, response.text
+    assert (queue_result(response)["state"], queue_result(response)["code"]) == (
+        "failed",
+        "configuration",
+    )
     assert sorted(path.name for path in site.landing.iterdir()) == before
 
 

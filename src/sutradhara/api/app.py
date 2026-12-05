@@ -13,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from sqlalchemy import Engine
 
+from sutradhara.api.receive_queue import router as receive_queue_router
 from sutradhara.api.routes_activity import router as activity_router
 from sutradhara.api.routes_devices import AgentBundleConfigError, parse_agent_bundle_config
 from sutradhara.api.routes_devices import install_default_state as install_device_state
@@ -125,6 +126,7 @@ def create_app(
     app.include_router(logs_router)
     app.include_router(previews_router)
     app.include_router(incoming_router)
+    app.include_router(receive_queue_router)
     return app
 
 

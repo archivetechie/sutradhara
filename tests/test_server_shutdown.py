@@ -184,6 +184,9 @@ def _child_case(tmp_path, monkeypatch, route, scenario):
         assert not (root / "api.sock").exists()  # A3
         restored = json.loads((root / "handlers-after").read_text())
         assert all(row["identity_restored"] for row in restored.values())  # A4
+        if route in ("fd", "tcp"):
+            assert (root / "receive-dispatcher-started").exists()
+            assert json.loads((root / "receive-dispatcher-joined").read_text()) is True
         if scenario == "startup":
             assert json.loads((root / "latched").read_text()) is True
             assert not any(
@@ -275,6 +278,7 @@ def _exercise(
     landing = tmp_path / "landing"
     engine, registry, progress, app = object(), object(), object(), object()
     row = SimpleNamespace()
+    receive_lifecycle = []
 
     def step(name, *args, **kwargs):
         calls.append(name)
@@ -286,6 +290,20 @@ def _exercise(
             deliveries.append((name, signal.getsignal(sig).__self__.stop_requested))
         if name in failures:
             raise failures[name]
+
+    def receive_start(selected_app, *, stop_requested):
+        # This graph's app/engine are deliberate doubles. Observe the new resource
+        # separately so every pre-existing lifecycle oracle remains unchanged.
+        assert selected_app is app
+        assert calls[-1] == "create_app"
+        assert not stop_requested()
+        receive_lifecycle.append("started")
+
+        def stop():
+            assert trace == [], "join the adopter before any dependency cleanup"
+            receive_lifecycle.append("stopped")
+
+        return SimpleNamespace(stop=stop)
 
     def cleanup(name, *args, **kwargs):
         trace.append((name, args, kwargs))
@@ -503,6 +521,7 @@ def _exercise(
                     acquire("incoming.watch", sweeps("incoming"), "incoming"),
                 )
                 patch.setattr(module, "create_app", acquire("create_app", app))
+                patch.setattr(module, "start_receive_dispatcher", receive_start)
                 patch.setattr(module, "_bind_unix_socket", bind)
                 patch.setattr(module, "validate_tcp_host", acquire("validate_tcp_host", None))
                 patch.setattr(module.uvicorn, "Config", Config)
@@ -516,6 +535,7 @@ def _exercise(
         for signum, handler in before.items():
             raw_signal(signum, handler)
         socket_path.unlink(missing_ok=True)
+    assert receive_lifecycle in ([], ["started", "stopped"])
     row.result, row.trace, row.calls, row.owned = result, trace, calls, owned
     row.arguments, row.deliveries, row.installs = arguments, deliveries, installs
     row.before, row.after, row.admin_actions = before, after, admin_actions

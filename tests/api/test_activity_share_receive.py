@@ -44,7 +44,13 @@ from tests.api.test_delivery_journey import _catalogue_snapshot, _receive_events
 from tests.api.test_incoming_routes import adopt_site as adopt_site
 from tests.api.test_incoming_routes import adopt_template as adopt_template
 from tests.api.test_incoming_routes import app as app
-from tests.api.test_incoming_routes import call_thread, post, receive_body
+from tests.api.test_incoming_routes import (
+    assert_failed,
+    call_thread,
+    post,
+    queue_result,
+    receive_body,
+)
 from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import site as site
 from tests.test_receive_started_at import _sentinel_time, _start, _watch
@@ -56,8 +62,8 @@ OTHER = "20261204-ada-healthy"
 CURRENT = "/api/ui/intake-adoptions/current"
 FAILURE = {
     "code": "adoption_failed",
-    "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-    "next_action": "Tell the archive administrator before receiving it again.",
+    "reason": "Receive needs the archive administrator",
+    "next_action": "",
 }
 CHECK_FAILURE = {
     "code": "receive_check_failed",
@@ -390,7 +396,7 @@ def test_s3_ta_one_start_through_catalogue(client, site, monkeypatch):
             )
         finally:
             release.set()
-    assert output[0].json()["status"] == "adopted"
+    assert queue_result(output[0])["state"] == "done"
     observations.update(finish_share_watch(site, monkeypatch, identifier, proofs))
     observations["sentinel"] = _sentinel_time(site.landing / identifier).isoformat()
     stored = _start(site.engine, identifier)
@@ -411,7 +417,7 @@ def test_t1a_live_id_and_single_callback(client, site, monkeypatch):
             assert entered.wait(10)
             live = rows(client)
             assert len(live) == 1, "T1(a): live share id missing"
-            slot = client.get(CURRENT).json()["adoption"]
+            slot = queue_result(client.get(CURRENT))["adoption"]
             assert set(slot) == {
                 "folder_id",
                 "name",
@@ -433,8 +439,8 @@ def test_t1a_live_id_and_single_callback(client, site, monkeypatch):
             ]
         finally:
             release.set()
-    result = out[0].json()
-    assert result["status"] == "adopted"
+    result = queue_result(out[0])
+    assert result["state"] == "done"
     assert result["intake_id"] == live[0]["intakeId"]
     assert len(calls) == 1
     assert published == [result["intake_id"]]
@@ -461,14 +467,13 @@ def test_t1b_admission_refusal_does_not_publish(client, site, monkeypatch, refus
 
         def inspect(*args, **kwargs):
             result = real_inspect(*args, **kwargs)
-            if not changed:
+            if not changed and threading.current_thread().name == "sutra-receive-queue":
                 (site.source / "late.txt").write_bytes(b"arrived after inspection")
                 changed.append(True)
             return result
 
         monkeypatch.setattr(adopt, "inspect_folder", inspect)
-    result = post(client, body).json()
-    assert result == {"status": "refused", **incoming._refusal(refusal)}
+    assert_failed(post(client, body), refusal)
     assert published == []
     if refusal == "folder_changed":
         assert len(calls) == 1, "real adoption revision check must be reached"
@@ -488,8 +493,8 @@ def test_t1c_failed_hash_and_retry(client, site, app, monkeypatch):
             assert len(live) == 1, "T1(c): live share id missing"
         finally:
             release.set()
-    assert out[0].json() == {"status": "failed", **FAILURE}
-    assert client.get(CURRENT).json()["adoption"] is None
+    assert_failed(out[0])
+    assert queue_result(client.get(CURRENT))["adoption"] is None
     failed = app.state.incoming.share_receive()["failed"][0]
     failed_rows = rows(client)
     assert failed_rows == [
@@ -502,7 +507,7 @@ def test_t1c_failed_hash_and_retry(client, site, app, monkeypatch):
             completed=failed["failed_at"],
         )
     ]
-    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    assert_failed(post(client, body))
     assert len(calls) == 2
     assert len(published) == 2
     assert_start_observations(
@@ -541,7 +546,7 @@ def test_t1d_exposed_failure_resolves_to_pass2(client, site, app, monkeypatch):
             assert len(live) == 1
         finally:
             release.set()
-    assert output[0].json() == {"status": "failed", **FAILURE}
+    assert_failed(output[0])
     initial = rows(client)
     assert len(initial) == 1, "T1(d): initial failure missing"
     assert initial[0]["status"] == "receive_failed"
@@ -573,7 +578,7 @@ def test_t1e_republished_id_removes_old_failure(client, site, app, monkeypatch):
         raise OSError("post-mint failure")
 
     monkeypatch.setattr(adopt, "hash_payload_tree", fail)
-    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    assert_failed(post(client, body))
     first = rows(client)
     assert len(first) == 1, "T1(e): initial failure missing"
     assert first[0]["status"] == "receive_failed"
@@ -591,7 +596,7 @@ def test_t1e_republished_id_removes_old_failure(client, site, app, monkeypatch):
             assert snapshot["failed"] == []
         finally:
             release.set()
-    assert out[0].json() == {"status": "failed", **FAILURE}
+    assert_failed(out[0])
     failed = app.state.incoming.share_receive()["failed"]
     assert len(failed) == 1
     assert failed[0]["intake_id"] == ID
@@ -611,7 +616,7 @@ def test_t1e_successful_retry_has_its_own_start(client, site, app, monkeypatch):
         raise OSError("first attempt fails after publication")
 
     monkeypatch.setattr(adopt, "hash_payload_tree", fail)
-    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    assert_failed(post(client, body))
     first = rows(client)
     assert len(first) == 1
     assert first[0]["status"] == "receive_failed"
@@ -636,7 +641,7 @@ def test_t1e_successful_retry_has_its_own_start(client, site, app, monkeypatch):
             observations["snapshot"] = snapshot["live"]["started_at"]
         finally:
             release.set()
-    assert output[0].json()["status"] == "adopted"
+    assert queue_result(output[0])["state"] == "done"
     observations.update(finish_share_watch(site, monkeypatch, ID, proofs))
     observations["sentinel"] = _sentinel_time(site.landing / ID).isoformat()
     observations["stored"] = _start(site.engine, ID).isoformat()
@@ -660,7 +665,7 @@ def test_t1f_twenty_newest_failures(client, site, app, monkeypatch):
         raise OSError("post-mint failure")
 
     monkeypatch.setattr(adopt, "hash_payload_tree", fail)
-    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    assert_failed(post(client, body))
     first = rows(client)
     assert len(first) == 1, "T1(f): initial failure missing"
     assert first[0]["status"] == "receive_failed"
@@ -672,7 +677,7 @@ def test_t1f_twenty_newest_failures(client, site, app, monkeypatch):
             adoption=ADOPTION + dt.timedelta(seconds=21 - index),
             reservation=NOW + dt.timedelta(seconds=index),
         )
-        assert post(client, body).json() == {"status": "failed", **FAILURE}
+        assert_failed(post(client, body))
     failed = app.state.incoming.share_receive()["failed"]
     assert [entry["intake_id"] for entry in failed] == identifiers[1:]
     actual = rows(client)

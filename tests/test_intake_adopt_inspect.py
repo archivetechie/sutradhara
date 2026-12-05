@@ -24,7 +24,7 @@ from tests.test_intake_adopt import adopt_template as adopt_template
         ("symlink", "not_a_folder"),
         ("fifo", "folder_contents"),
         ("data", "folder_contents"),
-        ("empty", "folder_contents"),
+        ("empty", "empty"),
         ("canonical", "folder_contents"),
         ("protected", "protected_area"),
     ],

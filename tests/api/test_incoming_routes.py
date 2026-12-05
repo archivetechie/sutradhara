@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from sutradhara import intake_adopt as adopt
 from sutradhara.api import routes_incoming as incoming
 from sutradhara.api.app import create_app
+from sutradhara.api.receive_queue import start_receive_dispatcher
 from sutradhara.api.store import IdempotencyRecord
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from tests.api.conftest import auth_headers, post_headers
@@ -59,7 +60,13 @@ def site(adopt_site, monkeypatch):
 
 @pytest.fixture
 def app(site):
-    return create_app(site.engine, ensure_schema=False)
+    # The production bootstrap registers the queue on the legacy adoption fixture.
+    app = create_app(site.engine)
+    worker = start_receive_dispatcher(app)
+    try:
+        yield app
+    finally:
+        worker.stop()
 
 
 @pytest.fixture
@@ -118,6 +125,7 @@ def test_list_ready_and_hidden_children(client, site):
         "last_changed_at",
         "revision",
         "refusal",
+        "status_line",
     }
     assert row["name"] == site.source.name
     assert row["path"] == "incoming/Finished Folder"
@@ -197,7 +205,8 @@ def test_fifty_problems_sorted_before_byte_display(client, site):
 def test_empty_folder_problem(client, site):
     (site.source / "clip.mov").unlink()
     row = folder(client, site)
-    assert_refused(row, "folder_contents")
+    assert_refused(row, "empty")
+    assert row["status_line"] == "Empty folder"
     assert row["refusal"]["problems"] == ["."]
     assert row["refusal"]["problem_count"] == 1
 
@@ -315,8 +324,8 @@ def test_settle_change_disappearance_recreation_and_residue(client, site, monkey
     assert row["revision"] is not None
     assert row["refusal"] == {
         "code": "still_being_written",
-        "reason": "The server needs to see this folder unchanged for a while longer before receiving it.",
-        "next_action": "Check again in 5 minutes.",
+        "reason": "Waiting for the folder to stay unchanged",
+        "next_action": "",
         "problems": [],
         "problem_count": 0,
     }
@@ -345,12 +354,9 @@ def test_settle_change_disappearance_recreation_and_residue(client, site, monkey
 
 
 @pytest.mark.parametrize("seconds", [1, 59, 60, 61])
-def test_settle_action_rounds_up(client, site, monkeypatch, seconds):
+def test_settle_action_is_empty_for_every_settle_duration(client, site, monkeypatch, seconds):
     monkeypatch.setenv("SUTRA_INCOMING_SETTLE_SECONDS", str(seconds))
-    assert (
-        folder(client, site)["refusal"]["next_action"]
-        == f"Check again in {max(1, (seconds + 59) // 60)} minutes."
-    )
+    assert folder(client, site)["refusal"]["next_action"] == ""
 
 
 def test_detail_directory_totals_and_times(client, site, monkeypatch):
@@ -553,7 +559,7 @@ def test_post_folder_changed_restarts_settle_period(client, site, app, monkeypat
 
     def change(*args, **kwargs):
         result = real_inspect(*args, **kwargs)
-        if not mutations:
+        if not mutations and threading.current_thread().name == "sutra-receive-queue":
             late.write_bytes(b"arrived after inspection")
             mutations.append(late)
         return result
@@ -564,19 +570,15 @@ def test_post_folder_changed_restarts_settle_period(client, site, app, monkeypat
 
     monkeypatch.setattr(adopt, "inspect_folder", change)
     monkeypatch.setattr(adopt, "adopt_intake", receive)
-    assert post(client, body).json() == {
-        "status": "refused",
-        **incoming._refusal("folder_changed"),
-    }
+    assert_failed(post(client, body), "folder_changed")
     assert len(calls) == 1
     late.unlink()
-    assert post(client, body).json() == {
-        "status": "refused",
-        **incoming._refusal("still_being_written", settle_seconds=300),
-    }
+    assert queue_result(post(client, body)) == short_refusal(
+        "still_being_written", "Finished Folder"
+    )
     assert len(calls) == 1
     advance(300)
-    assert post(client, body).json()["status"] == "adopted"
+    assert queue_result(post(client, body))["state"] == "done"
     assert len(calls) == 2
     assert_free(app)
 
@@ -610,13 +612,8 @@ def test_post_adoption_failed_restarts_settle_period(client, site, app, monkeypa
     monkeypatch.setattr(adopt, "hash_payload_tree", hash_payload)
     monkeypatch.setattr(adopt, "adopt_intake", receive)
     response = post(client, body)
-    assert response.status_code == 200
-    assert response.json() == {
-        "status": "failed",
-        "code": "adoption_failed",
-        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-        "next_action": "Tell the archive administrator before receiving it again.",
-    }
+    assert response.status_code == 202
+    assert_failed(response)
     (record,) = [
         record for record in caplog.records if record.getMessage() == "Incoming adoption failed"
     ]
@@ -625,10 +622,9 @@ def test_post_adoption_failed_restarts_settle_period(client, site, app, monkeypa
     assert "hash receipts do not match the complete source inventory" in str(record.exc_info[1])
     assert hashes == [site.source]
     assert len(calls) == 1
-    assert post(client, body).json() == {
-        "status": "refused",
-        **incoming._refusal("still_being_written", settle_seconds=300),
-    }
+    assert queue_result(post(client, body)) == short_refusal(
+        "still_being_written", "Finished Folder"
+    )
     assert len(calls) == 1
     assert_free(app)
 
@@ -767,13 +763,59 @@ def receive_body(client, site, **changes):
         "folder_id": site.source.name,
         "revision": folder(client, site)["revision"],
         "name": "Named delivery",
-        "idempotency_key": str(uuid.uuid4()),
         **changes,
     }
 
 
-def post(client, body, **kwargs):
-    return client.post(POST, json=body, headers=post_headers(), **kwargs)
+def post(client, body, *, wait=True, **kwargs):
+    """Use the real batch POST and, normally, poll the real committed terminal row."""
+    response = client.post(POST, json={"items": [body]}, headers=post_headers(), **kwargs)
+    if response.status_code == 202:
+        outcome = response.json()["items"][0]
+        if wait and outcome["disposition"] == "queued":
+            deadline = time.monotonic() + 15
+            identifier = outcome["item"]["id"]
+            while time.monotonic() < deadline:
+                polled = client.get(POST + "/queue")
+                assert polled.status_code == 200, polled.text
+                snapshot = polled.json()
+                assert snapshot["queue_error"] is None, snapshot
+                terminal = next(
+                    (row for row in snapshot["recent"] if row["id"] == identifier), None
+                )
+                if terminal is not None:
+                    response.extensions["queue_item"] = terminal
+                    break
+                time.sleep(0.01)
+            else:
+                pytest.fail(f"queue did not finish {identifier}")
+        else:
+            response.extensions["queue_item"] = outcome
+    return response
+
+
+def queue_result(response):
+    """Read an observed queue item; the HTTP response itself remains the real 202."""
+    return response.extensions.get("queue_item", response.json())
+
+
+def short_refusal(code, folder_id="Finished Folder"):
+    return {
+        "folder_id": folder_id,
+        "disposition": "refused",
+        "item": None,
+        "code": code,
+        "line": incoming._refusal(code)["reason"],
+    }
+
+
+def assert_failed(response, code="adoption_failed"):
+    row = queue_result(response)
+    assert row["state"] == "failed"
+    assert row["code"] == code
+    assert row["line"] == incoming._refusal(code)["reason"]
+    assert row["error"] == row["line"]
+    assert row["intake_id"] is None
 
 
 def records(site):
@@ -784,7 +826,6 @@ def records(site):
 def assert_free(app):
     with app.state.incoming.state_lock:
         assert app.state.incoming.current is None
-        assert app.state.incoming.inflight == {}
 
 
 def other_folder(client, site):
@@ -796,7 +837,6 @@ def other_folder(client, site):
         "folder_id": other.name,
         "revision": revision,
         "name": "Other name",
-        "idempotency_key": str(uuid.uuid4()),
     }
 
 
@@ -823,7 +863,9 @@ def call_thread(call):
 
 
 @pytest.mark.parametrize("warning", [False, True])
-def test_post_adopts_named_delivery_and_replays(client, site, app, monkeypatch, caplog, warning):
+def test_post_adopts_named_delivery_and_keeps_durable_result(
+    client, site, app, monkeypatch, caplog, warning
+):
     from sutradhara_receive import read_bag_info
 
     body = receive_body(client, site)
@@ -835,30 +877,30 @@ def test_post_adopts_named_delivery_and_replays(client, site, app, monkeypatch, 
 
         monkeypatch.setattr(adopt, "_sync_directory", unsupported)
     response = post(client, body)
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload == {
-        "status": "adopted",
-        "intake_id": payload["intake_id"],
-        "warning": incoming._WARNING if warning else None,
-    }
+    assert response.status_code == 202
+    payload = queue_result(response)
+    assert payload["state"] == "done"
+    assert payload["code"] == ("adopted_warning" if warning else "done")
+    assert payload["line"] == incoming._refusal(payload["code"])["reason"]
+    assert payload["error"] is None
     package = site.landing / payload["intake_id"]
     metadata = read_bag_info(package / "bag-info.txt")
     assert metadata["Label"] == body["name"]
     assert metadata["Source-Ref"] == source
     assert not site.source.exists()
     assert (package / "data" / "clip.mov").read_bytes() == b"original bytes"
-    assert len(records(site)) == 1
+    assert records(site) == []
     if warning:
         assert "directory sync unsupported; pathname durability" in caplog.text
         assert "directory sync unsupported" not in response.text
+    assert queue_result(post(client, body)) == short_refusal("folder_missing", body["folder_id"])
     monkeypatch.delenv("SUTRA_INCOMING_ROOT")
-    assert post(client, body).json() == payload
-    with TestClient(create_app(site.engine, ensure_schema=False)) as restarted:
-        assert post(restarted, body).json() == payload
-    conflict = post(client, body | {"name": "Another name"})
-    assert conflict.status_code == 409
-    assert conflict.json()["detail"]["error"] == "idempotency_conflict"
+    assert client.get(POST + "/queue").json()["recent"] == [payload]
+    with TestClient(
+        create_app(site.engine, ensure_schema=False), headers=auth_headers("viewer")
+    ) as restarted:
+        assert restarted.get(POST + "/queue").json()["recent"] == [payload]
+        assert post(restarted, body).status_code == 503
     assert_free(app)
 
 
@@ -890,8 +932,8 @@ def test_post_dates_the_id_in_site_time(client, site, monkeypatch, computer_zone
     )
     body = receive_body(client, site)
     response = post(client, body)
-    assert response.status_code == 200
-    intake_id = response.json()["intake_id"]
+    assert response.status_code == 202
+    intake_id = queue_result(response)["intake_id"]
     operator = slug_operator(post_headers()["X-Authentik-Username"])
     assert re.fullmatch(
         rf"20261202-0000-{re.escape(operator)}-[bcdfghjkmnpqrstvwxz]{{4}}", intake_id
@@ -918,7 +960,7 @@ def test_post_validation_is_flat_and_private(client, site, fault):
         else post(client, body)
     )
     assert response.status_code == 400
-    assert response.json() == {"error": "validation_error", "detail": "invalid request"}
+    assert queue_result(response) == {"error": "validation_error", "detail": "invalid request"}
 
 
 @pytest.mark.parametrize(
@@ -931,13 +973,13 @@ def test_post_validation_is_flat_and_private(client, site, fault):
         ("blank_user", 403, "forbidden"),
         ("viewer", 403, "forbidden"),
         ("configuration", 503, "incoming_not_configured"),
-        ("replay_read", 503, "unavailable"),
+        ("dispatcher_missing", 503, "unavailable"),
     ],
 )
 def test_post_transport_and_permissions(client, site, app, monkeypatch, fault, status, code):
     body = receive_body(client, site)
     headers = post_headers()
-    content = json.dumps(body)
+    content = json.dumps({"items": [body]})
     if fault == "media":
         headers["Content-Type"] = "text/plain"
         headers["X-Authentik-Username"] = ""
@@ -952,12 +994,8 @@ def test_post_transport_and_permissions(client, site, app, monkeypatch, fault, s
         headers = post_headers("viewer")
     elif fault == "configuration":
         monkeypatch.delenv("SUTRA_INCOMING_ROOT")
-    elif fault == "replay_read":
-
-        def fail(*args):
-            raise OSError("private catalogue location")
-
-        monkeypatch.setattr(incoming, "make_read_only_engine", fail)
+    elif fault == "dispatcher_missing":
+        app.state.receive_dispatcher.available = False
     calls = []
     monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
     response = client.post(POST, content=content, headers=headers)
@@ -968,8 +1006,8 @@ def test_post_transport_and_permissions(client, site, app, monkeypatch, fault, s
         else response.json()["detail"]
     )
     assert error["error"] == code
-    if fault == "replay_read":
-        assert error["detail"] == "The catalogue could not be read."
+    if fault == "dispatcher_missing":
+        assert error["detail"] == incoming._refusal("configuration")["reason"]
     assert calls == []
     assert_free(app)
 
@@ -987,17 +1025,14 @@ def test_post_transport_and_permissions(client, site, app, monkeypatch, fault, s
         ("settle", "still_being_written", 0),
         ("stale", "folder_changed", 0),
         ("changed_after_inspection", "folder_changed", 1),
-        ("busy", "busy", 0),
         ("location", "location", 0),
         ("residue", "adoption_residue", 0),
         ("collision", "id_collision", 1),
         ("policy", "configuration", 0),
         ("unreadable", "unreadable", 0),
         ("exception", "refused", 0),
-        ("absent_busy", "busy", 0),
         ("invalid_name_protected", "name_invalid", 0),
-        ("scan_busy", "busy", 0),
-        ("scan", "incoming_unavailable", 0),
+        ("scan", "unreadable", 0),
         ("descendant", "unreadable", 0),
     ],
 )
@@ -1012,7 +1047,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
         return real_adopt(*args, **kwargs)
 
     monkeypatch.setattr(adopt, "adopt_intake", receive)
-    if case in {"absent", "absent_busy"}:
+    if case == "absent":
         body["folder_id"] = "absent"
     if case == "invalid_id":
         body["folder_id"] = "../bad"
@@ -1038,14 +1073,12 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
 
         def change(*args, **kwargs):
             result = real_inspect(*args, **kwargs)
-            (site.source / "new").write_bytes(b"new")
-            changed_tree.append(_tree(site.share))
+            if threading.current_thread().name == "sutra-receive-queue":
+                (site.source / "new").write_bytes(b"new")
+                changed_tree.append(_tree(site.share))
             return result
 
         monkeypatch.setattr(adopt, "inspect_folder", change)
-    if case in {"busy", "absent_busy", "scan_busy"}:
-        with app.state.incoming.state_lock:
-            app.state.incoming.current = {"token": object(), "started": True}
     if case == "location":
         real_device = adopt._device
         monkeypatch.setattr(adopt, "_device", lambda p: -1 if p == site.source else real_device(p))
@@ -1099,7 +1132,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
             raise RuntimeError("private error")
 
         monkeypatch.setattr(adopt, "inspect_folder", fail)
-    if case in {"scan", "scan_busy"}:
+    if case == "scan":
         real_scan = os.scandir
 
         def scan(path):
@@ -1110,19 +1143,11 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
         monkeypatch.setattr(incoming.os, "scandir", scan)
     before = _tree(site.share)
     response = post(client, body)
-    if case == "scan":
-        assert response.status_code == 503
-        assert response.json()["detail"]["error"] == code
+    assert response.status_code == 202
+    if calls_expected:
+        assert_failed(response, code)
     else:
-        assert response.status_code == 200
-        assert response.json() == {
-            "status": "refused",
-            **incoming._refusal(
-                code,
-                problems=("pipe",) if case == "contents" else (),
-                settle_seconds=300 if case == "settle" else 0,
-            ),
-        }
+        assert queue_result(response) == short_refusal(code, body["folder_id"])
     assert len(calls) == calls_expected
     assert str(site.base) not in response.text
     if case == "changed_after_inspection":
@@ -1130,8 +1155,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
     elif case != "descendant":
         assert _tree(site.share) == before
     assert records(site) == []
-    if case not in {"busy", "absent_busy", "scan_busy"}:
-        assert_free(app)
+    assert_free(app)
 
 
 def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypatch, caplog):
@@ -1147,12 +1171,7 @@ def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypa
 
     monkeypatch.setattr(adopt, "_rename", rename)
     response = post(client, body)
-    assert response.json() == {
-        "status": "failed",
-        "code": "adoption_failed",
-        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-        "next_action": "Tell the archive administrator before receiving it again.",
-    }
+    assert_failed(response)
     (wrapper,) = site.landing.iterdir()
     assert wrapper.name.startswith(".adopt-")
     assert (wrapper / "data" / "clip.mov").read_bytes() == b"original bytes"
@@ -1164,41 +1183,52 @@ def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypa
 
 
 @pytest.mark.parametrize("after_commit", [False, True])
-def test_post_record_failure_and_restart(client, site, app, monkeypatch, caplog, after_commit):
-    body = receive_body(client, site)
-    real_factory = incoming.make_session_factory
+def test_post_queue_save_failure_keeps_delivery(
+    client, site, app, monkeypatch, caplog, after_commit
+):
+    from sutradhara.api import receive_queue as queue
 
-    class BrokenFactory:
-        @contextmanager
-        def begin(self):
-            if not after_commit:
+    body = receive_body(client, site)
+    real_writer = queue._writer
+
+    @contextmanager
+    def broken(engine):
+        terminal = False
+        with real_writer(engine) as session:
+            yield session
+            terminal = any(
+                isinstance(row, queue.ReceiveQueueItem) and row.state == "done"
+                for row in session.dirty
+            )
+            if terminal and not after_commit:
                 raise RuntimeError("injected before commit")
-            with real_factory(site.engine).begin() as session:
-                yield session
+        if terminal:
             raise RuntimeError("injected after commit")
 
-    monkeypatch.setattr(incoming, "make_session_factory", lambda engine: BrokenFactory())
-    response = post(client, body)
-    payload = response.json()
-    assert payload["status"] == "adopted"
-    assert len(records(site)) == int(after_commit)
+    monkeypatch.setattr(queue, "_writer", broken)
+    response = post(client, body, wait=False)
+    assert response.status_code == 202
+    deadline = time.monotonic() + 10
+    while client.get(POST + "/queue").json()["queue_error"] is None:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert client.get(POST + "/queue").json()["queue_error"] == "Queue could not be saved"
     assert "injected" in caplog.text
-    assert post(client, body).json() == payload
+    assert records(site) == []
     assert_free(app)
+    app.state.receive_dispatcher.stop()
+    monkeypatch.setattr(queue, "_writer", real_writer)
     calls = []
     monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
-    with TestClient(create_app(site.engine, ensure_schema=False)) as restarted:
-        retry = post(restarted, body)
-        assert retry.json() == (
-            payload
-            if after_commit
-            else {"status": "refused", **incoming._refusal("folder_missing")}
-        )
+    (package,) = site.landing.iterdir()
+    identifier = package.name
+    assert (package / "data" / "clip.mov").read_bytes() == b"original bytes"
+    assert post(client, body).status_code == 503
     assert calls == []
     result = _watch(site)
     assert [event.event for event in result] == ["intake-registered"]
     with Session(site.engine) as session:
-        intake = session.get(Intake, payload["intake_id"])
+        intake = session.get(Intake, identifier)
         assert intake.label == body["name"]
 
 
@@ -1226,23 +1256,30 @@ def test_post_progress_keeps_console_responsive_and_keys_owned(client, site, app
             assert entered.wait(10), "No positive callback update reached the console"
             with call_thread(lambda: client.get(LIST)) as listings:
                 pass
-            progress = listings[0].json()["adoption"]
+            progress = queue_result(listings[0])["adoption"]
             assert progress["folder_id"] == body["folder_id"]
             assert progress["name"] == body["name"]
             assert progress["bytes_done"] > 0
             assert progress["bytes_total"] == 14
-            with call_thread(lambda: post(client, other)) as competitors:
+            with call_thread(lambda: post(client, other, wait=False)) as competitors:
                 pass
-            assert competitors[0].json()["code"] == "busy"
-            assert client.get(LIST).json()["adoption"] == progress
+            accepted = queue_result(competitors[0])
+            assert competitors[0].status_code == 202
+            assert accepted["disposition"] == "queued"
+            removed = client.delete(
+                POST + "/queue/" + accepted["item"]["id"], headers=post_headers()
+            )
+            assert removed.status_code == 200
+            assert removed.json()["item"]["state"] == "removed"
+            assert queue_result(client.get(LIST))["adoption"] == progress
             same = post(client, body)
             conflict = post(client, body | {"name": "Different"})
-            assert same.status_code == conflict.status_code == 409
-            assert same.json()["detail"]["error"] == "already_in_progress"
-            assert conflict.json()["detail"]["error"] == "idempotency_conflict"
+            assert same.status_code == conflict.status_code == 202
+            assert queue_result(same)["code"] == "already_queued"
+            assert queue_result(conflict)["code"] == "already_queued"
         finally:
             release.set()
-    assert holder[0].json()["status"] == "adopted"
+    assert queue_result(holder[0])["state"] == "done"
     assert len(list(site.landing.iterdir())) == 1
     assert not list(site.landing.glob(".adopt-*"))
     assert not site.source.exists()
@@ -1251,41 +1288,53 @@ def test_post_progress_keeps_console_responsive_and_keys_owned(client, site, app
 
 
 @pytest.mark.parametrize("same_body", [True, False])
-def test_post_row8_rechecks_completed_map(client, site, app, monkeypatch, same_body):
+def test_post_admission_rechecks_active_queue(client, site, app, monkeypatch, same_body):
     body = receive_body(client, site)
     other = other_folder(client, site)
-    later = body if same_body else other | {"idempotency_key": body["idempotency_key"]}
+    later = body if same_body else other
     entered, release = threading.Event(), threading.Event()
-    real_config = incoming._configuration
-    first = True
-    guard = threading.Lock()
+    real_find = incoming._find
+    barrier = threading.Barrier(2)
+    calls = []
 
-    def held_config(engine):
-        nonlocal first
-        config = real_config(engine)
-        with guard:
-            hold = first
-            first = False
-        if hold:
-            entered.set()
-            assert release.wait(12)
-        return config
+    def held_find(*args, **kwargs):
+        result = real_find(*args, **kwargs)
+        if threading.current_thread().name != "sutra-receive-queue":
+            barrier.wait(timeout=10)
+        return result
 
-    monkeypatch.setattr(incoming, "_configuration", held_config)
-    # B passes replay/flight checks first, then waits in row 5 while A completes.
-    with call_thread(lambda: post(client, later)) as delayed:
-        try:
-            assert entered.wait(10)
-            winner = post(client, body)
-            assert winner.json()["status"] == "adopted"
-        finally:
-            release.set()
+    real_adopt = adopt.adopt_intake
+
+    def held_adopt(*args, **kwargs):
+        calls.append(args[0])
+        entered.set()
+        assert release.wait(12)
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(incoming, "_find", held_find)
+    monkeypatch.setattr(adopt, "adopt_intake", held_adopt)
+    try:
+        with call_thread(lambda: post(client, later, wait=False)) as delayed:
+            winner = post(client, body, wait=False)
+    finally:
+        release.set()
+    assert winner.status_code == delayed[0].status_code == 202
+    outcomes = [winner.json()["items"][0], delayed[0].json()["items"][0]]
+    assert sorted(row["disposition"] for row in outcomes) == (
+        ["queued", "refused"] if same_body else ["queued", "queued"]
+    )
     if same_body:
-        assert delayed[0].json() == winner.json()
-    else:
-        assert delayed[0].status_code == 409
-        assert delayed[0].json()["detail"]["error"] == "idempotency_conflict"
-    assert len(list(site.landing.iterdir())) == 1
+        assert (
+            next(row for row in outcomes if row["disposition"] == "refused")["code"]
+            == "already_queued"
+        )
+    deadline = time.monotonic() + 10
+    expected = 1 if same_body else 2
+    while len(client.get(POST + "/queue").json()["recent"]) < expected:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert len(list(site.landing.iterdir())) == expected
+    assert len(calls) == expected
     assert_free(app)
 
 
@@ -1312,48 +1361,45 @@ def test_post_adoption_tombstone_beats_older_listing(client, site, app, monkeypa
     with call_thread(lambda: client.get(LIST)) as listing:
         try:
             assert entered.wait(10)
-            assert post(client, body).json()["status"] == "adopted"
+            assert queue_result(post(client, body))["state"] == "done"
             entry = app.state.incoming.settle.entries[key]
             assert entry.revision is None
         finally:
             release.set()
-    assert listing[0].json()["folders"][0]["state"] == "still_being_written"
+    assert queue_result(listing[0])["folders"][0]["state"] == "still_being_written"
     assert app.state.incoming.settle.entries[key] == entry
-    assert client.get(LIST).json()["folders"] == []
+    assert queue_result(client.get(LIST))["folders"] == []
     assert app.state.incoming.settle.entries[key].revision is None
 
 
 @pytest.mark.parametrize("status", ["in_progress", "completed"])
-def test_post_existing_record_only_completed_counts(client, site, app, status, caplog):
+def test_post_ignores_legacy_receive_replay_record(client, site, app, status, caplog):
     body = receive_body(client, site)
     with Session(site.engine) as session, session.begin():
         session.add(
             IdempotencyRecord(
                 operator_username="ada",
-                endpoint=incoming._ENDPOINT,
-                idempotency_key=body["idempotency_key"],
+                endpoint="POST /api/ui/intake-adoptions",
+                idempotency_key=str(uuid.uuid4()),
                 request_hash="other",
                 status=status,
             )
         )
+    before = [(record.idempotency_key, record.status) for record in records(site)]
     response = post(client, body)
-    if status == "completed":
-        assert response.status_code == 409
-        assert response.json()["detail"]["error"] == "idempotency_conflict"
-        assert site.source.exists()
-    else:
-        assert response.json()["status"] == "adopted"
-        assert "could not be stored" in caplog.text
-        assert post(client, body).json() == response.json()
+    assert response.status_code == 202
+    assert queue_result(response)["state"] == "done"
+    assert [(record.idempotency_key, record.status) for record in records(site)] == before
+    assert queue_result(post(client, body)) == short_refusal("folder_missing", body["folder_id"])
     assert_free(app)
 
 
 def test_post_refusal_stores_nothing_and_key_can_retry(client, site):
     body = receive_body(client, site, revision="stale")
-    assert post(client, body).json()["code"] == "folder_changed"
+    assert queue_result(post(client, body))["code"] == "folder_changed"
     assert records(site) == []
     body["revision"] = folder(client, site)["revision"]
-    assert post(client, body).json()["status"] == "adopted"
+    assert queue_result(post(client, body))["state"] == "done"
 
 
 def test_post_engine_disposal_failure_still_releases_slot(client, site, app, monkeypatch, caplog):
@@ -1374,130 +1420,37 @@ def test_post_engine_disposal_failure_still_releases_slot(client, site, app, mon
         return engine
 
     monkeypatch.setattr(incoming, "make_read_only_engine", build)
-    assert post(client, body).json()["status"] == "adopted"
-    assert len(created) == 3
+    assert queue_result(post(client, body))["state"] == "done"
+    assert len(created) == 4  # admission and execution each open configuration/inspection engines
     assert "injected worker disposal failure" in caplog.text
     assert_free(app)
 
 
-@pytest.mark.parametrize("phase", ["worker", "replay", "queued"])
-def test_post_cancel_ownership_through_asgi(client, site, app, monkeypatch, phase):
-    import anyio
-    import httpx2
-
+def test_post_response_does_not_own_dispatcher(client, site, app, monkeypatch):
     body = receive_body(client, site)
-    other = other_folder(client, site)
-    release = threading.Event()
-    calls = []
-    real_adopt = adopt.adopt_intake
-    real_replay = incoming._read_replay
-    real_run_sync = anyio.to_thread.run_sync
+    entered, release = threading.Event(), threading.Event()
+    real = adopt.adopt_intake
 
-    async def scenario():
-        entered = anyio.Event()
-        returned = anyio.Event()
-        scope_ready = anyio.Event()
-        scopes = []
-        limiter = anyio.to_thread.current_default_thread_limiter()
-        old_tokens = limiter.total_tokens
-        blocked = anyio.Event()
-        holder_finished = anyio.Event()
+    def paused(*args, **kwargs):
+        entered.set()
+        assert release.wait(12)
+        return real(*args, **kwargs)
 
-        def pause():
-            anyio.from_thread.run_sync(entered.set)
-            assert release.wait(12)
-
-        def adoption(*args, **kwargs):
-            calls.append(kwargs)
-            if phase == "worker":
-                pause()
-            return real_adopt(*args, **kwargs)
-
-        def replay(*args):
-            if phase == "replay":
-                pause()
-            return real_replay(*args)
-
-        def block_thread():
-            anyio.from_thread.run_sync(blocked.set)
-            assert release.wait(12)
-
-        async def hold_token():
-            try:
-                await real_run_sync(block_thread)
-            finally:
-                holder_finished.set()
-
-        async with anyio.create_task_group() as group:
-
-            async def wrapped_run_sync(func, *args, **kwargs):
-                if phase == "queued" and func is incoming._receive_worker and not entered.is_set():
-                    limiter.total_tokens = 1
-                    group.start_soon(hold_token)
-                    await blocked.wait()
-                    entered.set()
-                return await real_run_sync(func, *args, **kwargs)
-
-            monkeypatch.setattr(adopt, "adopt_intake", adoption)
-            monkeypatch.setattr(incoming, "_read_replay", replay)
-            monkeypatch.setattr(anyio.to_thread, "run_sync", wrapped_run_sync)
-            transport = httpx2.ASGITransport(app=app)
-            async with httpx2.AsyncClient(
-                transport=transport, base_url="http://testserver"
-            ) as async_client:
-
-                async def request():
-                    try:
-                        with anyio.CancelScope() as scope:
-                            scopes.append(scope)
-                            scope_ready.set()
-                            await async_client.post(POST, json=body, headers=post_headers())
-                    finally:
-                        returned.set()
-
-                group.start_soon(request)
-                try:
-                    with anyio.fail_after(10):
-                        await scope_ready.wait()
-                        await entered.wait()
-                    if phase in {"worker", "queued"}:
-                        with app.state.incoming.state_lock:
-                            assert app.state.incoming.current is not None
-                            assert app.state.incoming.current["started"] is (phase == "worker")
-                    scopes[0].cancel()
-                    if phase == "worker":
-                        await anyio.sleep(0.05)
-                        assert not returned.is_set()
-                        with anyio.fail_after(5):
-                            busy = await async_client.post(POST, json=other, headers=post_headers())
-                        assert busy.json()["code"] == "busy"
-                    elif phase == "queued":
-                        with anyio.fail_after(5):
-                            await returned.wait()
-                        assert_free(app)
-                        assert calls == []
-                finally:
-                    release.set()
-                with anyio.fail_after(10):
-                    await returned.wait()
-                    if phase == "queued":
-                        await holder_finished.wait()
-                limiter.total_tokens = old_tokens
-                assert_free(app)
-                assert len(calls) == (1 if phase == "worker" else 0)
-                assert len(records(site)) == (1 if phase == "worker" else 0)
-                if phase == "queued":
-                    with anyio.fail_after(10):
-                        next_receive = await async_client.post(
-                            POST, json=other, headers=post_headers()
-                        )
-                    assert next_receive.json()["status"] == "adopted"
-                    assert_free(app)
-
+    monkeypatch.setattr(adopt, "adopt_intake", paused)
     try:
-        anyio.run(scenario)
+        response = post(client, body, wait=False)
+        assert response.status_code == 202
+        assert entered.wait(10)
+        assert client.get(POST + "/queue").json()["current"]["folder_id"] == body["folder_id"]
     finally:
         release.set()
+    deadline = time.monotonic() + 10
+    while not client.get(POST + "/queue").json()["recent"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert client.get(POST + "/queue").json()["recent"][0]["state"] == "done"
+    assert not site.source.exists()
+    assert_free(app)
 
 
 @pytest.mark.parametrize("field", ["folder_id", "name", "revision"])
@@ -1507,13 +1460,13 @@ def test_post_surrogate_is_transport_validation(client, site, app, monkeypatch, 
     values = {"folder_id": '"Folder"', "name": '"Name"', "revision": '"revision"'}
     values[field] = r'"bad\udcff"'
     content = (
-        '{"folder_id":'
+        '{"items":[{"folder_id":'
         + values["folder_id"]
         + ',"name":'
         + values["name"]
         + ',"revision":'
         + values["revision"]
-        + ',"idempotency_key":"00000000-0000-0000-0000-000000000001"}'
+        + "}]}"
     )
     calls = []
     monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
@@ -1525,20 +1478,21 @@ def test_post_surrogate_is_transport_validation(client, site, app, monkeypatch, 
     assert_free(app)
 
 
-@pytest.mark.parametrize("fault", ["no_user", "configuration", "replay", "media", "origin"])
+@pytest.mark.parametrize("fault", ["no_user", "configuration", "admission", "media", "origin"])
 def test_post_surrogate_validation_precedence(client, site, app, monkeypatch, fault):
-    content = r'{"folder_id":"Folder","name":"bad\udcff","revision":"revision","idempotency_key":"00000000-0000-0000-0000-000000000001"}'
+    content = r'{"items":[{"folder_id":"Folder","name":"bad\udcff","revision":"revision"}]}'
     headers = post_headers()
     if fault == "no_user":
         headers["X-Authentik-Username"] = ""
     elif fault == "configuration":
         monkeypatch.delenv("SUTRA_INCOMING_ROOT")
-    elif fault == "replay":
+    elif fault == "admission":
+        from sutradhara.api import receive_queue
 
         def unexpected(*args):
-            pytest.fail("replay ran before request validation")
+            pytest.fail("admission ran before request validation")
 
-        monkeypatch.setattr(incoming, "_read_replay", unexpected)
+        monkeypatch.setattr(receive_queue, "admit", unexpected)
     elif fault == "media":
         headers["Content-Type"] = "text/plain"
     else:
@@ -1594,7 +1548,6 @@ def nested_body(folder_id, revision, **changes):
         "folder_id": folder_id,
         "revision": revision,
         "name": "Named delivery",
-        "idempotency_key": str(uuid.uuid4()),
         **changes,
     }
 
@@ -1661,7 +1614,7 @@ def test_nested_listing_stops_at_eight_levels(client, site, app):
     deepest.mkdir(parents=True)
     (deepest / "file").write_bytes(b"deep")
     eight, nine = "/".join(names[:8]), "/".join(names)
-    row = client.get(nested(eight)).json()["folder"]
+    row = queue_result(client.get(nested(eight)))["folder"]
     assert (row["id"], row["name"], row["state"]) == (eight, "level8", "ready")
     assert row["subfolder_count"] == 1
     assert list(children(client, "/".join(names[:7]))) == [eight]
@@ -1669,11 +1622,10 @@ def test_nested_listing_stops_at_eight_levels(client, site, app):
     assert children(client, eight) == {}
     for response in (client.get(LIST, params={"parent": nine}), client.get(nested(nine))):
         assert response.status_code == 404
-        assert response.json()["detail"]["error"] == "not_found"
-    assert post(client, nested_body(nine, row["revision"])).json() == {
-        "status": "refused",
-        **incoming._refusal("folder_missing"),
-    }
+        assert queue_result(response)["detail"]["error"] == "not_found"
+    assert queue_result(post(client, nested_body(nine, row["revision"]))) == short_refusal(
+        "folder_missing", nine
+    )
     assert deepest.exists()
     assert (site.source.parent, nine) not in app.state.incoming.settle.entries
 
@@ -1771,16 +1723,18 @@ def test_nested_escape_refused_at_every_level(client, site, app, monkeypatch, ca
     monkeypatch.setattr(incoming.os, "scandir", real_scan)
     for response in (listing, found):
         assert response.status_code == 404, response.text
-        assert response.json()["detail"]["error"] == "not_found"
-    assert received.status_code == 200
-    assert received.json() == {"status": "refused", **incoming._refusal(code)}
+        assert queue_result(response)["detail"]["error"] == "not_found"
+    assert received.status_code == 202
+    assert queue_result(received) == short_refusal(code, folder_id)
     if barrier is not None:
         assert [path for path in seen if path == barrier or barrier in path.parents] == []
     if case == "protected_nested":
         assert set(children(client)) == {"Batch", site.source.name}
         for response in (client.get(LIST, params={"parent": "Deep"}), client.get(nested("Deep"))):
             assert response.status_code == 404
-        assert post(client, nested_body("Deep", "revision")).json()["code"] == "protected_area"
+        assert (
+            queue_result(post(client, nested_body("Deep", "revision")))["code"] == "protected_area"
+        )
     else:
         # The hidden name, the file and both links are omitted from the folder's listing.
         assert list(children(client, "Batch")) == ["Batch/Disk1", "Batch/Disk2"]
@@ -1815,17 +1769,17 @@ def test_nested_inner_level_unreadable(client, site, app, monkeypatch, endpoint)
     if endpoint == "list":
         response = client.get(LIST, params={"parent": "Batch/Disk1"})
         assert response.status_code == 503
-        assert response.json()["detail"]["error"] == "incoming_unavailable"
+        assert queue_result(response)["detail"]["error"] == "incoming_unavailable"
     elif endpoint == "detail":
         response = client.get(nested("Batch/Disk1"))
         assert response.status_code == 200
-        row = response.json()["folder"]
+        row = queue_result(response)["folder"]
         assert_refused(row, "unreadable")
         assert (row["id"], row["subfolder_count"]) == ("Batch/Disk1", None)
-        assert response.json()["directories"] == []
+        assert queue_result(response)["directories"] == []
     else:
         response = post(client, nested_body("Batch/Disk1", revision))
-        assert response.json() == {"status": "refused", **incoming._refusal("unreadable")}
+        assert queue_result(response) == short_refusal("unreadable", "Batch/Disk1")
     assert str(site.base) not in response.text
     # A level that could not be read keeps what was known of the folders inside it.
     entry = app.state.incoming.settle.entries[(site.source.parent, "Batch/Disk1")]
@@ -1848,8 +1802,8 @@ def test_nested_receive_in_either_order(client, site, app, monkeypatch):
     disks = children(client, "Batch")
     assert [row["state"] for row in disks.values()] == ["ready", "ready"]
     first = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"], name="Kailash disk one")
-    response = post(client, first).json()
-    assert response["status"] == "adopted", response
+    response = queue_result(post(client, first))
+    assert response["state"] == "done", response
     package = site.landing / response["intake_id"]
     assert (package / "data" / "day1" / "a").read_bytes() == b"day one"
     assert read_bag_info(package / "bag-info.txt")["Label"] == "Kailash disk one"
@@ -1865,16 +1819,15 @@ def test_nested_receive_in_either_order(client, site, app, monkeypatch):
     assert left["revision"] != whole["revision"]
     assert left["state"] == "still_being_written"
     second = nested_body("Batch", whole["revision"], name="Kailash the rest")
-    assert post(client, second).json() == {
-        "status": "refused",
-        **incoming._refusal("folder_changed"),
-    }
-    assert post(client, second | {"revision": left["revision"]}).json()["code"] == (
+    assert queue_result(post(client, second)) == short_refusal(
+        "folder_changed", second["folder_id"]
+    )
+    assert queue_result(post(client, second | {"revision": left["revision"]}))["code"] == (
         "still_being_written"
     )
     advance(300)
-    response = post(client, second | {"revision": left["revision"]}).json()
-    assert response["status"] == "adopted", response
+    response = queue_result(post(client, second | {"revision": left["revision"]}))
+    assert response["state"] == "done", response
     package = site.landing / response["intake_id"]
     assert (package / "data" / "Disk2" / "b").read_bytes() == b"disk two"
     assert (package / "data" / "note.txt").read_bytes() == b"note"
@@ -1884,9 +1837,9 @@ def test_nested_receive_in_either_order(client, site, app, monkeypatch):
     assert store.entries[(incoming_root, "Batch")].revision is None
     assert store.entries[(incoming_root, "Batch/Disk2")].revision is None
     late = nested_body("Batch/Disk2", disks["Batch/Disk2"]["revision"])
-    assert post(client, late).json() == {"status": "refused", **incoming._refusal("folder_missing")}
+    assert queue_result(post(client, late)) == short_refusal("folder_missing", late["folder_id"])
     assert len(intakes(site)) == 0  # adoption exposes; the watcher registers
-    assert len(records(site)) == 2
+    assert records(site) == []
     assert_free(app)
 
 
@@ -1908,8 +1861,8 @@ def test_nested_folder_receivable_beside_a_refused_one(client, site, app, monkey
     disks = children(client, "Batch")
     assert disks["Batch/Disk1"]["state"] == "ready"
     body = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"])
-    response = post(client, body).json()
-    assert response["status"] == "adopted", response
+    response = queue_result(post(client, body))
+    assert response["state"] == "done", response
     assert (site.landing / response["intake_id"] / "data" / "day1" / "a").exists()
     assert sorted(os.listdir(root)) == ["Disk2", "Disk3", "note.txt"]
     assert_free(app)
@@ -1940,9 +1893,9 @@ def test_nested_revision_guards_at_depth(client, site, app, monkeypatch):
         return real_adopt(*args, **kwargs)
 
     monkeypatch.setattr(adopt, "adopt_intake", receive)
-    changed = {"status": "refused", **incoming._refusal("folder_changed")}
+    changed = short_refusal("folder_changed", "Batch/Disk1")
     # The route's guard: the revision seen before the change.
-    assert post(client, nested_body("Batch/Disk1", before[1])).json() == changed
+    assert queue_result(post(client, nested_body("Batch/Disk1", before[1]))) == changed
     assert calls == []
     # Adoption's guard: the folder changes after the route's inspection of it.
     real_inventory = adopt._inventory
@@ -1950,13 +1903,17 @@ def test_nested_revision_guards_at_depth(client, site, app, monkeypatch):
 
     def inventory(source, payload_root):
         rows = real_inventory(source, payload_root)
-        if source == root / "Disk1" and not inspected:
+        if (
+            source == root / "Disk1"
+            and not inspected
+            and threading.current_thread().name == "sutra-receive-queue"
+        ):
             inspected.append(source)
             (source / "day1" / "late").write_bytes(b"late")
         return rows
 
     monkeypatch.setattr(adopt, "_inventory", inventory)
-    assert post(client, nested_body("Batch/Disk1", after[1])).json() == changed
+    assert_failed(post(client, nested_body("Batch/Disk1", after[1])), "folder_changed")
     assert len(calls) == 1
     assert calls[0]["expected_revision"] == after[1]
     assert (root / "Disk1" / "day1" / "late").exists()
@@ -2047,11 +2004,11 @@ def test_store_adoption_refusal_keeps_inspection_published_meanwhile(
     with call_thread(lambda: post(client, nested_body(key[1], revision))) as response:
         try:
             assert entered.wait(10)
-            assert client.get(nested(key[1])).json()["folder"]["state"] == "ready"
+            assert queue_result(client.get(nested(key[1])))["folder"]["state"] == "ready"
             published = store.entries[key]
         finally:
             release.set()
-    assert response[0].json() == {"status": "refused", **incoming._refusal("folder_contents")}
+    assert_failed(response[0], "folder_contents")
     assert published.revision == revision
     assert store.entries[key] == published
     assert store.inflight == {}
@@ -2148,8 +2105,8 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     assert listed["state"] == "ready"
     found = client.get(nested("Batch/Disk1"))
     assert found.status_code == 200
-    assert_refused(found.json()["folder"], "folder_contents")
-    assert found.json()["folder"]["refusal"]["problems"] == ["day1/a"]
+    assert_refused(queue_result(found)["folder"], "folder_contents")
+    assert queue_result(found)["folder"]["refusal"]["problems"] == ["day1/a"]
     assert "private open denial" not in found.text
     # Accepted: that refusal resets the folder's settle age for the listing.
     again = children(client, "Batch")["Batch/Disk1"]
@@ -2166,10 +2123,7 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     monkeypatch.setattr(adopt, "adopt_intake", receive)
     before = _tree(site.share)
     response = post(client, nested_body("Batch/Disk1", listed["revision"]))
-    assert response.json() == {
-        "status": "refused",
-        **incoming._refusal("folder_contents", problems=("day1/a",)),
-    }
+    assert queue_result(response) == short_refusal("folder_contents", "Batch/Disk1")
     assert calls == []
     assert _tree(site.share) == before
     assert sorted(os.listdir(site.landing)) == []
@@ -2191,13 +2145,12 @@ def test_a12_post_retries_exposure_without_power_loss_warning(client, site, app,
         real(source, destination)
 
     monkeypatch.setattr(adopt, "_rename", rename)
-    response = post(client, body).json()
-    assert response["status"] == "adopted"
-    assert response["warning"] is None
-    (record,) = records(site)
-    assert record.intake_id == response["intake_id"]
-    assert record.response_json == response
-    assert record.status == "completed"
+    response = queue_result(post(client, body))
+    assert response["state"] == "done"
+    assert response["code"] == "done"
+    assert response["line"] == "Received"
+    assert records(site) == []
+    assert client.get(POST + "/queue").json()["recent"] == [response]
     assert_free(app)
     assert len(exposure_calls) == 2
 
@@ -2222,13 +2175,8 @@ def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, capl
     assert {path.name for path in wrapper.iterdir()} == {"bagit.txt", "bag-info.txt"}
     assert (wrapper / "bagit.txt").is_file()
     assert (wrapper / "bag-info.txt").is_file()
-    assert response.status_code == 200
-    assert response.json() == {
-        "status": "failed",
-        "code": "adoption_failed",
-        "reason": "Receiving stopped; the delivery may or may not be in the receiving area. None of the folder's own files were deleted.",
-        "next_action": "Tell the archive administrator before receiving it again.",
-    }
+    assert response.status_code == 202
+    assert_failed(response)
     assert str(site.base) not in response.text
     (record,) = [
         record for record in caplog.records if record.getMessage() == "Incoming adoption failed"
@@ -2269,9 +2217,9 @@ def test_u11_post_refusal_logs_one_info_line(client, site, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     caplog.clear()
     response = post(client, body)
-    assert response.status_code == 200
-    assert response.json()["status"] == "refused"
-    assert response.json()["code"] == "name_taken"
+    assert response.status_code == 202
+    assert queue_result(response)["state"] == "failed"
+    assert queue_result(response)["code"] == "name_taken"
     records = [record for record in caplog.records if record.name == incoming.LOG.name]
     assert not any(record.levelno >= logging.ERROR for record in records)
     (record,) = [record for record in records if record.levelno == logging.INFO]
@@ -2299,13 +2247,15 @@ def test_u11_fault_refusal_keeps_traceback(client, site, monkeypatch, caplog, en
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     caplog.clear()
     response = client.get(LIST) if endpoint == "list" else post(client, body)
-    assert response.status_code == 200
+    assert response.status_code == (200 if endpoint == "list" else 202)
     if endpoint == "list":
-        row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+        row = next(
+            row for row in queue_result(response)["folders"] if row["id"] == site.source.name
+        )
         assert_refused(row, code)
     else:
-        assert response.json()["status"] == "refused"
-        assert response.json()["code"] == code
+        assert queue_result(response)["state"] == "failed"
+        assert queue_result(response)["code"] == code
     records = [record for record in caplog.records if record.name == incoming.LOG.name]
     (record,) = records
     assert record.levelno == logging.ERROR
@@ -2489,8 +2439,8 @@ def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatc
         assert selected["state"] == "ready"
         assert selected["eligible"] is True
         assert (
-            post(client, nested_body(selected["id"], selected["revision"])).json()["status"]
-            == "adopted"
+            queue_result(post(client, nested_body(selected["id"], selected["revision"])))["state"]
+            == "done"
         )
         assert not delivery.exists()
     monkeypatch.setenv("SUTRA_INCOMING_ROOT", str(cold_root))
@@ -2528,12 +2478,12 @@ def test_iw_t2_growing_copy_never_borrows_an_old_clock(watch_site, app, client, 
         row = children(client)[site.source.name]
         assert row["state"] == "still_being_written"
         first_body = nested_body(site.source.name, second.revision)
-        first_post = post(client, first_body).json()
+        first_post = queue_result(post(client, first_body))
         assert first_post["code"] == "still_being_written"
         advance(33)
         second_body = nested_body(site.source.name, second.revision)
-        assert second_body["idempotency_key"] != first_body["idempotency_key"]
-        assert post(client, second_body).json()["code"] == "still_being_written"
+        assert "idempotency_key" not in second_body
+        assert queue_result(post(client, second_body))["code"] == "still_being_written"
         assert calls == []
         assert [(actor, name) for actor, name, *_ in publications] == [
             ("watch", site.source.name),
@@ -2583,9 +2533,12 @@ def test_iw_t2_post_first_after_change(watch_site, app, client, monkeypatch, arm
         calls = []
         monkeypatch.setattr(adopt, "adopt_intake", lambda *a, **k: calls.append(k))
         before = len(publications)
-        result = post(
-            client, nested_body(site.source.name, old_revision if arm == "old" else new_revision)
-        ).json()
+        result = queue_result(
+            post(
+                client,
+                nested_body(site.source.name, old_revision if arm == "old" else new_revision),
+            )
+        )
         assert result["code"] == code
         assert calls == []
         assert len(publications) == before + (arm != "denied")
@@ -2699,7 +2652,7 @@ def test_iw_t3_receive_interrupts_after_pacing(watch_site, app, client, monkeypa
                     "watcher resolved a child while the POST owned the slot"
                 )
                 assert slot_witness == [True]
-                assert received[0][0].json()["status"] == "adopted"
+                assert queue_result(received[0][0])["state"] == "done"
                 assert enumerations == [(), ()]
                 assert resolutions == [(survivor.name,), (survivor.name,)]
                 assert driver.waits == [7, 1, 60]
