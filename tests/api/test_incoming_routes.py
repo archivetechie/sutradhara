@@ -172,6 +172,89 @@ def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
     assert client.get(detail(site.source.name)).json()["directories"] == []
 
 
+@pytest.mark.parametrize("extra", [None, "other", "case"])
+def test_uf_s_listing_during_receive(client, site, app, monkeypatch, extra):
+    """The real queue's live wrapper is harmless to listing; another leftover is not."""
+    body = receive_body(client, site)
+    other = other_folder(client, site)
+    entered, release = threading.Event(), threading.Event()
+    real_stat, real_scan = adopt._lstat, os.scandir
+    state = app.state.incoming
+    scanned = []
+
+    def pause_at_wrapper(path):
+        found = real_stat(path)
+        if (
+            threading.current_thread().name == "sutra-receive-queue"
+            and path.parent == site.landing
+            and path.name.startswith(".adopt-")
+            and not entered.is_set()
+        ):
+            entered.set()
+            assert release.wait(12), "listing did not release the active receive"
+        return found
+
+    def unlocked_scan(path):
+        if path == site.landing and threading.current_thread().name != "sutra-receive-queue":
+            assert state.state_lock.acquire(blocking=False), "listing holds the receive lock"
+            state.state_lock.release()
+            scanned.append(path)
+        return real_scan(path)
+
+    monkeypatch.setattr(adopt, "_lstat", pause_at_wrapper)
+    monkeypatch.setattr(adopt.os, "scandir", unlocked_scan)
+    residue = None
+    with call_thread(lambda: post(client, body)) as holder:
+        try:
+            assert entered.wait(10), "receive did not create its wrapper"
+            with state.state_lock:
+                identifier = state.current["intake_id"]
+            assert identifier is not None
+            assert (site.landing / f".adopt-{identifier}").is_dir()
+            if extra is not None:
+                name = ".adopt-other" if extra == "other" else f".ADOPT-{identifier}"
+                residue = site.landing / name
+                residue.mkdir()
+            row = enrich(client, other["folder_id"])
+            assert scanned
+            if extra is None:
+                assert row["state"] == "ready"
+                assert row["eligible"] is True
+                assert row["refusal"] is None
+                assert row["status_line"] == "Ready to receive"
+                # The exemption is specific to listing enrichment, not normal detail.
+                assert_refused(
+                    client.get(detail(other["folder_id"])).json()["folder"], "adoption_residue"
+                )
+            else:
+                assert_refused(row, "adoption_residue")
+                assert row["status_line"] == "Receive needs the archive administrator"
+        finally:
+            if residue is not None:
+                residue.rmdir()
+            release.set()
+    assert queue_result(holder[0])["state"] == "done"
+    assert_free(app)
+
+
+@pytest.mark.parametrize("unminted", [False, True])
+def test_uf_s_listing_without_running_id_keeps_residue(client, site, app, unminted):
+    """An idle slot or an unminted receive cannot excuse a hidden leftover."""
+    (site.landing / ".adopt-X").mkdir()
+    state = app.state.incoming
+    with state.state_lock:
+        assert state.current is None
+        if unminted:
+            state.current = {"intake_id": None}
+    try:
+        row = enrich(client, site.source.name)
+        assert_refused(row, "adoption_residue")
+        assert row["status_line"] == "Receive needs the archive administrator"
+    finally:
+        with state.state_lock:
+            state.current = None
+
+
 def test_folder_contents_redacts_oserror_and_undecodable_name(client, site, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     nested = site.source / "nested"

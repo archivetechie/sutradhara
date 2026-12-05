@@ -7,6 +7,7 @@ import errno
 import hashlib
 import os
 import shutil
+from contextlib import contextmanager
 
 import pytest
 from sqlalchemy.orm import Session
@@ -127,6 +128,95 @@ def test_inspection_label_and_residue_order(adopt_site):
     with pytest.raises(adopt.AdoptionRefused) as caught:
         adopt.inspect_folder(site.source, label="Name", **site.kwargs())
     assert caught.value.code == "adoption_residue"
+
+
+@pytest.mark.parametrize(
+    ("entry", "running", "ignored"),
+    [
+        (".adopt-X", "X", True),
+        (".adopt-Y", "X", False),
+        (".ADOPT-X", "X", False),
+        (".adopt-x", "X", False),
+        (".adopt-X-tail", "X", False),
+        (".adopt-X", None, False),
+        (".adopt-None", None, False),
+    ],
+)
+def test_uf_s_inspection_ignores_only_exact_running_residue(adopt_site, entry, running, ignored):
+    """Only the exact live wrapper is exempt; other residue keeps its original diagnostic."""
+    site = adopt_site
+    expected = adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    (site.landing / entry).mkdir()
+    before = _tree(site.share)
+    with pytest.raises(adopt.AdoptionRefused) as original:
+        adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    options = site.kwargs() | {"running_intake_id": lambda: running}
+    if ignored:
+        assert adopt.inspect_folder(site.source, label=site.source.name, **options) == expected
+    else:
+        with pytest.raises(adopt.AdoptionRefused) as caught:
+            adopt.inspect_folder(site.source, label=site.source.name, **options)
+        assert caught.value.code == original.value.code == "adoption_residue"
+        assert str(caught.value) == str(original.value)
+    assert _tree(site.share) == before
+
+
+@pytest.mark.parametrize("transition", ["minted", "finished"])
+def test_uf_s_inspection_reads_running_id_during_scan(adopt_site, monkeypatch, transition):
+    """An ID minted or cleared as the scan begins must replace the pre-scan state."""
+    site = adopt_site
+    (site.landing / ".adopt-X").mkdir()
+    running = None if transition == "minted" else "X"
+    scanned = False
+    reads = []
+    real_scan = os.scandir
+
+    @contextmanager
+    def scan(path):
+        nonlocal running, scanned
+        with real_scan(path) as entries:
+            if path == site.landing:
+                scanned = True
+                running = "X" if transition == "minted" else None
+            yield entries
+
+    def current_id():
+        assert scanned, "running ID was read before the landing scan"
+        reads.append(running)
+        return running
+
+    monkeypatch.setattr(adopt.os, "scandir", scan)
+    options = site.kwargs() | {"running_intake_id": current_id}
+    if transition == "minted":
+        assert adopt.inspect_folder(site.source, label=site.source.name, **options).file_count == 1
+    else:
+        with pytest.raises(adopt.AdoptionRefused) as caught:
+            adopt.inspect_folder(site.source, label=site.source.name, **options)
+        assert caught.value.code == "adoption_residue"
+    assert reads == [running]
+
+
+def test_uf_s_inspection_reads_running_id_for_each_hidden_entry(adopt_site):
+    """A scan must not reuse one callback result for subsequent hidden entries."""
+    site = adopt_site
+    for name in (".adopt-A", ".adopt-B"):
+        (site.landing / name).mkdir()
+    values = iter(["A", None])
+    reads = []
+
+    def current_id():
+        value = next(values)
+        reads.append(value)
+        return value
+
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.inspect_folder(
+            site.source, label=site.source.name, running_intake_id=current_id, **site.kwargs()
+        )
+    assert reads == ["A", None]
+    assert caught.value.code == "adoption_residue"
+    assert ".adopt-A" not in str(caught.value)
+    assert ".adopt-B" in str(caught.value)
 
 
 def test_native_and_callback_payload_receipts_and_manifest_match(adopt_site):
