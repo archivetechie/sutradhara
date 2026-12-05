@@ -754,3 +754,121 @@ def test_staging_space_is_checked_per_file_before_tape(setup, monkeypatch, compl
     assert len(files) == completed
     assert all(path.read_bytes() == b"original bytes from tape" for path in files)
     assert list(staging.iterdir()) == []
+
+
+@pytest.fixture
+def damaged_fallback(setup, monkeypatch):
+    from sutradhara.backend.port import BackendMediaError
+
+    _, engine, _, backend, _ = setup
+    damaged_id = fallback_copy(engine)
+    monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
+    original = backend.open_materialized_range_chunks
+
+    @contextmanager
+    def damaged_first(locator, *args, **kwargs):
+        if locator.get("candidate") != "fallback":
+            raise BackendMediaError("damaged first copy")
+        with original(locator, *args, **kwargs) as chunks:
+            yield chunks
+
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", damaged_first)
+    return (*setup, damaged_id)
+
+
+def test_fallback_releases_writer_before_share_copy(damaged_fallback, monkeypatch):
+    from sutradhara import share_restore as share
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.session import make_engine
+    from sutradhara.catalog.types import CopyHealth
+
+    client, engine, _, _, _, damaged_id = damaged_fallback
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    entered, release = Event(), Event()
+    copy = share._copy_staged
+
+    def blocked(staged, output):
+        assert staged.read_bytes() == b"original bytes from tape"
+        entered.set()
+        assert release.wait(20)
+        copy(staged, output)
+
+    monkeypatch.setattr(share, "_copy_staged", blocked)
+    independent = make_engine(str(engine.url), busy_timeout=1)
+    try:
+        with independent.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(JobWorker(engine).drain)
+            try:
+                assert entered.wait(20)
+                with session_scope(independent) as writer:
+                    writer.get(Intake, "delivery").operator = "independent writer"
+                with session_scope(independent) as reader:
+                    assert reader.get(Intake, "delivery").operator == "independent writer"
+                    assert reader.get(Copy, damaged_id).health == CopyHealth.SUSPECT
+                    assert reader.scalar(select(VerifyReceipt)).failure_kind == "media-damage"
+                assert progress(client, request)["files_done"] == 0
+            finally:
+                release.set()
+            outcomes = future.result(timeout=30)
+        assert all(outcome.result.ok for outcome in outcomes), outcomes
+        assert pair(engine, request) == (JobStatus.SUCCEEDED, "done")
+        assert progress(client, request)["files_done"] == 1
+    finally:
+        independent.dispose()
+
+
+def test_reader_commit_failure_prevents_publication(damaged_fallback, monkeypatch):
+    client, engine, _, _, root, _ = damaged_fallback
+    staging = Path(os.environ["SUTRA_RESTORE_STAGING_ROOT"])
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    snapshots = []
+
+    class CommitFailureSession(Session):
+        def commit(self):
+            snapshots.append((list(staging.glob("*/verified")), list(root.rglob("*.mov"))))
+            if len(snapshots) == 1:
+                raise OperationalError("COMMIT", {}, Exception("disk I/O error"))
+            return super().commit()
+
+    monkeypatch.setattr("sutradhara.jobs.handlers.restore_share.Session", CommitFailureSession)
+    JobWorker(engine).drain()
+    assert len(snapshots[0][0]) == 1
+    assert snapshots[0][1] == []
+    assert pair(engine, request) == (JobStatus.FAILED, "failed")
+    state = progress(client, request)
+    assert state["files_done"] == 0
+    assert state["bytes_done"] == 0
+    assert state["error"] == STOPPED
+    assert list(root.rglob("*.mov")) == []
+    assert list(staging.iterdir()) == []
+    with session_scope(engine) as session:
+        assert session.scalar(select(ShareRestoreItem)).published is False
+
+
+def test_shared_wrapper_without_callback_keeps_caller_rollback(damaged_fallback, tmp_path):
+    from sutradhara import share_restore as share
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.types import CopyHealth
+
+    _, engine, digest, _, _, damaged_id = damaged_fallback
+    destination = tmp_path / "cli-output"
+    with Session(engine) as caller:
+        result = share.restore_to_share(
+            caller,
+            asset_hash=digest,
+            artifactclass="s-masters",
+            destination=destination,
+            backends=share.restore_backends(caller, "s-masters"),
+        )
+        assert result.pool_id == "fallback-pool"
+        assert caller.scalar(select(VerifyReceipt)).failure_kind == "media-damage"
+        with Session(engine) as independent:
+            assert independent.get(Copy, damaged_id).health == CopyHealth.OK
+            assert independent.scalar(select(VerifyReceipt)) is None
+        caller.rollback()
+    with Session(engine) as independent:
+        assert independent.get(Copy, damaged_id).health == CopyHealth.OK
+        assert independent.scalar(select(VerifyReceipt)) is None
+    assert destination.read_bytes() == b"original bytes from tape"

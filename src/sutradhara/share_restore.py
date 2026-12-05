@@ -11,7 +11,7 @@ from __future__ import annotations
 import errno
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -297,8 +297,13 @@ def restore_to_share(
     force_rejected: bool = False,
     stage: Path | None = None,
     bound_root: Path | None = None,
+    before_publish: Callable[[], None] | None = None,
 ) -> RestoreResult:
-    """Verify on staging, close the reader, and durably publish without replacement."""
+    """Verify on staging, close the reader, and durably publish without replacement.
+
+    Workers supply a reader commit before share I/O. With no callback, the
+    caller retains its existing transaction ownership (including CLI restores).
+    """
     check_eligibility(
         session,
         asset_hash=asset_hash,
@@ -324,6 +329,7 @@ def restore_to_share(
                 force_rejected=force_rejected,
                 stage=owned_stage,
                 bound_root=bound_root,
+                before_publish=before_publish,
             )
     staged = stage / "verified"
     try:
@@ -347,6 +353,8 @@ def restore_to_share(
             force_suspect=force_suspect,
             force_rejected=force_rejected,
         )
+        if before_publish is not None:
+            before_publish()
     except Exception as exc:
         raise ShareRestoreError(failure_message(exc)) from exc
     temporary: Path | None = None

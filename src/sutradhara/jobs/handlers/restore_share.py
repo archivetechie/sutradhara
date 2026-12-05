@@ -103,6 +103,7 @@ def _read_file(
                 stage=stage,
                 bound_root=root,
                 identity_or_override=None,
+                before_publish=reader.commit,
             )
         except Exception as exc:
             error = exc
