@@ -98,6 +98,10 @@ class RestoreSourceUnavailable(ArchiveRestoreError):
 class RestoreIntegrityError(ArchiveRestoreError):
     """Restored bytes do not match the logical asset hash."""
 
+    def __init__(self, *args: object, causes: tuple[BaseException, ...] = ()) -> None:
+        super().__init__(*args)
+        self.causes = causes
+
 
 class StoredMemberIntegrityError(ArchiveRestoreError):
     """A selected member range does not match its staged/member digest."""
@@ -736,6 +740,7 @@ def restore_asset(
     )
 
     integrity_errors: list[str] = []
+    causes: list[BaseException] = []
     with plan:
         for member in plan.iter_members():
             try:
@@ -754,10 +759,12 @@ def restore_asset(
                     size_bytes=member.expected_logical_size,
                 )
             except LogicalMemberIntegrityError as exc:
+                causes.append(exc)
                 member.copy.health = CopyHealth.SUSPECT
                 integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
                 continue
             except BackendMediaError as exc:
+                causes.append(exc)
                 record_media_damage(
                     session,
                     member.copy,
@@ -773,13 +780,15 @@ def restore_asset(
                 StagingError,
                 ChunkRestoreIntegrityError,
             ) as exc:
+                causes.append(exc)
                 integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
                 continue
 
     if integrity_errors:
         raise RestoreIntegrityError(
             f"all candidate restores for asset {asset_hash.hex()} failed integrity: "
-            + "; ".join(integrity_errors)
+            + "; ".join(integrity_errors),
+            causes=tuple(causes),
         )
     raise RestoreSourceUnavailable(
         f"no healthy locator for asset {asset_hash.hex()} in artifactclass {artifactclass!r}"

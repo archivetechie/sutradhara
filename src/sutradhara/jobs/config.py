@@ -55,6 +55,10 @@ class WorkerConfig:
     executor_workers: int | None = None
     max_backoff_seconds: int = DEFAULT_MAX_BACKOFF_SECONDS
 
+    def __post_init__(self) -> None:
+        if self.capacities.get("restore_share", 0) > 1:
+            raise ValueError("restore_share capacity must not exceed 1")
+
     @classmethod
     def defaults(cls) -> WorkerConfig:
         cpu = os.cpu_count() or 1
@@ -64,6 +68,7 @@ class WorkerConfig:
                 "io": DEFAULT_IO_CAPACITY,
                 "tape_drive": 0,
                 "gpu": 0,
+                "restore_share": 1,
             },
             executor_workers=max(cpu, DEFAULT_IO_CAPACITY, 1),
         )

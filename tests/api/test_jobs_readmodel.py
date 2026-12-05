@@ -233,6 +233,7 @@ def test_resources_complete_pool_enumeration_from_worker_config(api_engine: Engi
             {"pool": "cpu", "capacity": 4, "in_use": 2, "waiting": 0},
             {"pool": "gpu", "capacity": 1, "in_use": 0, "waiting": 1},
             {"pool": "io", "capacity": 2, "in_use": 1, "waiting": 1},
+            {"pool": "restore_share", "capacity": 1, "in_use": 0, "waiting": 0},
             {"pool": "tape_drive", "capacity": 0, "in_use": 0, "waiting": 0},
         ],
         "host": ANY,

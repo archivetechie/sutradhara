@@ -39,6 +39,7 @@ from sutradhara.jobs.leases import LeaseManager, normalize_required_resources
 from sutradhara.jobs.models import Job, JobStatus
 from sutradhara.jobs.reconcilers.conditions import CONDITION_BACKOFF
 from sutradhara.jobs.registry import JobResult
+from sutradhara.share_restore_models import project_job
 from sutradhara.structured_logs import emit_structured_event
 
 _LOCK_BACKOFF = (0.1, 0.5, 2.0, 5.0)
@@ -221,6 +222,7 @@ def _mark_never_fits(
     job.status = JobStatus.FAILED
     job.finished_at = now
     job.last_error = f"required resources {required!r} exceed worker capacities {capacities!r}"
+    project_job(session, job)
     ctx = job_context(session, job)
     attempt = record_attempt(session, job, granted_leases={}, detail=attempt_detail(ctx))
     _record_reconciler_condition(
@@ -269,6 +271,11 @@ def _execute_job_once(
             result = JobResult(ok=False, detail=str(error), superseded=True)
             attempt_superseded = True
         job = session.get(Job, job_id)
+        if attempt_superseded and job is not None and job.kind == "restore-share":
+            job.status = JobStatus.FAILED
+            job.finished_at = dt.datetime.now(dt.UTC)
+            job.last_error = result.detail
+            project_job(session, job)
         emit_structured_event(
             "sutradhara.job.finished",
             job_id=job_id,
@@ -301,6 +308,9 @@ def _execute_job(
     Crash recovery still may replay external effects; early writers retain
     their existing transaction and replay semantics.
     """
+    with Session(engine) as lookup:
+        row = lookup.get(Job, job_id)
+        restore_share = row is not None and row.kind == "restore-share"
     for retry in range(len(_LOCK_BACKOFF) + 1):
         try:
             return _execute_job_once(engine, job_id, granted, config)
@@ -308,6 +318,8 @@ def _execute_job(
             if not is_sqlite_lock_error(error):
                 raise
             detail = str(error)
+            if restore_share:
+                break
             if retry < len(_LOCK_BACKOFF):
                 time.sleep(_LOCK_BACKOFF[retry])
     outcome = WorkerJobOutcome(job_id, JobResult(ok=False, detail=detail), dict(granted))
@@ -330,6 +342,7 @@ def _persist_lock_failure(engine: Engine, outcome: WorkerJobOutcome) -> bool:
             job.status = JobStatus.FAILED
             job.finished_at = dt.datetime.now(dt.UTC)
             job.last_error = outcome.result.detail
+            project_job(session, job)
             ctx = job_context(session, job, granted_leases=outcome.granted_leases)
             attempt = record_attempt(
                 session, job, granted_leases=outcome.granted_leases, detail=attempt_detail(ctx)

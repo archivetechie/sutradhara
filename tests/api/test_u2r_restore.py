@@ -1,0 +1,313 @@
+"""Registered Find routes with real file SQLite admission and frozen occurrences."""
+
+from __future__ import annotations
+
+import datetime as dt
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import event, func, select
+
+from sutradhara.api import routes_backup_restore as routes
+from sutradhara.api.app import create_app
+from sutradhara.catalog.models import IngestItem, Intake
+from sutradhara.catalog.session import create_all, make_engine, session_scope
+from sutradhara.jobs.models import Job
+from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
+from tests.test_hdcache_restore_manager import _seed_archived_asset
+
+HEADERS = {
+    "X-Authentik-Username": "viewer",
+    "X-Authentik-Groups": "sutradhara-oversight",
+    "Origin": "http://testserver",
+}
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    engine = make_engine(f"sqlite:///{tmp_path / 'catalog.db'}")
+    create_all(engine)
+    root = tmp_path / "share" / "team" / "restored"
+    root.mkdir(parents=True)
+    stage = tmp_path / "staging"
+    stage.mkdir()
+    monkeypatch.setenv("SUTRA_SHARE_ROOT", str(tmp_path / "share"))
+    monkeypatch.setenv("SUTRA_RESTORED_ROOT", str(root))
+    monkeypatch.setenv("SUTRA_RESTORE_STAGING_ROOT", str(stage))
+    monkeypatch.setenv("SUTRA_RESTORED_DISPLAY_ROOT", r"\\host\share\team\restored")
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Asia/Kolkata")
+    with session_scope(engine) as session:
+        digest, backend_id, backend = _seed_archived_asset(
+            session, data=b"original bytes from tape"
+        )
+        session.add(
+            Intake(
+                intake_id="delivery",
+                label="Straße Shoot",
+                operator="test",
+                source_kind="share",
+                artifactclass="s-masters",
+                status="registered",
+                receive_started_at=dt.datetime(2026, 12, 4, 20, tzinfo=dt.UTC),
+            )
+        )
+        session.flush()
+        for path in ["A/one.mov", "AB/two.mov", "A/100%_!.mov"]:
+            session.add(
+                IngestItem(
+                    intake_id="delivery",
+                    logical_asset_hash=digest,
+                    artifactclass="s-masters",
+                    as_received_path=path,
+                    virtual_path=path,
+                    size_bytes=len(b"original bytes from tape"),
+                )
+            )
+    monkeypatch.setattr(
+        "sutradhara.cli.archive._restore_backends", lambda *a: {backend_id: backend}
+    )
+    with TestClient(create_app(engine)) as client:
+        client.headers.update(HEADERS)
+        yield client, engine, digest, backend, root
+    engine.dispose()
+
+
+def counts(engine):
+    with session_scope(engine) as session:
+        return tuple(
+            session.scalar(select(func.count()).select_from(model))
+            for model in (ShareRestoreRequest, ShareRestoreItem, Job)
+        )
+
+
+def post(client, selections):
+    return client.post("/api/ui/backup-restores", json={"selections": selections})
+
+
+def test_search_unicode_literal_scope_dates_and_sql_limit(setup):
+    client, engine, _, backend, _ = setup
+    statements = []
+
+    def sql(conn, cursor, statement, params, context, many):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", sql)
+    try:
+        backend.read_range = lambda *a: pytest.fail("search read tape")
+        result = client.get("/api/ui/backup-search", params={"q": "STRASSE"})
+        assert result.status_code == 200, result.text
+        assert len(result.json()["items"]) == 3
+        assert all(item["restorable"] for item in result.json()["items"])
+        assert result.json()["destination"] == {
+            "relative": "team/restored",
+            "windows": r"\\host\share\team\restored",
+        }
+        assert len(client.get("/api/ui/backup-search", params={"q": "%_!"}).json()["items"]) == 1
+        scoped = client.get(
+            "/api/ui/backup-search", params={"intake_id": "delivery", "path_prefix": "A"}
+        )
+        assert [x["path"] for x in scoped.json()["items"]] == ["A/one.mov", "A/100%_!.mov"]
+        assert (
+            len(
+                client.get(
+                    "/api/ui/backup-search", params={"from": "2026-12-05", "to": "2026-12-06"}
+                ).json()["items"]
+            )
+            == 3
+        )
+        assert (
+            client.get("/api/ui/backup-search", params={"to": "2026-12-05"}).json()["items"] == []
+        )
+        page_sql = [s for s in statements if "casefold(" in s]
+        assert page_sql
+        assert all(
+            "LIMIT" in s and "ORDER BY ingest_item.id" in s and "NOT (EXISTS" in s for s in page_sql
+        )
+        assert any("ingest_item.intake_id =" in s and "LIKE" in s for s in page_sql)
+    finally:
+        event.remove(engine, "before_cursor_execute", sql)
+
+
+def test_fifty_one_rows_two_pages_and_duplicate_hash_occurrences(setup):
+    client, engine, digest, _, _ = setup
+    with session_scope(engine) as session:
+        for index in range(48):
+            session.add(
+                IngestItem(
+                    intake_id="delivery",
+                    logical_asset_hash=digest,
+                    artifactclass="s-masters",
+                    as_received_path=f"extra/{index}",
+                    virtual_path=f"extra/{index}",
+                    size_bytes=24,
+                )
+            )
+    first = client.get("/api/ui/backup-search").json()
+    second = client.get("/api/ui/backup-search?offset=50").json()
+    assert len(first["items"]) == 50
+    assert first["next_offset"] == 50
+    assert len(second["items"]) == 1
+    assert second["next_offset"] is None
+    ids = [row["item_id"] for row in first["items"] + second["items"]]
+    assert len(set(ids)) == 51
+    assert ids == sorted(ids)
+
+
+def test_atomic_overlap_and_frozen_get_selections(setup):
+    client, engine, _, _, _ = setup
+    result = post(
+        client,
+        [
+            {"kind": "folder", "intake_id": "delivery", "path": "A"},
+            {"kind": "file", "item_id": 1},
+            {"kind": "delivery", "intake_id": "delivery"},
+        ],
+    )
+    assert result.status_code == 201, result.text
+    assert result.json()["queue_position"] == 1
+    assert counts(engine) == (1, 3, 1)
+    detail = client.get("/api/ui/backup-restores/" + result.json()["request_id"]).json()
+    assert detail["selections"] == [{"kind": "file", "item_id": n} for n in (1, 2, 3)]
+    assert detail["files_total"] == 3
+    assert detail["files_done"] == 0
+    assert detail["bytes_total"] == 3 * len(b"original bytes from tape")
+    assert detail["output_folders"] == []
+    assert detail["error"] is None
+    assert "Straße Shoot" in detail["selection_label"]
+    assert "A" in detail["selection_label"]
+    assert detail["requested_at"].endswith("+00:00")
+    again = post(client, detail["selections"])
+    assert again.status_code == 201
+    assert again.json()["queue_position"] == 2
+    assert again.json()["request_id"] != detail["request_id"]
+    recent = client.get("/api/ui/backup-restores").json()
+    assert [r["request_id"] for r in recent["requests"]] == [
+        again.json()["request_id"],
+        detail["request_id"],
+    ]
+
+
+def test_denied_mixed_selection_has_no_rows(setup):
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        digest, _, _ = _seed_archived_asset(
+            session, data=b"private extra bytes", artifactclass="private", privacy="p2"
+        )
+        session.add(
+            IngestItem(
+                intake_id="delivery",
+                logical_asset_hash=digest,
+                artifactclass="private",
+                as_received_path="private.mov",
+                virtual_path="private.mov",
+                size_bytes=len(b"private extra bytes"),
+            )
+        )
+    result = post(client, [{"kind": "delivery", "intake_id": "delivery"}])
+    assert counts(engine) == (0, 0, 0)
+    assert result.status_code == 409, result.text
+    assert result.json() == {
+        "detail": {
+            "error": "unrestorable",
+            "detail": "Private: restore by command",
+            "count": 1,
+            "paths": ["private.mov"],
+        }
+    }
+
+
+def test_rollback_after_submit_flush_leaves_zero_rows(setup, monkeypatch):
+    client, engine, _, _, _ = setup
+    original = routes.submit
+
+    def rollback(*args, **kwargs):
+        original(*args, **kwargs)
+        raise ValueError("injected transaction rollback")
+
+    monkeypatch.setattr(routes, "submit", rollback)
+    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 503
+    assert counts(engine) == (0, 0, 0)
+
+
+@pytest.mark.parametrize(
+    ("selection", "status"),
+    [
+        ([], 400),
+        ([{"kind": "file", "item_id": True}], 400),
+        ([{"kind": "file", "item_id": 1, "override": True}], 400),
+        ([{"kind": "folder", "intake_id": "delivery", "path": "../A"}], 400),
+        ([{"kind": "file", "item_id": 9999}], 404),
+        ([{"kind": "delivery", "intake_id": "missing"}], 404),
+        ([{"kind": "folder", "intake_id": "delivery", "path": "missing"}], 404),
+    ],
+)
+def test_malformed_and_unknown_selection(setup, selection, status):
+    client, engine, _, _, _ = setup
+    response = post(client, selection)
+    assert response.status_code == status, response.text
+    assert set(response.json()) == {"detail"}
+    assert counts(engine) == (0, 0, 0)
+
+
+def test_auth_middleware_config_and_route_envelopes(setup, monkeypatch):
+    client, _, _, _, _ = setup
+    client.headers["X-Authentik-Groups"] = "no-role"
+    for path in (
+        "/api/ui/backup-search",
+        "/api/ui/backup-restores",
+        "/api/ui/backup-restores/missing",
+    ):
+        response = client.get(path)
+        assert response.status_code == 403
+        assert response.json() == {
+            "detail": {"error": "forbidden", "detail": "operator has no sutradhara role"}
+        }
+    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 403
+    client.headers.update(HEADERS)
+    assert client.get("/api/ui/backup-restores/missing").status_code == 404
+    assert client.get("/api/ui/backup-search?limit=1").status_code == 400
+    assert client.get("/api/ui/backup-search?offset=-1").status_code == 400
+    assert client.get("/api/ui/backup-search?from=bad").status_code == 400
+    assert client.get("/api/ui/backup-search?from=2026-12-06&to=2026-12-05").status_code == 400
+    assert client.get("/api/ui/backup-search?path_prefix=A").status_code == 400
+    assert (
+        client.post(
+            "/api/ui/backup-restores", json={"selections": [], "destination": "/tmp"}
+        ).status_code
+        == 400
+    )
+    media = client.post("/api/ui/backup-restores", content="{}")
+    assert media.status_code == 415
+    assert media.json()["error"] == "unsupported_media_type"
+    origin = client.post("/api/ui/backup-restores", json={}, headers={"Origin": "http://elsewhere"})
+    assert origin.status_code == 403
+    assert origin.json()["error"] == "forbidden_origin"
+    monkeypatch.delenv("SUTRA_RESTORED_ROOT")
+    assert client.get("/api/ui/backup-search").status_code == 503
+    assert client.get("/api/ui/backup-restores").status_code == 200
+
+
+def test_empty_delivery_and_unavailable_staging_refuse_truthfully(setup, monkeypatch):
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        session.add(
+            Intake(
+                intake_id="empty",
+                operator="test",
+                source_kind="share",
+                artifactclass="s-masters",
+                status="registered",
+            )
+        )
+    empty = post(client, [{"kind": "delivery", "intake_id": "empty"}])
+    assert empty.status_code == 400
+    assert counts(engine) == (0, 0, 0)
+    monkeypatch.setenv("SUTRA_RESTORED_DISPLAY_ROOT", "C:\\restored")
+    assert client.get("/api/ui/backup-search").status_code == 503
+    monkeypatch.delenv("SUTRA_RESTORED_DISPLAY_ROOT")
+    assert client.get("/api/ui/backup-search").json()["destination"]["windows"] is None
+    monkeypatch.delenv("SUTRA_RESTORE_STAGING_ROOT")
+    assert client.get("/api/ui/backup-search").status_code == 503
+    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 503
+    assert client.get("/api/ui/backup-restores").status_code == 200
+    assert counts(engine) == (0, 0, 0)

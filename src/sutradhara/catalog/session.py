@@ -53,6 +53,10 @@ def make_engine(
     if final_url.startswith("sqlite"):
         _install_sqlite_pragmas(engine, busy_timeout=busy_timeout)
 
+        @event.listens_for(engine, "connect")
+        def _register_casefold(dbapi_connection: Any, _conn_record: Any) -> None:
+            dbapi_connection.create_function("casefold", 1, str.casefold, deterministic=True)
+
     return engine
 
 
@@ -116,6 +120,7 @@ def create_all(engine: Engine) -> None:
     import_module("sutradhara.api.live_capabilities")
     import_module("sutradhara.grpc.store")
     import_module("sutradhara.hdcache.models")
+    import_module("sutradhara.share_restore_models")
     Base.metadata.create_all(engine)
 
 
@@ -126,6 +131,7 @@ def reset_all(engine: Engine) -> None:
     import_module("sutradhara.api.live_capabilities")
     import_module("sutradhara.grpc.store")
     import_module("sutradhara.hdcache.models")
+    import_module("sutradhara.share_restore_models")
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
 

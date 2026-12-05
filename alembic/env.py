@@ -28,6 +28,7 @@ import_module("sutradhara.jobs.models")
 import_module("sutradhara.api.store")
 import_module("sutradhara.grpc.store")
 import_module("sutradhara.hdcache.models")
+import_module("sutradhara.share_restore_models")
 target_metadata = Base.metadata
 
 
