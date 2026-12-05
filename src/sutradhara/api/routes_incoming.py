@@ -19,9 +19,9 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.exceptions import HTTPException
@@ -45,6 +45,7 @@ _FOLDER_REFUSALS = frozenset(
 _MAX_DEPTH = 8
 _WATCH_OPERATOR = "sutradhara-watch"
 _REFUSALS = {
+    "unchecked": "Checking folder",
     "ready": "Ready to receive",
     "waiting": "Waiting",
     "running": "Receiving now",
@@ -402,6 +403,7 @@ class _Resolved:
     inspection: adopt.FolderInspection | None = None
     ready: bool = False
     hidden: bool = False
+    observed_at: dt.datetime | None = None
 
 
 def _vanished(child: Path) -> bool:
@@ -471,7 +473,7 @@ def _resolve(
 ) -> _Resolved:
     """Resolve the folder `segments`, whose parent has passed the walk and holds `names`.
 
-    Only the listing passes `open_probe=False`; the detail and a Receive always probe.
+    Listing enrichment and the watcher omit probes; normal detail and Receives probe.
     """
     failure = _member(config, segments, names, store, number)
     if failure is not None:
@@ -486,19 +488,20 @@ def _resolve(
             engine,
             open_probe=open_probe,
         )
+        observed_at = _now()
         if result.inspection is not None:
             ready = store.inspected(
                 config.incoming,
                 folder_id,
                 observed,
                 result.inspection.revision,
-                _now(),
+                observed_at,
                 config.settle_seconds,
             )
-            return _Resolved(inspection=result.inspection, ready=ready)
+            return replace(result, ready=ready, observed_at=observed_at)
         if result.code is not None:
             store.refused(config.incoming, folder_id, observed, result.code, known=True)
-        return result
+        return replace(result, observed_at=observed_at)
 
 
 def _find(
@@ -508,16 +511,20 @@ def _find(
     label: str,
     engine: Engine,
     store: _SettleStore,
+    *,
+    open_probe: bool = True,
 ) -> _Resolved:
     """One folder for the detail and the Receive: reserve, walk to its parent, resolve it."""
     number = store.reserve_listing()
     failure = _locate(config, segments[:-1], store, number)
     if failure is not None:
-        return failure
+        return replace(failure, observed_at=_now())
     names = _enumerate(config, segments[:-1])
     if names is None:
-        return _Resolved(code="unreadable")
-    return _resolve(config, segments, names, operator, label, engine, store, number)
+        return _Resolved(code="unreadable", observed_at=_now())
+    return _resolve(
+        config, segments, names, operator, label, engine, store, number, open_probe=open_probe
+    )
 
 
 def _check_level(config: _Configuration, child: Path) -> _Resolved | None:
@@ -592,11 +599,11 @@ def _inspect_child(
 
 
 def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved) -> dict[str, Any]:
-    """Build every folder row, including its predicted hand-over destination."""
+    """Build a checked row with its observation time and predicted hand-over destination."""
     from sutradhara import handover_fs
     from sutradhara.retention import handover_date_folder
 
-    now = _now()
+    now = result.observed_at if result.observed_at is not None else _now()
     try:
         date = handover_date_folder(
             str(config.incoming.joinpath(*segments)), now
@@ -630,6 +637,7 @@ def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved
         else None,
         "last_changed_at": _iso(inspection.last_changed_at) if inspection is not None else None,
         "revision": inspection.revision if inspection is not None else None,
+        "checked_at": _iso(now),
         "refusal": None
         if state == "ready"
         else _refusal(
@@ -638,6 +646,61 @@ def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved
             settle_seconds=config.settle_seconds,
         ),
     }
+
+
+def _unchecked_folder(
+    config: _Configuration, segments: tuple[str, ...], result: _Resolved
+) -> dict[str, Any]:
+    """Expose a guarded name or shallow refusal without implying inspected contents."""
+    refusal = _refusal(result.code) if result.code is not None else None
+    return {
+        "id": "/".join(segments),
+        "name": segments[-1],
+        "path": config.incoming.relative_to(config.share).joinpath(*segments).as_posix(),
+        "state": "refused" if refusal is not None else "unchecked",
+        "eligible": False,
+        "status_line": refusal["reason"] if refusal is not None else _REFUSALS["unchecked"],
+        "size_bytes": None,
+        "file_count": None,
+        "subfolder_count": None,
+        "last_changed_at": None,
+        "revision": None,
+        "handover_folder": None,
+        "refusal": refusal,
+        "checked_at": None,
+    }
+
+
+def _names_level(
+    config: _Configuration, store: _SettleStore, above: tuple[str, ...], parent: str | None
+) -> list[dict[str, Any]] | None:
+    """Enumerate a guarded level once, publishing absence and shallow failures only.
+
+    Ordinary directories acquire no inspected revision: names neither seed nor reset
+    their settle age. Absence includes every name, even at the depth limit.
+    """
+    number = store.reserve_listing()
+    names = _enumerate(config, above)
+    if names is None:
+        return None
+    store.absent(config.incoming, names, number, parent)
+    folders: list[dict[str, Any]] = []
+    if len(above) == _MAX_DEPTH:
+        return folders
+    for name in sorted(names, key=lambda name: (name.casefold(), name)):
+        if not _valid_id(name):
+            continue
+        child = (*above, name)
+        result = _member(config, child, names, store, number)
+        if result is None:
+            folder_id = "/".join(child)
+            with store.observation(config.incoming, folder_id) as observed:
+                result = _check_level(config, config.incoming.joinpath(*child)) or _Resolved()
+                if result.code is not None:
+                    store.refused(config.incoming, folder_id, observed, result.code, known=True)
+        if not result.hidden:
+            folders.append(_unchecked_folder(config, child, result))
+    return folders
 
 
 def _directories(inspection: adopt.FolderInspection | None) -> list[dict[str, Any]]:
@@ -969,7 +1032,7 @@ def start_incoming_watch_loop(
 @router.get("/incoming-folders")
 def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]:
     """The folders directly inside `parent`, or inside the incoming root without one."""
-    operator = _viewer(request)
+    _viewer(request)
     config = _configuration(request.app.state.engine)
     _check_handover_date_settings()
     state: _IncomingState = request.app.state.incoming
@@ -984,23 +1047,8 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
             if failure.hidden:
                 _error(404, "not_found", "This incoming folder was not found.")
             _error(503, "incoming_unavailable", "The incoming folder could not be read.")
-    folders: list[dict[str, Any]] = []
-
-    def on_child(child: tuple[str, ...], result: _Resolved) -> None:
-        if not result.hidden:
-            folders.append(_folder(config, child, result))
-
-    outcome = _sample_level(
-        config,
-        state.settle,
-        above,
-        parent,
-        operator,
-        request.app.state.engine,
-        on_child,
-        admit=None,
-    )
-    if outcome == "failed":
+    folders = _names_level(config, state.settle, above, parent)
+    if folders is None:
         _error(503, "incoming_unavailable", "The incoming folder could not be read.")
     return {
         "as_of": _iso(_now()),
@@ -1012,7 +1060,10 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
 
 
 @router.get("/incoming-folders/{folder_id:path}")
-def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
+def incoming_detail(
+    folder_id: str, request: Request, purpose: Literal["listing", "detail"] = "detail"
+) -> dict[str, Any]:
+    """Check one guarded folder; listing enrichment omits only regular-file opens."""
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
     _check_handover_date_settings()
@@ -1021,7 +1072,15 @@ def incoming_detail(folder_id: str, request: Request) -> dict[str, Any]:
         _error(404, "not_found", "This incoming folder was not found.")
     state: _IncomingState = request.app.state.incoming
     with _read_engine(request.app.state.engine) as engine:
-        result = _find(config, segments, operator, segments[-1], engine, state.settle)
+        result = _find(
+            config,
+            segments,
+            operator,
+            segments[-1],
+            engine,
+            state.settle,
+            open_probe=purpose != "listing",
+        )
     if result.hidden:
         _error(404, "not_found", "This incoming folder was not found.")
     return {

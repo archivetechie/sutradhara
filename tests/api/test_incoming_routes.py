@@ -12,6 +12,7 @@ import shutil
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from queue import Queue
@@ -126,9 +127,13 @@ def test_list_ready_and_hidden_children(client, site):
         "revision",
         "refusal",
         "status_line",
+        "checked_at",
     }
     assert row["name"] == site.source.name
     assert row["path"] == "incoming/Finished Folder"
+    assert row["state"] == "unchecked"
+    assert row["checked_at"] is None
+    row = enrich(client, row["id"])
     assert row["state"] == "ready"
     assert row["eligible"] is True
     assert row["refusal"] is None
@@ -158,6 +163,8 @@ def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
     monkeypatch.setattr(incoming, "_lstat", fail_landing)
     rows = client.get(LIST).json()["folders"]
     assert [row["id"] for row in rows] == [site.source.name]
+    assert rows[0]["state"] == "unchecked"
+    rows = [enrich(client, rows[0]["id"])]
     assert_refused(rows[0], "adoption_residue")
     assert rows[0]["refusal"]["problems"] == []
     assert rows[0]["refusal"]["problem_count"] == 0
@@ -677,7 +684,8 @@ def test_failed_probe_child_still_exists(client, site, monkeypatch, stage):
 
         monkeypatch.setattr(adopt, "inspect_folder", fail)
         assert_refused(folder(client, site), "unreadable")
-        assert_refused(client.get(LIST).json()["folders"][0], "unreadable")
+        assert children(client)[site.source.name]["state"] == "unchecked"
+        assert_refused(enrich(client, site.source.name), "unreadable")
 
 
 @pytest.mark.parametrize("change", ["policy_removed", "team_moved", "database_error"])
@@ -1358,7 +1366,9 @@ def test_post_adoption_tombstone_beats_older_listing(client, site, app, monkeypa
 
     monkeypatch.setattr(adopt, "inspect_folder", delayed)
     key = site.source.parent, site.source.name
-    with call_thread(lambda: client.get(LIST)) as listing:
+    with call_thread(
+        lambda: client.get(detail(site.source.name), params={"purpose": "listing"})
+    ) as listing:
         try:
             assert entered.wait(10)
             assert queue_result(post(client, body))["state"] == "done"
@@ -1366,7 +1376,7 @@ def test_post_adoption_tombstone_beats_older_listing(client, site, app, monkeypa
             assert entry.revision is None
         finally:
             release.set()
-    assert queue_result(listing[0])["folders"][0]["state"] == "still_being_written"
+    assert queue_result(listing[0])["folder"]["state"] == "still_being_written"
     assert app.state.incoming.settle.entries[key] == entry
     assert queue_result(client.get(LIST))["folders"] == []
     assert app.state.incoming.settle.entries[key].revision is None
@@ -1543,6 +1553,18 @@ def children(client, parent=None):
     return {row["id"]: row for row in payload["folders"]}
 
 
+def enrich(client, folder_id):
+    """Explicitly check one listed folder without probing its regular payload files."""
+    response = client.get(nested(folder_id), params={"purpose": "listing"})
+    assert response.status_code == 200, response.text
+    return response.json()["folder"]
+
+
+def checked_children(client, parent=None):
+    """Drain a raw level one folder at a time for tests needing checked rows."""
+    return {folder_id: enrich(client, folder_id) for folder_id in children(client, parent)}
+
+
 def nested_body(folder_id, revision, **changes):
     return {
         "folder_id": folder_id,
@@ -1572,7 +1594,7 @@ def pin_clock(monkeypatch, settle=300):
 def test_nested_listing_fields_and_scoped_absence(client, site, app, monkeypatch):
     batch(site)
     advance = pin_clock(monkeypatch)
-    inside = children(client, "Batch")
+    inside = checked_children(client, "Batch")
     assert list(inside) == ["Batch/Disk1", "Batch/Disk2"]
     one, two = inside.values()
     assert (one["name"], one["path"], one["subfolder_count"]) == (
@@ -1591,17 +1613,22 @@ def test_nested_listing_fields_and_scoped_absence(client, site, app, monkeypatch
     for url in (nested("Batch/Disk1"), LIST + "/" + quote("Batch/Disk1", safe="")):
         response = client.get(url)
         assert response.status_code == 200, response.text
+        assert (
+            response.json()["folder"]["checked_at"]
+            == one["checked_at"]
+            == incoming._iso(incoming._now())
+        )
         assert response.json()["folder"] == one
         assert [row["path"] for row in response.json()["directories"]] == ["day1"]
     advance(10)
-    top = children(client)
+    top = checked_children(client)
     assert set(top) == {"Batch", site.source.name}
     assert (top["Batch"]["name"], top["Batch"]["path"]) == ("Batch", "incoming/Batch")
     assert top["Batch"]["subfolder_count"] == 2
     assert top[site.source.name]["subfolder_count"] == 1
     # S2: the root's listing said nothing about the folders inside Batch.
     advance(291)
-    later = children(client, "Batch")
+    later = checked_children(client, "Batch")
     assert [row["state"] for row in later.values()] == ["ready", "ready"]
     assert [row["revision"] for row in later.values()] == [one["revision"], two["revision"]]
     assert top["Batch"]["state"] == "still_being_written"
@@ -1757,7 +1784,7 @@ def test_nested_escape_refused_at_every_level(client, site, app, monkeypatch, ca
 @pytest.mark.parametrize("endpoint", ["list", "detail", "post"])
 def test_nested_inner_level_unreadable(client, site, app, monkeypatch, endpoint):
     root = batch(site)
-    revision = children(client, "Batch")["Batch/Disk1"]["revision"]
+    revision = checked_children(client, "Batch")["Batch/Disk1"]["revision"]
     real = os.scandir
 
     def fail_inner(path):
@@ -1796,10 +1823,10 @@ def test_nested_receive_in_either_order(client, site, app, monkeypatch):
     incoming_root = site.source.parent
     store = app.state.incoming.settle
     advance = pin_clock(monkeypatch)
-    whole = children(client)["Batch"]
-    children(client, "Batch")
+    whole = checked_children(client)["Batch"]
+    checked_children(client, "Batch")
     advance(300)
-    disks = children(client, "Batch")
+    disks = checked_children(client, "Batch")
     assert [row["state"] for row in disks.values()] == ["ready", "ready"]
     first = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"], name="Kailash disk one")
     response = queue_result(post(client, first))
@@ -1811,11 +1838,11 @@ def test_nested_receive_in_either_order(client, site, app, monkeypatch):
     assert sorted(os.listdir(root)) == ["Disk2", "note.txt"]
     # The folder that left is forgotten; the one beside it keeps its age.
     assert store.entries[(incoming_root, "Batch/Disk1")].revision is None
-    rest = children(client, "Batch")
+    rest = checked_children(client, "Batch")
     assert list(rest) == ["Batch/Disk2"]
     assert rest["Batch/Disk2"]["state"] == "ready"
     # Parent after child: the parent holds what is left, under a new revision.
-    left = children(client)["Batch"]
+    left = checked_children(client)["Batch"]
     assert left["revision"] != whole["revision"]
     assert left["state"] == "still_being_written"
     second = nested_body("Batch", whole["revision"], name="Kailash the rest")
@@ -1849,16 +1876,16 @@ def test_nested_folder_receivable_beside_a_refused_one(client, site, app, monkey
     (root / "Disk3" / "c").write_bytes(b"disk three")
     os.mkfifo(root / "Disk3" / "pipe")
     advance = pin_clock(monkeypatch)
-    first = children(client, "Batch")
+    first = checked_children(client, "Batch")
     assert_refused(first["Batch/Disk3"], "folder_contents")
     assert first["Batch/Disk3"]["refusal"]["problems"] == ["pipe"]
     assert first["Batch/Disk3"]["subfolder_count"] is None
     advance(300)
     # The batch is refused for one item in Disk 3; that does not reset Disk 1's age.
-    whole = children(client)["Batch"]
+    whole = checked_children(client)["Batch"]
     assert_refused(whole, "folder_contents")
     assert whole["refusal"]["problems"] == ["Disk3/pipe"]
-    disks = children(client, "Batch")
+    disks = checked_children(client, "Batch")
     assert disks["Batch/Disk1"]["state"] == "ready"
     body = nested_body("Batch/Disk1", disks["Batch/Disk1"]["revision"])
     response = queue_result(post(client, body))
@@ -1872,9 +1899,9 @@ def test_nested_revision_guards_at_depth(client, site, app, monkeypatch):
     root = batch(site)
 
     def revisions():
-        inside = children(client, "Batch")
+        inside = checked_children(client, "Batch")
         return (
-            children(client)["Batch"]["revision"],
+            checked_children(client)["Batch"]["revision"],
             inside["Batch/Disk1"]["revision"],
             inside["Batch/Disk2"]["revision"],
         )
@@ -1992,7 +2019,7 @@ def test_store_adoption_refusal_keeps_inspection_published_meanwhile(
     batch(site)
     store = app.state.incoming.settle
     key = site.source.parent, "Batch/Disk1"
-    revision = children(client, "Batch")[key[1]]["revision"]
+    revision = checked_children(client, "Batch")[key[1]]["revision"]
     entered, release = threading.Event(), threading.Event()
 
     def refuse(*args, **kwargs):
@@ -2077,8 +2104,11 @@ def spy_opens(monkeypatch, site, deny=None):
 def test_listing_opens_no_file_and_detail_still_does(client, site, monkeypatch):
     root = batch(site)
     opened = spy_opens(monkeypatch, site)
-    top = children(client)
-    inside = children(client, "Batch")
+    assert all(row["state"] == "unchecked" for row in children(client).values())
+    assert all(row["state"] == "unchecked" for row in children(client, "Batch").values())
+    assert opened == []
+    top = checked_children(client)
+    inside = checked_children(client, "Batch")
     assert opened == []
     assert set(top) == {"Batch", site.source.name}
     assert (top["Batch"]["state"], top["Batch"]["file_count"], top["Batch"]["size_bytes"]) == (
@@ -2090,18 +2120,28 @@ def test_listing_opens_no_file_and_detail_still_does(client, site, monkeypatch):
     # The detail of the same folder probes its file and reports the same row.
     found = client.get(nested("Batch/Disk1")).json()
     assert opened == [root / "Disk1" / "day1" / "a"]
+    checked_at = found["folder"].pop("checked_at")
+    enriched_at = inside["Batch/Disk1"].pop("checked_at")
+    assert dt.datetime.fromisoformat(checked_at) >= dt.datetime.fromisoformat(enriched_at)
     assert found["folder"] == inside["Batch/Disk1"]
+    opened.clear()
+    received = post(client, nested_body("Batch/Disk1", found["folder"]["revision"]))
+    assert received.status_code == 202
+    assert received.json()["items"][0]["disposition"] == "queued"
+    assert queue_result(received)["state"] == "done"
+    assert root / "Disk1" / "day1" / "a" in opened
 
 
 def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, app, monkeypatch):
     root = batch(site)
     advance = pin_clock(monkeypatch)
     spy_opens(monkeypatch, site, deny=root / "Disk1" / "day1" / "a")
-    children(client)
-    children(client, "Batch")
+    assert children(client)["Batch"]["state"] == "unchecked"
+    checked_children(client)
+    checked_children(client, "Batch")
     advance(300)
-    assert children(client)["Batch"]["state"] == "ready"
-    listed = children(client, "Batch")["Batch/Disk1"]
+    assert checked_children(client)["Batch"]["state"] == "ready"
+    listed = checked_children(client, "Batch")["Batch/Disk1"]
     assert listed["state"] == "ready"
     found = client.get(nested("Batch/Disk1"))
     assert found.status_code == 200
@@ -2109,10 +2149,10 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     assert queue_result(found)["folder"]["refusal"]["problems"] == ["day1/a"]
     assert "private open denial" not in found.text
     # Accepted: that refusal resets the folder's settle age for the listing.
-    again = children(client, "Batch")["Batch/Disk1"]
+    again = checked_children(client, "Batch")["Batch/Disk1"]
     assert (again["state"], again["revision"]) == ("still_being_written", listed["revision"])
     advance(300)
-    assert children(client, "Batch")["Batch/Disk1"]["state"] == "ready"
+    assert checked_children(client, "Batch")["Batch/Disk1"]["state"] == "ready"
     real_adopt = adopt.adopt_intake
     calls = []
 
@@ -2194,9 +2234,9 @@ def test_u11_list_refusal_logs_one_info_line(client, site, caplog):
     """The Receive list treats a folder-content refusal as an ordinary answer."""
     (site.source / "data").mkdir()
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
-    response = client.get(LIST)
+    response = client.get(detail(site.source.name), params={"purpose": "listing"})
     assert response.status_code == 200
-    row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+    row = response.json()["folder"]
     assert_refused(row, "folder_contents")
     records = [record for record in caplog.records if record.name == incoming.LOG.name]
     assert not any(record.levelno >= logging.ERROR for record in records)
@@ -2246,12 +2286,14 @@ def test_u11_fault_refusal_keeps_traceback(client, site, monkeypatch, caplog, en
     monkeypatch.setattr(adopt, "inspect_folder" if endpoint == "list" else "adopt_intake", refuse)
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     caplog.clear()
-    response = client.get(LIST) if endpoint == "list" else post(client, body)
+    response = (
+        client.get(detail(site.source.name), params={"purpose": "listing"})
+        if endpoint == "list"
+        else post(client, body)
+    )
     assert response.status_code == (200 if endpoint == "list" else 202)
     if endpoint == "list":
-        row = next(
-            row for row in queue_result(response)["folders"] if row["id"] == site.source.name
-        )
+        row = queue_result(response)["folder"]
         assert_refused(row, code)
     else:
         assert queue_result(response)["state"] == "failed"
@@ -2271,9 +2313,9 @@ def test_u11_inspection_fault_keeps_traceback(client, site, monkeypatch, caplog)
 
     monkeypatch.setattr(adopt, "inspect_folder", fail)
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
-    response = client.get(LIST)
+    response = client.get(detail(site.source.name), params={"purpose": "listing"})
     assert response.status_code == 200
-    row = next(row for row in response.json()["folders"] if row["id"] == site.source.name)
+    row = response.json()["folder"]
     assert_refused(row, "refused")
     (record,) = [record for record in caplog.records if record.name == incoming.LOG.name]
     assert record.levelno == logging.ERROR
@@ -2399,7 +2441,7 @@ def _iw_preflights(monkeypatch, *, trace=None):
 
 
 def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatch, caplog):
-    """T1: the watcher seeds depth two; GETs still inventory and Receive still adopts."""
+    """T1: the watcher seeds depth two; enrichment still inventories and Receive still adopts."""
     site = watch_site
     advance = pin_clock(monkeypatch, settle=60)
     caplog.set_level(logging.INFO, logger=incoming.LOG.name)
@@ -2427,13 +2469,19 @@ def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatc
         assert "end=complete" in record.getMessage()
         print("T1 pass record: " + record.getMessage())
         advance(60)
+        assert inventories.count(sibling) == 1
+        assert inventories.count(delivery) == 1
         inventories.clear()
-        top = children(client)
+        assert children(client)["Sibling"]["state"] == "unchecked"
+        assert inventories == []
+        top = checked_children(client)
         assert inventories.count(sibling) == 1
         assert top["Sibling"]["state"] == "ready"
         assert top["Sibling"]["eligible"] is True
         inventories.clear()
-        inside = children(client, "Date")
+        assert children(client, "Date")["Date/Delivery"]["state"] == "unchecked"
+        assert inventories == []
+        inside = checked_children(client, "Date")
         assert inventories.count(delivery) == 1
         selected = inside["Date/Delivery"]
         assert selected["state"] == "ready"
@@ -2445,8 +2493,8 @@ def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatc
         assert not delivery.exists()
     monkeypatch.setenv("SUTRA_INCOMING_ROOT", str(cold_root))
     with TestClient(cold_app, headers=auth_headers("viewer")) as cold:
-        cold_top = children(cold)
-        cold_inside = children(cold, "Date")
+        cold_top = checked_children(cold)
+        cold_inside = checked_children(cold, "Date")
     assert cold_top["Sibling"]["state"] == "still_being_written"
     assert cold_inside["Date/Delivery"]["state"] == "still_being_written"
     assert cold_top["Sibling"]["eligible"] is False
@@ -2475,7 +2523,7 @@ def test_iw_t2_growing_copy_never_borrows_an_old_clock(watch_site, app, client, 
         assert second.revision != first.revision
         assert (second.first_seen - first.first_seen).total_seconds() == 60
         advance(1)
-        row = children(client)[site.source.name]
+        row = checked_children(client)[site.source.name]
         assert row["state"] == "still_being_written"
         first_body = nested_body(site.source.name, second.revision)
         first_post = queue_result(post(client, first_body))
@@ -3098,7 +3146,7 @@ def test_iw_t4e_invalid_configuration_seeds_nothing(
             monkeypatch.delenv(setting)
         else:
             monkeypatch.setenv(setting, previous)
-        row = children(client)[site.source.name]
+        row = checked_children(client)[site.source.name]
         assert row["state"] == "still_being_written"
         assert row["eligible"] is False
         assert len(publications) == 1
@@ -3190,7 +3238,7 @@ def test_iw_t5_operator_refusal_preserves_viewer_clock(watch_site, app, client, 
     """A real operator-dependent refusal publishes no inspection and cannot reset the age."""
     site = watch_site
     advance = pin_clock(monkeypatch, settle=60)
-    row = children(client)[site.source.name]
+    row = checked_children(client)[site.source.name]
     assert row["state"] == "still_being_written"
     key = site.source.parent, site.source.name
     seeded = app.state.incoming.settle.entries[key]
@@ -3227,7 +3275,7 @@ def test_iw_t5_operator_refusal_preserves_viewer_clock(watch_site, app, client, 
         assert stored.first_seen == seeded.first_seen
         assert stored.revision == seeded.revision
         advance(30)
-        valid = children(client)[site.source.name]
+        valid = checked_children(client)[site.source.name]
         assert valid["state"] == "ready"
         assert valid["eligible"] is True
         assert publications[-1][0] == "request"
@@ -3259,3 +3307,435 @@ def test_iw_f1_preflight_stop_wins_pass_reason(watch_site, app, monkeypatch, cap
         assert warning.levelno == logging.WARNING
         assert "Check SUTRA_INCOMING_ROOT." in warning.getMessage()
         assert driver.waits == []
+
+
+# R128: real request work, including protection and recursive inventories.
+
+
+@pytest.fixture
+def r128_tree(watch_site):
+    """Identical stable siblings at root and nested level for pinned/drained evidence."""
+    site = watch_site
+    batch(site)
+    for parent in (site.source.parent, site.source.parent / "Batch"):
+        for name in (
+            ("Alpha", "alpha", "zeta")
+            if parent == site.source.parent
+            else ("Alpha", "beta", "zeta")
+        ):
+            child = parent / name
+            child.mkdir()
+            (child / "item").write_bytes(b"item")
+    return site
+
+
+def r128_grow(site):
+    """Grow descendants without changing either level's candidate names."""
+    root = site.source.parent
+    for folder_id in (
+        "Alpha",
+        "alpha",
+        "zeta",
+        site.source.name,
+        "Batch/Alpha",
+        "Batch/beta",
+        "Batch/zeta",
+        "Batch/Disk1",
+        "Batch/Disk2",
+    ):
+        child = root / folder_id
+        for number in range(4):
+            nested_dir = child / f"more{number}" / "deep"
+            nested_dir.mkdir(parents=True)
+            (nested_dir / "payload").write_bytes(b"expanded")
+
+
+@pytest.fixture
+def r128_trace(monkeypatch, r128_tree):
+    """Delegate every seam; attribute operations to one request or watcher traffic."""
+    site = r128_tree
+    trace = SimpleNamespace(active=None, events=[], inventories=[], watcher=[])
+
+    def relative(path):
+        path = Path(path)
+        if path.is_relative_to(site.share):
+            return path.relative_to(site.share).as_posix()
+        if path.is_relative_to(site.base):
+            return "@fixture/" + path.relative_to(site.base).as_posix()
+        return "@ancestor/" + str(len(path.parts))
+
+    def record(operation, path):
+        event = (operation, relative(path))
+        if _iw_thread():
+            trace.watcher.append(event)
+        elif trace.active is not None:
+            trace.events.append(event)
+
+    def wrap(module, name, operation, position=0):
+        original = getattr(module, name)
+
+        def delegated(*args, **kwargs):
+            path = args[position]
+            if not isinstance(path, int):
+                record(operation, path)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, delegated)
+
+    wrap(os, "scandir", "scan")
+    wrap(incoming, "_lstat", "route_stat")
+    wrap(adopt, "_lstat", "adopt_stat")
+    wrap(incoming, "_check_level", "guard", 1)
+    wrap(adopt, "_overlaps_protected", "protection")
+    wrap(adopt, "inspect_folder", "inspect")
+    wrap(adopt, "_residue", "residue")
+    original_open = os.open
+
+    def opened(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(path).is_relative_to(site.source.parent):
+            record("open", path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opened)
+    original_inventory = adopt._inventory
+
+    def inventory(source, *args, **kwargs):
+        record("inventory", source)
+        rows = original_inventory(source, *args, **kwargs)
+        if trace.active is not None and not _iw_thread():
+            trace.inventories.append((relative(source), [row[0] for row in rows]))
+        return rows
+
+    monkeypatch.setattr(adopt, "_inventory", inventory)
+
+    def get(client, url, **kwargs):
+        trace.events = []
+        trace.inventories = []
+        trace.active = url
+        try:
+            response = client.get(url, **kwargs)
+        finally:
+            trace.active = None
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    trace.get = get
+    trace.counts = lambda: Counter(trace.events)
+    return trace
+
+
+def r128_evidence(parent, warm, expanded, rows, trace, phase):
+    """Print normalized request evidence, independent of temporary fixture paths."""
+    print(
+        "R128 "
+        + json.dumps(
+            {
+                "phase": phase,
+                "parent": parent,
+                "warm": warm,
+                "expanded": expanded,
+                "ids": [row["id"] for row in rows],
+                "eligible": [row["id"] for row in rows if row["eligible"]],
+                "measurements": [
+                    [row["id"], row["file_count"], row["size_bytes"], row["subfolder_count"]]
+                    for row in rows
+                ],
+                "inventories": trace.inventories,
+                "counts": [[*key, value] for key, value in sorted(trace.counts().items())],
+            },
+            sort_keys=True,
+        )
+    )
+
+
+@pytest.mark.parametrize("parent", [None, "Batch"])
+@pytest.mark.parametrize("warm", [False, True])
+def test_r128_names_count(client, app, r128_tree, r128_trace, monkeypatch, parent, warm):
+    """Names cost is independent of descendants; each enrichment inventories only itself."""
+    site, trace = r128_tree, r128_trace
+    pin_clock(monkeypatch, settle=0)
+    previous_counts = None
+    for expanded in (False, True):
+        if expanded:
+            r128_grow(site)
+        if warm:
+            with _iw_loop(monkeypatch, app) as driver:
+                _iw_pass(driver)
+            assert any(op == "inventory" for op, _ in trace.watcher)
+        payload = trace.get(client, LIST, params={} if parent is None else {"parent": parent})
+        # First assertion must fail on real recursive work in the pinned production.
+        assert not any(op == "inspect" for op, _ in trace.events), trace.events
+        counts = trace.counts()
+        assert not any(op in {"inventory", "residue", "open"} for op, _ in counts)
+        root = site.source.parent.relative_to(site.share).as_posix()
+        expected_scans = {("scan", root): 1}
+        if parent is not None:
+            expected_scans[("scan", root + "/" + parent)] = 1
+        assert {key: value for key, value in counts.items() if key[0] == "scan"} == expected_scans
+        rows = payload["folders"]
+        expected_ids = (
+            ["Alpha", "alpha", "Batch", site.source.name, "zeta"]
+            if parent is None
+            else ["Batch/Alpha", "Batch/beta", "Batch/Disk1", "Batch/Disk2", "Batch/zeta"]
+        )
+        assert [row["id"] for row in rows] == expected_ids
+        for row in rows:
+            assert row["path"] == root + "/" + row["id"]
+            assert counts["guard", row["path"]] == 1
+            assert counts["route_stat", row["path"]] > 0
+            assert counts["protection", row["path"]] > 0
+            assert row["state"] == "unchecked"
+            assert row["eligible"] is False
+            assert row["status_line"] == "Checking folder"
+            for key in (
+                "size_bytes",
+                "file_count",
+                "subfolder_count",
+                "last_changed_at",
+                "revision",
+                "handover_folder",
+                "refusal",
+                "checked_at",
+            ):
+                assert row[key] is None
+        if previous_counts is not None:
+            assert counts == previous_counts
+        previous_counts = counts
+        r128_evidence(parent, warm, expanded, rows, trace, "names")
+        checked = []
+        for folder_id in expected_ids:
+            response = trace.get(client, nested(folder_id), params={"purpose": "listing"})
+            row = response["folder"]
+            checked.append(row)
+            assert row["state"] == "ready"
+            assert row["eligible"] is True
+            assert len(row["revision"]) == 64
+            assert dt.datetime.fromisoformat(row["checked_at"]).tzinfo == dt.UTC
+            assert [path for op, path in trace.events if op == "inventory"] == [
+                root + "/" + folder_id
+            ]
+            assert not any(op == "open" for op, _ in trace.events)
+            assert [path for path, _ in trace.inventories] == [root + "/" + folder_id]
+            r128_evidence(parent, warm, expanded, [row], trace, "enrichment")
+        assert [row["id"] for row in checked if row["eligible"]] == expected_ids
+
+
+def test_r128_completion_clock_and_names_do_not_publish(client, site, app, monkeypatch):
+    """Inspection completion supplies both the settle origin and checked_at."""
+    advance = pin_clock(monkeypatch, settle=60)
+    store = app.state.incoming.settle
+    key = site.source.parent, site.source.name
+    assert children(client)[site.source.name]["checked_at"] is None
+    assert key not in store.entries
+    advance(100)
+    original = incoming._inspect_child
+
+    def inspect(*args, **kwargs):
+        result = original(*args, **kwargs)
+        advance(20)
+        return result
+
+    monkeypatch.setattr(incoming, "_inspect_child", inspect)
+    row = enrich(client, site.source.name)
+    completed = incoming._now()
+    assert row["state"] == "still_being_written"
+    assert row["checked_at"] == incoming._iso(completed)
+    entry = store.entries[key]
+    assert entry.first_seen == completed
+    assert entry.revision == row["revision"]
+    advance(40)
+    assert children(client)[site.source.name]["state"] == "unchecked"
+    assert store.entries[key] == entry
+    # The next twenty seconds of inspection count toward age, not before first seen.
+    checked = enrich(client, site.source.name)
+    assert checked["state"] == "ready"
+    assert checked["checked_at"] == incoming._iso(completed + dt.timedelta(seconds=60))
+    warmed = store.entries[key]
+    (site.source / "clip.mov").write_bytes(b"new revision")
+    children(client)
+    assert store.entries[key] == warmed
+    changed = enrich(client, site.source.name)
+    assert changed["state"] == "still_being_written"
+    assert changed["revision"] != checked["revision"]
+    assert store.entries[key].first_seen == dt.datetime.fromisoformat(changed["checked_at"])
+
+
+@pytest.mark.parametrize("purpose", [None, "detail", "listing"])
+def test_r128_detail_purpose(client, site, monkeypatch, purpose):
+    """Both detail spellings probe; listing alone skips opens and retains totals."""
+    pin_clock(monkeypatch, settle=0)
+    opened = spy_opens(monkeypatch, site)
+    params = {} if purpose is None else {"purpose": purpose}
+    response = client.get(detail(site.source.name), params=params)
+    assert response.status_code == 200
+    result = response.json()
+    assert set(result) == {"folder", "directories"}
+    row = result["folder"]
+    assert row["state"] == "ready"
+    assert (row["file_count"], row["size_bytes"], row["subfolder_count"]) == (1, 14, 1)
+    assert [row["path"] for row in result["directories"]] == ["empty"]
+    assert row["handover_folder"] is not None
+    assert row["checked_at"] == incoming._iso(incoming._now())
+    assert opened == ([] if purpose == "listing" else [site.source / "clip.mov"])
+
+
+def test_r128_invalid_purpose_is_query_validation(client, site, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("invalid purpose reached filesystem configuration")
+
+    monkeypatch.setattr(incoming, "_configuration", forbidden)
+    response = client.get(detail(site.source.name), params={"purpose": "unknown"})
+    assert response.status_code == 400
+    assert response.json() == {"error": "validation_error", "detail": "invalid request"}
+
+
+@pytest.mark.parametrize(
+    "fault", ["empty", "contents", "residue", "child_stat", "parent_stat", "parent_scan"]
+)
+def test_r128_visible_refusal_timestamp(client, site, monkeypatch, fault):
+    """Visible failures, including guarded-walk failures, carry an observation time."""
+    advance = pin_clock(monkeypatch)
+    root = batch(site)
+    folder_id = "Batch/Disk1"
+    if fault == "empty":
+        (root / "Disk1" / "day1" / "a").unlink()
+    elif fault == "contents":
+        (root / "Disk1" / "bad?").write_bytes(b"bad")
+    elif fault == "residue":
+        (site.landing / ".adopt-incomplete").mkdir()
+    elif fault in {"child_stat", "parent_stat"}:
+        original = incoming._lstat
+        target = root / "Disk1" if fault == "child_stat" else root
+
+        def fail(path):
+            if Path(path) == target:
+                advance(5)
+                raise PermissionError("private stat error")
+            return original(path)
+
+        monkeypatch.setattr(incoming, "_lstat", fail)
+    else:
+        original = os.scandir
+
+        def fail(path):
+            if Path(path) == root:
+                advance(5)
+                raise PermissionError("private enumeration error")
+            return original(path)
+
+        monkeypatch.setattr(os, "scandir", fail)
+    response = client.get(nested(folder_id), params={"purpose": "listing"})
+    assert response.status_code == 200
+    row = response.json()["folder"]
+    code = {"empty": "empty", "contents": "folder_contents", "residue": "adoption_residue"}.get(
+        fault, "unreadable"
+    )
+    assert_refused(row, code)
+    assert row["checked_at"] == incoming._iso(incoming._now())
+    assert response.json()["directories"] == []
+    assert "private" not in response.text
+
+
+def test_r128_shallow_failures_and_hidden_outcomes(client, site, app, monkeypatch):
+    """Shallow refusals have no checked fields; hidden guards publish tombstones."""
+    pin_clock(monkeypatch, settle=0)
+    root = site.source.parent
+    row = enrich(client, site.source.name)
+    assert row["eligible"]
+    for name in (".hidden", "bad\\name", os.fsdecode(b"bad-\xff")):
+        (root / name).mkdir()
+    (root / "plain-file").write_bytes(b"file")
+    (root / "link").symlink_to(site.source, target_is_directory=True)
+    original = incoming._lstat
+
+    def fail(path):
+        if Path(path) == site.source:
+            raise PermissionError("private child stat")
+        return original(path)
+
+    monkeypatch.setattr(incoming, "_lstat", fail)
+    rows = children(client)
+    assert list(rows) == [site.source.name]
+    refused = rows[site.source.name]
+    assert_refused(refused, "unreadable")
+    assert refused["status_line"] == "Folder could not be read"
+    for key in ("checked_at", "subfolder_count", "handover_folder"):
+        assert refused[key] is None
+    key = root, site.source.name
+    entry = app.state.incoming.settle.entries[key]
+    assert entry.revision == row["revision"]  # Transient unreadability preserves age.
+    monkeypatch.setattr(incoming, "_lstat", original)
+    shutil.rmtree(site.source)
+    site.source.write_bytes(b"now a file")
+    assert children(client) == {}
+    assert app.state.incoming.settle.entries[key].revision is None
+
+
+def test_r128_worker_probes_source_changed_after_admission(client, site, app, monkeypatch):
+    """The real queued worker probes again after a successful admission inspection."""
+    row = enrich(client, site.source.name)
+    body = nested_body(row["id"], row["revision"])
+    entered, release = threading.Event(), threading.Event()
+    original_find, original_open = incoming._find, os.open
+    payload = site.source / "clip.mov"
+    probes, adoptions = [], []
+    original_adopt = adopt.adopt_intake
+
+    def find(*args, **kwargs):
+        if threading.current_thread().name == "sutra-receive-queue":
+            entered.set()
+            assert release.wait(12)
+        return original_find(*args, **kwargs)
+
+    def opened(path, *args, **kwargs):
+        if Path(path) == payload:
+            worker = threading.current_thread().name == "sutra-receive-queue"
+            probes.append("worker" if worker else "admission")
+            if worker:
+                raise PermissionError("private later denial")
+        return original_open(path, *args, **kwargs)
+
+    def adopted(*args, **kwargs):
+        adoptions.append(args[0])
+        return original_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(incoming, "_find", find)
+    monkeypatch.setattr(os, "open", opened)
+    monkeypatch.setattr(adopt, "adopt_intake", adopted)
+    with call_thread(lambda: post(client, body)) as responses:
+        try:
+            assert entered.wait(10)
+            assert probes == ["admission"]
+            payload.write_bytes(b"changed after admission")
+        finally:
+            release.set()
+    response = responses[0]
+    assert response.status_code == 202
+    assert response.json()["items"][0]["disposition"] == "queued"
+    assert probes == ["admission", "worker"]
+    assert_failed(response, "folder_contents")
+    assert adoptions == []
+    assert payload.read_bytes() == b"changed after admission"
+    assert list(site.landing.iterdir()) == []
+    assert records(site) == []
+    assert_free(app)
+
+
+def test_r128_depth_eight_publishes_absence_using_all_names(client, site, app, monkeypatch):
+    """Even a terminal names level publishes scoped absence before filtering names."""
+    pin_clock(monkeypatch, settle=0)
+    parent = "/".join(f"level{i}" for i in range(8))
+    root = site.source.parent
+    level = root / parent
+    level.mkdir(parents=True)
+    (level / ".hidden").mkdir()
+    store = app.state.incoming.settle
+    keys = [parent + "/.hidden", parent + "/gone", site.source.name]
+    for key in keys:
+        with store.observation(root, key) as number:
+            store.inspected(root, key, number, "revision", incoming._now(), 0)
+    before = dict(store.entries)
+    assert children(client, parent) == {}
+    assert store.entries[root, keys[0]] == before[root, keys[0]]
+    assert store.entries[root, keys[1]].revision is None
+    assert store.entries[root, keys[2]] == before[root, keys[2]]
