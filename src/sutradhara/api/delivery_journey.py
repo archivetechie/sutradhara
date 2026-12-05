@@ -478,7 +478,10 @@ def _render_journey(
             source_paths = None
     handed_over_at = completion.at if completion is not None else None
     milestones = (
-        ("copy_in_started", delivery.created_at if delivery is not None else None),
+        (
+            "copy_in_started",
+            delivery.created_at if delivery is not None else intake.receive_started_at,
+        ),
         ("check_failed", intake.quarantined_at),
         ("checked", intake.registered_at),
         ("batched", batched_at),

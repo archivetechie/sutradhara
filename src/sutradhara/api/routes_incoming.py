@@ -1199,10 +1199,11 @@ def _receive_worker(
     response = None
     adoption_failed = False
 
-    def minted(identifier: str) -> None:
+    def minted(identifier: str, started_at: dt.datetime) -> None:
         with state.state_lock:
             if state.current is not None and state.current["token"] is token:
                 state.current["intake_id"] = identifier
+                state.current["started_at"] = _iso(started_at)
                 state.failed = deque(
                     (entry for entry in state.failed if entry["intake_id"] != identifier),
                     maxlen=20,

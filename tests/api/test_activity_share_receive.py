@@ -18,6 +18,7 @@ import traceback
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -27,22 +28,29 @@ from sqlalchemy.sql import operators, visitors
 from sqlalchemy.sql.selectable import CompoundSelect, Select, Subquery
 
 from sutradhara import intake_adopt as adopt
+from sutradhara import intake_watch
 from sutradhara.api import activity
 from sutradhara.api import routes_incoming as incoming
 from sutradhara.catalog.models import Base, Intake
 from sutradhara.intake_watch import TERMINAL_MARKERS
-from sutradhara.verification_progress import write_verification_progress
+from sutradhara.verification_progress import (
+    read_verification_progress,
+    write_verification_progress,
+)
 from sutradhara_receive.core import bag_info_text
 from tests.api.conftest import auth_headers, make_api_app
 from tests.api.test_activity_route import _insert_intake
+from tests.api.test_delivery_journey import _catalogue_snapshot, _receive_events
 from tests.api.test_incoming_routes import adopt_site as adopt_site
 from tests.api.test_incoming_routes import adopt_template as adopt_template
 from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import call_thread, post, receive_body
 from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import site as site
+from tests.test_receive_started_at import _sentinel_time, _start, _watch
 
 NOW = dt.datetime(2026, 12, 4, 12, tzinfo=dt.UTC)
+ADOPTION = NOW + dt.timedelta(seconds=17, microseconds=123456)
 ID = "20261204-ada-001"
 OTHER = "20261204-ada-healthy"
 CURRENT = "/api/ui/intake-adoptions/current"
@@ -223,9 +231,9 @@ def callback_spy(monkeypatch):
         callback = kwargs.get("minted")
         if callback is not None:
 
-            def minted(identifier):
-                published.append(identifier)
-                callback(identifier)
+            def minted(*args, **kwargs):
+                published.append(args[0])
+                callback(*args, **kwargs)
 
             kwargs["minted"] = minted
         return real(*args, **kwargs)
@@ -258,6 +266,138 @@ def paused_hash(monkeypatch, *, fail=False):
         yield entered, release
     finally:
         release.set()
+
+
+def pin_clocks(monkeypatch, *, adoption=ADOPTION, reservation=NOW):
+    """Pin independent clock reads; never obtain the expected start from the callback."""
+
+    class Pinned(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return adoption
+
+    monkeypatch.setattr(
+        adopt, "dt", SimpleNamespace(UTC=dt.UTC, timedelta=dt.timedelta, datetime=Pinned)
+    )
+    monkeypatch.setattr(incoming, "_now", lambda: reservation)
+
+
+def observe_gets(engine, root, proofs, read):
+    """Save complete row values and delivery-tree snapshots while writers are paused."""
+    before = _catalogue_snapshot(engine), files_snapshot(root)
+    result = read()
+    after = _catalogue_snapshot(engine), files_snapshot(root)
+    proofs.append((before, after))
+    return result
+
+
+def adoption_starts(client):
+    """Collect all three identified live views before allowing adoption to continue."""
+    live = rows(client)
+    assert len(live) == 1
+    current = client.get(CURRENT).json()["adoption"]
+    listing = client.get("/api/ui/incoming-folders").json()["adoption"]
+    identifier = live[0]["intakeId"]
+    assert current["intake_id"] == listing["intake_id"] == identifier
+    return identifier, {
+        "live": live[0]["startedAt"],
+        "current": current["started_at"],
+        "listing": listing["started_at"],
+    }
+
+
+def catalogue_starts(client, identifier):
+    """Keep absent events visible to the aggregate comparison on both GETs."""
+    listing = client.get("/api/ui/intakes").json()["intakes"]
+    detail = client.get(f"/api/ui/intakes/{identifier}").json()
+    events = {
+        "catalogue-list": _receive_events(
+            next(row for row in listing if row["intake_id"] == identifier)
+        ),
+        "catalogue-detail": _receive_events(detail),
+    }
+    assert all(len(starts) <= 1 for starts in events.values()), events
+    return {route: starts[0] if starts else None for route, starts in events.items()}
+
+
+def finish_share_watch(site, monkeypatch, identifier, proofs):
+    """Use the locking CLI watcher and a fresh API app after its real running write."""
+    entered, release = threading.Event(), threading.Event()
+    real_write = intake_watch._VerificationProgressWriter.write
+
+    def write(writer, state, verified, total):
+        real_write(writer, state, verified, total)
+        if state == "running" and writer.intake_dir.name == identifier and not entered.is_set():
+            written = read_verification_progress(writer.intake_dir)
+            assert written is not None
+            assert written.state == "running"
+            assert (written.bytes_verified, written.bytes_total) == (verified, total)
+            entered.set()
+            assert release.wait(12)
+
+    fresh = make_api_app(site.engine)
+    fresh.state.activity_now = ADOPTION + dt.timedelta(minutes=1)
+    assert fresh.state.incoming.share_receive() == {"live": None, "failed": []}
+    with monkeypatch.context() as patch:
+        patch.setattr(intake_watch._VerificationProgressWriter, "write", write)
+        with call_thread(lambda: _watch(site.landing, site.previews)) as output:
+            try:
+                assert entered.wait(10), "the CLI watcher did not publish running progress"
+                with TestClient(fresh, headers=auth_headers("viewer")) as client:
+                    pass2 = observe_gets(site.engine, site.landing, proofs, lambda: rows(client))
+                assert len(pass2) == 1
+                assert pass2[0]["intakeId"] == identifier
+                assert pass2[0]["checkPass"] == 2
+                assert pass2[0]["status"] == "verifying"
+            finally:
+                release.set()
+    assert [event["event"] for event in output[0]] == ["intake-registered"]
+    with TestClient(fresh, headers=auth_headers("viewer")) as client:
+        catalogue = observe_gets(
+            site.engine, site.landing, proofs, lambda: catalogue_starts(client, identifier)
+        )
+    return {"pass2": pass2[0]["startedAt"], **catalogue}
+
+
+def assert_start_observations(label, observations, expected):
+    """Report every observed instant together, including missing catalogue events."""
+    parsed = {
+        name: dt.datetime.fromisoformat(value) if value is not None else None
+        for name, value in observations.items()
+    }
+    targets = expected if isinstance(expected, dict) else dict.fromkeys(parsed, expected)
+    mismatches = {name: value for name, value in parsed.items() if value != targets[name]}
+    print(
+        f"DELIV_S3_{label}",
+        {"observations": parsed, "expected": expected, "mismatches": mismatches},
+    )
+    assert not mismatches, f"{label}: {len(mismatches)} start mismatches: {mismatches}"
+
+
+def test_s3_ta_one_start_through_catalogue(client, site, monkeypatch):
+    """Report six API starts plus sentinel and column against adoption's instant."""
+    pin_clocks(monkeypatch)
+    body = receive_body(client, site)
+    proofs = []
+    with (
+        paused_hash(monkeypatch) as (entered, release),
+        call_thread(lambda: post(client, body)) as output,
+    ):
+        try:
+            assert entered.wait(10)
+            identifier, observations = observe_gets(
+                site.engine, site.landing, proofs, lambda: adoption_starts(client)
+            )
+        finally:
+            release.set()
+    assert output[0].json()["status"] == "adopted"
+    observations.update(finish_share_watch(site, monkeypatch, identifier, proofs))
+    observations["sentinel"] = _sentinel_time(site.landing / identifier).isoformat()
+    stored = _start(site.engine, identifier)
+    observations["stored"] = stored.isoformat() if stored is not None else None
+    assert len(observations) == 8
+    assert all(before == after for before, after in proofs), "GETs changed rows or delivery files"
+    assert_start_observations("TA", observations, ADOPTION)
 
 
 def test_t1a_live_id_and_single_callback(client, site, monkeypatch):
@@ -335,6 +475,7 @@ def test_t1b_admission_refusal_does_not_publish(client, site, monkeypatch, refus
 
 
 def test_t1c_failed_hash_and_retry(client, site, app, monkeypatch):
+    pin_clocks(monkeypatch)
     body = receive_body(client, site)
     calls, published = callback_spy(monkeypatch)
     with (
@@ -350,7 +491,8 @@ def test_t1c_failed_hash_and_retry(client, site, app, monkeypatch):
     assert out[0].json() == {"status": "failed", **FAILURE}
     assert client.get(CURRENT).json()["adoption"] is None
     failed = app.state.incoming.share_receive()["failed"][0]
-    assert rows(client) == [
+    failed_rows = rows(client)
+    assert failed_rows == [
         expected(
             live[0]["intakeId"],
             check=1,
@@ -363,9 +505,13 @@ def test_t1c_failed_hash_and_retry(client, site, app, monkeypatch):
     assert post(client, body).json() == {"status": "failed", **FAILURE}
     assert len(calls) == 2
     assert len(published) == 2
+    assert_start_observations(
+        "T1c", {"live": live[0]["startedAt"], "failed": failed_rows[0]["startedAt"]}, ADOPTION
+    )
 
 
 def test_t1d_exposed_failure_resolves_to_pass2(client, site, app, monkeypatch):
+    pin_clocks(monkeypatch)
     body = receive_body(client, site)
     real_move, real_stat = adopt._rename, adopt._lstat
     exposed = []
@@ -385,7 +531,17 @@ def test_t1d_exposed_failure_resolves_to_pass2(client, site, app, monkeypatch):
 
     monkeypatch.setattr(adopt, "_rename", move)
     monkeypatch.setattr(adopt, "_lstat", lstat)
-    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    with (
+        paused_hash(monkeypatch) as (entered, release),
+        call_thread(lambda: post(client, body)) as output,
+    ):
+        try:
+            assert entered.wait(10)
+            live = rows(client)
+            assert len(live) == 1
+        finally:
+            release.set()
+    assert output[0].json() == {"status": "failed", **FAILURE}
     initial = rows(client)
     assert len(initial) == 1, "T1(d): initial failure missing"
     assert initial[0]["status"] == "receive_failed"
@@ -396,6 +552,16 @@ def test_t1d_exposed_failure_resolves_to_pass2(client, site, app, monkeypatch):
     assert second[0]["intakeId"] == initial[0]["intakeId"]
     assert second[0]["checkPass"] == 2
     assert second[0]["status"] == "verifying"
+    assert_start_observations(
+        "T1d",
+        {
+            "live": live[0]["startedAt"],
+            "failed": initial[0]["startedAt"],
+            "sentinel": _sentinel_time(exposed[0]).isoformat(),
+            "pass2": second[0]["startedAt"],
+        },
+        ADOPTION,
+    )
 
 
 def test_t1e_republished_id_removes_old_failure(client, site, app, monkeypatch):
@@ -432,7 +598,59 @@ def test_t1e_republished_id_removes_old_failure(client, site, app, monkeypatch):
     assert failed[0]["failed_at"] > first_time
 
 
+def test_t1e_successful_retry_has_its_own_start(client, site, app, monkeypatch):
+    """A reused id publishes a new attempt instant and carries it through real registration."""
+    # Both attempts must stay on the forced ID's 4 December day.
+    monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "UTC")
+    pin_clocks(monkeypatch)
+    body = receive_body(client, site)
+    monkeypatch.setattr(adopt, "_mint_intake_id", lambda *args: ID)
+    real_hash = adopt.hash_payload_tree
+
+    def fail(*args, **kwargs):
+        raise OSError("first attempt fails after publication")
+
+    monkeypatch.setattr(adopt, "hash_payload_tree", fail)
+    assert post(client, body).json() == {"status": "failed", **FAILURE}
+    first = rows(client)
+    assert len(first) == 1
+    assert first[0]["status"] == "receive_failed"
+    assert first[0]["intakeId"] == ID
+    first_start = first[0]["startedAt"]
+    monkeypatch.setattr(adopt, "hash_payload_tree", real_hash)
+    retry_start = ADOPTION + dt.timedelta(seconds=20)
+    pin_clocks(monkeypatch, adoption=retry_start, reservation=NOW + dt.timedelta(seconds=5))
+    proofs = []
+    with (
+        paused_hash(monkeypatch) as (entered, release),
+        call_thread(lambda: post(client, body)) as output,
+    ):
+        try:
+            assert entered.wait(10)
+            identifier, observations = observe_gets(
+                site.engine, site.landing, proofs, lambda: adoption_starts(client)
+            )
+            snapshot = app.state.incoming.share_receive()
+            assert identifier == snapshot["live"]["intake_id"] == ID
+            assert snapshot["failed"] == []
+            observations["snapshot"] = snapshot["live"]["started_at"]
+        finally:
+            release.set()
+    assert output[0].json()["status"] == "adopted"
+    observations.update(finish_share_watch(site, monkeypatch, ID, proofs))
+    observations["sentinel"] = _sentinel_time(site.landing / ID).isoformat()
+    observations["stored"] = _start(site.engine, ID).isoformat()
+    assert all(before == after for before, after in proofs)
+    # One report retains both attempts even when the first instant is wrong at the base.
+    assert_start_observations(
+        "T1e",
+        {"first-failure": first_start, **observations},
+        {"first-failure": ADOPTION, **dict.fromkeys(observations, retry_start)},
+    )
+
+
 def test_t1f_twenty_newest_failures(client, site, app, monkeypatch):
+    pin_clocks(monkeypatch, adoption=ADOPTION + dt.timedelta(seconds=21))
     body = receive_body(client, site)
     identifiers = [f"20261204-ada-{index:03d}" for index in range(21)]
     draws = iter(identifiers)
@@ -447,19 +665,42 @@ def test_t1f_twenty_newest_failures(client, site, app, monkeypatch):
     assert len(first) == 1, "T1(f): initial failure missing"
     assert first[0]["status"] == "receive_failed"
     assert first[0]["intakeId"] == identifiers[0]
-    for _ in range(20):
+    for index in range(1, 21):
+        # Adoption starts run backwards; failures run forwards. The API sorts by failure.
+        pin_clocks(
+            monkeypatch,
+            adoption=ADOPTION + dt.timedelta(seconds=21 - index),
+            reservation=NOW + dt.timedelta(seconds=index),
+        )
         assert post(client, body).json() == {"status": "failed", **FAILURE}
     failed = app.state.incoming.share_receive()["failed"]
     assert [entry["intake_id"] for entry in failed] == identifiers[1:]
     actual = rows(client)
-    assert {row["intakeId"] for row in actual} == set(identifiers[1:])
+    assert [row["intakeId"] for row in actual] == list(reversed(identifiers[1:]))
     assert len(actual) == 20
     assert all(row["status"] == "receive_failed" for row in actual)
 
 
-@pytest.mark.parametrize("kind", ["running", "failed", "nullable", "off-day", "stale", "notes"])
-def test_t2_positive_rows(world, kind):
-    _, client, root, _ = world
+@pytest.mark.parametrize(
+    ("kind", "state"),
+    [
+        pytest.param("normal", "running", id="running"),
+        pytest.param("normal", "failed", id="failed"),
+        pytest.param("nullable", "running", id="nullable"),
+        pytest.param("off-day", "running", id="off-day"),
+        pytest.param("stale", "running", id="stale"),
+        pytest.param("notes", "running", id="notes"),
+        pytest.param("nullable", "failed", id="nullable-failed"),
+        pytest.param("off-day", "failed", id="off-day-failed"),
+        pytest.param("stale", "failed", id="stale-failed"),
+        pytest.param("notes", "failed", id="notes-failed"),
+        pytest.param("missing", "running", id="missing-running"),
+        pytest.param("missing", "failed", id="missing-failed"),
+    ],
+)
+def test_t2_positive_rows(world, kind, state):
+    app, client, root, engine = world
+    assert app.state.incoming.share_receive() == {"live": None, "failed": []}
     identifier = "notes" if kind == "notes" else ID
     labels = (
         {key: None for key in ("Label", "Operator", "Artifact-Class")}
@@ -469,22 +710,26 @@ def test_t2_positive_rows(world, kind):
     child = plant(
         root,
         identifier,
-        state="failed" if kind == "failed" else "running",
+        state=state,
         labels=labels,
         created=NOW - dt.timedelta(days=1) if kind == "off-day" else NOW,
     )
+    if kind == "missing":
+        (child / "intake.json").unlink()
     if kind == "stale":
         path = child / ".verification-progress.json"
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["updatedAt"] = (NOW - dt.timedelta(days=30)).isoformat()
         path.write_text(json.dumps(payload), encoding="utf-8")
-    actual = rows(client, days=1)
+    proofs = []
+    actual = observe_gets(engine, root, proofs, lambda: rows(client, days=1))
+    assert all(before == after for before, after in proofs)
     assert len(actual) == 1, "T2 positive: share row missing"
     assert actual == [
         expected(
             identifier,
-            failed=kind == "failed",
-            started=None if kind in {"off-day", "notes"} else NOW.isoformat(),
+            failed=state == "failed",
+            started=None if kind in {"off-day", "notes", "missing"} else NOW.isoformat(),
             **(
                 {"label": None, "operator": None, "artifactclass": None}
                 if kind == "nullable"
@@ -557,24 +802,30 @@ def test_t2g_grpc_new_wire_keys(world):
 
 
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "state"),
     [
-        "no-bag",
-        "overflow-sidecar",
-        "array-sentinel",
-        "deep-sentinel",
-        "overflow-start",
-        "fifo-sidecar",
-        "fifo-bag",
-        "fifo-sentinel",
+        pytest.param(damage, state, id=damage if state == "running" else f"{damage}-failed")
+        for damage in (
+            "no-bag",
+            "overflow-sidecar",
+            "array-sentinel",
+            "deep-sentinel",
+            "overflow-start",
+            "fifo-sidecar",
+            "fifo-bag",
+            "fifo-sentinel",
+        )
+        for state in ("running", "failed")
     ],
 )
-def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, caplog, damage):
-    _, client, root, _ = world
+def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, caplog, damage, state):
+    app, client, root, engine = world
+    assert app.state.incoming.share_receive() == {"live": None, "failed": []}
     identifier = "00010101-ada-001" if damage == "overflow-start" else ID
     bad = plant(
         root,
         identifier,
+        state=state,
         created=dt.datetime(1, 1, 1, tzinfo=dt.UTC) if damage == "overflow-start" else NOW,
     )
     plant(root, OTHER)
@@ -623,7 +874,9 @@ def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, caplog, dama
         # A UTC start on the id's day underflows when converted one hour west.
         monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Etc/GMT+1")
         caplog.set_level("DEBUG", logger=activity.__name__)
-    actual = rows(client)
+    proofs = []
+    actual = observe_gets(engine, root, proofs, lambda: rows(client))
+    assert all(before == after for before, after in proofs)
     by_id = {row["intakeId"]: row for row in actual}
     assert OTHER in by_id, "T2 damage: healthy sibling missing"
     assert by_id[OTHER] == expected(OTHER)
@@ -631,7 +884,7 @@ def test_t2_damaged_child_keeps_healthy_sibling(world, monkeypatch, caplog, dama
     if damage in {"no-bag", "overflow-sidecar", "fifo-sidecar", "fifo-bag"}:
         assert identifier not in by_id
     else:
-        assert by_id[identifier] == expected(identifier, started=None)
+        assert by_id[identifier] == expected(identifier, failed=state == "failed", started=None)
     if damage == "overflow-start":
         errors = [
             record.exc_info

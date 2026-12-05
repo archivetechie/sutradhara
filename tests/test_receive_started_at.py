@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
+from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from sutradhara import intake as intake_module
@@ -26,6 +27,9 @@ from sutradhara.grpc.store import GrpcIntake
 from sutradhara.site_zone import site_zone
 from sutradhara_receive import ReceiveError, core, receive_source
 from sutradhara_receive.core import format_intake_id
+from tests.api.conftest import auth_headers, make_api_app
+from tests.api.test_delivery_journey import _catalogue_snapshot, _receive_events
+from tests.test_intake_adopt import _tree
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 from tests.test_intake_watch import c1_committed_bag as c1_committed_bag
@@ -161,6 +165,36 @@ def test_grpc_delivery_gets_the_stream_start_not_the_sentinel(c1_committed_bag) 
     _watch(bag.landing, bag.cache)
     with session_scope(bag.engine) as session:
         assert session.get(Intake, bag.intake_id).receive_started_at == before
+
+
+def test_s3_mac_stream_start_agrees_through_catalogue(c1_committed_bag, monkeypatch) -> None:
+    """The real stream, watcher column, Activity and both catalogue GETs share one instant."""
+    bag = c1_committed_bag
+    with session_scope(bag.engine) as session:
+        stream_start = _utc(session.get(GrpcIntake, bag.intake_id).created_at)
+    assert stream_start is not None
+    assert _sentinel_time(bag.root) == stream_start
+    events = _watch(bag.landing, bag.cache)
+    assert [event["event"] for event in events] == ["intake-registered"]
+    stored = _start(bag.engine, bag.intake_id)
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(bag.landing))
+    app = make_api_app(bag.engine)
+    app.state.activity_now = stream_start + dt.timedelta(minutes=1)
+    with TestClient(app, headers=auth_headers("viewer")) as client:
+        before = _catalogue_snapshot(bag.engine), _tree(bag.landing)
+        activity = client.get("/api/activity").json()["intakes"]
+        listing = client.get("/api/ui/intakes").json()["intakes"]
+        detail = client.get(f"/api/ui/intakes/{bag.intake_id}").json()
+        after = _catalogue_snapshot(bag.engine), _tree(bag.landing)
+    active = next(row for row in activity if row["intakeId"] == bag.intake_id)
+    listed = next(row for row in listing if row["intake_id"] == bag.intake_id)
+    starts = {
+        "list": [dt.datetime.fromisoformat(at) for at in _receive_events(listed)],
+        "detail": [dt.datetime.fromisoformat(at) for at in _receive_events(detail)],
+    }
+    assert before == after, "GETs changed catalogue values or delivery files"
+    assert stored == dt.datetime.fromisoformat(active["startedAt"]) == stream_start
+    assert starts == {"list": [stream_start], "detail": [stream_start]}
 
 
 @pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
