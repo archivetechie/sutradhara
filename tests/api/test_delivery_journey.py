@@ -41,6 +41,8 @@ JOURNEY_KEYS = {
     "attention",
     "history",
 }
+
+
 TEXT = {
     "check_failed": (
         "This delivery failed its intake checks. No files were registered from this attempt.",
@@ -1589,7 +1591,7 @@ def test_s1_sweep_strict_start_routes(
 def test_fr1_sweep_exclusions(
     api_engine: Engine, monkeypatch: pytest.MonkeyPatch, exclude: Any
 ) -> None:
-    """Null and absent exclusions both allow an overdue sweep witness."""
+    """A bare succeeded sweep is no failure witness, regardless of exclusions."""
     from sutradhara.catalog.models import Bundle
 
     _s1_now(monkeypatch)
@@ -1605,13 +1607,10 @@ def test_fr1_sweep_exclusions(
         if exclude != "absent":
             job.params = {"exclude": [bundle.id] if exclude == "listed" else exclude}
     row = _both(TestClient(make_api_app(api_engine)), "delivery", observe=True)
-    qualifies = exclude is None or exclude == "absent"
-    assert row["journey_stage"] == ("needs_attention" if qualifies else "in_batch")
-    if qualifies:
-        assert row["attention"]["code"] == "batch_overdue"
-        assert row["stage_started_at"] == TIMES[5].isoformat()
-    else:
-        assert row["attention"] is None
+    assert row["journey_stage"] == "in_batch"
+    assert row["attention"] is None
+    assert row["stage_started_at"] == TIMES[1].isoformat()
+    assert row["stage_due_at"] == TIMES[2].isoformat()
 
 
 def test_fr1_unrepresentable_batch_due_routes(
@@ -2669,3 +2668,652 @@ def test_s1_unresolved_event_clock(
     assert row["journey_stage"] == "needs_attention"
     assert row["attention"]["code"] == "handover_unresolved"
     assert row["stage_started_at"] == (TIMES[4].isoformat() if matching else None)
+
+
+def _mb_attempt(
+    session: Any,
+    job: Any,
+    detail: Any,
+    *,
+    number: int = 1,
+    outcome: str = "succeeded",
+    at: dt.datetime = TIMES[6],
+) -> Any:
+    """Persist sweep evidence independently of the live Job's clocks/status."""
+    from sutradhara.jobs.models import JobAttempt
+
+    attempt = JobAttempt(
+        job_id=job.id,
+        job_kind=job.kind,
+        attempt_number=number,
+        outcome=outcome,
+        started_at=at,
+        finished_at=at + dt.timedelta(minutes=1),
+        detail=detail,
+    )
+    session.add(attempt)
+    session.flush()
+    return attempt
+
+
+def test_mb_three_batch_waiting(api_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wrote, B is writing, C waits: a one-batch pass proves no C failure."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        intake = _intake(session)
+        intake.registered_at = BASE
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        bundles = {}
+        for name, status in (("A", "sealed"), ("B", "flushing"), ("C", "open")):
+            item = _item(session, intake, f"{name}.mov")
+            member = _s1_bundle(session, item, [pool], status=status, identifier=name)
+            bundle = session.get(Bundle, name)
+            bundle.max_age_seconds = 3600
+            bundles[name] = bundle
+            if name == "A":
+                _tape_copy(session, member, pool)
+        completed = _s1_job(
+            session, bundles["A"], status="succeeded", started_at=TIMES[3], finished_at=TIMES[4]
+        )
+        _mb_attempt(
+            session,
+            completed,
+            {"observations": [{"selected": ["A"], "flushed": ["A"], "failures": []}]},
+        )
+        _s1_job(session, bundles["B"], started_at=TIMES[5])
+    before = _catalogue_snapshot(api_engine)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    assert row["attention"] is None
+    assert row["journey_stage"] == "in_batch"
+    _, cells, _ = _s1_cells(api_engine)
+    assert {cell.bundle_id: (cell.kind, cell.code) for cell in cells} == {
+        "A": ("written", None),
+        "B": ("writing", None),
+        "C": ("in_batch", None),
+    }
+    assert _catalogue_snapshot(api_engine) == before
+
+
+@pytest.mark.parametrize("job_status", ["succeeded", "failed"])
+@pytest.mark.parametrize(
+    ("status", "clock"),
+    [
+        ("open", "after"),
+        ("open", "before"),
+        ("open", "unknown"),
+        ("open", "overflow"),
+        ("flushing", "after"),
+        ("flushing", "before"),
+        ("flushing", "unknown"),
+    ],
+)
+def test_mb_selected_failure(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, job_status: str, status: str, clock: str
+) -> None:
+    """Selected failures need Job clocks but no due/claim-time prerequisites."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status=status)
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = {
+            "after": 3600,
+            "before": 8 * 3600,
+            "unknown": 0,
+            "overflow": 10**12,
+        }[clock]
+        if status == "flushing" and clock == "unknown":
+            bundle.flushed_at = None
+        job = _s1_job(
+            session,
+            bundle,
+            status=job_status,
+            started_at=TIMES[3] if clock == "after" else TIMES[1],
+            finished_at=TIMES[5],
+        )
+        _mb_attempt(
+            session,
+            job,
+            {
+                "observations": [
+                    {
+                        "selected": [bundle.id],
+                        "flushed": [],
+                        "failures": [
+                            {"id": bundle.id, "reason": "fixture failure", "kind": "flush"}
+                        ],
+                    }
+                ]
+            },
+        )
+        job_id = job.id
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    assert row["attention"] is not None
+    assert row["attention"] == {
+        "code": "batch_overdue",
+        "reason": "A tape sweep failed before this batch was written.",
+        "next_action": "Ask the archive administrator.",
+        "holds": [],
+    }
+    assert row["journey_stage"] == "needs_attention"
+    assert row["stage_started_at"] == TIMES[5].isoformat()
+    assert row["stage_due_at"] is None
+    _, cells, _ = _s1_cells(api_engine)
+    assert (cells[0].witness_id, cells[0].time) == (job_id, TIMES[5])
+
+
+def test_mb_selected_failure_recovery(api_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later live claim and then checked placement supersede old sweep failure."""
+    from sutradhara.catalog.models import Bundle, BundleMember, Pool
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 0
+        job = _s1_job(session, bundle, status="succeeded", finished_at=TIMES[3])
+        _mb_attempt(
+            session,
+            job,
+            {
+                "observations": [
+                    {
+                        "selected": [bundle.id],
+                        "failures": [{"id": bundle.id}],
+                        "flushed": [],
+                    }
+                ]
+            },
+        )
+        bundle_id, member_id = bundle.id, member.id
+    client = TestClient(make_api_app(api_engine))
+    assert (_both(client, "delivery")["attention"] or {}).get("code") == "batch_overdue"
+    with session_scope(api_engine) as session:
+        bundle = session.get(Bundle, bundle_id)
+        bundle.status, bundle.flushed_at = "flushing", TIMES[4]
+        _s1_job(session, bundle, started_at=TIMES[4])
+    row = _both(client, "delivery")
+    assert row["attention"] is None
+    assert row["journey_stage"] == "writing"
+    with session_scope(api_engine) as session:
+        bundle = session.get(Bundle, bundle_id)
+        bundle.status, bundle.sealed_at = "sealed", TIMES[5]
+        copy = _tape_copy(session, session.get(BundleMember, member_id), session.get(Pool, "a"))
+        _receipt(session, copy, TIMES[6])
+    row = _both(client, "delivery")
+    assert row["attention"] is None
+    assert row["journey_stage"] == "tape_checked"
+
+
+@pytest.mark.parametrize("job_status", ["succeeded", "failed"])
+@pytest.mark.parametrize("status", ["open", "flushing"])
+@pytest.mark.parametrize(
+    ("detail", "failed_fault", "succeeded_fault"),
+    [
+        pytest.param("absent", True, False, id="absent"),
+        pytest.param({"observations": []}, True, False, id="empty-stream"),
+        pytest.param(
+            {"observations": [None, 42, "noise", {"other": []}]}, True, False, id="no-selection"
+        ),
+        pytest.param(
+            {"observations": [{"selected": [], "failures": []}]}, False, False, id="empty-selection"
+        ),
+        pytest.param(
+            {"observations": [{"selected": ["other"], "failures": []}]},
+            False,
+            False,
+            id="other-batch",
+        ),
+        pytest.param(
+            {
+                "observations": [
+                    {"selected": ["mb-target"], "failures": [], "flushed": ["mb-target"]}
+                ]
+            },
+            False,
+            False,
+            id="flushed",
+        ),
+        pytest.param(
+            {"observations": [{"selected": ["mb-target"], "failed": ["mb-target"]}]},
+            False,
+            False,
+            id="failed-is-not-failures",
+        ),
+        pytest.param(
+            {"observations": [{"selected": ["other"], "failures": [{"id": "mb-target"}]}]},
+            False,
+            False,
+            id="failure-without-selection",
+        ),
+        pytest.param(
+            {
+                "observations": [
+                    {
+                        "selected": ["mb-target"],
+                        "failures": [{"id": "mb-target"}],
+                        "flushed": ["mb-target"],
+                    }
+                ]
+            },
+            True,
+            True,
+            id="no-flushed-veto",
+        ),
+    ],
+)
+def test_mb_observation_attribution(
+    api_engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    job_status: str,
+    status: str,
+    detail: Any,
+    failed_fault: bool,
+    succeeded_fault: bool,
+) -> None:
+    """Known nonfailures never fall back to broad due-batch attention."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status=status, identifier="mb-target")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(session, bundle, status=job_status, started_at=TIMES[3], finished_at=TIMES[5])
+        if detail != "absent":
+            _mb_attempt(session, job, detail)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    fault = failed_fault if job_status == "failed" else succeeded_fault
+    if fault:
+        assert (row["attention"] or {}).get("code") == "batch_overdue"
+        assert row["stage_started_at"] == TIMES[5].isoformat()
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == ("in_batch" if status == "open" else "waiting_retry")
+
+
+@pytest.mark.parametrize(
+    ("detail", "fault"),
+    [
+        (None, True),
+        ([], True),
+        ("unreadable detail", True),
+        ({"observations": 42}, True),
+        ({"observations": "unreadable stream"}, True),
+        ({"observations": {"selected": ["mb-target"]}}, True),
+        ({"observations": None}, True),
+        ({"observations": [{"selected": None}]}, False),
+        ({"observations": [{"selected": ["mb-target"], "failures": None}]}, False),
+        ({"observations": [{"selected": ["mb-target"], "failures": "mb-target"}]}, False),
+        ({"observations": [{"selected": ["mb-target"], "failures": [None, 1, {"id": 1}]}]}, False),
+        ({"observations": [{"selected": "mb-target", "failures": [{"id": "mb-target"}]}]}, False),
+    ],
+)
+def test_mb_unreadable_observations(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, detail: Any, fault: bool
+) -> None:
+    """Unreadable streams are absent; an existing selection dict stays present."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open", identifier="mb-target")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(session, bundle, status="failed", started_at=TIMES[3], finished_at=TIMES[5])
+        _mb_attempt(session, job, detail)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if fault:
+        assert (row["attention"] or {}).get("code") == "batch_overdue"
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == "in_batch"
+
+
+@pytest.mark.parametrize("evidence", ["absent", "selected-failure"])
+@pytest.mark.parametrize(
+    "exclude", ["absent", None, "listed", "invalid-string", 23, [23], ["other"]]
+)
+def test_mb_exclusion_controls(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, evidence: str, exclude: Any
+) -> None:
+    """Both warning paths retain exclusions, with affirmative unexcluded controls."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(
+            session,
+            bundle,
+            status="failed" if evidence == "absent" else "succeeded",
+            started_at=TIMES[3],
+            finished_at=TIMES[5],
+        )
+        if exclude != "absent":
+            job.params = {"exclude": [bundle.id] if exclude == "listed" else exclude}
+        if evidence == "selected-failure":
+            _mb_attempt(
+                session,
+                job,
+                {
+                    "observations": [
+                        {
+                            "selected": [bundle.id],
+                            "failures": [{"id": bundle.id}],
+                        }
+                    ]
+                },
+            )
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if exclude is None or exclude == "absent" or exclude == ["other"]:
+        assert (row["attention"] or {}).get("code") == "batch_overdue"
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == "in_batch"
+
+
+@pytest.mark.parametrize(
+    ("status", "guard", "fault"),
+    [
+        ("open", "after", True),
+        ("open", "now-equal", False),
+        ("open", "future", False),
+        ("open", "zero-age", False),
+        ("open", "overflow", False),
+        ("flushing", "after", True),
+        ("flushing", "no-flush-clock", False),
+        ("flushing", "live", False),
+    ],
+)
+def test_mb_fallback_clock_guards(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, status: str, guard: str, fault: bool
+) -> None:
+    """Failed/no-selection still requires the old interval and claim evidence."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch, TIMES[2] if guard == "now-equal" else TIMES[7])
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status=status)
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = {"zero-age": 0, "future": 8 * 3600, "overflow": 10**12}.get(
+            guard, 7200
+        )
+        if guard == "no-flush-clock":
+            bundle.flushed_at = None
+        if guard == "live":
+            _s1_job(session, bundle, started_at=TIMES[4])
+        # A future Job clock isolates now > due from the strict Job start guard.
+        _s1_job(session, bundle, status="failed", started_at=TIMES[3], finished_at=TIMES[5])
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if fault:
+        assert (row["attention"] or {}).get("code") == "batch_overdue"
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == (
+            "writing" if guard == "live" else "in_batch" if status == "open" else "waiting_retry"
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "job_status", "fault"),
+    [
+        ("newest-clear", "failed", False),
+        ("newest-failed", "succeeded", True),
+        ("last-clear", "failed", False),
+        ("last-failed", "succeeded", True),
+        ("newest-absent", "succeeded", False),
+        ("newest-unreadable", "failed", True),
+        ("newest-empty", "failed", False),
+        ("last-empty", "failed", False),
+    ],
+)
+def test_mb_selection_reader_order(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, case: str, job_status: str, fault: bool
+) -> None:
+    """Disagreeing persisted attempts/observations pin P15's two ordering rules."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(session, bundle, status=job_status, started_at=TIMES[3], finished_at=TIMES[5])
+        failure = {"selected": [bundle.id], "failures": [{"id": bundle.id}]}
+        clear = {"selected": ["other"], "failures": []}
+        empty = {"selected": [], "failures": []}
+        histories = {
+            "newest-clear": [{"observations": [failure]}, {"observations": [clear]}],
+            "newest-failed": [{"observations": [clear]}, {"observations": [failure]}],
+            "last-clear": [{"observations": [failure, None, clear, {"noise": 1}]}],
+            "last-failed": [{"observations": [clear, 42, failure, {"noise": 1}]}],
+            "newest-absent": [{"observations": [failure]}, {"observations": [{"noise": 1}]}],
+            "newest-unreadable": [{"observations": [clear]}, {"observations": 42}],
+            "newest-empty": [{"observations": [failure]}, {"observations": [empty]}],
+            "last-empty": [{"observations": [failure, empty]}],
+        }
+        for index, detail in enumerate(histories[case]):
+            _mb_attempt(
+                session,
+                job,
+                detail,
+                number=9 - index,
+                outcome="cancelled",
+                at=TIMES[6] if index == 0 else BASE,
+            )
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if fault:
+        assert (row["attention"] or {}).get("code") == "batch_overdue"
+        assert row["stage_started_at"] == TIMES[5].isoformat()
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == "in_batch"
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_mb_job_witness_order(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, tied: bool
+) -> None:
+    """Attempt clocks never choose the witness; equal Job finishes prefer lower id."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        jobs = []
+        for finish, attempt_at in (
+            (TIMES[4], TIMES[7]),
+            (TIMES[5], BASE),
+            (TIMES[5] if tied else TIMES[4], TIMES[6]),
+        ):
+            job = _s1_job(
+                session, bundle, status="succeeded", started_at=TIMES[3], finished_at=finish
+            )
+            _mb_attempt(
+                session,
+                job,
+                {
+                    "observations": [
+                        {
+                            "selected": [bundle.id],
+                            "failures": [{"id": bundle.id}],
+                        }
+                    ]
+                },
+                at=attempt_at,
+            )
+            jobs.append(job.id)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    assert (row["attention"] or {}).get("code") == "batch_overdue"
+    assert row["stage_started_at"] == TIMES[5].isoformat()
+    _, cells, _ = _s1_cells(api_engine)
+    assert (cells[0].witness_id, cells[0].time) == (jobs[1], TIMES[5])
+
+
+@pytest.mark.parametrize("guard", ["running", "pending", "cancelled", "no-start", "no-finish"])
+def test_mb_selected_failure_common_guards(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, guard: str
+) -> None:
+    """Even recorded selected failure cannot turn unfinished Jobs into witnesses."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(
+            session,
+            bundle,
+            status=guard if guard in {"running", "pending", "cancelled"} else "failed",
+            started_at=TIMES[3],
+            finished_at=TIMES[5],
+        )
+        if guard == "no-start":
+            job.started_at = None
+        if guard == "no-finish":
+            job.finished_at = None
+        _mb_attempt(
+            session,
+            job,
+            {
+                "observations": [
+                    {
+                        "selected": [bundle.id],
+                        "failures": [{"id": bundle.id}],
+                    }
+                ]
+            },
+        )
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    assert row["attention"] is None
+    assert row["journey_stage"] == "in_batch"
+
+
+def test_mb_attempts_are_batched(api_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ten and fifty deliveries/sweep Jobs each use one attempt-history query."""
+    from sqlalchemy import event
+
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        for index in range(50):
+            item = _item(session, _intake(session, f"mb-{index:02}"), f"clip-{index}.mov")
+            member = _s1_bundle(session, item, [pool], status="flushing")
+            bundle = session.get(Bundle, member.bundle_id)
+            bundle.max_age_seconds = 3600
+            job = _s1_job(
+                session, bundle, status="succeeded", started_at=TIMES[3], finished_at=TIMES[5]
+            )
+            _mb_attempt(session, job, {"observations": [{"selected": [], "failures": []}]})
+    statements = []
+
+    def count(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if "from job_attempt" in statement.lower():
+            statements.append(statement)
+
+    event.listen(api_engine, "before_cursor_execute", count)
+    try:
+        client = TestClient(make_api_app(api_engine))
+        for limit in (10, 50):
+            statements.clear()
+            response = client.get(f"/api/ui/intakes?limit={limit}", headers=auth_headers("viewer"))
+            assert response.status_code == 200
+            rows = response.json()["intakes"]
+            assert len(rows) == limit
+            assert all(row["attention"] is None for row in rows)
+            assert len(statements) == 1, statements
+    finally:
+        event.remove(api_engine, "before_cursor_execute", count)
+
+
+@pytest.mark.parametrize("status", ["open", "flushing"])
+@pytest.mark.parametrize("case", ["past", "boundary", "live", "sweep"])
+def test_bs_age_backstop_routes(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, status: str, case: str
+) -> None:
+    """Both GETs distinguish old waiting from sweep failure and preserve live work."""
+    from sutradhara.catalog.models import Bundle
+
+    cutoff = BASE + dt.timedelta(hours=25)  # Due at hour one, then the 24-hour backstop.
+    now = cutoff if case == "boundary" else cutoff + dt.timedelta(microseconds=1)
+    _s1_now(monkeypatch, now)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status=status)
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(
+            session, bundle, status="succeeded", started_at=TIMES[3], finished_at=TIMES[5]
+        )
+        if case == "live":
+            _s1_job(session, bundle, started_at=TIMES[6])
+        if case == "sweep":
+            _mb_attempt(
+                session,
+                job,
+                {
+                    "observations": [
+                        {
+                            "selected": [bundle.id],
+                            "failures": [{"id": bundle.id}],
+                        }
+                    ]
+                },
+            )
+        job_id = job.id
+    before = _catalogue_snapshot(api_engine)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if case in {"past", "sweep"}:
+        assert row["attention"] == {
+            "code": "batch_overdue",
+            "reason": "Waiting for tape for over a day."
+            if case == "past"
+            else "A tape sweep failed before this batch was written.",
+            "next_action": "Ask the archive administrator.",
+            "holds": [],
+        }
+        assert row["journey_stage"] == "needs_attention"
+        expected_time = cutoff if case == "past" else TIMES[5]
+        assert row["stage_started_at"] == expected_time.isoformat()
+        assert row["stage_due_at"] is None
+        _, cells, _ = _s1_cells(api_engine, now=now)
+        assert (cells[0].time, cells[0].witness_id) == (
+            expected_time,
+            None if case == "past" else job_id,
+        )
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == (
+            "in_batch" if status == "open" else "writing" if case == "live" else "waiting_retry"
+        )
+    assert _catalogue_snapshot(api_engine) == before

@@ -62,8 +62,6 @@ def test_cell_product_has_one_class_and_stage() -> None:
             expected = ("fault", "tape_conflict")
         elif status in {"sealed", "flushing"} and copy in {"suspect", "failed"}:
             expected = ("fault", "tape_check_failed")
-        elif (status == "open" and due == "past") or (status == "flushing" and not claim):
-            expected = ("fault", "batch_overdue")
         elif status == "sealed" and repair == "ended-after" and not placed:
             expected = ("fault", "copy_overdue")
         elif placed:
@@ -462,6 +460,112 @@ def test_fr1_unrepresentable_batch_due() -> None:
     cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
     assert cell.kind == "in_batch"
     assert cell.due_at is None
+
+
+@pytest.mark.parametrize("age", [3600, 10**12])
+def test_mb_failed_unrepresentable_batch_due(age: int) -> None:
+    """The failed/no-observation path still needs a representable due instant."""
+    from sutradhara.api import delivery_stage as s
+
+    member = s.MemberFacts(
+        1, "b", "open", opened_at=BASE, max_age_seconds=age, basis=(s.PoolFacts("a", 1),)
+    )
+    job = s.JobFacts(
+        1, "bundle-sweep", "failed", started_at=BASE + dt.timedelta(hours=2), finished_at=NOW
+    )
+    cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
+    assert (cell.kind, cell.code) == (
+        ("in_batch", None) if age == 10**12 else ("fault", "batch_overdue")
+    )
+    if age == 10**12:
+        assert cell.due_at is None
+
+
+@pytest.mark.parametrize(
+    ("status", "opened", "age", "flushed", "claim", "expected_due"),
+    [
+        pytest.param("open", BASE, 3600, BASE, "none", BASE + dt.timedelta(hours=1), id="open-due"),
+        pytest.param("open", BASE, 0, BASE, "none", None, id="open-ignores-flush"),
+        pytest.param("open", None, 3600, None, "none", None, id="open-no-clock"),
+        pytest.param("open", BASE, 10**12, None, "none", None, id="open-due-overflow"),
+        pytest.param(
+            "flushing",
+            BASE,
+            3600,
+            BASE + dt.timedelta(hours=2),
+            "none",
+            BASE + dt.timedelta(hours=1),
+            id="due-earlier",
+        ),
+        pytest.param(
+            "flushing",
+            BASE,
+            7200,
+            BASE + dt.timedelta(hours=1),
+            "none",
+            BASE + dt.timedelta(hours=1),
+            id="flush-earlier",
+        ),
+        pytest.param(
+            "flushing", BASE, 3600, None, "none", BASE + dt.timedelta(hours=1), id="due-only"
+        ),
+        pytest.param(
+            "flushing", BASE, 0, BASE.replace(tzinfo=None), "none", BASE, id="flush-only-naive"
+        ),
+        pytest.param("flushing", None, 3600, None, "none", None, id="neither-clock"),
+        pytest.param("flushing", BASE, 10**12, BASE, "none", BASE, id="due-overflow-flush-known"),
+        pytest.param("open", BASE, 3600, None, "foreground", None, id="open-live-claim"),
+        pytest.param("flushing", BASE, 3600, BASE, "foreground", None, id="flush-live-claim"),
+        pytest.param("flushing", BASE, 3600, BASE, "dead", BASE, id="dead-claim"),
+        pytest.param("sealed", BASE, 3600, BASE, "none", None, id="sealed-not-backstopped"),
+        pytest.param(
+            "open",
+            dt.datetime.max.replace(tzinfo=dt.UTC) - dt.timedelta(hours=12),
+            3600,
+            None,
+            "none",
+            None,
+            id="backstop-overflow",
+        ),
+    ],
+)
+def test_bs_due_and_claim_controls(
+    status: str,
+    opened: dt.datetime | None,
+    age: int,
+    flushed: dt.datetime | None,
+    claim: str,
+    expected_due: dt.datetime | None,
+) -> None:
+    """The age backstop uses only known clocks, with no live claim or job witness."""
+    from sutradhara.api import delivery_stage as s
+
+    member = s.MemberFacts(
+        1,
+        "b",
+        status,
+        opened_at=opened,
+        max_age_seconds=age,
+        flushed_at=flushed,
+        claimed_by=None if claim == "none" else "fixture",
+        claim_job_id=1 if claim == "dead" else None,
+        claim_job_attempt=1 if claim == "dead" else None,
+        basis=(s.PoolFacts("a", 1),),
+    )
+    now = (
+        dt.datetime.max.replace(tzinfo=dt.UTC)
+        if opened and opened.year == 9999
+        else (BASE + dt.timedelta(days=3))
+    )
+    facts = s.CellFacts(1, "a", 1, members=(member,))
+    cell = s.classify_cell(facts, now)
+    if expected_due is None:
+        assert cell.code != "batch_overdue"
+    else:
+        assert (cell.kind, cell.code) == ("fault", "batch_overdue")
+        assert cell.time == expected_due + dt.timedelta(hours=24)
+        assert cell.witness_id is None
+        assert cell.due_at is None
 
 
 def test_overdue_renderer_and_first_failed_issue() -> None:

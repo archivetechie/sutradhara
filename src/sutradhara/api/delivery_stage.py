@@ -25,6 +25,7 @@ FAULT_ORDER = (
     "batch_overdue",
     "copy_overdue",
 )
+BATCH_OVERDUE_BACKSTOP = dt.timedelta(hours=24)
 
 
 def utc(value: dt.datetime) -> dt.datetime:
@@ -97,6 +98,9 @@ class JobFacts:
     target_key: str | None = None
     param_bundle_id: str | None = None
     excluded_bundle_ids: tuple[str, ...] | None = ()
+    has_selection: bool = False
+    selected_bundle_ids: tuple[str, ...] = ()
+    failed_bundle_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -315,7 +319,7 @@ def _due(member: MemberFacts) -> dt.datetime | None:
 def _overdue(
     facts: CellFacts, member: MemberFacts, now: dt.datetime, *, has_placed_bytes: bool
 ) -> Cell | None:
-    """Require every applicable interval bound; never infer activation from a seal."""
+    """Prefer job failure evidence, then backstop old batches without live claims."""
     candidates: list[JobFacts] = []
     code = "batch_overdue"
     live_claim, _ = _claim(facts, member)
@@ -335,6 +339,19 @@ def _overdue(
                 or member.bundle_id in job.excluded_bundle_ids
             ):
                 continue
+            if member.status == "flushing" and live_claim:
+                continue
+            if job.has_selection:
+                if (
+                    member.bundle_id not in job.selected_bundle_ids
+                    or member.bundle_id not in job.failed_bundle_ids
+                ):
+                    continue
+                # Selection can be size-driven, or precede the flush claim clock.
+                candidates.append(job)
+                continue
+            if job.status != "failed":
+                continue
             if member.status == "open":
                 due = _due(member)
                 if due is None or now <= due:
@@ -342,7 +359,7 @@ def _overdue(
                 if not start > due:
                     continue
             else:
-                if live_claim or member.flushed_at is None:
+                if member.flushed_at is None:
                     continue
                 if not start > utc(member.flushed_at):
                     continue
@@ -365,7 +382,22 @@ def _overdue(
             continue
         candidates.append(job)
     if not candidates:
-        return None
+        if member.status not in {"open", "flushing"} or live_claim:
+            return None
+        due = _due(member)
+        if member.status == "flushing" and member.flushed_at is not None:
+            flushed = utc(member.flushed_at)
+            due = min(due, flushed) if due is not None else flushed
+        if due is None:
+            return None
+        try:
+            overdue_at = due + BATCH_OVERDUE_BACKSTOP
+        except OverflowError:
+            # No representable snapshot can be later than this threshold.
+            return None
+        if now <= overdue_at:
+            return None
+        return _result(facts, "fault", member, time=overdue_at, code="batch_overdue")
     job = max(
         candidates,
         key=lambda value: (

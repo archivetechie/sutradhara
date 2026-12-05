@@ -41,7 +41,7 @@ from sutradhara.catalog.models import (
 from sutradhara.durability import DurabilityMediaIdentityError, copy_media_identity
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.status import keep_until_handover, source_is_partial
-from sutradhara.jobs.models import Job, ReconciliationCondition
+from sutradhara.jobs.models import Job, JobAttempt, ReconciliationCondition
 from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import (
     CoverageTimes,
@@ -109,7 +109,7 @@ _ATTENTION = {
         "Ask the archive administrator.",
     ),
     "batch_overdue": (
-        "A tape sweep ended while this batch was still waiting to be written.",
+        "A tape sweep failed before this batch was written.",
         "Ask the archive administrator.",
     ),
     "copy_overdue": (
@@ -176,7 +176,11 @@ def _attention(
 
 
 def _cell_attention(cell: stages.Cell) -> dict[str, object]:
-    return _attention(cell.code or "no_tape_rule", affirmative=cell.affirmative_failure)
+    """A batch fault without a Job witness is the age backstop, not a sweep failure."""
+    attention = _attention(cell.code or "no_tape_rule", affirmative=cell.affirmative_failure)
+    if cell.code == "batch_overdue" and cell.witness_id is None:
+        attention["reason"] = "Waiting for tape for over a day."
+    return attention
 
 
 def _raw_holds(hold: RetentionEvent | None) -> Any:
@@ -718,7 +722,25 @@ def _basis(raw: Any, pools: dict[str, Pool]) -> tuple[stages.PoolFacts, ...] | N
     )
 
 
-def _job_facts(job: Job) -> stages.JobFacts:
+def _sweep_selection(detail: Any) -> dict[str, Any] | None:
+    """Read the last selection dict, treating an unreadable stream as absent.
+
+    Matches archive_window._last_selection's reverse scan of the newest attempt;
+    an existing selection dict stays present even when its lists are empty.
+    """
+    if not isinstance(detail, dict):
+        return None
+    observations = detail.get("observations")
+    if not isinstance(observations, list):
+        return None
+    for observation in reversed(observations):
+        if isinstance(observation, dict) and "selected" in observation:
+            return observation
+    return None
+
+
+def _job_facts(job: Job, selection: dict[str, Any] | None = None) -> stages.JobFacts:
+    """Project exclusions and identity-only sweep evidence, keeping Job clocks."""
     params = job.params if isinstance(job.params, dict) else {}
     excluded = params.get("exclude", [])
     exclusions = (
@@ -731,6 +753,8 @@ def _job_facts(job: Job) -> stages.JobFacts:
         )
     )
     target = params.get("bundle_id")
+    selected = selection.get("selected") if selection is not None else None
+    failures = selection.get("failures") if selection is not None else None
     return stages.JobFacts(
         job.id,
         job.kind,
@@ -741,6 +765,17 @@ def _job_facts(job: Job) -> stages.JobFacts:
         job.recon_target_key,
         target if isinstance(target, str) else None,
         exclusions,
+        has_selection=selection is not None,
+        selected_bundle_ids=tuple(value for value in selected if isinstance(value, str))
+        if isinstance(selected, list)
+        else (),
+        failed_bundle_ids=tuple(
+            entry["id"]
+            for entry in failures
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str)
+        )
+        if isinstance(failures, list)
+        else (),
     )
 
 
@@ -840,6 +875,26 @@ def _load_cell_facts(
                 )
             )
         )
+    )
+    sweep_ids = [job.id for job in job_rows if job.kind == "bundle-sweep"]
+    # P15: greatest row id, without attempt-number/outcome filtering or fallback.
+    # Select only the newest rows in one query for the entire page snapshot.
+    newest_attempt_ids = (
+        select(func.max(JobAttempt.id))
+        .where(JobAttempt.job_id.in_(_json_ids(sweep_ids)))
+        .group_by(JobAttempt.job_id)
+    )
+    selections = (
+        {
+            job_id: _sweep_selection(detail)
+            for job_id, detail in session.execute(
+                select(JobAttempt.job_id, JobAttempt.detail).where(
+                    JobAttempt.id.in_(newest_attempt_ids)
+                )
+            )
+        }
+        if sweep_ids
+        else {}
     )
     executions = [
         (job.id, job.attempts)
@@ -996,7 +1051,7 @@ def _load_cell_facts(
     by_original: dict[int, list[Any]] = defaultdict(list)
     for row in member_rows:
         by_original[row[0]].append(row)
-    jobs = tuple(_job_facts(job) for job in job_rows)
+    jobs = tuple(_job_facts(job, selections.get(job.id)) for job in job_rows)
     by_intake: dict[str, list[stages.CellFacts]] = defaultdict(list)
     for original, intake_id, pool_id, backend_id in pairs:
         members = []
