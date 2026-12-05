@@ -173,8 +173,9 @@ def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
 
 
 @pytest.mark.parametrize("extra", [None, "other", "case"])
-def test_uf_s_listing_during_receive(client, site, app, monkeypatch, extra):
-    """The real queue's live wrapper is harmless to listing; another leftover is not."""
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_uf_s_inspection_during_receive(client, site, app, monkeypatch, extra, purpose):
+    """The real queue's live wrapper is harmless to inspection; another leftover is not."""
     body = receive_body(client, site)
     other = other_folder(client, site)
     entered, release = threading.Event(), threading.Event()
@@ -215,17 +216,15 @@ def test_uf_s_listing_during_receive(client, site, app, monkeypatch, extra):
                 name = ".adopt-other" if extra == "other" else f".ADOPT-{identifier}"
                 residue = site.landing / name
                 residue.mkdir()
-            row = enrich(client, other["folder_id"])
+            response = client.get(detail(other["folder_id"]), params={"purpose": purpose})
+            assert response.status_code == 200, response.text
+            row = response.json()["folder"]
             assert scanned
             if extra is None:
                 assert row["state"] == "ready"
                 assert row["eligible"] is True
                 assert row["refusal"] is None
                 assert row["status_line"] == "Ready to receive"
-                # The exemption is specific to listing enrichment, not normal detail.
-                assert_refused(
-                    client.get(detail(other["folder_id"])).json()["folder"], "adoption_residue"
-                )
             else:
                 assert_refused(row, "adoption_residue")
                 assert row["status_line"] == "Receive needs the archive administrator"
@@ -238,7 +237,8 @@ def test_uf_s_listing_during_receive(client, site, app, monkeypatch, extra):
 
 
 @pytest.mark.parametrize("unminted", [False, True])
-def test_uf_s_listing_without_running_id_keeps_residue(client, site, app, unminted):
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_uf_s_inspection_without_running_id_keeps_residue(client, site, app, unminted, purpose):
     """An idle slot or an unminted receive cannot excuse a hidden leftover."""
     (site.landing / ".adopt-X").mkdir()
     state = app.state.incoming
@@ -247,7 +247,9 @@ def test_uf_s_listing_without_running_id_keeps_residue(client, site, app, unmint
         if unminted:
             state.current = {"intake_id": None}
     try:
-        row = enrich(client, site.source.name)
+        response = client.get(detail(site.source.name), params={"purpose": purpose})
+        assert response.status_code == 200, response.text
+        row = response.json()["folder"]
         assert_refused(row, "adoption_residue")
         assert row["status_line"] == "Receive needs the archive administrator"
     finally:
@@ -2521,6 +2523,40 @@ def _iw_preflights(monkeypatch, *, trace=None):
     monkeypatch.setattr(incoming, "_configuration", configuration)
     monkeypatch.setattr(incoming, "_check_handover_date_settings", date_settings)
     return calls
+
+
+def test_fr1_watcher_inspects_after_receive_starts(watch_site, app, monkeypatch, caplog):
+    """A receive starting after the watcher's idle check must not poison its sample."""
+    site = watch_site
+    state = app.state.incoming
+    original = incoming._resolve
+    results = []
+    publications = _iw_publications(monkeypatch, app)
+    wrapper = site.landing / ".adopt-X"
+
+    def receive_starts(config, child, *args, **kwargs):
+        assert _iw_thread()
+        with state.state_lock:
+            assert state.current is None
+            state.current = {"intake_id": "X"}
+        wrapper.mkdir()
+        try:
+            result = original(config, child, *args, **kwargs)
+            results.append(result)
+            return result
+        finally:
+            wrapper.rmdir()
+            with state.state_lock:
+                state.current = None
+
+    monkeypatch.setattr(incoming, "_resolve", receive_starts)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+    assert len(results) == 1
+    assert results[0].ready
+    assert results[0].code is None
+    assert [(owner, name) for owner, name, *_ in publications] == [("watch", site.source.name)]
+    assert not any(record.exc_info for record in caplog.records)
 
 
 def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatch, caplog):

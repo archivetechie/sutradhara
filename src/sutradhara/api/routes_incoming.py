@@ -217,6 +217,11 @@ class _IncomingState:
         self.failed: deque[dict[str, Any]] = deque(maxlen=20)
         self.settle = _SettleStore()
 
+    def _running_intake_id(self) -> str | None:
+        """Read the current ID under the lock without holding it during filesystem scans."""
+        with self.state_lock:
+            return self.current.get("intake_id") if self.current is not None else None
+
     def adoption(self) -> dict[str, Any] | None:
         with self.state_lock:
             if self.current is None:
@@ -790,6 +795,7 @@ def _sample_level(
     on_child: Callable[[tuple[str, ...], _Resolved], None],
     *,
     admit: Callable[[bool], str | None] | None = None,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> str:
     """Publish one listing's observations, closing its engine before any early return.
 
@@ -816,7 +822,16 @@ def _sample_level(
             # Sampling moves nothing, so leave out the open of every payload file;
             # the detail and a Receive keep it, as does adoption itself.
             result = _resolve(
-                config, child, names, operator, name, engine, store, number, open_probe=False
+                config,
+                child,
+                names,
+                operator,
+                name,
+                engine,
+                store,
+                number,
+                open_probe=False,
+                running_intake_id=running_intake_id,
             )
             on_child(child, result)
     return "completed"
@@ -965,6 +980,7 @@ def start_incoming_watch_loop(
                                 app_engine,
                                 on_child,
                                 admit=admit,
+                                running_intake_id=state._running_intake_id,
                             )
                     except Exception as exc:
                         outcome = "failed"
@@ -1079,7 +1095,7 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
 def incoming_detail(
     folder_id: str, request: Request, purpose: Literal["listing", "detail"] = "detail"
 ) -> dict[str, Any]:
-    """Check a folder; listing omits file opens and exempts the live receive's wrapper."""
+    """Inspect with the live wrapper exempted; listing also omits regular-file opens."""
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
     _check_handover_date_settings()
@@ -1087,11 +1103,6 @@ def incoming_detail(
     if segments is None:
         _error(404, "not_found", "This incoming folder was not found.")
     state: _IncomingState = request.app.state.incoming
-
-    def running_intake_id() -> str | None:
-        """Read the current ID under the lock without holding it during filesystem scans."""
-        with state.state_lock:
-            return state.current.get("intake_id") if state.current is not None else None
 
     with _read_engine(request.app.state.engine) as engine:
         result = _find(
@@ -1102,7 +1113,7 @@ def incoming_detail(
             engine,
             state.settle,
             open_probe=purpose != "listing",
-            running_intake_id=running_intake_id if purpose == "listing" else None,
+            running_intake_id=state._running_intake_id,
         )
     if result.hidden:
         _error(404, "not_found", "This incoming folder was not found.")

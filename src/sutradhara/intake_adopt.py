@@ -578,7 +578,7 @@ def inspect_folder(
     `open_probe=False` is for a listing only: it leaves out the read-only open of each
     file (see `_inventory`), so a file that cannot be opened is found by the detail and
     by a Receive, not by the listing.
-    `running_intake_id` lets a listing ignore only the active receive's exact wrapper;
+    `running_intake_id` lets inspection ignore only the active receive's exact wrapper;
     it is read anew for each hidden adoption entry, never cached before the scan.
     """
     now = dt.datetime.now(dt.UTC)
