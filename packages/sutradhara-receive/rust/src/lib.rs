@@ -2113,7 +2113,26 @@ fn admit_source(source_root: &Path) -> ReceiveResult<(Vec<SourceEntry>, Vec<Reje
     }
     let (entries, rejected) = scan_source(source_root)?;
     check_collisions(&entries)?;
-    check_receivable_names(&names_from_source(&entries, source_root)?)?;
+    // Supply identity from the output plan; diagnostic spelling is not identity.
+    let planned: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .relpath
+                .split('/')
+                .map(|component| {
+                    unescape_member_name(component)
+                        .ok()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .unwrap_or_else(|| component.to_string())
+                })
+                .collect()
+        })
+        .collect();
+    check_receivable_names_with_identity(
+        &names_from_source(&entries, source_root)?,
+        Some(&planned),
+    )?;
     Ok((entries, rejected))
 }
 
@@ -2130,7 +2149,15 @@ pub struct ReceivableName {
 
 /// Admit a complete ordered batch before any destination mutation.
 pub fn check_receivable_names(entries: &[ReceivableName]) -> ReceiveResult<()> {
-    let errors = receivable_name_errors(entries, true)?;
+    check_receivable_names_with_identity(entries, None)
+}
+
+/// Receive adapters can supply output identity without altering decoded validity.
+fn check_receivable_names_with_identity(
+    entries: &[ReceivableName],
+    collision_components: Option<&[Vec<String>]>,
+) -> ReceiveResult<()> {
+    let errors = receivable_name_errors(entries, true, collision_components)?;
     if errors.is_empty() {
         Ok(())
     } else {
@@ -2163,7 +2190,7 @@ fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveRe
             }
         })
         .collect();
-    let errors = receivable_name_errors(&names, false)?;
+    let errors = receivable_name_errors(&names, false, None)?;
     let Some(first) = errors.first() else {
         return Ok(());
     };
@@ -2182,6 +2209,7 @@ fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveRe
 fn receivable_name_errors(
     entries: &[ReceivableName],
     strict_utf8: bool,
+    collision_components: Option<&[Vec<String>]>,
 ) -> ReceiveResult<Vec<String>> {
     use std::collections::HashMap;
     let printable: fn(&str) -> String = if strict_utf8 {
@@ -2205,24 +2233,18 @@ fn receivable_name_errors(
         children: HashMap<&'a str, Directory<'a>>,
     }
 
-    // Source adapters supply the planned output spelling in display. Decode
-    // it for collision identity without normalizing the shared table's inputs.
-    // Validity below continues to judge original component bytes.
-    let collision_components: Vec<Vec<String>> = entries
-        .iter()
-        .map(|entry| {
-            entry
-                .display
+    if let Some(planned) = collision_components {
+        if planned.len() != entries.len()
+            || planned
                 .iter()
-                .map(|component| {
-                    unescape_member_name(component)
-                        .ok()
-                        .and_then(|raw| String::from_utf8(raw).ok())
-                        .unwrap_or_else(|| component.clone())
-                })
-                .collect()
-        })
-        .collect();
+                .zip(entries)
+                .any(|(parts, entry)| parts.len() != entry.components.len())
+        {
+            return Err(ReceiveError::new(
+                "invalid receivable-name component adapter",
+            ));
+        }
+    }
     let mut root = Directory::default();
     let mut errors = Vec::new();
     for (path_index, entry) in entries.iter().enumerate() {
@@ -2238,7 +2260,9 @@ fn receivable_name_errors(
             // Accepted components are UTF-8. Retain the legacy planner's
             // spelling only for bytes that full admission already refuses.
             let decoded = std::str::from_utf8(raw).unwrap_or(component);
-            let collision_name = collision_components[path_index][index].as_str();
+            let collision_name = collision_components
+                .map(|planned| planned[path_index][index].as_str())
+                .unwrap_or(decoded);
             let is_file = entry.is_file && index + 1 == entry.components.len();
             let member = Member {
                 name: collision_name,

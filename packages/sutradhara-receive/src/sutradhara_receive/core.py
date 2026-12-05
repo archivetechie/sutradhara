@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import tarfile
 import threading
 import time
@@ -408,6 +409,8 @@ def _check_receivable_names(
 
 def _check_receivable_names_twin(
     entries: Iterable[tuple[tuple[bytes, ...], tuple[str, ...], bool]],
+    *,
+    collision_components: list[tuple[str, ...]] | None = None,
 ) -> None:
     """Absent-native implementation of the byte-preserving Rust admission rule."""
     batch = tuple(entries)
@@ -420,17 +423,13 @@ def _check_receivable_names_twin(
         if not components or len(components) != len(display):
             raise ReceiveError("invalid receivable-name component adapter")
         decoded = []
-        planned = []
         for raw, component in zip(components, display, strict=True):
             try:
                 decoded.append(raw.decode("utf-8", "strict"))
             except UnicodeDecodeError:
                 # Preserve witnesses for components that admission already refuses.
                 decoded.append(component)
-            try:
-                planned.append(unescape_member_name(component).decode("utf-8", "strict"))
-            except (MemberNameError, UnicodeDecodeError):
-                planned.append(component)
+        planned = decoded if collision_components is None else collision_components[path_index]
         offending = False
         for index, (raw, component) in enumerate(zip(components, display, strict=True)):
             name = decoded[index]
@@ -524,6 +523,7 @@ def _admit_source(source_root: Path) -> tuple[tuple[_SourceEntry, ...], tuple[Re
     entries, rejected = _scan_source(source_root)
     _check_collisions(entries)
     batch = []
+    planned_components = []
     for entry in entries:
         root_package = entry.source_path == source_root
         parts = (
@@ -540,7 +540,25 @@ def _admit_source(source_root: Path) -> tuple[tuple[_SourceEntry, ...], tuple[Re
             else tuple(entry.relpath.split("/"))
         )
         batch.append((tuple(components), display, True))
-    _check_receivable_names(batch)
+        # Identity comes from the actual output plan, independently of diagnostics.
+        planned = []
+        for component in entry.relpath.split("/"):
+            try:
+                planned.append(unescape_member_name(component).decode("utf-8", "strict"))
+            except (MemberNameError, UnicodeError):
+                # Invalid source bytes still reach the shared validity refusal.
+                planned.append(_raw_name_display(os.fsencode(component)))
+        planned_components.append(tuple(planned))
+    if _native is not None:
+        try:
+            _native.admit_source(
+                source_root,
+                [(*name, planned) for name, planned in zip(batch, planned_components, strict=True)],
+            )
+        except RuntimeError as exc:
+            raise ReceiveError(str(exc)) from exc
+    else:
+        _check_receivable_names_twin(batch, collision_components=planned_components)
     return entries, rejected
 
 
@@ -782,6 +800,8 @@ def _receive_source_native(
 
     The id's zone stays the minter's; Rust restores a complete recorded start on resume.
     """
+    if sys.getfilesystemencoding().lower().replace("_", "-") not in {"utf-8", "utf8"}:
+        raise ReceiveError("cannot receive: receive needs a UTF-8 filesystem encoding")
     started_at = now or _utcnow()
     date_labels = _bag_date_labels(started_at, zone)
     landing_root = Path(landing).resolve()

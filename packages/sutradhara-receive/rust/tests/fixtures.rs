@@ -411,6 +411,30 @@ mod row144 {
     }
 
     #[test]
+    fn row144_h3_direct_batch_uses_decoded_identity() {
+        let names = [
+            sutradhara_receive::ReceivableName {
+                components: vec![b"K".to_vec(), b"a".to_vec()],
+                display: vec!["K".into(), "a".into()],
+                is_file: true,
+            },
+            sutradhara_receive::ReceivableName {
+                components: vec![b"k".to_vec(), b"b".to_vec()],
+                display: vec!["K".into(), "b".into()],
+                is_file: true,
+            },
+        ];
+        let error = sutradhara_receive::check_receivable_names(&names).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            concat!(
+                "cannot receive \"K/b\": the name \"K\" and \"K\" in \"K/a\" ",
+                "are one name to Windows, which ignores letter case"
+            )
+        );
+    }
+
+    #[test]
     fn row144_g4_existing_logical_refusal_precedes_source_basename() {
         let temporary = tempfile::tempdir().unwrap();
         let package = temporary.path().join("Shots.");

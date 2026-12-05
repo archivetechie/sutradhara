@@ -377,6 +377,49 @@ def test_row144_g3_native_minter_preserves_unrepresentable_paths(tmp_path, monke
     assert (_snapshot(source), _snapshot(landing)) == before
 
 
+def test_row144_h2_native_refuses_non_utf8_filesystem_encoding(tmp_path, monkeypatch):
+    """Native receive refuses the process encoding before resolving or minting."""
+    _select_route(monkeypatch, "native")
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    source.mkdir()
+    (source / "clip.mov").write_bytes(b"payload")
+    before = _snapshot(source), _snapshot(landing)
+    calls = []
+
+    def mint(operator, started_at, root):
+        calls.append(root)
+        return "row144-h2"
+
+    monkeypatch.setattr("sys.getfilesystemencoding", lambda: "latin-1")
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(
+            source, landing=landing, source_kind="card", operator="op", intake_id_minter=mint
+        )
+    assert str(caught.value) == "cannot receive: receive needs a UTF-8 filesystem encoding"
+    assert calls == []
+    assert (_snapshot(source), _snapshot(landing)) == before
+    assert not landing.exists()
+
+
+@pytest.mark.parametrize("implementation", ["native", "fallback"])
+def test_row144_h3_direct_batch_uses_decoded_identity(monkeypatch, implementation):
+    """Diagnostic spelling must not merge distinct decoded directory witnesses."""
+    assert core._native is not None
+    if implementation == "fallback":
+        monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
+    batch = [
+        ((b"K", b"a"), ("K", "a"), True),
+        ((b"k", b"b"), ("K", "b"), True),
+    ]
+    with pytest.raises(core.ReceiveError) as caught:
+        core._check_receivable_names(batch)
+    assert str(caught.value) == (
+        'cannot receive "K/b": the name "K" and "K" in "K/a" '
+        "are one name to Windows, which ignores letter case"
+    )
+
+
 def _partial(source, landing):
     """Interrupt a real receive at its first payload atomic publication."""
     source.mkdir()

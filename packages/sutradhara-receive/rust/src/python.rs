@@ -236,10 +236,33 @@ fn py_check_receivable_names(entries: Vec<(Vec<Vec<u8>>, Vec<String>, bool)>) ->
 
 /// Read-only native source admission before a caller creates a landing or mints an ID.
 #[pyfunction(name = "admit_source")]
-fn py_admit_source(source: &Bound<'_, PyAny>) -> PyResult<()> {
+#[pyo3(signature = (source, planned_names = None))]
+fn py_admit_source(
+    source: &Bound<'_, PyAny>,
+    planned_names: Option<Vec<(Vec<Vec<u8>>, Vec<String>, bool, Vec<String>)>>,
+) -> PyResult<()> {
     let source = py_path_to_pathbuf(source)?;
     let source = std::fs::canonicalize(source).map_err(py_runtime_error)?;
     crate::validate_source_root(&source).map_err(py_runtime_error)?;
+    // The Python copy route supplies its existing scan and explicit output
+    // identity to the same predicates; direct batches retain their public API.
+    if let Some(planned_names) = planned_names {
+        let (names, planned): (Vec<_>, Vec<_>) = planned_names
+            .into_iter()
+            .map(|(components, display, is_file, identity)| {
+                (
+                    crate::ReceivableName {
+                        components,
+                        display,
+                        is_file,
+                    },
+                    identity,
+                )
+            })
+            .unzip();
+        return crate::check_receivable_names_with_identity(&names, Some(&planned))
+            .map_err(py_runtime_error);
+    }
     crate::admit_source(&source)
         .map(|_| ())
         .map_err(py_runtime_error)
