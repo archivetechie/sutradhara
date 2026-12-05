@@ -25,6 +25,7 @@ from tests.api.test_incoming_routes import (
     LIST,
     call_thread,
     detail,
+    enrich,
     pin_clock,
     post,
     queue_result,
@@ -129,7 +130,9 @@ def test_handover_folder_every_level_and_detail(client, site, monkeypatch):
     for parent, day in expected_day.items():
         response = client.get(LIST, params={} if parent is None else {"parent": parent})
         assert response.status_code == 200, response.text
-        rows = response.json()["folders"]
+        names = response.json()["folders"]
+        assert all(row["handover_folder"] is None for row in names)
+        rows = [enrich(client, row["id"]) for row in names]
         assert rows
         for row in rows:
             expected = f"{site.team.relative_to(site.share).as_posix()}/{day}"
@@ -149,7 +152,9 @@ def test_handover_folder_team_outside_share(client, site, monkeypatch):
         session.get(ArtifactClassPolicyRecord, "original").handover_team_root = str(team)
     response = client.get(LIST)
     assert response.status_code == 200, response.text
-    assert response.json()["folders"][0].get("handover_folder") == f"{team.as_posix()}/2026-Dec-04"
+    row = response.json()["folders"][0]
+    assert row["handover_folder"] is None
+    assert enrich(client, row["id"])["handover_folder"] == f"{team.as_posix()}/2026-Dec-04"
 
 
 @pytest.mark.parametrize(

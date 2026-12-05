@@ -18,6 +18,7 @@ from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import (
     assert_failed,
     assert_free,
+    enrich,
     folder,
     other_folder,
     post,
@@ -235,7 +236,8 @@ def test_listing_does_not_check_the_name(client, site):
     response = client.get(LIST)
     assert response.status_code == 200, response.text
     rows = {row["id"]: row for row in response.json()["folders"]}
-    assert rows["Finished Folder"]["state"] == "ready"
+    assert rows["Finished Folder"]["state"] == "unchecked"
+    assert enrich(client, "Finished Folder")["state"] == "ready"
 
 
 def test_name_taken_keeps_the_folders_settle_age(client, site, app, monkeypatch):

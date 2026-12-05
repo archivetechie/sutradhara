@@ -1141,7 +1141,7 @@ def test_row144_planned_grpc_positive(c1_receive, tmp_path, monkeypatch, route):
 def test_row144_incoming_fifty_name_display_full_count(client, site):
     """Listing/detail keep capped diagnostics; POST gives the short per-item refusal."""
     from sutradhara.api import routes_incoming as incoming
-    from tests.api.test_incoming_routes import LIST
+    from tests.api.test_incoming_routes import LIST, enrich
 
     names = tuple(f"bad-{i:02d}?" for i in range(51))
     for name in reversed(names):
@@ -1151,8 +1151,11 @@ def test_row144_incoming_fifty_name_display_full_count(client, site):
     listing = client.get(LIST)
     assert listing.status_code == 200
     listed = next(row for row in listing.json()["folders"] if row["id"] == site.source.name)
+    assert listed["state"] == "unchecked"
+    assert listed["refusal"] is None
+    enriched = enrich(client, listed["id"])
     detailed = folder(client, site)
-    for row in (listed, detailed):
+    for row in (enriched, detailed):
         assert row["state"] == "refused"
         assert row["eligible"] is False
         assert row["refusal"] == expected
