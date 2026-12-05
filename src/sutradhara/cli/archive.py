@@ -63,11 +63,11 @@ from sutradhara.hdcache.manager import (
     PrivacyOverride,
     RestoreDenied,
     RestoreManagerError,
-    restore_to_path,
 )
 from sutradhara.jobs.handlers.bundle_sweep import sweep_backends
 from sutradhara.replication import WritableStorageBackend
 from sutradhara.share_probe import probe_configuration
+from sutradhara.share_restore import restore_to_share
 from sutradhara.site_zone import _SITE_ZONE_VARIABLE, site_zone
 from sutradhara.staging import StagingHeld
 
@@ -800,7 +800,7 @@ def restore_cmd(
         policy = get_artifactclass_policy(session, artifactclass)
         backends = _restore_backends(session, artifactclass, policy.restore_preference)
         try:
-            result = restore_to_path(
+            result = restore_to_share(
                 session,
                 asset_hash=asset_hash,
                 artifactclass=artifactclass,
@@ -817,7 +817,10 @@ def restore_cmd(
             raise click.ClickException(exc.detail) from exc
         except (ArchiveRestoreError, RestoreManagerError) as exc:
             raise click.ClickException(str(exc)) from exc
-    click.echo(f"restored {asset_hash.hex()} from {result.source} to {result.output_path}")
+    click.echo(
+        f"restored {asset_hash.hex()} from pool {result.pool_id} copy {result.copy_id} "
+        f"to {result.output_path}"
+    )
 
 
 def _bundle_basis_backends(session: Session, bundle: Bundle) -> dict[int, WritableStorageBackend]:

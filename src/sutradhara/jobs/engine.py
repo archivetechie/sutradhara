@@ -301,6 +301,9 @@ def run_one(
         job.status = JobStatus.FAILED
         job.finished_at = _utcnow()
         job.last_error = str(e)
+        from sutradhara.share_restore_models import project_job
+
+        project_job(session, job)
         attempt = record_attempt(
             session,
             job,
@@ -331,6 +334,9 @@ def run_one(
         job.status = JobStatus.FAILED
         job.finished_at = _utcnow()
         job.last_error = f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"
+        from sutradhara.share_restore_models import project_job
+
+        project_job(session, job)
         attempt = record_attempt(
             session,
             job,
@@ -360,6 +366,9 @@ def run_one(
         job.status = JobStatus.FAILED
         job.finished_at = _utcnow()
         job.last_error = f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"
+        from sutradhara.share_restore_models import project_job
+
+        project_job(session, job)
         attempt = record_attempt(
             session,
             job,
@@ -391,7 +400,7 @@ def run_one(
         detail=attempt_detail(ctx),
     )
     if result.superseded:
-        if job.recon_domain is None:
+        if job.recon_domain is None and job.kind != "restore-share":
             job.status = JobStatus.PENDING
             job.not_before = _utcnow() + dt.timedelta(seconds=30)
             job.started_at = None
@@ -419,6 +428,9 @@ def run_one(
             reason="unclassified",
             message=result.detail,
         )
+    from sutradhara.share_restore_models import project_job
+
+    project_job(session, job)
     return result
 
 
@@ -637,6 +649,17 @@ def reset_orphaned_running_jobs(
     requeued_after_stop: list[int] = []
     ended_killed_repeatedly: list[int] = []
     for job in rows:
+        if job.kind == "restore-share":
+            from sutradhara.share_restore import STOPPED
+            from sutradhara.share_restore_models import project_job
+
+            job.stops += int(after_requested_stop)
+            job.kills += int(not after_requested_stop)
+            job.status = JobStatus.FAILED
+            job.finished_at = now
+            job.last_error = STOPPED
+            project_job(session, job)
+            continue
         if after_requested_stop:
             job.stops += 1
             at_limit = False
@@ -767,7 +790,7 @@ def apply_retry_policy(
     now: dt.datetime | None = None,
 ) -> None:
     """Re-enqueue a failed job when its retry policy has attempts remaining."""
-    if job.status != JobStatus.FAILED:
+    if job.status != JobStatus.FAILED or job.kind == "restore-share":
         return
     retry = config.retry_for_kind(job.kind)
     counted_attempts = job.attempts - job.kills - job.stops
@@ -854,4 +877,7 @@ def _claim_job_by_id(session: Session, job_id: int, *, now: dt.datetime) -> Job 
     claimed = session.get(Job, job_id)
     if claimed is not None:
         session.refresh(claimed)
+        from sutradhara.share_restore_models import project_job
+
+        project_job(session, claimed)
     return claimed

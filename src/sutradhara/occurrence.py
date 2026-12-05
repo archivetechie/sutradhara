@@ -67,10 +67,10 @@ def _original_predicate(intake: Intake) -> Any:
     return _originals((intake.intake_id,))
 
 
-def _originals(intake_ids: Sequence[str]) -> Any:
+def _originals(intake_ids: Sequence[str] | None = None) -> Any:
     """The original-occurrence predicate for one or more deliveries."""
     return and_(
-        IngestItem.intake_id.in_(intake_ids),
+        True if intake_ids is None else IngestItem.intake_id.in_(intake_ids),
         ~select(AssetDerivation.id)
         .where(AssetDerivation.derived_item_id == IngestItem.id)
         .correlate(IngestItem)

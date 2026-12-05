@@ -15,6 +15,7 @@ from sqlalchemy import Engine
 
 from sutradhara.api.receive_queue import router as receive_queue_router
 from sutradhara.api.routes_activity import router as activity_router
+from sutradhara.api.routes_backup_restore import router as backup_restore_router
 from sutradhara.api.routes_devices import AgentBundleConfigError, parse_agent_bundle_config
 from sutradhara.api.routes_devices import install_default_state as install_device_state
 from sutradhara.api.routes_devices import router as devices_router
@@ -119,6 +120,7 @@ def create_app(
     app.include_router(receive_router)
     app.include_router(devices_router)
     app.include_router(activity_router)
+    app.include_router(backup_restore_router)
     app.include_router(restore_router)
     app.include_router(jobs_router)
     app.include_router(intake_archive_router)

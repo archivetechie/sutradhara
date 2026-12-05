@@ -16,6 +16,7 @@ from sutradhara.jobs.handlers import cloud_blob as _cloud_blob  # noqa: F401
 from sutradhara.jobs.handlers import copy as _copy  # noqa: F401
 from sutradhara.jobs.handlers import hdcache_fill as _hdcache_fill  # noqa: F401
 from sutradhara.jobs.handlers import restore as _restore  # noqa: F401
+from sutradhara.jobs.handlers import restore_share as _restore_share  # noqa: F401
 from sutradhara.jobs.handlers import transcode as _transcode  # noqa: F401
 from sutradhara.jobs.handlers import validate as _validate  # noqa: F401
 from sutradhara.jobs.handlers import verify as _verify  # noqa: F401

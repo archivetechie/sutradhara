@@ -8,23 +8,22 @@ from dataclasses import asdict
 from typing import Any
 
 import click
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from sutradhara.archive_restore import (
     ArchiveRestoreError,
     RemArchiveExtractor,
 )
-from sutradhara.backend.factory import backend_from_row
+from sutradhara.artifactclass_policy import get_artifactclass_policy
 from sutradhara.backend.port import StorageBackend
-from sutradhara.catalog.models import ArtifactClassPool, Backend, Pool, VirtualArrangement
+from sutradhara.catalog.models import VirtualArrangement
 from sutradhara.catalog.session import make_engine, session_scope
 from sutradhara.hdcache.manager import (
     PrivacyOverride,
     RestoreDenied,
     RestoreManagerError,
-    restore_to_path,
 )
+from sutradhara.share_restore import restore_to_share
 from sutradhara.virtual_arrangement import (
     VirtualArrangementError,
     add_member,
@@ -229,7 +228,7 @@ def restore_cmd(
         with session_scope(engine) as session:
             asset_hash, artifactclass = resolve(session, name, path)
             backends = _restore_backends(session, artifactclass)
-            result = restore_to_path(
+            result = restore_to_share(
                 session,
                 asset_hash=asset_hash,
                 artifactclass=artifactclass,
@@ -246,7 +245,10 @@ def restore_cmd(
         raise click.ClickException(exc.detail) from exc
     except (ArchiveRestoreError, RestoreManagerError, VirtualArrangementError) as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(f"restored {asset_hash.hex()} from {result.source} to {result.output_path}")
+    click.echo(
+        f"restored {asset_hash.hex()} from pool {result.pool_id} copy {result.copy_id} "
+        f"to {result.output_path}"
+    )
 
 
 @click.command("reject")
@@ -322,18 +324,11 @@ def tag_rm_cmd(tag: str, asset_hash_hex: str, actor: str | None) -> None:
 
 
 def _restore_backends(session: Session, artifactclass: str) -> dict[int, StorageBackend]:
-    rows = list(
-        session.scalars(
-            select(Backend)
-            .join(Backend.pools)
-            .join(ArtifactClassPool, ArtifactClassPool.pool_id == Pool.id)
-            .where(
-                ArtifactClassPool.artifactclass == artifactclass,
-                ArtifactClassPool.active.is_(True),
-            )
-        )
+    from sutradhara.cli.archive import _restore_backends as resolve_backends
+
+    return resolve_backends(
+        session, artifactclass, get_artifactclass_policy(session, artifactclass).restore_preference
     )
-    return {row.id: backend_from_row(row) for row in rows}
 
 
 def _asset_hash(value: str) -> bytes:

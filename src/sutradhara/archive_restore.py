@@ -27,7 +27,7 @@ from typing import IO, Any, BinaryIO, Protocol, cast
 from uuid import uuid4
 
 import zstandard as zstd
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, joinedload
 from typing_extensions import Buffer
 
@@ -97,6 +97,10 @@ class RestoreSourceUnavailable(ArchiveRestoreError):
 
 class RestoreIntegrityError(ArchiveRestoreError):
     """Restored bytes do not match the logical asset hash."""
+
+    def __init__(self, *args: object, causes: tuple[BaseException, ...] = ()) -> None:
+        super().__init__(*args)
+        self.causes = causes
 
 
 class StoredMemberIntegrityError(ArchiveRestoreError):
@@ -736,50 +740,77 @@ def restore_asset(
     )
 
     integrity_errors: list[str] = []
-    with plan:
-        for member in plan.iter_members():
-            try:
-                with plan.open_member_stream(member) as chunks:
-                    atomic_write_verified_chunks(
-                        chunks,
-                        output_path,
-                        expected_sha256=member.asset_hash,
-                        expected_size_bytes=member.expected_logical_size,
+    causes: list[BaseException] = []
+    # Defer reader-owned writes until all source contexts have closed. In
+    # particular record_media_damage flushes, which must not hold SQLite's
+    # writer slot while the next candidate's tape is read. The caller still
+    # owns commit/rollback; this introduces no reader-side transaction boundary.
+    observations: list[tuple[Copy, LogicalMemberIntegrityError | BackendMediaError]] = []
+    try:
+        with plan:
+            for member in plan.iter_members():
+                try:
+                    with plan.open_member_stream(member) as chunks:
+                        atomic_write_verified_chunks(
+                            chunks,
+                            output_path,
+                            expected_sha256=member.asset_hash,
+                            expected_size_bytes=member.expected_logical_size,
+                        )
+                    return RestoreResult(
+                        asset_hash=asset_hash,
+                        pool_id=member.pool_id,
+                        copy_id=member.copy.id,
+                        output_path=output_path,
+                        size_bytes=member.expected_logical_size,
                     )
-                return RestoreResult(
-                    asset_hash=asset_hash,
-                    pool_id=member.pool_id,
-                    copy_id=member.copy.id,
-                    output_path=output_path,
-                    size_bytes=member.expected_logical_size,
-                )
-            except LogicalMemberIntegrityError as exc:
-                member.copy.health = CopyHealth.SUSPECT
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
-            except BackendMediaError as exc:
+                except (LogicalMemberIntegrityError, BackendMediaError) as exc:
+                    causes.append(exc)
+                    observations.append((member.copy, exc))
+                    integrity_errors.append(
+                        f"copy id={member.copy.id} pool={member.pool_id}: {exc}"
+                    )
+                    continue
+                except (
+                    ArchiveRestoreError,
+                    BackendError,
+                    StagingError,
+                    ChunkRestoreIntegrityError,
+                ) as exc:
+                    causes.append(exc)
+                    integrity_errors.append(
+                        f"copy id={member.copy.id} pool={member.pool_id}: {exc}"
+                    )
+                    continue
+    finally:
+        for copy, observation in observations:
+            # Serialize refresh/application with other writers without committing
+            # or opening a separate transaction. The no-op update takes SQLite's
+            # writer slot only after tape I/O; the caller owns its release.
+            session.execute(
+                update(Copy)
+                .where(Copy.id == copy.id)
+                .values(health=Copy.health)
+                .execution_options(synchronize_session=False)
+            )
+            session.refresh(copy)
+            if isinstance(observation, LogicalMemberIntegrityError):
+                if copy.health != CopyHealth.CORRUPT:
+                    copy.health = CopyHealth.SUSPECT
+            else:
                 record_media_damage(
                     session,
-                    member.copy,
-                    detail=str(exc),
+                    copy,
+                    detail=str(observation),
                     source="restore",
                     execution_id=execution_id,
                 )
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
-            except (
-                ArchiveRestoreError,
-                BackendError,
-                StagingError,
-                ChunkRestoreIntegrityError,
-            ) as exc:
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
 
     if integrity_errors:
         raise RestoreIntegrityError(
             f"all candidate restores for asset {asset_hash.hex()} failed integrity: "
-            + "; ".join(integrity_errors)
+            + "; ".join(integrity_errors),
+            causes=tuple(causes),
         )
     raise RestoreSourceUnavailable(
         f"no healthy locator for asset {asset_hash.hex()} in artifactclass {artifactclass!r}"

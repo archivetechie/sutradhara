@@ -1,0 +1,446 @@
+"""Live Find search, atomic restore admission and durable request read models.
+
+All queries use catalogue metadata only. Error handling is local to this router
+so the existing application middleware and other route envelopes stay unchanged.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import PureWindowsPath
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from sutradhara.api.console import (
+    iso_utc,
+    raise_console_error,
+    require_view,
+    sanitize_text,
+)
+from sutradhara.api.identity import parse_identity
+from sutradhara.archive_restore import ArchiveRestoreError, RemArchiveExtractor
+from sutradhara.catalog.models import IngestItem, Intake
+from sutradhara.catalog.session import session_scope
+from sutradhara.hdcache.manager import RestoreDenied
+from sutradhara.jobs.engine import submit
+from sutradhara.jobs.models import Job, JobStatus
+from sutradhara.occurrence import _originals
+from sutradhara.share_restore import (
+    check_eligibility,
+    destination_roots,
+    eligibility_reason,
+    relative_path,
+    restore_backends,
+    staging_root,
+)
+from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
+from sutradhara.site_zone import site_zone
+
+
+class _FindRoute(APIRoute):
+    def get_route_handler(self) -> Any:
+        handler = super().get_route_handler()
+
+        async def route(request: Request) -> Any:
+            try:
+                return await handler(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            except (SQLAlchemyError, ValueError, OSError):
+                return JSONResponse(
+                    {
+                        "detail": {
+                            "error": "unavailable",
+                            "detail": "The catalogue or restore configuration is unavailable",
+                        }
+                    },
+                    status_code=503,
+                )
+
+        return route
+
+
+router = APIRouter(route_class=_FindRoute)
+
+
+def _relative_display_path(value: str) -> bool:
+    return bool(value) and not (
+        value.startswith(("/", "\\"))
+        or PureWindowsPath(value).drive
+        or ".." in value.replace("\\", "/").split("/")
+        or "\0" in value
+    )
+
+
+def _path_text(value: str) -> str:
+    """Preserve path syntax; free-text redaction is only a fallback for unsafe paths.
+
+    The configured UNC display root is optional (absent by default), as in
+    destination_roots. Progress remains readable if destination config is absent.
+    """
+    if _relative_display_path(value):
+        return value
+    try:
+        _, _, display = destination_roots()
+    except ValueError:
+        display = None
+    if (
+        display is not None
+        and value.startswith(display + "\\")
+        and _relative_display_path(value[len(display) + 1 :])
+    ):
+        return value
+    return sanitize_text(value)
+
+
+def _path_values(value: Any) -> Any:
+    """Render every stored output-folder value using the path-field rule."""
+    if isinstance(value, str):
+        return _path_text(value)
+    if isinstance(value, dict):
+        return {sanitize_text(key): _path_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_path_values(item) for item in value]
+    return value
+
+
+def _configured_destination() -> tuple[str, str | None]:
+    _, relative, windows = destination_roots()
+    try:
+        staging_root()
+    except ArchiveRestoreError as exc:
+        raise ValueError("restore staging configuration is unavailable") from exc
+    return relative, windows
+
+
+@contextmanager
+def _snapshot(request: Request) -> Iterator[Session]:
+    with session_scope(request.app.state.engine) as session:
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN")
+        yield session
+
+
+def _page(request: Request) -> tuple[int, int]:
+    try:
+        offset = int(request.query_params.get("offset", "0"))
+        limit = int(request.query_params.get("limit", "50"))
+        if offset < 0 or limit != 50:
+            raise ValueError
+    except ValueError:
+        raise_console_error(400, "bad_request", "offset must be nonnegative and limit must be 50")
+    return offset, limit
+
+
+def _literal(value: str) -> str:
+    return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
+def _scope(query: Any, intake_id: str | None, prefix: str | None) -> Any:
+    if intake_id is not None:
+        if not intake_id:
+            raise_console_error(400, "bad_request", "intake_id must not be empty")
+        query = query.where(IngestItem.intake_id == intake_id)
+    if prefix is not None:
+        if intake_id is None:
+            raise_console_error(400, "bad_request", "path_prefix requires intake_id")
+        try:
+            relative_path(prefix)
+        except ArchiveRestoreError:
+            raise_console_error(400, "bad_request", "invalid folder path")
+        query = query.where(
+            func.substr(IngestItem.as_received_path, 1, len(prefix) + 1) == prefix + "/"
+        )
+    return query
+
+
+def _original_query() -> Any:
+    return (
+        select(IngestItem, Intake.label)
+        .join(Intake, Intake.intake_id == IngestItem.intake_id)
+        .where(_originals())
+    )
+
+
+def _denial(session: Session, item: IngestItem) -> str | None:
+    try:
+        backends = restore_backends(session, item.artifactclass)
+        extractor = RemArchiveExtractor()
+    except Exception as exc:
+        # This boundary only constructs metadata/configuration adapters; no byte
+        # work has begun. Include optional-adapter/config parser failures too.
+        raise ValueError("restore backend configuration is unavailable") from exc
+    try:
+        relative_path(item.as_received_path)
+        check_eligibility(
+            session,
+            asset_hash=item.logical_asset_hash,
+            artifactclass=item.artifactclass,
+            size_bytes=item.size_bytes,
+            backends=backends,
+            extractor=extractor,
+            identity_or_override=None,
+        )
+    except (ArchiveRestoreError, RestoreDenied) as exc:
+        return eligibility_reason(exc)
+    return None
+
+
+def _dates(request: Request) -> tuple[dt.datetime | None, dt.datetime | None]:
+    zone = site_zone()
+    dates: list[dt.datetime | None] = []
+    for key in ("from", "to"):
+        value = request.query_params.get(key)
+        if value is None:
+            dates.append(None)
+            continue
+        try:
+            date = dt.date.fromisoformat(value)
+            if date.isoformat() != value:
+                raise ValueError
+        except ValueError:
+            raise_console_error(400, "bad_request", "dates must use YYYY-MM-DD")
+        dates.append(dt.datetime.combine(date, dt.time(), zone).astimezone(dt.UTC))
+    start, end = dates
+    if start is not None and end is not None and start > end:
+        raise_console_error(400, "bad_request", "date range is reversed")
+    return start, end
+
+
+@router.get("/api/ui/backup-search")
+def search(request: Request) -> dict[str, Any]:
+    require_view(parse_identity(request.headers))
+    offset, limit = _page(request)
+    relative, windows = _configured_destination()
+    start, end = _dates(request)
+    query = _scope(
+        _original_query(),
+        request.query_params.get("intake_id"),
+        request.query_params.get("path_prefix"),
+    )
+    term = "%" + _literal(request.query_params.get("q", "").casefold()) + "%"
+    query = query.where(
+        or_(
+            func.casefold(IngestItem.as_received_path).like(term, escape="!"),
+            func.casefold(func.coalesce(func.nullif(Intake.label, ""), Intake.intake_id)).like(
+                term, escape="!"
+            ),
+        )
+    )
+    if start is not None:
+        query = query.where(Intake.receive_started_at >= start)
+    if end is not None:
+        query = query.where(Intake.receive_started_at < end)
+    with _snapshot(request) as session:
+        rows = list(session.execute(query.order_by(IngestItem.id).offset(offset).limit(limit + 1)))
+        items = []
+        for item, label in rows[:limit]:
+            reason = _denial(session, item)
+            items.append(
+                {
+                    "item_id": item.id,
+                    "intake_id": sanitize_text(item.intake_id),
+                    "delivery": sanitize_text(label or item.intake_id),
+                    "path": _path_text(item.as_received_path),
+                    "size_bytes": item.size_bytes,
+                    "restorable": reason is None,
+                    "reason": reason,
+                }
+            )
+    return {
+        "items": items,
+        "next_offset": offset + limit if len(rows) > limit else None,
+        "destination": {"relative": relative, "windows": windows},
+    }
+
+
+def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
+    if not isinstance(selections, list) or not selections:
+        raise_console_error(400, "bad_request", "selections must be a nonempty list")
+    selected: dict[int, tuple[IngestItem, str | None]] = {}
+    labels = []
+    for selection in selections:
+        if not isinstance(selection, dict):
+            raise_console_error(400, "bad_request", "invalid selection")
+        kind = selection.get("kind")
+        expected = {
+            "file": {"kind", "item_id"},
+            "folder": {"kind", "intake_id", "path"},
+            "delivery": {"kind", "intake_id"},
+        }
+        if not isinstance(kind, str) or kind not in expected or set(selection) != expected[kind]:
+            raise_console_error(400, "bad_request", "invalid selection fields")
+        query = _original_query()
+        if kind == "file":
+            item_id = selection["item_id"]
+            if type(item_id) is not int or item_id < 1:
+                raise_console_error(400, "bad_request", "item_id must be a positive integer")
+            query = query.where(IngestItem.id == item_id)
+        else:
+            intake_id = selection["intake_id"]
+            prefix = selection.get("path")
+            if (
+                not isinstance(intake_id, str)
+                or not intake_id
+                or (kind == "folder" and not isinstance(prefix, str))
+            ):
+                raise_console_error(400, "bad_request", "invalid scope")
+            query = _scope(query, intake_id, prefix)
+        rows = list(session.execute(query.order_by(IngestItem.id)))
+        if not rows:
+            if kind == "delivery" and session.get(Intake, selection["intake_id"]) is not None:
+                raise_console_error(400, "bad_request", "selection contains no original files")
+            raise_console_error(404, "not_found", "selection was not found")
+        delivery = rows[0][1] or rows[0][0].intake_id
+        label = (
+            delivery
+            if kind == "delivery"
+            else f"{delivery}: {selection['path'] if kind == 'folder' else rows[0][0].as_received_path}"
+        )
+        labels.append(label)
+        selected.update((item.id, (item, label)) for item, label in rows)
+    return [selected[key] for key in sorted(selected)], "; ".join(dict.fromkeys(labels))
+
+
+def queue_positions(session: Session) -> dict[int, int]:
+    ids = session.scalars(
+        select(Job.id)
+        .where(Job.kind == "restore-share", Job.status == JobStatus.PENDING)
+        .order_by(Job.priority, Job.created_at, Job.id)
+    )
+    return {job_id: index for index, job_id in enumerate(ids, 1)}
+
+
+@router.post("/api/ui/backup-restores", status_code=201)
+async def admit(request: Request) -> dict[str, Any]:
+    require_view(parse_identity(request.headers))
+    try:
+        body = await request.json()
+    except (ValueError, json.JSONDecodeError):
+        raise_console_error(400, "bad_request", "invalid JSON")
+    if not isinstance(body, dict) or set(body) != {"selections"}:
+        raise_console_error(400, "bad_request", "only selections may be submitted")
+    _configured_destination()
+    with _snapshot(request) as session:
+        rows, label = _expand(session, body["selections"])
+        denied = [
+            (item, reason) for item, _ in rows if (reason := _denial(session, item)) is not None
+        ]
+        if denied:
+            denied.sort(key=lambda pair: (pair[0].intake_id, pair[0].as_received_path, pair[0].id))
+            raise HTTPException(
+                409,
+                {
+                    "error": "unrestorable",
+                    "detail": denied[0][1],
+                    "count": len(denied),
+                    "paths": [_path_text(item.as_received_path) for item, _ in denied[:20]],
+                },
+            )
+        request_id = str(uuid4())
+        requested_at = dt.datetime.now(dt.UTC)
+        job = submit(
+            session,
+            "restore-share",
+            {"request_id": request_id},
+            required_resources=[{"pool": "restore_share", "count": 1}],
+        )
+        record = ShareRestoreRequest(
+            id=request_id,
+            job_id=job.id,
+            requested_at=requested_at,
+            selection_label=sanitize_text(label),
+            selections=[{"kind": "file", "item_id": item.id} for item, _ in rows],
+            state="queued",
+            files_done=0,
+            files_total=len(rows),
+            bytes_done=0,
+            bytes_total=sum(item.size_bytes for item, _ in rows),
+            current_file=None,
+            output_folders=[],
+            error=None,
+        )
+        session.add(record)
+        session.flush()
+        for ordinal, (item, delivery) in enumerate(rows):
+            session.add(
+                ShareRestoreItem(
+                    request_id=request_id,
+                    ordinal=ordinal,
+                    occurrence_id=item.id,
+                    intake_id=item.intake_id,
+                    label=delivery or item.intake_id,
+                    path=item.as_received_path,
+                    asset_hash=item.logical_asset_hash,
+                    artifactclass=item.artifactclass,
+                    size_bytes=item.size_bytes,
+                    published=False,
+                )
+            )
+        session.flush()
+        position = queue_positions(session)[job.id]
+        return {
+            "request_id": request_id,
+            "job_id": job.id,
+            "state": "queued",
+            "queue_position": position,
+        }
+
+
+def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str, Any]:
+    return {
+        "request_id": record.id,
+        "job_id": record.job_id,
+        "requested_at": iso_utc(record.requested_at),
+        "selection_label": sanitize_text(record.selection_label),
+        "selections": record.selections,
+        "state": record.state,
+        "queue_position": positions.get(record.job_id) if record.state == "queued" else None,
+        "files_done": record.files_done,
+        "files_total": record.files_total,
+        "bytes_done": record.bytes_done,
+        "bytes_total": record.bytes_total,
+        "current_file": None if record.current_file is None else _path_text(record.current_file),
+        "output_folders": _path_values(record.output_folders),
+        "error": record.error,
+    }
+
+
+@router.get("/api/ui/backup-restores")
+def recent(request: Request) -> dict[str, Any]:
+    require_view(parse_identity(request.headers))
+    offset, limit = _page(request)
+    with _snapshot(request) as session:
+        rows = list(
+            session.scalars(
+                select(ShareRestoreRequest)
+                .order_by(ShareRestoreRequest.requested_at.desc(), ShareRestoreRequest.id.desc())
+                .offset(offset)
+                .limit(limit + 1)
+            )
+        )
+        positions = queue_positions(session)
+        return {
+            "requests": [_payload(row, positions) for row in rows[:limit]],
+            "next_offset": offset + limit if len(rows) > limit else None,
+        }
+
+
+@router.get("/api/ui/backup-restores/{request_id}")
+def detail(request: Request, request_id: str) -> dict[str, Any]:
+    require_view(parse_identity(request.headers))
+    with _snapshot(request) as session:
+        record = session.get(ShareRestoreRequest, request_id)
+        if record is None:
+            raise_console_error(404, "not_found", "restore request was not found")
+        return _payload(record, queue_positions(session))

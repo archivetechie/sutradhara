@@ -1915,6 +1915,9 @@ def test_archive_cli_private_assets_fail_closed_and_override_audits(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    staging = tmp_path / "restore-staging"
+    staging.mkdir()
+    monkeypatch.setenv("SUTRA_RESTORE_STAGING_ROOT", str(staging))
     runner = CliRunner()
     with session_scope(engine) as session:
         digest, backend_id, memory = _seed_archived_asset(
