@@ -17,6 +17,7 @@ import shutil
 import stat
 import uuid
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -69,6 +70,7 @@ from sutradhara.occurrence import (
     _coverage_holds,
     _covering_copy_figures,
     _original_predicate,
+    _originals,
     _receipt_rows,
     preview_deadline,
 )
@@ -2918,6 +2920,18 @@ def _obligated_holds(
 
 
 def _preview_running_holds(session: Session, intake: Intake) -> list[str]:
+    return _running_preview_holds(
+        _preview_running_counts(session, (intake,)).get(intake.intake_id, 0)
+    )
+
+
+def _running_preview_holds(count: int) -> list[str]:
+    """Keep the gate's running-count reason shared with the page projection."""
+    return [f"preview-running:{count}"] if count else []
+
+
+def _preview_running_counts(session: Session, intakes: Sequence[Intake]) -> dict[str, int]:
+    """Read running keys once, then count distinct matching originals by delivery."""
     ids: set[int] = set()
     for key in session.scalars(
         select(Job.recon_target_key).where(
@@ -2934,13 +2948,85 @@ def _preview_running_holds(session: Session, intake: Intake) -> list[str]:
             continue
         ids.add(item_id)
     bound = func.json_each(json.dumps(sorted(ids))).table_valued("value")
-    count = session.scalar(
-        select(func.count(IngestItem.id)).where(
-            _original_predicate(intake),
-            IngestItem.id.in_(select(bound.c.value)),
+    return {
+        intake_id: int(count)
+        for intake_id, count in session.execute(
+            select(IngestItem.intake_id, func.count(IngestItem.id))
+            .where(
+                _originals([intake.intake_id for intake in intakes]),
+                IngestItem.id.in_(select(bound.c.value)),
+            )
+            .group_by(IngestItem.intake_id)
         )
+    }
+
+
+@dataclass(frozen=True)
+class _ProfileHolds:
+    """Grouped gate reasons plus the actual condition rows contributing to them."""
+
+    holds: tuple[str, ...]
+    conditions: tuple[ReconciliationCondition, ...]
+
+
+def _profile_condition_rows(
+    session: Session, target_keys: Sequence[str]
+) -> dict[str, ReconciliationCondition]:
+    """Read the selected derivation conditions together, retaining ids and clocks."""
+    keys = func.json_each(json.dumps(list(target_keys))).table_valued("value")
+    return {
+        row.target_key: row
+        for row in session.scalars(
+            select(ReconciliationCondition)
+            .execution_options(populate_existing=True)
+            .where(
+                ReconciliationCondition.domain == DERIVATION_DOMAIN,
+                ReconciliationCondition.target_key.in_(select(keys.c.value)),
+            )
+        )
+    }
+
+
+def _profile_needs_deadline(
+    entries: Sequence[tuple[str, str, bool]],
+    conditions: Mapping[str, ReconciliationCondition],
+) -> bool:
+    return any(
+        preview
+        and (
+            key not in conditions
+            or conditions[key].condition not in {CONDITION_SATISFIED, "blocked"}
+        )
+        for key, _kind, preview in entries
     )
-    return [f"preview-running:{count}"] if count else []
+
+
+def _reduce_profile_holds(
+    entries: Sequence[tuple[str, str, bool]],
+    conditions: Mapping[str, ReconciliationCondition],
+    *,
+    now: dt.datetime,
+    deadline: dt.datetime | None,
+) -> _ProfileHolds:
+    """The release gate's existing satisfied, blocked-preview and deadline rules."""
+    held: Counter[tuple[str, str]] = Counter()
+    contributing: list[ReconciliationCondition] = []
+    for key, job_kind, preview in entries:
+        row = conditions.get(key)
+        condition = row.condition if row is not None else None
+        if condition == CONDITION_SATISFIED:
+            continue
+        if preview and (condition == "blocked" or (deadline is not None and now >= deadline)):
+            continue
+        held[job_kind, condition if condition is not None else "missing-condition"] += 1
+        if row is not None:
+            contributing.append(row)
+    return _ProfileHolds(
+        tuple(
+            f"derivation:{kind}:{reason}:{count}" for (kind, reason), count in sorted(held.items())
+        ),
+        tuple(contributing),
+    )
 
 
 def _obligated_profile_holds(session: Session, intake: Intake) -> list[str]:
@@ -2959,36 +3045,11 @@ def _obligated_profile_holds(session: Session, intake: Intake) -> list[str]:
             session, intake, now=now, with_deadline=False
         )
     ]
-    keys = func.json_each(json.dumps([key for key, _, _ in entries])).table_valued("value")
-    conditions: dict[str, str] = {
-        key: condition
-        for key, condition in session.execute(
-            select(
-                ReconciliationCondition.target_key,
-                ReconciliationCondition.condition,
-            ).where(
-                ReconciliationCondition.domain == DERIVATION_DOMAIN,
-                ReconciliationCondition.target_key.in_(select(keys.c.value)),
-            )
-        ).all()
-    }
-    held: Counter[tuple[str, str]] = Counter()
-    deadline_read = False
-    deadline: dt.datetime | None = None
-    for key, job_kind, preview in entries:
-        condition = conditions.get(key)
-        if condition == CONDITION_SATISFIED:
-            continue
-        if preview:
-            if condition == "blocked":
-                continue
-            if not deadline_read:
-                deadline = preview_deadline(session, intake)
-                deadline_read = True
-            if deadline is not None and now >= deadline:
-                continue
-        held[job_kind, condition if condition is not None else "missing-condition"] += 1
-    return [f"derivation:{kind}:{reason}:{count}" for (kind, reason), count in sorted(held.items())]
+    conditions = _profile_condition_rows(session, [key for key, _, _ in entries])
+    deadline = (
+        preview_deadline(session, intake) if _profile_needs_deadline(entries, conditions) else None
+    )
+    return list(_reduce_profile_holds(entries, conditions, now=now, deadline=deadline).holds)
 
 
 def _intake_eligibility_holds(intake: Intake, items: tuple[IngestItem, ...]) -> list[str]:

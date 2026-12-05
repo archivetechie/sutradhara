@@ -8,10 +8,12 @@ lookup that overturns an earlier not-landed response.
 from __future__ import annotations
 
 import datetime as dt
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, func, or_, select
 from sqlalchemy.orm import Session
 
 from sutradhara.catalog.models import BundleCopyWriteAttempt, BundleCopyWriteResolution
@@ -107,23 +109,63 @@ def identity_attempts(
     session: Session, *, bundle_id: str, pool_id: str, generation: int
 ) -> list[tuple[BundleCopyWriteAttempt, str | None]]:
     """Return the identity's attempts in id order, paired with their current outcome."""
+    return [
+        (attempt, resolution.outcome if resolution is not None else None)
+        for attempt, resolution in attempts_with_latest_resolution(
+            session, bundle_ids=(bundle_id,), pool_id=pool_id, generation=generation
+        )
+    ]
+
+
+def attempts_with_latest_resolution(
+    session: Session,
+    *,
+    bundle_ids: Sequence[str],
+    generation: int = 0,
+    executions: Sequence[tuple[int, int]] = (),
+    pool_id: str | None = None,
+) -> list[tuple[BundleCopyWriteAttempt, BundleCopyWriteResolution | None]]:
+    """Read a page's identities and complete live executions in attempt-id order.
+
+    Execution issues outside the requested bundles/pools must remain visible
+    when the journey tests whether a live write has an attributable target.
+    The resolution row preserves the same latest-by-id authority as the
+    single-identity reader and also supplies the recorded resolution clock.
+    """
     latest = (
-        select(BundleCopyWriteResolution.outcome)
+        select(BundleCopyWriteResolution.id)
         .where(BundleCopyWriteResolution.attempt_id == BundleCopyWriteAttempt.id)
         .order_by(BundleCopyWriteResolution.id.desc())
         .limit(1)
+        .correlate(BundleCopyWriteAttempt)
         .scalar_subquery()
     )
-    rows = session.execute(
-        select(BundleCopyWriteAttempt, latest)
+    bundles = func.json_each(json.dumps(list(bundle_ids))).table_valued("value")
+    scope: ColumnElement[bool] = BundleCopyWriteAttempt.bundle_id.in_(select(bundles.c.value))
+    if executions:
+        live = func.json_each(json.dumps(list(executions))).table_valued("value")
+        scope = or_(
+            scope,
+            select(live.c.value)
+            .where(
+                func.json_extract(live.c.value, "$[0]") == BundleCopyWriteAttempt.job_id,
+                func.json_extract(live.c.value, "$[1]") == BundleCopyWriteAttempt.job_attempt,
+            )
+            .correlate(BundleCopyWriteAttempt)
+            .exists(),
+        )
+    query = (
+        select(BundleCopyWriteAttempt, BundleCopyWriteResolution)
+        .outerjoin(BundleCopyWriteResolution, BundleCopyWriteResolution.id == latest)
         .where(
-            BundleCopyWriteAttempt.bundle_id == bundle_id,
-            BundleCopyWriteAttempt.pool_id == pool_id,
+            scope,
             BundleCopyWriteAttempt.generation == generation,
         )
         .order_by(BundleCopyWriteAttempt.id)
     )
-    return [(attempt, outcome) for attempt, outcome in rows]
+    if pool_id is not None:
+        query = query.where(BundleCopyWriteAttempt.pool_id == pool_id)
+    return [(attempt, resolution) for attempt, resolution in session.execute(query)]
 
 
 def resolve_identity(
