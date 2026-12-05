@@ -316,6 +316,115 @@ mod row144 {
         );
         assert_eq!(snapshot(&package), before);
     }
+
+    #[test]
+    fn row144_g1_planned_file_directory_conflict_precedes_writes() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let landing = temporary.path().join("landing");
+        fs::create_dir_all(source.join("Cafe\u{301}")).unwrap();
+        fs::write(source.join("Café"), b"file").unwrap();
+        fs::write(source.join("Cafe\u{301}/clip.mov"), b"child").unwrap();
+        let before = snapshot(temporary.path());
+        let error = receive_source(&source, &landing, &receive_options("row144-g1"))
+            .expect_err("receive accepted a planned file/directory conflict");
+        assert_eq!(snapshot(temporary.path()), before);
+        assert!(
+            error
+                .to_string()
+                .contains("are one name to Windows, which ignores letter case")
+        );
+        assert!(!landing.exists());
+    }
+
+    /// Exercise both front doors even when the baseline library panics.
+    fn unrepresentable_marker_path(role: &str, existing: bool, through_symlink: bool) {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let raw_parent = root.join(std::ffi::OsStr::from_bytes(b"raw_\xff"));
+        let source = if role == "source" {
+            raw_parent.join("source")
+        } else {
+            root.join("source")
+        };
+        let mut landing = if role == "landing" {
+            raw_parent.join("landing")
+        } else {
+            root.join("landing")
+        };
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("clip.mov"), b"payload").unwrap();
+        if through_symlink {
+            fs::create_dir_all(&raw_parent).unwrap();
+            std::os::unix::fs::symlink(&raw_parent, root.join("alias")).unwrap();
+            landing = root.join("alias/absent/landing");
+        }
+        if existing {
+            fs::create_dir_all(&landing).unwrap();
+            fs::write(landing.join("keep"), b"unrelated").unwrap();
+        }
+        let before = snapshot(root);
+        let output = Command::new(env!("CARGO_BIN_EXE_sutra-receive"))
+            .arg(&source)
+            .arg("--landing")
+            .arg(&landing)
+            .args(["--source-kind", "card", "--operator", "op"])
+            .output()
+            .unwrap();
+        let library = std::panic::catch_unwind(|| {
+            receive_source(&source, &landing, &receive_options("row144-g3"))
+        });
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        println!("library panicked={}, result={library:?}", library.is_err());
+        println!("binary exit={:?}, stderr={stderr:?}", output.status.code());
+        let error = library
+            .expect("library panicked on a recorded path")
+            .expect_err("library accepted an unrepresentable marker path");
+        let message =
+            format!("cannot receive: {role} path is not valid UTF-8 for receiving marker");
+        assert_eq!(error.to_string(), message);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(stderr, format!("error: {message}\n"));
+        assert!(output.stdout.is_empty());
+        assert!(!stderr.contains("panicked"));
+        assert_eq!(snapshot(root), before);
+        if !existing {
+            assert!(!landing.exists());
+        }
+    }
+
+    #[test]
+    fn row144_g3_raw_landing_path_refused_without_writes() {
+        for existing in [false, true] {
+            unrepresentable_marker_path("landing", existing, false);
+        }
+    }
+
+    #[test]
+    fn row144_g3_raw_source_ancestor_refused_without_writes() {
+        unrepresentable_marker_path("source", false, false);
+    }
+
+    #[test]
+    fn row144_g3_canonical_landing_ancestor_refused_without_writes() {
+        unrepresentable_marker_path("landing", false, true);
+    }
+
+    #[test]
+    fn row144_g4_existing_logical_refusal_precedes_source_basename() {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("Shots.");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("clip.mov"), b"payload").unwrap();
+        let destination = temporary.path().join("absent/Good.tar");
+        let before = snapshot(temporary.path());
+        let error = build_package_tar(&package, &destination, "CON").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "cannot receive \"CON.tar\": the name \"CON.tar\" uses the reserved Windows device name \"CON\""
+        );
+        assert_eq!(snapshot(temporary.path()), before);
+    }
 }
 
 use serde_json::{Value, json};

@@ -420,21 +420,27 @@ def _check_receivable_names_twin(
         if not components or len(components) != len(display):
             raise ReceiveError("invalid receivable-name component adapter")
         decoded = []
+        planned = []
         for raw, component in zip(components, display, strict=True):
             try:
                 decoded.append(raw.decode("utf-8", "strict"))
             except UnicodeDecodeError:
                 # Preserve witnesses for components that admission already refuses.
                 decoded.append(component)
+            try:
+                planned.append(unescape_member_name(component).decode("utf-8", "strict"))
+            except (MemberNameError, UnicodeDecodeError):
+                planned.append(component)
         offending = False
         for index, (raw, component) in enumerate(zip(components, display, strict=True)):
             name = decoded[index]
+            collision_name = planned[index]
             is_file = entry_is_file and index + 1 == len(components)
-            lower, upper = directories.setdefault(tuple(decoded[:index]), ({}, {}))
-            member = (name, is_file, path_index, component)
-            upper_key = "".join(ch.upper() if len(ch.upper()) == 1 else ch for ch in name)
+            lower, upper = directories.setdefault(tuple(planned[:index]), ({}, {}))
+            member = (collision_name, is_file, path_index, component)
+            upper_key = "".join(ch.upper() if len(ch.upper()) == 1 else ch for ch in collision_name)
             witnesses = (
-                lower.setdefault(name.lower(), member),
+                lower.setdefault(collision_name.lower(), member),
                 upper.setdefault(upper_key, member),
             )
             collision = min(
@@ -789,7 +795,19 @@ def _receive_source_native(
             # still admits the scan it will actually copy.
             _validate_source_root(source_arg)
             _validate_landing_relationship(source_arg, landing_root)
-            _admit_source(source_arg)
+            try:
+                _native.admit_source(source_arg)
+            except RuntimeError as exc:
+                _raise_native_receive_error(exc)
+            # Rust's marker stores canonical paths as UTF-8 strings. Check the
+            # resolved paths before this wrapper's own mkdir and callback too.
+            for role, path in (("source", source_arg), ("landing", landing_root)):
+                try:
+                    str(path).encode("utf-8", "strict")
+                except UnicodeEncodeError as exc:
+                    raise ReceiveError(
+                        f"cannot receive: {role} path is not valid UTF-8 for receiving marker"
+                    ) from exc
             landing_root.mkdir(parents=True, exist_ok=True)
             _fsync_dir(landing_root)
         intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)

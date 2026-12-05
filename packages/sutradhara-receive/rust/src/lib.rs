@@ -811,9 +811,9 @@ pub fn build_package_tar(
         components: suffix,
         is_file: true,
     };
-    // Keep the generated-name diagnostic first, then check the unsuffixed
+    // Preserve all existing output refusals before checking the unsuffixed
     // directory too. These views do not describe coexisting payload paths.
-    for name in [original_name, source_name, logical_name, destination_name] {
+    for name in [original_name, logical_name, destination_name, source_name] {
         check_receivable_names(&[name])?;
     }
     write_package_tar_unchecked(package_root, destination, logical_relpath)
@@ -970,8 +970,13 @@ where
     let source_root = fs::canonicalize(source)?;
     validate_source_root(&source_root)?;
     let (entries, rejected) = admit_source(&source_root)?;
+    let source_text = receiving_marker_path(&source_root, "source")?;
+    receiving_marker_path(&canonical_landing_before_creation(landing)?, "landing")?;
     fs::create_dir_all(landing)?;
     let landing_root = fs::canonicalize(landing)?;
+    // Recheck the actual result as well, so an intervening path change cannot
+    // reach json!'s infallible Path serializer with non-UTF-8 bytes.
+    let landing_text = receiving_marker_path(&landing_root, "landing")?;
     validate_landing_relationship(&source_root, &landing_root)?;
     let intake_dir = landing_root.join(&options.intake_id);
     fs::create_dir(&intake_dir)?;
@@ -983,10 +988,10 @@ where
             "canonicalization_version": CANONICALIZATION_VERSION,
             "intake_id": options.intake_id,
             "label": options.label,
-            "landing": landing_root,
+            "landing": landing_text,
             "operator": options.operator,
             "receive_version": RECEIVE_VERSION,
-            "source": source_root,
+            "source": source_text,
             "source_kind": options.source_kind,
             "source_ref": options.source_ref,
             "started_at": options.created_at,
@@ -2200,6 +2205,24 @@ fn receivable_name_errors(
         children: HashMap<&'a str, Directory<'a>>,
     }
 
+    // Source adapters supply the planned output spelling in display. Decode
+    // it for collision identity without normalizing the shared table's inputs.
+    // Validity below continues to judge original component bytes.
+    let collision_components: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .display
+                .iter()
+                .map(|component| {
+                    unescape_member_name(component)
+                        .ok()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .unwrap_or_else(|| component.clone())
+                })
+                .collect()
+        })
+        .collect();
     let mut root = Directory::default();
     let mut errors = Vec::new();
     for (path_index, entry) in entries.iter().enumerate() {
@@ -2215,22 +2238,26 @@ fn receivable_name_errors(
             // Accepted components are UTF-8. Retain the legacy planner's
             // spelling only for bytes that full admission already refuses.
             let decoded = std::str::from_utf8(raw).unwrap_or(component);
+            let collision_name = collision_components[path_index][index].as_str();
             let is_file = entry.is_file && index + 1 == entry.components.len();
             let member = Member {
-                name: decoded,
+                name: collision_name,
                 display: component,
                 is_file,
                 path_index,
             };
             // Keep the earliest witness for each fold, even on an offending path.
-            let lower = parent.lower.entry(decoded.to_lowercase()).or_insert(member);
+            let lower = parent
+                .lower
+                .entry(collision_name.to_lowercase())
+                .or_insert(member);
             let upper = parent
                 .upper
-                .entry(windows_upper_key(decoded))
+                .entry(windows_upper_key(collision_name))
                 .or_insert(member);
             let collision = [lower, upper]
                 .into_iter()
-                .filter(|prior| prior.name != decoded || prior.is_file != is_file)
+                .filter(|prior| prior.name != collision_name || prior.is_file != is_file)
                 .min_by_key(|prior| prior.path_index);
 
             if !path_offends
@@ -2255,7 +2282,7 @@ fn receivable_name_errors(
                 ));
             }
             if !is_file {
-                parent = parent.children.entry(decoded).or_default();
+                parent = parent.children.entry(collision_name).or_default();
             }
         }
     }
@@ -2944,6 +2971,45 @@ fn is_package_boundary(relpath: &str) -> bool {
     PACKAGE_GLOBS.iter().any(|pattern| {
         let suffix = pattern.strip_prefix('*').unwrap_or(pattern).to_lowercase();
         name.ends_with(&suffix) || whole.ends_with(&suffix)
+    })
+}
+
+/// Resolve existing prefixes and symlinks without creating missing directories.
+/// Resolving each prefix also handles a missing component followed by `..`
+/// and then an existing symlink, whose target must be checked for the marker.
+fn canonical_landing_before_creation(landing: &Path) -> ReceiveResult<PathBuf> {
+    let absolute = if landing.is_absolute() {
+        landing.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(landing)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+/// The existing receiving marker represents its paths as UTF-8 JSON strings.
+fn receiving_marker_path<'a>(path: &'a Path, role: &str) -> ReceiveResult<&'a str> {
+    path.to_str().ok_or_else(|| {
+        ReceiveError::new(format!(
+            "cannot receive: {role} path is not valid UTF-8 for receiving marker"
+        ))
     })
 }
 

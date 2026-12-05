@@ -234,6 +234,17 @@ fn py_check_receivable_names(entries: Vec<(Vec<Vec<u8>>, Vec<String>, bool)>) ->
     crate::check_receivable_names(&names).map_err(py_runtime_error)
 }
 
+/// Read-only native source admission before a caller creates a landing or mints an ID.
+#[pyfunction(name = "admit_source")]
+fn py_admit_source(source: &Bound<'_, PyAny>) -> PyResult<()> {
+    let source = py_path_to_pathbuf(source)?;
+    let source = std::fs::canonicalize(source).map_err(py_runtime_error)?;
+    crate::validate_source_root(&source).map_err(py_runtime_error)?;
+    crate::admit_source(&source)
+        .map(|_| ())
+        .map_err(py_runtime_error)
+}
+
 #[pyfunction(name = "receive_source_json")]
 #[pyo3(signature = (
     source,
@@ -424,6 +435,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_sweep_orphans_json, m)?)?;
     m.add_function(wrap_pyfunction!(py_plan_payload_units_json, m)?)?;
     m.add_function(wrap_pyfunction!(py_check_receivable_names, m)?)?;
+    m.add_function(wrap_pyfunction!(py_admit_source, m)?)?;
     m.add_function(wrap_pyfunction!(py_receive_source_json, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_destination_json, m)?)?;
     m.add_function(wrap_pyfunction!(py_verify_pending_json, m)?)?;

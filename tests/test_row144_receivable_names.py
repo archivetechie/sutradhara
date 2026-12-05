@@ -295,6 +295,88 @@ def test_row144_f1_decoded_collision_and_acceptable_escape(monkeypatch, implemen
     )
 
 
+@pytest.mark.parametrize("route", ["native", "twin", "python-copy"])
+def test_row144_g1_planned_file_directory_conflict_precedes_writes(tmp_path, monkeypatch, route):
+    """NFC output identity catches conflicts between distinct original spellings."""
+    _select_route(monkeypatch, route)
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    source.mkdir()
+    (source / "Café").write_bytes(b"file")
+    (source / "Cafe\u0301").mkdir()
+    (source / "Cafe\u0301/clip.mov").write_bytes(b"child")
+    before = _snapshot(source), _snapshot(landing)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(source, landing=landing, source_kind="card", operator="op")
+    assert (_snapshot(source), _snapshot(landing)) == before
+    assert "are one name to Windows, which ignores letter case" in str(caught.value)
+    assert not landing.exists()
+
+
+@pytest.mark.parametrize("case", ["long-s-package", "sharp-s-files"])
+def test_row144_g2_native_preflight_uses_rust_scan(tmp_path, monkeypatch, case):
+    """A custom minter cannot switch native package detection or collision folding."""
+    _select_route(monkeypatch, "native")
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    source.mkdir()
+    if case == "long-s-package":
+        (source / "Project.photo\u017flibrary").mkdir()
+        (source / "Project.photo\u017flibrary/CON.txt").write_bytes(b"refused")
+    else:
+        (source / "ß.mov").write_bytes(b"sharp s")
+        (source / "SS.mov").write_bytes(b"two letters")
+    before = _snapshot(source), _snapshot(landing)
+    calls = []
+
+    def mint(operator, started_at, root):
+        calls.append(root)
+        assert list(root.iterdir()) == []
+        return "row144-g2"
+
+    kwargs = dict(landing=landing, source_kind="card", operator="op", intake_id_minter=mint)
+    if case == "long-s-package":
+        with pytest.raises(core.ReceiveError) as caught:
+            core.receive_source(source, **kwargs)
+        assert calls == []
+        assert (_snapshot(source), _snapshot(landing)) == before
+        assert str(caught.value) == (
+            'cannot receive "Project.photo\u017flibrary/CON.txt": the name "CON.txt" '
+            'uses the reserved Windows device name "CON"'
+        )
+    else:
+        result = core.receive_source(source, **kwargs)
+        assert calls == [landing.resolve()]
+        assert (result.intake_dir / "data/ß.mov").read_bytes() == b"sharp s"
+        assert (result.intake_dir / "data/SS.mov").read_bytes() == b"two letters"
+        assert core.validate_bag(result.intake_dir).valid
+
+
+@pytest.mark.parametrize("role", ["source", "landing"])
+def test_row144_g3_native_minter_preserves_unrepresentable_paths(tmp_path, monkeypatch, role):
+    """The native callback wrapper also refuses marker paths before its mkdir."""
+    _select_route(monkeypatch, "native")
+    raw_parent = tmp_path / os.fsdecode(b"raw_\xff")
+    source = (raw_parent if role == "source" else tmp_path) / "source"
+    landing = (raw_parent if role == "landing" else tmp_path) / "landing"
+    source.mkdir(parents=True)
+    (source / "clip.mov").write_bytes(b"payload")
+    before = _snapshot(source), _snapshot(landing)
+    calls = []
+
+    def mint(operator, started_at, root):
+        calls.append(root)
+        return "row144-g3"
+
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(
+            source, landing=landing, source_kind="card", operator="op", intake_id_minter=mint
+        )
+    assert (
+        str(caught.value) == f"cannot receive: {role} path is not valid UTF-8 for receiving marker"
+    )
+    assert calls == []
+    assert (_snapshot(source), _snapshot(landing)) == before
+
+
 def _partial(source, landing):
     """Interrupt a real receive at its first payload atomic publication."""
     source.mkdir()
