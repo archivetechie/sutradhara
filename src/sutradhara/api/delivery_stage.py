@@ -25,6 +25,7 @@ FAULT_ORDER = (
     "batch_overdue",
     "copy_overdue",
 )
+BATCH_OVERDUE_BACKSTOP = dt.timedelta(hours=24)
 
 
 def utc(value: dt.datetime) -> dt.datetime:
@@ -318,7 +319,7 @@ def _due(member: MemberFacts) -> dt.datetime | None:
 def _overdue(
     facts: CellFacts, member: MemberFacts, now: dt.datetime, *, has_placed_bytes: bool
 ) -> Cell | None:
-    """Attribute sweep failures; require interval bounds for unselected work/repairs."""
+    """Prefer job failure evidence, then backstop old batches without live claims."""
     candidates: list[JobFacts] = []
     code = "batch_overdue"
     live_claim, _ = _claim(facts, member)
@@ -381,7 +382,22 @@ def _overdue(
             continue
         candidates.append(job)
     if not candidates:
-        return None
+        if member.status not in {"open", "flushing"} or live_claim:
+            return None
+        due = _due(member)
+        if member.status == "flushing" and member.flushed_at is not None:
+            flushed = utc(member.flushed_at)
+            due = min(due, flushed) if due is not None else flushed
+        if due is None:
+            return None
+        try:
+            overdue_at = due + BATCH_OVERDUE_BACKSTOP
+        except OverflowError:
+            # No representable snapshot can be later than this threshold.
+            return None
+        if now <= overdue_at:
+            return None
+        return _result(facts, "fault", member, time=overdue_at, code="batch_overdue")
     job = max(
         candidates,
         key=lambda value: (

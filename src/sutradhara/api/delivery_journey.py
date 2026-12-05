@@ -176,7 +176,11 @@ def _attention(
 
 
 def _cell_attention(cell: stages.Cell) -> dict[str, object]:
-    return _attention(cell.code or "no_tape_rule", affirmative=cell.affirmative_failure)
+    """A batch fault without a Job witness is the age backstop, not a sweep failure."""
+    attention = _attention(cell.code or "no_tape_rule", affirmative=cell.affirmative_failure)
+    if cell.code == "batch_overdue" and cell.witness_id is None:
+        attention["reason"] = "Waiting for tape for over a day."
+    return attention
 
 
 def _raw_holds(hold: RetentionEvent | None) -> Any:

@@ -3253,3 +3253,67 @@ def test_mb_attempts_are_batched(api_engine: Engine, monkeypatch: pytest.MonkeyP
             assert len(statements) == 1, statements
     finally:
         event.remove(api_engine, "before_cursor_execute", count)
+
+
+@pytest.mark.parametrize("status", ["open", "flushing"])
+@pytest.mark.parametrize("case", ["past", "boundary", "live", "sweep"])
+def test_bs_age_backstop_routes(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, status: str, case: str
+) -> None:
+    """Both GETs distinguish old waiting from sweep failure and preserve live work."""
+    from sutradhara.catalog.models import Bundle
+
+    cutoff = BASE + dt.timedelta(hours=25)  # Due at hour one, then the 24-hour backstop.
+    now = cutoff if case == "boundary" else cutoff + dt.timedelta(microseconds=1)
+    _s1_now(monkeypatch, now)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status=status)
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 3600
+        job = _s1_job(
+            session, bundle, status="succeeded", started_at=TIMES[3], finished_at=TIMES[5]
+        )
+        if case == "live":
+            _s1_job(session, bundle, started_at=TIMES[6])
+        if case == "sweep":
+            _mb_attempt(
+                session,
+                job,
+                {
+                    "observations": [
+                        {
+                            "selected": [bundle.id],
+                            "failures": [{"id": bundle.id}],
+                        }
+                    ]
+                },
+            )
+        job_id = job.id
+    before = _catalogue_snapshot(api_engine)
+    row = _both(TestClient(make_api_app(api_engine)), "delivery")
+    if case in {"past", "sweep"}:
+        assert row["attention"] == {
+            "code": "batch_overdue",
+            "reason": "Waiting for tape for over a day."
+            if case == "past"
+            else "A tape sweep failed before this batch was written.",
+            "next_action": "Ask the archive administrator.",
+            "holds": [],
+        }
+        assert row["journey_stage"] == "needs_attention"
+        expected_time = cutoff if case == "past" else TIMES[5]
+        assert row["stage_started_at"] == expected_time.isoformat()
+        assert row["stage_due_at"] is None
+        _, cells, _ = _s1_cells(api_engine, now=now)
+        assert (cells[0].time, cells[0].witness_id) == (
+            expected_time,
+            None if case == "past" else job_id,
+        )
+    else:
+        assert row["attention"] is None
+        assert row["journey_stage"] == (
+            "in_batch" if status == "open" else "writing" if case == "live" else "waiting_retry"
+        )
+    assert _catalogue_snapshot(api_engine) == before
