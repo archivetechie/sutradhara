@@ -178,6 +178,126 @@ mod row144 {
     }
 
     #[test]
+    fn row144_f1_logical_device_is_decoded_before_admission() {
+        public_writer_logical_defect(
+            r"\x43ON.fcpbundle",
+            r#"cannot receive "\x43ON.fcpbundle.tar": the name "\x43ON.fcpbundle.tar" uses the reserved Windows device name "CON""#,
+        );
+    }
+
+    #[test]
+    fn row144_f1_logical_trailing_dot_is_decoded_before_admission() {
+        public_writer_logical_defect(
+            r"Shots\x2e/Good.fcpbundle",
+            r#"cannot receive "Shots\x2e/Good.fcpbundle.tar": the name "Shots\x2e" ends with a dot, which Windows does not allow"#,
+        );
+    }
+
+    fn public_writer_logical_defect(logical: &str, message: &str) {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("Good.fcpbundle");
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("clip.mov"), b"payload").unwrap();
+        let destination = temporary.path().join("absent/Good.fcpbundle.tar");
+        let before = snapshot(temporary.path());
+        let error = build_package_tar(&package, &destination, logical)
+            .expect_err("public writer accepted a prohibited decoded logical name");
+        assert_eq!(error.to_string(), message);
+        assert_eq!(snapshot(temporary.path()), before);
+        assert!(!destination.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn row144_f1_acceptable_logical_escape_preserves_tar_spelling() {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("Good.fcpbundle");
+        write_package_fixture(&package);
+        let before = snapshot(&package);
+        let result = build_package_tar(
+            &package,
+            &temporary.path().join("absent/Good.fcpbundle.tar"),
+            r"\x47ood.fcpbundle",
+        )
+        .unwrap();
+        assert_eq!(result.members[0].member, r"\x47ood.fcpbundle");
+        assert_eq!(snapshot(&package), before);
+    }
+
+    #[test]
+    fn row144_f2_source_trailing_dot_is_checked_before_tar_suffix() {
+        public_writer_source_defect("Shots.", "ends with a dot, which Windows does not allow");
+    }
+
+    #[test]
+    fn row144_f2_source_trailing_space_is_checked_before_tar_suffix() {
+        public_writer_source_defect("Shots ", "ends with a space, which Windows does not allow");
+    }
+
+    fn public_writer_source_defect(basename: &str, reason: &str) {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join(basename);
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("clip.mov"), b"payload").unwrap();
+        let destination = temporary.path().join("absent/Good.fcpbundle.tar");
+        let before = snapshot(temporary.path());
+        let error = build_package_tar(&package, &destination, "Good.fcpbundle")
+            .expect_err("public writer accepted a prohibited source basename");
+        assert_eq!(
+            error.to_string(),
+            format!("cannot receive \"{basename}\": the name \"{basename}\" {reason}")
+        );
+        assert_eq!(snapshot(temporary.path()), before);
+        assert!(!destination.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn row144_f3_binary_raw_package_argument_matches_library() {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"bad_\xff.fcpbundle"));
+        fs::create_dir(&package).unwrap();
+        fs::write(package.join("clip.mov"), b"payload").unwrap();
+        let landing = temporary.path().join("landing");
+        let before = snapshot(temporary.path());
+        let library = receive_source(&package, &landing, &receive_options("row144-f3"));
+        let library_code = if library.is_ok() { 0 } else { 1 };
+        let library_message = library
+            .expect_err("raw package should be refused")
+            .to_string();
+        let output = Command::new(env!("CARGO_BIN_EXE_sutra-receive"))
+            .arg(&package)
+            .arg("--landing")
+            .arg(&landing)
+            .args(["--source-kind", "card", "--operator", "op"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        println!("library exit={library_code}, refusal={library_message:?}");
+        println!("binary exit={:?}, stderr={stderr:?}", output.status.code());
+        assert_eq!(output.status.code(), Some(library_code));
+        assert_eq!(stderr, format!("error: {library_message}\n"));
+        assert!(output.stdout.is_empty());
+        assert!(!stderr.contains("panicked"));
+        assert_eq!(snapshot(temporary.path()), before);
+    }
+
+    #[test]
+    fn row144_f3_binary_non_utf8_non_path_is_usage_error() {
+        let output = Command::new(env!("CARGO_BIN_EXE_sutra-receive"))
+            .arg("--operator")
+            .arg(std::ffi::OsStr::from_bytes(b"operator_\xff"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        println!("binary exit={:?}, stderr={stderr:?}", output.status.code());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr.contains("usage: sutra-receive"));
+        assert!(!stderr.contains("panicked"));
+        assert!(output.stdout.is_empty());
+    }
+
+    #[test]
     fn row144_public_package_writer_preserves_golden_bytes_with_nfd_output() {
         let temporary = tempfile::tempdir().unwrap();
         let package = temporary.path().join("Cafe\u{301}.fcpbundle");

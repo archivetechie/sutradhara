@@ -23,7 +23,7 @@ from sutradhara import intake_adopt as adopt
 from sutradhara._proto import intake_pb2
 from sutradhara.cli.main import cli
 from sutradhara_receive import cli as receive_cli
-from sutradhara_receive import core
+from sutradhara_receive import core, member_name
 from tests.api.conftest import api_engine as api_engine
 from tests.api.conftest import make_api_app, post_headers
 from tests.api.test_incoming_routes import app as app
@@ -74,6 +74,7 @@ def test_row144_name_table_native_and_twin(monkeypatch, case, implementation):
     batch = _name_batch([bytes.fromhex(raw) for raw in case["entries"]])
     if implementation == "fallback":
         monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
     if case["verdict"] == "accept":
         core._check_receivable_names(batch)
     else:
@@ -139,6 +140,7 @@ def test_row144_native_fallback_name_parity(monkeypatch, paths):
         with monkeypatch.context() as patch:
             if absent:
                 patch.setattr(core, "_native", None)
+                patch.setattr(member_name, "_native", None)
             try:
                 core._check_receivable_names(batch)
             except core.ReceiveError as exc:
@@ -153,6 +155,7 @@ def test_row144_diagnostics_stay_on_one_line(monkeypatch, implementation):
     assert core._native is not None
     if implementation == "fallback":
         monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
     with pytest.raises(core.ReceiveError) as caught:
         core._check_receivable_names(_name_batch(["bad\u0085\u2028?.bin".encode()]))
     assert str(caught.value) == (
@@ -196,6 +199,7 @@ def _select_route(monkeypatch, route):
     assert core._native is not None, "the provisioned native branch must run"
     if route == "twin":
         monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
     elif route == "python-copy":
         original = core._stat_snapshot
 
@@ -203,6 +207,92 @@ def _select_route(monkeypatch, route):
             return original(path)
 
         monkeypatch.setattr(core, "_stat_snapshot", observed_snapshot)
+
+
+def test_row144_f5_twin_route_disables_native_codec(monkeypatch):
+    """The production twin route must exercise the Python codec as well as admission."""
+    _select_route(monkeypatch, "twin")
+    assert core._native is None
+    assert member_name._native is None
+
+
+@pytest.mark.parametrize("implementation", ["bridge", "fallback"])
+@pytest.mark.parametrize(
+    ("raw", "display", "reason"),
+    [
+        (b"CON.tar", r"\x43ON.tar", 'uses the reserved Windows device name "CON"'),
+        (b"Shots.", r"Shots\x2e", "ends with a dot, which Windows does not allow"),
+        (b"Shots ", r"Shots\x20", "ends with a space, which Windows does not allow"),
+        (
+            b"a" * 256,
+            "short-display",
+            "is 256 UTF-16 code units long, and Windows allows at most 255",
+        ),
+    ],
+)
+def test_row144_f1_predicates_use_decoded_bytes(monkeypatch, implementation, raw, display, reason):
+    """Display text may differ from the bytes and cannot determine admission."""
+    if implementation == "fallback":
+        monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
+    with pytest.raises(core.ReceiveError) as caught:
+        core._check_receivable_names([((raw,), (display,), True)])
+    assert str(caught.value) == f'cannot receive "{display}": the name "{display}" {reason}'
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("refused", [False, True])
+def test_row144_f4_minter_runs_after_admission_with_existing_landing(
+    tmp_path, monkeypatch, route, refused
+):
+    """A minter may enumerate the admitted landing, and is never called on refusal."""
+    _select_route(monkeypatch, route)
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    if refused:
+        _bad_source(source)
+    else:
+        source.mkdir()
+        (source / "clip.mov").write_bytes(b"payload")
+    before = _snapshot(source), _snapshot(landing)
+    calls = []
+
+    def mint(operator, started_at, landing_root):
+        calls.append(landing_root)
+        assert list(landing_root.iterdir()) == []
+        return "row144-f4"
+
+    kwargs = dict(landing=landing, source_kind="card", operator="op", intake_id_minter=mint)
+    if refused:
+        with pytest.raises(core.ReceiveError) as caught:
+            core.receive_source(source, **kwargs)
+        assert str(caught.value) == MESSAGE
+        assert calls == []
+        assert (_snapshot(source), _snapshot(landing)) == before
+    else:
+        result = core.receive_source(source, **kwargs)
+        assert calls == [landing.resolve()]
+        assert result.intake_id == "row144-f4"
+        assert (result.intake_dir / "data/clip.mov").read_bytes() == b"payload"
+        assert core.validate_bag(result.intake_dir).valid
+
+
+@pytest.mark.parametrize("implementation", ["bridge", "fallback"])
+def test_row144_f1_decoded_collision_and_acceptable_escape(monkeypatch, implementation):
+    """Spelling affects neither collision identity nor acceptance of an ordinary name."""
+    if implementation == "fallback":
+        monkeypatch.setattr(core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
+    core._check_receivable_names([((b"Good.tar",), (r"\x47ood.tar",), True)])
+    batch = [
+        ((b"Reel", b"a.mov"), (r"\x52eel", "a.mov"), True),
+        ((b"reel", b"b.mov"), ("reel", "b.mov"), True),
+    ]
+    with pytest.raises(core.ReceiveError) as caught:
+        core._check_receivable_names(batch)
+    assert str(caught.value) == (
+        r'cannot receive "reel/b.mov": the name "reel" and "\x52eel" in "\x52eel/a.mov" '
+        "are one name to Windows, which ignores letter case"
+    )
 
 
 def _partial(source, landing):

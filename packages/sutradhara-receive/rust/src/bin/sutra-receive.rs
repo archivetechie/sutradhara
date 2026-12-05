@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use sutradhara_receive::{
 use time::{OffsetDateTime, UtcOffset};
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
     match run(args) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
@@ -31,9 +32,21 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<String>) -> Result<u8, String> {
+/// Distinguish undecodable CLI words from existing runtime/missing-value errors.
+enum ArgumentError {
+    NonUtf8,
+    Message(String),
+}
+
+impl From<String> for ArgumentError {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+fn run(args: Vec<OsString>) -> Result<u8, String> {
     let normalized = normalize_argv(args);
-    match normalized.first().map(String::as_str) {
+    let result = match normalized.first().and_then(|word| word.to_str()) {
         Some("run") => run_receive(&normalized[1..]),
         Some("sweep") | Some("sweep-orphans") => run_sweep(&normalized[1..]),
         Some("verify-pending") => run_verify_pending(&normalized[1..]),
@@ -45,25 +58,33 @@ fn run(args: Vec<String>) -> Result<u8, String> {
             print_help();
             Ok(2)
         }
+    };
+    match result {
+        Ok(code) => Ok(code),
+        Err(ArgumentError::NonUtf8) => {
+            print_help();
+            Ok(2)
+        }
+        Err(ArgumentError::Message(message)) => Err(message),
     }
 }
 
-fn normalize_argv(args: Vec<String>) -> Vec<String> {
+fn normalize_argv(args: Vec<OsString>) -> Vec<OsString> {
     if args.is_empty() {
-        return vec!["run".to_string()];
+        return vec![OsString::from("run")];
     }
-    match args[0].as_str() {
-        "run" | "sweep" | "sweep-orphans" | "verify-pending" | "-h" | "--help" => args,
+    match args[0].to_str() {
+        Some("run" | "sweep" | "sweep-orphans" | "verify-pending" | "-h" | "--help") => args,
         _ => {
             let mut normalized = Vec::with_capacity(args.len() + 1);
-            normalized.push("run".to_string());
+            normalized.push(OsString::from("run"));
             normalized.extend(args);
             normalized
         }
     }
 }
 
-fn run_receive(args: &[String]) -> Result<u8, String> {
+fn run_receive(args: &[OsString]) -> Result<u8, ArgumentError> {
     let mut source: Option<PathBuf> = None;
     let mut landing: Option<PathBuf> = None;
     let mut source_kind: Option<String> = None;
@@ -80,9 +101,18 @@ fn run_receive(args: &[String]) -> Result<u8, String> {
 
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        let word = match args[index].to_str() {
+            Some(word) => word,
+            None if source.is_none() && !args[index].as_encoded_bytes().starts_with(b"-") => {
+                source = Some(PathBuf::from(&args[index]));
+                index += 1;
+                continue;
+            }
+            None => return Err(ArgumentError::NonUtf8),
+        };
+        match word {
             "--landing" => {
-                landing = Some(PathBuf::from(require_value(args, &mut index, "--landing")?));
+                landing = Some(require_path_value(args, &mut index, "--landing")?);
             }
             "--source-kind" => {
                 source_kind = Some(require_value(args, &mut index, "--source-kind")?);
@@ -100,11 +130,7 @@ fn run_receive(args: &[String]) -> Result<u8, String> {
                 label = Some(require_value(args, &mut index, "--label")?);
             }
             "--fake-source" => {
-                fake_source = Some(PathBuf::from(require_value(
-                    args,
-                    &mut index,
-                    "--fake-source",
-                )?));
+                fake_source = Some(require_path_value(args, &mut index, "--fake-source")?);
             }
             "--resume" => {
                 resume = Some(require_value(args, &mut index, "--resume")?);
@@ -232,16 +258,16 @@ fn run_receive(args: &[String]) -> Result<u8, String> {
     }
 }
 
-fn run_sweep(args: &[String]) -> Result<u8, String> {
+fn run_sweep(args: &[OsString]) -> Result<u8, ArgumentError> {
     let mut landing: Option<PathBuf> = None;
     let mut older_than_hours = 24.0_f64;
     let mut as_json = false;
 
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        match args[index].to_str().ok_or(ArgumentError::NonUtf8)? {
             "--landing" => {
-                landing = Some(PathBuf::from(require_value(args, &mut index, "--landing")?));
+                landing = Some(require_path_value(args, &mut index, "--landing")?);
             }
             "--older-than-hours" => {
                 older_than_hours = require_value(args, &mut index, "--older-than-hours")?
@@ -273,15 +299,15 @@ fn run_sweep(args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-fn run_verify_pending(args: &[String]) -> Result<u8, String> {
+fn run_verify_pending(args: &[OsString]) -> Result<u8, ArgumentError> {
     let mut landings: Vec<PathBuf> = Vec::new();
     let mut as_json = false;
 
     let mut index = 0;
     while index < args.len() {
-        match args[index].as_str() {
+        match args[index].to_str().ok_or(ArgumentError::NonUtf8)? {
             "--landing" => {
-                landings.push(PathBuf::from(require_value(args, &mut index, "--landing")?));
+                landings.push(require_path_value(args, &mut index, "--landing")?);
             }
             "--json" => as_json = true,
             value => return usage_error(format!("unrecognized argument: {value}")),
@@ -314,14 +340,30 @@ fn run_verify_pending(args: &[String]) -> Result<u8, String> {
     }
 }
 
-fn require_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+fn require_path_value(
+    args: &[OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<PathBuf, ArgumentError> {
     *index += 1;
     args.get(*index)
-        .cloned()
-        .ok_or_else(|| format!("{flag} requires a value"))
+        .map(PathBuf::from)
+        .ok_or_else(|| ArgumentError::Message(format!("{flag} requires a value")))
 }
 
-fn usage_error(message: impl Into<String>) -> Result<u8, String> {
+fn require_value(
+    args: &[OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<String, ArgumentError> {
+    let value = require_path_value(args, index, flag)?;
+    value
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ArgumentError::NonUtf8)
+}
+
+fn usage_error(message: impl Into<String>) -> Result<u8, ArgumentError> {
     eprintln!("error: {}", message.into());
     Ok(2)
 }

@@ -419,14 +419,22 @@ def _check_receivable_names_twin(
     for path_index, (components, display, entry_is_file) in enumerate(batch):
         if not components or len(components) != len(display):
             raise ReceiveError("invalid receivable-name component adapter")
+        decoded = []
+        for raw, component in zip(components, display, strict=True):
+            try:
+                decoded.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                # Preserve witnesses for components that admission already refuses.
+                decoded.append(component)
         offending = False
         for index, (raw, component) in enumerate(zip(components, display, strict=True)):
+            name = decoded[index]
             is_file = entry_is_file and index + 1 == len(components)
-            lower, upper = directories.setdefault(tuple(display[:index]), ({}, {}))
-            member = (component, is_file, path_index)
-            upper_key = "".join(ch.upper() if len(ch.upper()) == 1 else ch for ch in component)
+            lower, upper = directories.setdefault(tuple(decoded[:index]), ({}, {}))
+            member = (name, is_file, path_index, component)
+            upper_key = "".join(ch.upper() if len(ch.upper()) == 1 else ch for ch in name)
             witnesses = (
-                lower.setdefault(component.lower(), member),
+                lower.setdefault(name.lower(), member),
                 upper.setdefault(upper_key, member),
             )
             collision = min(
@@ -449,26 +457,26 @@ def _check_receivable_names_twin(
                     if reserved is not None:
                         rule = f'contains "{chr(reserved)}", which Windows does not allow in a name'
             if rule is None:
-                if component.endswith(" "):
+                if name.endswith(" "):
                     rule = "ends with a space, which Windows does not allow"
-                elif component.endswith("."):
+                elif name.endswith("."):
                     rule = "ends with a dot, which Windows does not allow"
                 else:
-                    stem = component.split(".", 1)[0]
+                    stem = name.split(".", 1)[0]
                     ascii_upper = "".join(
                         chr(ord(ch) - 32) if "a" <= ch <= "z" else ch for ch in stem
                     )
                     if ascii_upper in devices:
                         rule = f'uses the reserved Windows device name "{stem}"'
                     else:
-                        length = len(component.encode("utf-16-le")) // 2
+                        length = len(name.encode("utf-16-le")) // 2
                         if length > 255:
                             rule = f"is {length} UTF-16 code units long, and Windows allows at most 255"
             if rule is None and collision is not None:
-                name, _, prior_index = collision
+                _, _, prior_index, prior_display = collision
                 prior_path = _printable_name("/".join(batch[prior_index][1]))
                 rule = (
-                    f'and "{_printable_name(name)}" in "{prior_path}" '
+                    f'and "{_printable_name(prior_display)}" in "{prior_path}" '
                     "are one name to Windows, which ignores letter case"
                 )
             if rule is not None:
@@ -775,6 +783,15 @@ def _receive_source_native(
         if source is None:
             raise ReceiveError("receive requires SOURCE unless --resume is used")
         source_arg: Path | None = Path(source).resolve()
+        if intake_id_minter is not None:
+            # A custom minter may enumerate the landing. Admit through the
+            # shared bridge before creating it or invoking caller code; Rust
+            # still admits the scan it will actually copy.
+            _validate_source_root(source_arg)
+            _validate_landing_relationship(source_arg, landing_root)
+            _admit_source(source_arg)
+            landing_root.mkdir(parents=True, exist_ok=True)
+            _fsync_dir(landing_root)
         intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)
     else:
         source_arg = None

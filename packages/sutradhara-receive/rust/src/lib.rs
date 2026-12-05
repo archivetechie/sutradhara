@@ -763,6 +763,12 @@ pub fn build_package_tar(
     let basename = package_root
         .file_name()
         .ok_or_else(|| ReceiveError::new("package has no basename"))?;
+    let basename_bytes = os_str_bytes(basename);
+    let source_name = ReceivableName {
+        display: vec![raw_diagnostic_text(&basename_bytes)],
+        components: vec![basename_bytes],
+        is_file: false,
+    };
     let mut original = os_str_bytes(basename);
     original.extend_from_slice(b".tar");
     let original_name = ReceivableName {
@@ -805,8 +811,9 @@ pub fn build_package_tar(
         components: suffix,
         is_file: true,
     };
-    // These are three views of one output, not three coexisting payload paths.
-    for name in [original_name, logical_name, destination_name] {
+    // Keep the generated-name diagnostic first, then check the unsuffixed
+    // directory too. These views do not describe coexisting payload paths.
+    for name in [original_name, source_name, logical_name, destination_name] {
         check_receivable_names(&[name])?;
     }
     write_package_tar_unchecked(package_root, destination, logical_relpath)
@@ -2181,6 +2188,7 @@ fn receivable_name_errors(
     #[derive(Clone, Copy)]
     struct Member<'a> {
         name: &'a str,
+        display: &'a str,
         is_file: bool,
         path_index: usize,
     }
@@ -2204,36 +2212,37 @@ fn receivable_name_errors(
         let mut path_offends = false;
         for (index, (raw, component)) in entry.components.iter().zip(&entry.display).enumerate() {
             let component = component.as_str();
+            // Accepted components are UTF-8. Retain the legacy planner's
+            // spelling only for bytes that full admission already refuses.
+            let decoded = std::str::from_utf8(raw).unwrap_or(component);
             let is_file = entry.is_file && index + 1 == entry.components.len();
             let member = Member {
-                name: component,
+                name: decoded,
+                display: component,
                 is_file,
                 path_index,
             };
             // Keep the earliest witness for each fold, even on an offending path.
-            let lower = parent
-                .lower
-                .entry(component.to_lowercase())
-                .or_insert(member);
+            let lower = parent.lower.entry(decoded.to_lowercase()).or_insert(member);
             let upper = parent
                 .upper
-                .entry(windows_upper_key(component))
+                .entry(windows_upper_key(decoded))
                 .or_insert(member);
             let collision = [lower, upper]
                 .into_iter()
-                .filter(|prior| prior.name != component || prior.is_file != is_file)
+                .filter(|prior| prior.name != decoded || prior.is_file != is_file)
                 .min_by_key(|prior| prior.path_index);
 
             if !path_offends
                 && let Some(rule) = (if strict_utf8 && std::str::from_utf8(raw).is_err() {
                     Some("is not valid UTF-8".to_string())
                 } else {
-                    windows_name_violation(raw, component)
+                    windows_name_violation(raw, decoded)
                 })
                 .or_else(|| {
                     collision.map(|prior| format!(
                     "and \"{}\" in \"{}\" are one name to Windows, which ignores letter case",
-                    printable(prior.name),
+                    printable(prior.display),
                     printable(&entries[prior.path_index].display.join("/")),
                 ))
                 })
@@ -2246,7 +2255,7 @@ fn receivable_name_errors(
                 ));
             }
             if !is_file {
-                parent = parent.children.entry(component).or_default();
+                parent = parent.children.entry(decoded).or_default();
             }
         }
     }
