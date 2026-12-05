@@ -203,18 +203,57 @@ def test_active_duplicate_precedes_readiness_and_is_rechecked(app, client, site,
         assert len(client.get(QUEUE).json()["waiting"]) == 1
 
 
+def test_removed_early_duplicate_is_refused_as_changed(app, client, site, monkeypatch):
+    other = make_folder(site, "B")
+    bodies = [item(client, path.name) for path in (site.source, other)]
+    with dispatcher(app, monkeypatch, paused=True):
+        first = submit(client, bodies[0]).json()["items"][0]["item"]
+        real = incoming._find
+        inspected = []
+
+        def remove_during_sibling_inspection(config, segments, *args, **kwargs):
+            inspected.append(segments)
+            result = real(config, segments, *args, **kwargs)
+            assert (
+                client.delete(QUEUE + "/" + first["id"], headers=post_headers()).status_code == 200
+            )
+            return result
+
+        monkeypatch.setattr(incoming, "_find", remove_during_sibling_inspection)
+        response = submit(client, *bodies)
+        assert response.status_code == 202
+        outcomes = response.json()["items"]
+        assert outcomes[0] == {
+            "folder_id": site.source.name,
+            "disposition": "refused",
+            "item": None,
+            "code": "folder_changed",
+            "line": "Folder changed; check it again",
+        }
+        assert outcomes[1]["disposition"] == "queued"
+        assert inspected == [(other.name,)]
+        assert [row["folder_id"] for row in client.get(QUEUE).json()["waiting"]] == [other.name]
+        assert site.source.exists()
+
+
 def test_remove_and_swap_waiting_only(app, client, site, monkeypatch):
     folders = [site.source, make_folder(site, "B"), make_folder(site, "C")]
     with dispatcher(app, monkeypatch, paused=True):
         result = submit(client, *[item(client, path.name) for path in folders]).json()["items"]
         ids = [row["item"]["id"] for row in result]
         headers = post_headers()
-        for direction in ("down", "up"):
+        removed = client.delete(QUEUE + "/" + ids[1], headers=headers)
+        assert removed.status_code == 200
+        assert removed.json()["item"]["state"] == "removed"
+        assert removed.json()["item"]["line"] == "Removed"
+        assert [r["id"] for r in client.get(QUEUE).json()["waiting"]] == [ids[0], ids[2]]
+        for direction, expected in (("down", [ids[2], ids[0]]), ("up", [ids[0], ids[2]])):
             response = client.patch(
                 QUEUE + "/" + ids[0], json={"direction": direction}, headers=headers
             )
             assert response.status_code == 200
-        assert [r["id"] for r in client.get(QUEUE).json()["waiting"]] == ids
+            assert [r["id"] for r in client.get(QUEUE).json()["waiting"]] == expected
+            assert client.get(QUEUE).json()["recent"] == [removed.json()["item"]]
         assert (
             client.patch(
                 QUEUE + "/" + ids[0], json={"direction": "up"}, headers=headers
@@ -227,10 +266,6 @@ def test_remove_and_swap_waiting_only(app, client, site, monkeypatch):
             ).status_code
             == 200
         )
-        removed = client.delete(QUEUE + "/" + ids[1], headers=headers)
-        assert removed.status_code == 200
-        assert removed.json()["item"]["state"] == "removed"
-        assert removed.json()["item"]["line"] == "Removed"
         assert [r["id"] for r in client.get(QUEUE).json()["waiting"]] == [ids[0], ids[2]]
         for method in ("delete", "patch"):
             options = {"json": {"direction": "up"}} if method == "patch" else {}
@@ -329,6 +364,61 @@ def test_failed_claim_commit_does_not_adopt(app, client, site, monkeypatch):
             event.remove(Session, "before_commit", fail_claim)
 
 
+@pytest.mark.parametrize("mutation", ["admit", "remove", "move"])
+def test_failed_write_disables_claims_before_releasing_condition(
+    app, client, site, monkeypatch, mutation
+):
+    folders = [site.source, make_folder(site, "B"), make_folder(site, "C")]
+    bodies = [item(client, path.name) for path in folders]
+    failed = threading.Event()
+    released = []
+
+    def fail_commit(session):
+        # Admission has already flushed its new rows before commit.
+        if any(isinstance(row, ReceiveQueueItem) for row in session.identity_map.values()):
+            failed.set()
+            raise RuntimeError("queue write failed")
+
+    with dispatcher(app, monkeypatch, paused=True) as (worker, release):
+        accepted = submit(client, *bodies[:2]).json()["items"]
+        waiting = [row["item"] for row in accepted]
+
+        class ObservedCondition(threading.Condition):
+            def __exit__(self, *args):
+                # Observe the earliest unlock after the failed write, before a
+                # contender could acquire it. No scheduler timing is required.
+                if failed.is_set() and not released:
+                    released.append((worker.error, worker.available))
+                return super().__exit__(*args)
+
+        worker.condition = ObservedCondition()
+        event.listen(Session, "before_commit", fail_commit)
+        try:
+            path = QUEUE + "/" + waiting[0]["id"]
+            if mutation == "admit":
+                response = submit(client, bodies[2])
+            elif mutation == "remove":
+                response = client.delete(path, headers=post_headers())
+            else:
+                response = client.patch(path, json={"direction": "down"}, headers=post_headers())
+        finally:
+            event.remove(Session, "before_commit", fail_commit)
+        assert response.status_code == 503
+        assert response.json()["detail"] == {
+            "error": "unavailable",
+            "detail": "Queue could not be saved",
+        }
+        assert released == [("Queue could not be saved", False)]
+        release.set()
+        worker.thread.join(10)
+        assert not worker.thread.is_alive()
+        snapshot = client.get(QUEUE).json()
+        assert snapshot["waiting"] == waiting
+        assert snapshot["current"] is None
+        assert snapshot["queue_error"] == "Queue could not be saved"
+        assert all(path.exists() for path in folders)
+
+
 @pytest.mark.parametrize("fault", ["view", "receive", "username", "origin", "media"])
 def test_capability_and_transport_gates_write_nothing(app, client, site, monkeypatch, fault):
     body = item(client, site.source.name)
@@ -402,15 +492,51 @@ def test_protected_folder_refuses_without_mutation(app, client, site, monkeypatc
         assert site.source.exists()
 
 
-def test_restart_requires_this_attempts_delivery_and_preserves_waiting(app, site, monkeypatch):
+def test_restart_requires_this_attempts_delivery_and_preserves_waiting(
+    app, client, site, monkeypatch
+):
     """One restart: exposed unregistered, missing, old same-path, and waiting work."""
-    starts = []
     adopted_source = site.source
-    adopted = adopt.adopt_intake(
-        adopted_source, **site.kwargs(), minted=lambda identifier, started: starts.append(started)
-    )
+    real = adopt.adopt_intake
+    deliveries = []
+
+    def record_delivery(source, **kwargs):
+        result = real(source, **kwargs)
+        deliveries.append(result)
+        return result
+
+    def fail_terminal_write(session):
+        if any(isinstance(row, ReceiveQueueItem) and row.state == "done" for row in session.dirty):
+            raise RuntimeError("terminal write failed after exposure")
+
+    monkeypatch.setattr(adopt, "adopt_intake", record_delivery)
+    with dispatcher(app, monkeypatch):
+        event.listen(Session, "before_commit", fail_terminal_write)
+        try:
+            response = submit(client, item(client, adopted_source.name))
+            assert response.status_code == 202
+            accepted = response.json()["items"][0]["item"]
+            interrupted = wait_for(client, lambda value: value["queue_error"] is not None)
+            assert interrupted["queue_error"] == "Queue could not be saved"
+            assert interrupted["current"]["id"] == accepted["id"]
+            assert interrupted["current"]["state"] == "running"
+            assert interrupted["current"]["intake_id"] is None
+            assert interrupted["recent"] == []
+            assert not adopted_source.exists()
+            assert len(deliveries) == 1
+        finally:
+            event.remove(Session, "before_commit", fail_terminal_write)
+    adopted = deliveries[0]
+    assert (
+        site.landing / adopted.intake_id / "data" / "clip.mov"
+    ).read_bytes() == b"original bytes"
+    streaming = site.landing / "Streaming desk receive"
+    streaming.mkdir()
+    (streaming / ".receiving.json").write_text("{}", encoding="utf-8")
+
+    starts = []
     old_source = make_folder(site, "Old")
-    old = adopt.adopt_intake(
+    old = real(
         old_source, **site.kwargs(), minted=lambda identifier, started: starts.append(started)
     )
     make_folder(site, "Old", b"reused path")
@@ -419,9 +545,8 @@ def test_restart_requires_this_attempts_delivery_and_preserves_waiting(app, site
     now = dt.datetime.now(dt.UTC)
     with Session(site.engine) as session, session.begin():
         for position, source, started in (
-            (1, adopted_source, starts[0]),
             (2, missing, now),
-            (3, old_source, starts[1] + dt.timedelta(seconds=1)),
+            (3, old_source, starts[0] + dt.timedelta(seconds=1)),
         ):
             session.add(
                 ReceiveQueueItem(
@@ -467,7 +592,6 @@ def test_restart_requires_this_attempts_delivery_and_preserves_waiting(app, site
                     artifactclass="original",
                 )
             )
-    real = adopt.adopt_intake
     calls = []
 
     def observe(source, **kwargs):
@@ -485,6 +609,7 @@ def test_restart_requires_this_attempts_delivery_and_preserves_waiting(app, site
         terminal = {row["folder_id"]: row for row in recovered["recent"]}
         assert terminal[adopted_source.name]["state"] == "done"
         assert terminal[adopted_source.name]["intake_id"] == adopted.intake_id
+        assert terminal[adopted_source.name]["id"] == accepted["id"]
         for source in (missing, old_source):
             assert terminal[source.name]["state"] == "failed"
             assert terminal[source.name]["intake_id"] is None
@@ -500,6 +625,46 @@ def test_restart_requires_this_attempts_delivery_and_preserves_waiting(app, site
         assert calls == waiting
         assert missing.exists()
         assert old_source.exists()
+
+
+def test_shutdown_while_claim_waits_for_sqlite_writer(app, client, site, monkeypatch):
+    requested, blocked = threading.Event(), threading.Event()
+    calls = []
+    real = adopt.adopt_intake
+
+    def observe(source, **kwargs):
+        calls.append(source)
+        return real(source, **kwargs)
+
+    monkeypatch.setattr(adopt, "adopt_intake", observe)
+    with dispatcher(app, monkeypatch, paused=True) as (worker, release):
+        worker.stop_requested = requested.is_set
+        accepted = submit(client, item(client, site.source.name)).json()["items"][0]["item"]
+
+        def waiting_for_writer(connection, cursor, statement, parameters, context, many):
+            if threading.current_thread() is worker.thread and statement == "BEGIN IMMEDIATE":
+                blocked.set()
+
+        with site.engine.connect() as blocker:
+            blocker.exec_driver_sql("BEGIN IMMEDIATE")
+            event.listen(site.engine, "before_cursor_execute", waiting_for_writer)
+            try:
+                release.set()
+                assert blocked.wait(10)
+                requested.set()
+                blocker.rollback()
+                worker.thread.join(10)
+                assert not worker.thread.is_alive(), "stop after acquiring the writer, never wait"
+            finally:
+                blocker.rollback()
+                event.remove(site.engine, "before_cursor_execute", waiting_for_writer)
+        snapshot = client.get(QUEUE).json()
+        assert snapshot["waiting"] == [accepted], "shutdown must leave the unclaimed row waiting"
+        assert snapshot["current"] is None
+        assert snapshot["recent"] == []
+        assert snapshot["queue_error"] is None
+        assert calls == []
+        assert (site.source / "clip.mov").read_bytes() == b"original bytes"
 
 
 def test_shutdown_stops_claims_and_joins_active_adopter(app, client, site, monkeypatch):

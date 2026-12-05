@@ -169,7 +169,7 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
         if code is None:
             active.add(body.folder_id)
     try:
-        with dispatcher.condition:
+        with dispatcher._write_guard():
             dispatcher.require_available()
             with _writer(engine) as session:
                 position = session.scalar(select(func.max(ReceiveQueueItem.position))) or 0
@@ -177,6 +177,8 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
                 for body, name, code in prepared:
                     if _active(session, body.folder_id):
                         code = "already_queued"
+                    elif code == "already_queued":
+                        code = "folder_changed"
                     if code is not None:
                         outcomes.append(_outcome(body.folder_id, code))
                         continue
@@ -209,7 +211,6 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
     except HTTPException:
         raise
     except Exception:
-        dispatcher.save_failed()
         incoming._error(503, "unavailable", _line("queue_save"))
 
 
@@ -259,7 +260,7 @@ def _change(request: Request, identifier: str, direction: str | None) -> dict[st
     receiver(request)
     dispatcher = _dispatcher(request.app)
     try:
-        with dispatcher.condition:
+        with dispatcher._write_guard():
             dispatcher.require_available()
             with _writer(request.app.state.engine) as session:
                 row = session.get(ReceiveQueueItem, identifier)
@@ -291,7 +292,6 @@ def _change(request: Request, identifier: str, direction: str | None) -> dict[st
     except HTTPException:
         raise
     except Exception:
-        dispatcher.save_failed()
         incoming._error(503, "unavailable", _line("queue_save"))
 
 
@@ -327,8 +327,12 @@ def _delivery(engine: Engine, row: ReceiveQueueItem) -> str | None:
             if child.name.startswith(".") or not stat.S_ISDIR(child.lstat().st_mode):
                 continue
             info_path, sentinel_path = child / "bag-info.txt", child / "intake.json"
-            if not all(stat.S_ISREG(path.lstat().st_mode) for path in (info_path, sentinel_path)):
+            try:
+                metadata_modes = [path.lstat().st_mode for path in (info_path, sentinel_path)]
+            except FileNotFoundError:
                 continue
+            if not all(stat.S_ISREG(mode) for mode in metadata_modes):
+                return None
             info = read_bag_info(info_path)
             if info.get("Source-Kind") != "share" or info.get("Source-Ref") != row.source_ref:
                 continue
@@ -370,11 +374,23 @@ class ReceiveDispatcher:
             incoming._error(503, "unavailable", self.error or _line("configuration"))
 
     def save_failed(self) -> None:
-        LOG.exception("Receive queue could not be saved")
         with self.condition:
             self.error = _line("queue_save")
             self.available = False
             self.condition.notify_all()
+        LOG.exception("Receive queue could not be saved")
+
+    @contextmanager
+    def _write_guard(self) -> Iterator[None]:
+        """Disable claims on write failure before releasing the protecting condition."""
+        with self.condition:
+            try:
+                yield
+            except HTTPException:
+                raise
+            except Exception:
+                self.save_failed()
+                raise
 
     def recover(self) -> None:
         with Session(self.engine, expire_on_commit=False) as session:
@@ -424,6 +440,8 @@ class ReceiveDispatcher:
 
     def _claim(self) -> ReceiveQueueItem | None:
         with _writer(self.engine) as session:
+            if self.stopping or self.stop_requested():
+                return None
             row = session.scalar(
                 select(ReceiveQueueItem)
                 .where(ReceiveQueueItem.state == "waiting")
@@ -438,7 +456,7 @@ class ReceiveDispatcher:
     def _observe_start(self, identifier: str, started_at: dt.datetime) -> None:
         # Observe the existing minter; never reserve or publish its intake ID.
         try:
-            with self.condition:
+            with self._write_guard():
                 if self.error is not None:
                     return
                 with _writer(self.engine) as session:
@@ -448,7 +466,7 @@ class ReceiveDispatcher:
                         row.updated_at = incoming._now()
         except Exception:
             # Observation failure stops subsequent claims, not the active mover.
-            self.save_failed()
+            pass
 
     def _execute(self, row: ReceiveQueueItem) -> dict[str, Any]:
         try:
@@ -492,16 +510,17 @@ class ReceiveDispatcher:
     def _run(self) -> None:
         while True:
             try:
-                with self.condition:
+                with self._write_guard():
                     error_before_claim = self.error
                     if self.stopping or self.stop_requested() or error_before_claim is not None:
                         return
                     row = self._claim()
                     if row is None:
+                        if self.stopping or self.stop_requested():
+                            return
                         self.condition.wait()
                         continue
             except Exception:
-                self.save_failed()
                 return
             try:
                 result = self._execute(row)
@@ -509,7 +528,7 @@ class ReceiveDispatcher:
                 LOG.exception("Receive execution failed")
                 result = incoming._post_refusal("adoption_failed")
             try:
-                with self.condition:
+                with self._write_guard():
                     if self.error is not None:
                         return
                     with _writer(self.engine) as session:
@@ -522,7 +541,6 @@ class ReceiveDispatcher:
                         else:
                             self._finish(current, "failed", result.get("code", "refused"), None)
             except Exception:
-                self.save_failed()
                 return
 
 
