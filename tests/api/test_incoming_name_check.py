@@ -16,12 +16,15 @@ from sutradhara.grpc import store as grpc_store
 from sutradhara_receive import read_bag_info
 from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import (
+    assert_failed,
     assert_free,
     folder,
     other_folder,
     post,
+    queue_result,
     receive_body,
     records,
+    short_refusal,
 )
 from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import site as site
@@ -32,8 +35,8 @@ from tests.test_intake_adopt import adopt_template as adopt_template
 LIST = "/api/ui/incoming-folders"
 NAME_TAKEN = {
     "code": "name_taken",
-    "reason": "Another delivery already has this name (capital letters are ignored).",
-    "next_action": "Choose another name.",
+    "reason": "That name is already in use",
+    "next_action": "",
     "problems": [],
     "problem_count": 0,
 }
@@ -45,9 +48,9 @@ def _landed(site):
 
 def _adopt(client, body):
     response = post(client, body)
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["status"] == "adopted", payload
+    assert response.status_code == 202, response.text
+    payload = queue_result(response)
+    assert payload["state"] == "done", payload
     return payload["intake_id"]
 
 
@@ -56,8 +59,8 @@ def _assert_name_taken(client, site, app, body):
     held = len(records(site))
     landed = _landed(site)
     response = post(client, body)
-    assert response.status_code == 200, response.text
-    assert response.json() == {"status": "refused", **incoming._refusal("name_taken")}
+    assert response.status_code == 202, response.text
+    assert_failed(response, "name_taken")
     assert incoming._refusal("name_taken") == NAME_TAKEN
     assert source.is_dir()
     assert _landed(site) == landed
@@ -184,8 +187,8 @@ def test_aborted_desk_receive_and_its_leftover_folder_hold_no_name(client, site,
     child.mkdir()
     (child / ".receiving.json").write_text(json.dumps({"label": "Old Card"}), encoding="utf-8")
     response = post(client, receive_body(client, site, name="old card"))
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "adopted"
+    assert response.status_code == 202, response.text
+    assert queue_result(response)["state"] == "done"
     assert_free(app)
 
 
@@ -198,9 +201,9 @@ def test_effective_name_is_the_trimmed_name_or_the_folders_own(client, site, app
     """T6: an empty name takes the folder's own; spaces around a name are not stored."""
     assert site.source.name == "Finished Folder"
     response = post(client, receive_body(client, site, name=name))
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["status"] == "adopted", payload
+    assert response.status_code == 202, response.text
+    payload = queue_result(response)
+    assert payload["state"] == "done", payload
     package = site.landing / payload["intake_id"]
     assert read_bag_info(package / "bag-info.txt")["Label"] == stored
     assert [event.event for event in _watch(site)] == ["intake-registered"]
@@ -215,8 +218,8 @@ def test_folders_own_name_must_meet_the_naming_rule(client, site, app):
     body = receive_body(client, site, name="")
     held = len(records(site))
     response = post(client, body)
-    assert response.status_code == 200, response.text
-    assert response.json() == {"status": "refused", **incoming._refusal("name_invalid")}
+    assert response.status_code == 202, response.text
+    assert queue_result(response) == short_refusal("name_invalid", body["folder_id"])
     assert site.source.is_dir()
     assert _landed(site) == []
     assert len(records(site)) == held

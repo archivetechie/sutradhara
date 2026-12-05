@@ -27,6 +27,7 @@ from tests.api.test_incoming_routes import (
     detail,
     pin_clock,
     post,
+    queue_result,
     receive_body,
 )
 from tests.api.test_incoming_routes import (
@@ -81,7 +82,7 @@ def test_current_progress_matches_listing(client, site, monkeypatch):
             assert entered.wait(10), "No positive progress update"
             listing = client.get(LIST)
             assert listing.status_code == 200, listing.text
-            snapshot = listing.json()["adoption"]
+            snapshot = queue_result(listing)["adoption"]
             assert snapshot["bytes_done"] > 0
             assert snapshot["bytes_total"] == 14
             with patch.object(
@@ -89,12 +90,14 @@ def test_current_progress_matches_listing(client, site, monkeypatch):
             ):
                 response = client.get(CURRENT)
             assert response.status_code == 200, response.text
-            assert response.json()["adoption"] == snapshot
-            assert dt.datetime.fromisoformat(response.json()["as_of"]).utcoffset() is not None
+            assert queue_result(response)["adoption"] == snapshot
+            assert (
+                dt.datetime.fromisoformat(queue_result(response)["as_of"]).utcoffset() is not None
+            )
         finally:
             release.set()
-    assert holder[0].json()["status"] == "adopted"
-    assert client.get(CURRENT).json()["adoption"] is None
+    assert queue_result(holder[0])["state"] == "done"
+    assert queue_result(client.get(CURRENT))["adoption"] is None
 
 
 def test_current_requires_view(client):

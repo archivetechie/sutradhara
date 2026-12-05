@@ -120,6 +120,24 @@ def main() -> None:
             module.start_registry_sweep_loop, "entered-registry-sweep"
         )
         if module_name == "serve":
+            original_dispatcher_start = module.start_receive_dispatcher
+
+            def start_dispatcher(*args, _start=original_dispatcher_start, **kwargs):
+                dispatcher = _start(*args, **kwargs)
+                mark("receive-dispatcher-started")
+                original_dispatcher_stop = dispatcher.stop
+
+                def stop_dispatcher():
+                    original_dispatcher_stop()
+                    mark(
+                        "receive-dispatcher-joined",
+                        dispatcher.thread is not None and not dispatcher.thread.is_alive(),
+                    )
+
+                dispatcher.stop = stop_dispatcher
+                return dispatcher
+
+            module.start_receive_dispatcher = start_dispatcher
             module.start_incoming_watch_loop = wrap_acquisition(
                 module.start_incoming_watch_loop, "entered-incoming-watch"
             )

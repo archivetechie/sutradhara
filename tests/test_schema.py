@@ -16,6 +16,34 @@ from pathlib import Path
 import pytest
 
 
+def _assert_receive_queue_schema(db):
+    """Both schema paths enforce active uniqueness and valid ordering/state."""
+    assert ("state", "position") in _index_columns(db, "receive_queue_item")
+    assert "WHERE state IN ('waiting','running')" in _index_sql(
+        db, "uq_receive_queue_active_folder"
+    )
+    with sqlite3.connect(db) as connection:
+
+        def insert(identifier, state, position):
+            connection.execute(
+                "INSERT INTO receive_queue_item "
+                "(id,folder_id,name,operator,position,state,code,line,created_at,updated_at,"
+                "source_ref,revision,artifactclass) VALUES (?, 'folder', 'name', 'operator', ?, ?,"
+                "'code','line','2026-12-05','2026-12-05','source','revision','original')",
+                (identifier, position, state),
+            )
+
+        insert("first", "waiting", 1)
+        with pytest.raises(sqlite3.IntegrityError):
+            insert("second", "running", 2)
+        for state, position in (("unknown", 2), ("done", 0), ("done", -1)):
+            with pytest.raises(sqlite3.IntegrityError):
+                insert("invalid", state, position)
+        insert("terminal", "done", 2)
+        connection.execute("UPDATE receive_queue_item SET state='removed' WHERE id='first'")
+        insert("next", "waiting", 3)
+
+
 def _tables(db_path: Path) -> set[str]:
     with sqlite3.connect(db_path) as conn:
         return {row[0] for row in conn.execute("select name from sqlite_master where type='table'")}
@@ -508,10 +536,11 @@ def test_create_all_and_migration_head_have_schema_shape_parity(tmp_path: Path) 
     migration_path = tmp_path / "migration-parity.db"
     repo_root = Path(__file__).resolve().parents[1]
     code = f"""
-from sutradhara.catalog.session import create_all, make_engine
+from sutradhara.catalog.session import create_all, make_engine, reset_all
 
 engine = make_engine("sqlite:///{create_all_path.as_posix()}")
 create_all(engine)
+reset_all(engine)
 engine.dispose()
 """
     subprocess.run([sys.executable, "-c", code], check=True)
@@ -525,6 +554,8 @@ engine.dispose()
     )
 
     assert _schema_signatures(migration_path) == _schema_signatures(create_all_path)
+    _assert_receive_queue_schema(migration_path)
+    _assert_receive_queue_schema(create_all_path)
 
 
 def test_job_kills_migration_defaults_existing_row_and_downgrades(tmp_path: Path) -> None:

@@ -21,6 +21,7 @@ import uvicorn
 from uvicorn.main import STARTUP_FAILURE
 
 from sutradhara.api.app import create_app
+from sutradhara.api.receive_queue import ReceiveDispatcher, start_receive_dispatcher
 from sutradhara.api.routes_incoming import _MAX_DEPTH, _WatchSettings, start_incoming_watch_loop
 from sutradhara.catalog.session import create_all, make_engine
 from sutradhara.cli._server_shutdown import ServerShutdown
@@ -183,10 +184,12 @@ def serve_cmd(
     watch_thread: threading.Thread | None = None
     sock: socket.socket | None = None
     gate = ServerShutdown()
+    dispatcher: ReceiveDispatcher | None = None
+    server: uvicorn.Server | None = None
 
     def run_body() -> None:
         nonlocal parts, sweep_stop, sweep_thread, registry_stop, registry_thread, sock
-        nonlocal watch_stop, watch_thread
+        nonlocal watch_stop, watch_thread, dispatcher, server
         engine = make_engine()
         create_all(engine)
         registry = ConnectedDeviceRegistry()
@@ -218,6 +221,14 @@ def serve_cmd(
             registry=registry,
             grpc_pki_dir=pki_dir,
             grpc_progress_registry=progress_registry,
+        )
+        if gate.check_pending():
+            return
+        dispatcher = start_receive_dispatcher(
+            app,
+            stop_requested=lambda: (
+                gate.stop_requested or (server is not None and server.should_exit)
+            ),
         )
         if gate.check_pending():
             return
@@ -266,47 +277,51 @@ def serve_cmd(
             run_body()
         finally:
             try:
-                if sock is not None:
-                    sock.close()
+                if dispatcher is not None:
+                    dispatcher.stop()
             finally:
                 try:
-                    if sock is not None and api_socket.exists():
-                        api_socket.unlink()
+                    if sock is not None:
+                        sock.close()
                 finally:
                     try:
-                        # Wait for the server to stop before the restore service. The event fires
-                        # once no call is in flight in gRPC's core, which can be before a handler's
-                        # own clean-up has returned; an end that fails after that point is closed
-                        # `lost` by the next instance's recovery.
-                        if parts is not None:
-                            parts.server.stop(grace=5).wait()
+                        if sock is not None and api_socket.exists():
+                            api_socket.unlink()
                     finally:
                         try:
+                            # Wait for the server to stop before the restore service. The event fires
+                            # once no call is in flight in gRPC's core, which can be before a handler's
+                            # own clean-up has returned; an end that fails after that point is closed
+                            # `lost` by the next instance's recovery.
                             if parts is not None:
-                                parts.restore_service.stop()
+                                parts.server.stop(grace=5).wait()
                         finally:
                             try:
-                                if sweep_stop is not None:
-                                    sweep_stop.set()
+                                if parts is not None:
+                                    parts.restore_service.stop()
                             finally:
                                 try:
-                                    if registry_stop is not None:
-                                        registry_stop.set()
+                                    if sweep_stop is not None:
+                                        sweep_stop.set()
                                 finally:
                                     try:
-                                        if watch_stop is not None:
-                                            watch_stop.set()
+                                        if registry_stop is not None:
+                                            registry_stop.set()
                                     finally:
                                         try:
-                                            if sweep_thread is not None:
-                                                sweep_thread.join(timeout=5)
+                                            if watch_stop is not None:
+                                                watch_stop.set()
                                         finally:
                                             try:
-                                                if registry_thread is not None:
-                                                    registry_thread.join(timeout=5)
+                                                if sweep_thread is not None:
+                                                    sweep_thread.join(timeout=5)
                                             finally:
-                                                if watch_thread is not None:
-                                                    watch_thread.join(timeout=5)
+                                                try:
+                                                    if registry_thread is not None:
+                                                        registry_thread.join(timeout=5)
+                                                finally:
+                                                    if watch_thread is not None:
+                                                        watch_thread.join(timeout=5)
         click.echo("stopped: gRPC drained, restore service stopped")
     finally:
         gate.restore()

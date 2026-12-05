@@ -33,7 +33,7 @@ from tests.api.conftest import api_engine as api_engine
 from tests.api.conftest import make_api_app, post_headers
 from tests.api.test_incoming_routes import app as app
 from tests.api.test_incoming_routes import client as client
-from tests.api.test_incoming_routes import folder, post
+from tests.api.test_incoming_routes import folder, post, queue_result, short_refusal
 from tests.api.test_incoming_routes import site as site
 from tests.api.test_receive import _prepare_roots
 from tests.test_grpc_servicer import _Abort, _authorize_receive_intent, _c1_state, _c1_upload
@@ -650,7 +650,6 @@ def test_row144_adoption_entry_matrix(adopt_site, monkeypatch, route, entry):
 
 
 def test_row144_incoming_http_admission(client, site, monkeypatch):
-    from sutradhara.api import routes_incoming as incoming
 
     _bad_source(site.source)
     before = _snapshot(site.source), _snapshot(site.landing)
@@ -677,16 +676,10 @@ def test_row144_incoming_http_admission(client, site, monkeypatch):
             "folder_id": site.source.name,
             "revision": "0" * 64,
             "name": "Named delivery",
-            "idempotency_key": str(uuid4()),
         },
     )
-    assert response.status_code == 200
-    assert response.json() == {
-        "status": "refused",
-        **incoming._refusal(
-            "folder_contents", problems=tuple(sorted(os.fsdecode(name) for name in BAD_NAMES))
-        ),
-    }
+    assert response.status_code == 202
+    assert queue_result(response) == short_refusal("folder_contents", site.source.name)
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
 
@@ -1146,7 +1139,7 @@ def test_row144_planned_grpc_positive(c1_receive, tmp_path, monkeypatch, route):
 
 
 def test_row144_incoming_fifty_name_display_full_count(client, site):
-    """Listing, detail and POST preserve the same capped/redacted refusal contract."""
+    """Listing/detail keep capped diagnostics; POST gives the short per-item refusal."""
     from sutradhara.api import routes_incoming as incoming
     from tests.api.test_incoming_routes import LIST
 
@@ -1171,10 +1164,9 @@ def test_row144_incoming_fifty_name_display_full_count(client, site):
             "folder_id": site.source.name,
             "revision": "0" * 64,
             "name": "Named delivery",
-            "idempotency_key": str(uuid4()),
         },
     )
-    assert response.status_code == 200
-    assert response.json() == {"status": "refused", **expected}
+    assert response.status_code == 202
+    assert queue_result(response) == short_refusal("folder_contents", site.source.name)
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
