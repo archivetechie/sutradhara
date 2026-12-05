@@ -97,6 +97,9 @@ class JobFacts:
     target_key: str | None = None
     param_bundle_id: str | None = None
     excluded_bundle_ids: tuple[str, ...] | None = ()
+    has_selection: bool = False
+    selected_bundle_ids: tuple[str, ...] = ()
+    failed_bundle_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -315,7 +318,7 @@ def _due(member: MemberFacts) -> dt.datetime | None:
 def _overdue(
     facts: CellFacts, member: MemberFacts, now: dt.datetime, *, has_placed_bytes: bool
 ) -> Cell | None:
-    """Require every applicable interval bound; never infer activation from a seal."""
+    """Attribute sweep failures; require interval bounds for unselected work/repairs."""
     candidates: list[JobFacts] = []
     code = "batch_overdue"
     live_claim, _ = _claim(facts, member)
@@ -335,6 +338,19 @@ def _overdue(
                 or member.bundle_id in job.excluded_bundle_ids
             ):
                 continue
+            if member.status == "flushing" and live_claim:
+                continue
+            if job.has_selection:
+                if (
+                    member.bundle_id not in job.selected_bundle_ids
+                    or member.bundle_id not in job.failed_bundle_ids
+                ):
+                    continue
+                # Selection can be size-driven, or precede the flush claim clock.
+                candidates.append(job)
+                continue
+            if job.status != "failed":
+                continue
             if member.status == "open":
                 due = _due(member)
                 if due is None or now <= due:
@@ -342,7 +358,7 @@ def _overdue(
                 if not start > due:
                     continue
             else:
-                if live_claim or member.flushed_at is None:
+                if member.flushed_at is None:
                     continue
                 if not start > utc(member.flushed_at):
                     continue

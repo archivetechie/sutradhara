@@ -62,8 +62,6 @@ def test_cell_product_has_one_class_and_stage() -> None:
             expected = ("fault", "tape_conflict")
         elif status in {"sealed", "flushing"} and copy in {"suspect", "failed"}:
             expected = ("fault", "tape_check_failed")
-        elif (status == "open" and due == "past") or (status == "flushing" and not claim):
-            expected = ("fault", "batch_overdue")
         elif status == "sealed" and repair == "ended-after" and not placed:
             expected = ("fault", "copy_overdue")
         elif placed:
@@ -462,6 +460,25 @@ def test_fr1_unrepresentable_batch_due() -> None:
     cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
     assert cell.kind == "in_batch"
     assert cell.due_at is None
+
+
+@pytest.mark.parametrize("age", [3600, 10**12])
+def test_mb_failed_unrepresentable_batch_due(age: int) -> None:
+    """The failed/no-observation path still needs a representable due instant."""
+    from sutradhara.api import delivery_stage as s
+
+    member = s.MemberFacts(
+        1, "b", "open", opened_at=BASE, max_age_seconds=age, basis=(s.PoolFacts("a", 1),)
+    )
+    job = s.JobFacts(
+        1, "bundle-sweep", "failed", started_at=BASE + dt.timedelta(hours=2), finished_at=NOW
+    )
+    cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
+    assert (cell.kind, cell.code) == (
+        ("in_batch", None) if age == 10**12 else ("fault", "batch_overdue")
+    )
+    if age == 10**12:
+        assert cell.due_at is None
 
 
 def test_overdue_renderer_and_first_failed_issue() -> None:
