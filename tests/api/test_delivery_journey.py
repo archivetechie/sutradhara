@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from sutradhara.catalog.session import locator_key, session_scope
 from sutradhara.catalog.types import BackendKind
 from tests.api.conftest import auth_headers, make_api_app
 from tests.api.test_activity_route import _insert_intake
+from tests.test_intake_adopt import _tree
 from tests.test_occurrence_coverage import _copy, _intake, _item, _member, _receipt
 from tests.test_retention import _add_pool
 
@@ -135,6 +137,82 @@ def _both(client: TestClient, intake_id: str, *, observe: bool = False) -> dict[
         key: detail.json()[key] for key in JOURNEY_KEYS
     }
     return row
+
+
+def _catalogue_snapshot(engine: Engine) -> tuple[str, ...]:
+    """Keep every catalogue row value, including tables outside the intake projection."""
+    with sqlite3.connect(engine.url.database) as connection:
+        return tuple(connection.iterdump())
+
+
+def _receive_events(payload: dict[str, Any]) -> list[str]:
+    """Retain missing and duplicate starts instead of inventing a display time."""
+    return [event["at"] for event in payload["history"] if event["kind"] == "copy_in_started"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "grpc"),
+    [
+        ("share", TIMES[1], None),
+        ("card", TIMES[1], None),
+        ("quarantined", TIMES[1], None),
+        ("unequal-mac", TIMES[1], BASE),
+        ("equal-mac", BASE, BASE),
+        ("empty-mac", None, BASE),
+        ("sentinel-only", None, None),
+        ("neither", None, None),
+        ("empty-quarantined", None, None),
+    ],
+)
+def test_s3_catalogue_receive_start_sources(api_engine, tmp_path, monkeypatch, kind, stored, grpc):
+    """Both catalogue routes project one stored start; gRPC always wins for Mac rows."""
+    identifier = "20261201-ada-s3"
+    root = tmp_path / "landing"
+    child = root / identifier
+    child.mkdir(parents=True)
+    if kind in {"sentinel-only", "empty-quarantined"}:
+        (child / "intake.json").write_text(
+            json.dumps({"intake_id": identifier, "created_at": BASE.isoformat()})
+        )
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(root))
+    with session_scope(api_engine) as session:
+        session.add(
+            Intake(
+                intake_id=identifier,
+                operator="ada",
+                source_kind="card" if kind == "card" or grpc is not None else "share",
+                artifactclass="s-masters",
+                status="quarantined" if "quarantined" in kind else "registered",
+                quarantined_at=TIMES[2] if "quarantined" in kind else None,
+                registered_at=None if "quarantined" in kind else TIMES[2],
+                receive_started_at=stored,
+            )
+        )
+    if grpc is not None:
+        _insert_intake(api_engine, root, intake_id=identifier, created_at=grpc)
+    app = make_api_app(api_engine)
+    app.state.activity_now = TIMES[3]
+    with TestClient(app, headers=auth_headers("viewer")) as client:
+        before = _catalogue_snapshot(api_engine), _tree(root)
+        listing = client.get("/api/ui/intakes").json()["intakes"]
+        detail = client.get(f"/api/ui/intakes/{identifier}").json()
+        activity = client.get("/api/activity").json()["intakes"]
+        after = _catalogue_snapshot(api_engine), _tree(root)
+    starts = {
+        "list": _receive_events(next(row for row in listing if row["intake_id"] == identifier)),
+        "detail": _receive_events(detail),
+    }
+    actual = {
+        route: [dt.datetime.fromisoformat(at) for at in events] for route, events in starts.items()
+    }
+    chosen = grpc if grpc is not None else stored
+    expected = [chosen] if chosen is not None else []
+    print("DELIV_S3_TB", kind, actual, "expected", expected)
+    assert before == after, "catalogue/activity GETs changed stored rows or the delivery tree"
+    if grpc is not None:
+        row = next(row for row in activity if row["intakeId"] == identifier)
+        assert dt.datetime.fromisoformat(row["startedAt"]) == grpc
+    assert actual == {"list": expected, "detail": expected}
 
 
 @pytest.mark.parametrize(
