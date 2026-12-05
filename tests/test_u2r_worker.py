@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -20,7 +25,7 @@ from sutradhara.jobs.models import Job, JobStatus
 from sutradhara.jobs.registry import HandlerNotRegistered
 from sutradhara.jobs.worker import JobWorker
 from sutradhara.share_restore import MISSING, STOPPED
-from sutradhara.share_restore_models import ShareRestoreRequest
+from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
 from tests.api.test_u2r_restore import post
 from tests.api.test_u2r_restore import setup as api_setup
 
@@ -49,10 +54,24 @@ def pair(engine, request):
         ).state
 
 
+def fixed_clock(monkeypatch):
+    instant = dt.datetime(2026, 12, 4, 20, tzinfo=dt.UTC)
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+
+    monkeypatch.setattr(
+        "sutradhara.jobs.handlers.restore_share.dt", SimpleNamespace(datetime=Clock, UTC=dt.UTC)
+    )
+
+
 def test_capacity_order_blocked_reader_progress_and_restore_again(setup, monkeypatch):
     client, engine, _, backend, root = setup
-    monkeypatch.setattr("sutradhara.jobs.handlers.restore_share._today", lambda: "2026-12-05")
+    fixed_clock(monkeypatch)
     first = admitted(client)
+    second = admitted(client, [{"kind": "file", "item_id": 1}])
     entered, release = Event(), Event()
     original = backend.open_materialized_range_chunks
     observations = []
@@ -67,11 +86,26 @@ def test_capacity_order_blocked_reader_progress_and_restore_again(setup, monkeyp
             yield chunks
 
     monkeypatch.setattr(backend, "open_materialized_range_chunks", blocked)
-    worker = JobWorker(engine)
+    worker = JobWorker(engine, config=replace(WorkerConfig.defaults(), executor_workers=2))
+    decided = Event()
+    decisions = []
+    fits = worker.leases.fits
+
+    def observe_lease(required):
+        result = fits(required)
+        if required.get("restore_share") == 1 and worker.leases.leased["restore_share"] == 1:
+            decisions.append(result)
+            decided.set()
+        return result
+
+    monkeypatch.setattr(worker.leases, "fits", observe_lease)
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(worker.drain)
         try:
             assert entered.wait(20)
+            assert decided.wait(20)
+            assert decisions
+            assert not any(decisions)
             live = progress(client, first)
             assert live["state"] == "running"
             assert live["files_done"] == 0
@@ -83,7 +117,6 @@ def test_capacity_order_blocked_reader_progress_and_restore_again(setup, monkeyp
                     "windows": r"\\host\share\team\restored\2026-12-05 Straße Shoot",
                 }
             ]
-            second = admitted(client, [{"kind": "file", "item_id": 1}])
             assert progress(client, second)["state"] == "queued"
             assert progress(client, second)["queue_position"] == 1
         finally:
@@ -253,7 +286,7 @@ def test_sqlite_lock_failure_does_not_replay_publication(setup, monkeypatch):
 
 def test_equal_labels_and_invalid_label_fallback_get_distinct_folders(setup, monkeypatch):
     client, engine, digest, _, _ = setup
-    monkeypatch.setattr("sutradhara.jobs.handlers.restore_share._today", lambda: "2026-12-05")
+    fixed_clock(monkeypatch)
     with session_scope(engine) as session:
         for intake_id, label in (("same", "Straße Shoot"), ("fallback", "../unsafe")):
             session.add(
@@ -301,7 +334,6 @@ def test_capacity_above_one_refused():
 
 def test_terminal_lock_exhaustion_defers_failure_without_handler_replay(setup, monkeypatch):
     import sutradhara.jobs.engine as job_engine
-    import sutradhara.jobs.worker as job_worker
 
     client, engine, _, _, _ = setup
     request = admitted(client, [{"kind": "file", "item_id": 1}])
@@ -315,40 +347,40 @@ def test_terminal_lock_exhaustion_defers_failure_without_handler_replay(setup, m
     monkeypatch.setattr(job_engine, "get_handler", lambda kind: counted)
     injected = []
 
-    def fail_terminal(session):
-        if not injected and any(
-            isinstance(row, Job) and row.status == JobStatus.SUCCEEDED
-            for row in session.identity_map.values()
-        ):
-            injected.append(True)
-            raise OperationalError("test", {}, Exception("database is locked"))
+    def fail_terminal(conn, cursor, statement, params, context, many):
+        if statement.startswith("UPDATE job SET"):
+            status = context.compiled_parameters[0].get("status")
+            if status in {JobStatus.SUCCEEDED, JobStatus.FAILED}:
+                injected.append(status)
+                raise OperationalError(statement, params, Exception("database is locked"))
 
-    persist = job_worker._persist_lock_failure
-    monkeypatch.setattr(job_worker, "_persist_lock_failure", lambda *a: False)
-    event.listen(Session, "before_commit", fail_terminal)
+    event.listen(engine, "before_cursor_execute", fail_terminal)
     worker = JobWorker(engine)
     try:
         outcomes = worker.drain()
     finally:
-        event.remove(Session, "before_commit", fail_terminal)
-    assert injected == [True]
+        event.remove(engine, "before_cursor_execute", fail_terminal)
+    assert injected[0] == JobStatus.SUCCEEDED
+    assert JobStatus.FAILED in injected
     assert calls == [request["job_id"]]
     assert outcomes[0].failure_record_pending
     assert pair(engine, request) == (JobStatus.RUNNING, "running")
-    monkeypatch.setattr(job_worker, "_persist_lock_failure", persist)
     assert worker.drain() == []
     assert pair(engine, request) == (JobStatus.FAILED, "failed")
     assert progress(client, request)["files_done"] == 1
+    assert calls == [request["job_id"]]
 
 
 def test_config_failure_is_public_and_terminal_request_never_executes(setup, monkeypatch):
     client, engine, _, backend, _ = setup
     request = admitted(client, [{"kind": "file", "item_id": 1}])
+    staging = os.environ["SUTRA_RESTORE_STAGING_ROOT"]
     monkeypatch.delenv("SUTRA_RESTORE_STAGING_ROOT")
     JobWorker(engine).drain()
     assert progress(client, request)["error"] == STOPPED
     with session_scope(engine) as session:
         session.get(Job, request["job_id"]).status = JobStatus.PENDING
+    monkeypatch.setenv("SUTRA_RESTORE_STAGING_ROOT", staging)
     monkeypatch.setattr(backend, "read_range", lambda *a: pytest.fail("terminal request read tape"))
     JobWorker(engine).drain()
     assert pair(engine, request) == (JobStatus.FAILED, "failed")
@@ -371,3 +403,193 @@ def test_folder_scope_preserves_case_and_rejects_windows_absolute_paths(setup):
     assert progress(client, request)["files_total"] == 2
     invalid = post(client, [{"kind": "folder", "intake_id": "delivery", "path": "C:/outside"}])
     assert invalid.status_code == 400
+
+
+def test_stage_cleanup_failure_keeps_durable_publication_count(setup, monkeypatch):
+    import errno
+
+    client, engine, _, _, root = setup
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    original = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path.name == "verified":
+            raise OSError(errno.EIO, "stage cleanup failed")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    JobWorker(engine).drain()
+    state = progress(client, request)
+    assert pair(engine, request) == (JobStatus.FAILED, "failed")
+    assert state["files_done"] == 1
+    assert state["bytes_done"] == 24
+    assert state["error"] == STOPPED
+    folder = root.parent.parent / state["output_folders"][0]["relative"]
+    assert (folder / "A/one.mov").read_bytes() == b"original bytes from tape"
+    with session_scope(engine) as session:
+        assert session.scalar(select(ShareRestoreItem)).published is True
+
+
+def fallback_copy(engine):
+    from sutradhara.catalog.models import ArtifactClassPool, AssetLocator, Backend, Copy, Pool
+    from sutradhara.catalog.session import locator_key
+    from sutradhara.catalog.types import BackendKind, BackendTier
+
+    with session_scope(engine) as session:
+        first = session.scalar(select(Copy))
+        locator = session.scalar(select(AssetLocator))
+        backend = Backend(
+            name="fallback", kind=BackendKind.MEMORY, tier=BackendTier.SELF_DESCRIBING
+        )
+        session.add(backend)
+        session.flush()
+        session.add(
+            Pool(
+                id="fallback-pool",
+                backend_id=backend.id,
+                representation=locator.representation,
+            )
+        )
+        session.add(
+            ArtifactClassPool(
+                artifactclass="s-masters", pool_id="fallback-pool", active=True, sort_order=1
+            )
+        )
+        native = {**first.native_locator, "candidate": "fallback"}
+        second = Copy(
+            bundle_id=first.bundle_id,
+            backend_id=backend.id,
+            pool_id="fallback-pool",
+            native_locator=native,
+            native_locator_key=locator_key(native),
+            storage_metadata=first.storage_metadata,
+            integrity_hash=first.integrity_hash,
+            health=first.health,
+            source=first.source,
+        )
+        session.add(second)
+        session.flush()
+        session.add(
+            AssetLocator(
+                logical_asset_hash=locator.logical_asset_hash,
+                pool_id="fallback-pool",
+                copy_id=second.id,
+                bundle_id=locator.bundle_id,
+                native_locator=locator.native_locator,
+                member_path=locator.member_path,
+                representation=locator.representation,
+            )
+        )
+        return first.id
+
+
+def test_damaged_candidate_does_not_lock_catalog_during_fallback(setup, monkeypatch):
+    from sutradhara.backend.port import BackendMediaError
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.types import CopyHealth
+
+    client, engine, _, backend, _ = setup
+    damaged_id = fallback_copy(engine)
+    monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    entered, release = Event(), Event()
+    original = backend.open_materialized_range_chunks
+
+    @contextmanager
+    def damaged_then_blocked(locator, *args, **kwargs):
+        if locator.get("candidate") != "fallback":
+            raise BackendMediaError("damaged first copy")
+        entered.set()
+        assert release.wait(20)
+        with original(locator, *args, **kwargs) as chunks:
+            yield chunks
+
+    # A one-second writer timeout makes a held transaction observable without
+    # waiting for the simulated tape read to finish.
+    def short_timeout(conn, cursor, statement, params, context, many):
+        cursor.execute("PRAGMA busy_timeout=1000")
+
+    event.listen(engine, "before_cursor_execute", short_timeout)
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", damaged_then_blocked)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(JobWorker(engine).drain)
+        try:
+            assert entered.wait(20)
+            second = admitted(client, [{"kind": "file", "item_id": 2}])
+            assert progress(client, second)["state"] == "queued"
+            assert progress(client, request)["files_done"] == 0
+        finally:
+            release.set()
+            event.remove(engine, "before_cursor_execute", short_timeout)
+        outcomes = future.result(timeout=30)
+    assert all(outcome.result.ok for outcome in outcomes), outcomes
+    with session_scope(engine) as session:
+        assert session.get(Copy, damaged_id).health == CopyHealth.SUSPECT
+        receipts = list(
+            session.scalars(select(VerifyReceipt).where(VerifyReceipt.copy_id == damaged_id))
+        )
+        assert len(receipts) == 1
+        assert receipts[0].failure_kind == "media-damage"
+
+
+def test_deferred_health_still_obeys_caller_rollback(setup, monkeypatch, tmp_path):
+    from sutradhara.archive_restore import restore_asset
+    from sutradhara.backend.port import BackendMediaError
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.types import CopyHealth
+    from sutradhara.share_restore import restore_backends
+
+    _, engine, digest, backend, _ = setup
+    damaged_id = fallback_copy(engine)
+    monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
+    original = backend.open_materialized_range_chunks
+
+    @contextmanager
+    def damaged_first(locator, *args, **kwargs):
+        if locator.get("candidate") != "fallback":
+            raise BackendMediaError("damaged first copy")
+        with original(locator, *args, **kwargs) as chunks:
+            yield chunks
+
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", damaged_first)
+    with Session(engine) as session:
+        result = restore_asset(
+            session,
+            asset_hash=digest,
+            artifactclass="s-masters",
+            destination=tmp_path / "restored",
+            backends=restore_backends(session, "s-masters"),
+        )
+        assert result.pool_id == "fallback-pool"
+        assert session.scalar(select(VerifyReceipt)).failure_kind == "media-damage"
+        session.rollback()
+    with Session(engine) as session:
+        assert session.get(Copy, damaged_id).health == CopyHealth.OK
+        assert session.scalar(select(VerifyReceipt)) is None
+
+
+@pytest.mark.parametrize("failures", [1, 5])
+def test_kind_lookup_lock_is_retried_or_projected_to_terminal(setup, monkeypatch, failures):
+    import sutradhara.jobs.worker as job_worker
+
+    client, engine, _, _, _ = setup
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    attempts = []
+
+    class LookupSession(Session):
+        def get(self, *args, **kwargs):
+            attempts.append(True)
+            if len(attempts) <= failures:
+                raise OperationalError("SELECT job", {}, Exception("database is locked"))
+            return super().get(*args, **kwargs)
+
+    monkeypatch.setattr(job_worker, "Session", LookupSession)
+    outcomes = JobWorker(engine).drain()
+    assert len(outcomes) == 1
+    if failures == 1:
+        assert outcomes[0].result.ok
+        assert pair(engine, request) == (JobStatus.SUCCEEDED, "done")
+    else:
+        assert not outcomes[0].result.ok
+        assert pair(engine, request) == (JobStatus.FAILED, "failed")
+        assert progress(client, request)["files_done"] == 0

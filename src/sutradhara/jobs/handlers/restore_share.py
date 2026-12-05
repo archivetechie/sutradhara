@@ -21,6 +21,7 @@ from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.registry import JobContext, JobResult, register_handler
 from sutradhara.share_restore import (
     STOPPED,
+    PublishedCleanupError,
     ShareRestoreError,
     check_eligibility,
     checked_destination,
@@ -177,8 +178,12 @@ def restore_share(ctx: JobContext) -> JobResult:
             destination = folders[intake_id] / relative_path(item["path"])
             request.current_file = item["path"]
             # This commits folder binding and current_file before tape is opened.
+            cleanup_error = None
             with point.window():
-                _read_file(engine, item, destination, folders[intake_id], stage)
+                try:
+                    _read_file(engine, item, destination, folders[intake_id], stage)
+                except PublishedCleanupError as exc:
+                    cleanup_error = exc
             published = session.get(ShareRestoreItem, item["id"])
             if published is None:
                 raise ShareRestoreError(STOPPED)
@@ -187,6 +192,8 @@ def restore_share(ctx: JobContext) -> JobResult:
             request.bytes_done += item["size_bytes"]
             with point.window():
                 pass
+            if cleanup_error is not None:
+                raise cleanup_error
         request.current_file = None
         return JobResult(ok=True, detail="Restore complete")
     except Exception as exc:

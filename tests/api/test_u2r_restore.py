@@ -10,6 +10,7 @@ from sqlalchemy import event, func, select
 
 from sutradhara.api import routes_backup_restore as routes
 from sutradhara.api.app import create_app
+from sutradhara.backend.memory import MemoryBackend
 from sutradhara.catalog.models import IngestItem, Intake
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.jobs.models import Job
@@ -37,9 +38,7 @@ def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("SUTRA_RESTORED_DISPLAY_ROOT", r"\\host\share\team\restored")
     monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Asia/Kolkata")
     with session_scope(engine) as session:
-        digest, backend_id, backend = _seed_archived_asset(
-            session, data=b"original bytes from tape"
-        )
+        digest, _, backend = _seed_archived_asset(session, data=b"original bytes from tape")
         session.add(
             Intake(
                 intake_id="delivery",
@@ -64,7 +63,8 @@ def setup(tmp_path, monkeypatch):
                 )
             )
     monkeypatch.setattr(
-        "sutradhara.cli.archive._restore_backends", lambda *a: {backend_id: backend}
+        "sutradhara.backend.factory.MemoryBackend",
+        lambda name: backend if name == "mem" else MemoryBackend(name),
     )
     with TestClient(create_app(engine)) as client:
         client.headers.update(HEADERS)
@@ -218,15 +218,25 @@ def test_denied_mixed_selection_has_no_rows(setup):
 
 def test_rollback_after_submit_flush_leaves_zero_rows(setup, monkeypatch):
     client, engine, _, _, _ = setup
-    original = routes.submit
+    observed = []
 
-    def rollback(*args, **kwargs):
-        original(*args, **kwargs)
+    def rollback(session):
+        observed.append(
+            tuple(
+                session.scalar(select(func.count()).select_from(model))
+                for model in (ShareRestoreRequest, ShareRestoreItem, Job)
+            )
+        )
         raise ValueError("injected transaction rollback")
 
-    monkeypatch.setattr(routes, "submit", rollback)
-    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 503
-    assert counts(engine) == (0, 0, 0)
+    monkeypatch.setattr(routes, "queue_positions", rollback)
+    assert post(client, [{"kind": "delivery", "intake_id": "delivery"}]).status_code == 503
+    assert observed == [(1, 3, 1)]
+    independent = make_engine(str(engine.url))
+    try:
+        assert counts(independent) == (0, 0, 0)
+    finally:
+        independent.dispose()
 
 
 @pytest.mark.parametrize(
@@ -311,3 +321,90 @@ def test_empty_delivery_and_unavailable_staging_refuse_truthfully(setup, monkeyp
     assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 503
     assert client.get("/api/ui/backup-restores").status_code == 200
     assert counts(engine) == (0, 0, 0)
+
+
+def test_find_redacts_original_paths_and_labels_in_all_responses(setup):
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        session.get(Intake, "delivery").label = "Shoot /srv/private/catalog"
+        session.get(IngestItem, 1).as_received_path = "/srv/private/original.mov"
+    rows = client.get("/api/ui/backup-search").json()["items"]
+    assert rows[0]["path"] == "<path>"
+    assert rows[0]["delivery"] == "Shoot <path>"
+    assert rows[1]["path"] == "AB/two.mov"
+    denied = post(client, [{"kind": "file", "item_id": 1}])
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["paths"] == ["<path>"]
+    assert counts(engine) == (0, 0, 0)
+    admitted = post(client, [{"kind": "file", "item_id": 2}])
+    assert admitted.status_code == 201
+    request_id = admitted.json()["request_id"]
+    with session_scope(engine) as session:
+        record = session.get(ShareRestoreRequest, request_id)
+        assert record.selection_label == "Shoot <path> AB/two.mov"
+        # Older frozen metadata must be safe too, without rewriting stored facts.
+        record.selection_label = "Old /srv/private/label"
+        record.current_file = "/srv/private/old.mov"
+        record.output_folders = [
+            {
+                "relative": "team/restored/ordinary",
+                "windows": r"\\host\share\team\restored\ordinary",
+            }
+        ]
+    detail = client.get("/api/ui/backup-restores/" + request_id).json()
+    recent = client.get("/api/ui/backup-restores").json()["requests"][0]
+    for payload in (detail, recent):
+        assert payload["selection_label"] == "Old <path>"
+        assert payload["current_file"] == "<path>"
+        assert payload["output_folders"] == [
+            {
+                "relative": "team/restored/ordinary",
+                "windows": r"\\host\share\team\restored\ordinary",
+            }
+        ]
+
+
+@pytest.mark.parametrize("kind", ["rem_tape", "plain_disk", "s3"])
+def test_backend_configuration_errors_have_unavailable_envelope(setup, kind):
+    from sutradhara.catalog.models import Backend
+    from sutradhara.catalog.types import BackendKind
+
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        backend = session.scalar(select(Backend))
+        backend.kind = BackendKind(kind)
+        backend.config = {"bucket": 42} if kind == "s3" else {}
+    response = post(client, [{"kind": "file", "item_id": 1}])
+    assert response.status_code == 503
+    assert response.json()["detail"]["error"] == "unavailable"
+    assert set(response.json()) == {"detail"}
+    assert counts(engine) == (0, 0, 0)
+
+
+def test_unmapped_privacy_does_not_suggest_cli(setup):
+    from sutradhara.catalog.models import ArtifactClassPolicyRecord
+    from sutradhara.share_restore import PRIVACY_UNMAPPED
+
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        session.get(ArtifactClassPolicyRecord, "s-masters").hdcache_config = {
+            "enabled": True,
+            "privacy_level": "p4",
+        }
+    response = post(client, [{"kind": "file", "item_id": 1}])
+    assert response.status_code == 409
+    assert response.json()["detail"]["detail"] == PRIVACY_UNMAPPED
+    assert "command" not in response.text
+    assert client.get("/api/ui/backup-search").json()["items"][0]["reason"] == PRIVACY_UNMAPPED
+    assert counts(engine) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("label", [None, ""])
+def test_displayed_fallback_delivery_name_is_searchable(setup, label):
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        session.get(Intake, "delivery").label = label
+    response = client.get("/api/ui/backup-search", params={"q": "DELIVERY"})
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 3
+    assert {row["delivery"] for row in response.json()["items"]} == {"delivery"}

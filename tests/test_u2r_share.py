@@ -13,6 +13,7 @@ from click.testing import CliRunner
 
 from sutradhara import share_restore as share
 from sutradhara.archive_restore import RestoreIntegrityError
+from sutradhara.backend.memory import MemoryBackend
 from sutradhara.catalog.models import LogicalAsset
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.catalog.types import AssetValidity
@@ -40,9 +41,10 @@ def setup(tmp_path, monkeypatch):
         monkeypatch.delenv(key, raising=False)
     for module in ("archive", "virtual"):
         monkeypatch.setattr(f"sutradhara.cli.{module}.make_engine", lambda: engine)
-        monkeypatch.setattr(
-            f"sutradhara.cli.{module}._restore_backends", lambda *a: {backend_id: backend}
-        )
+    monkeypatch.setattr(
+        "sutradhara.backend.factory.MemoryBackend",
+        lambda name: backend if name == "mem" else MemoryBackend(name),
+    )
     yield engine, digest, backend_id, backend, stage
     engine.dispose()
 
@@ -174,7 +176,7 @@ def test_publication_faults_cleanup_and_preserve_existing(setup, tmp_path, monke
         def broken(*args):
             raise OSError(errno.EIO, "copy failed")
 
-        monkeypatch.setattr(share.shutil, "copyfileobj", broken)
+        monkeypatch.setattr(share, "_copy_staged", broken)
     elif fault in {"fsync", "stage-full"}:
         original = os.fsync
 
@@ -186,13 +188,13 @@ def test_publication_faults_cleanup_and_preserve_existing(setup, tmp_path, monke
 
         monkeypatch.setattr(share.os, "fsync", fsync)
     else:
-        original = share.shutil.copyfileobj
+        original = share._copy_staged
 
         def collide(source, destination):
             original(source, destination)
             final.write_bytes(b"winner")
 
-        monkeypatch.setattr(share.shutil, "copyfileobj", collide)
+        monkeypatch.setattr(share, "_copy_staged", collide)
     result = invoke("archive", digest, final)
     assert final.read_bytes() == b"winner" if fault == "race" else not final.exists()
     assert result.exit_code == 1, result.output
@@ -258,3 +260,73 @@ def test_private_console_denial_and_trusted_cli_override(setup, tmp_path, kind):
     result = invoke(kind, digest, final, "--privacy-override", "supervised export")
     assert result.exit_code == 0, (result.output, result.exception)
     assert final.read_bytes() == DATA
+
+
+def test_stored_corruption_from_reader_is_unverified(setup, tmp_path, monkeypatch):
+    from sutradhara.backend.port import BackendStoredCorruptError
+
+    _, digest, _, backend, _ = setup
+
+    @contextmanager
+    def corrupt(*args, **kwargs):
+        raise BackendStoredCorruptError("stored verification failed")
+        yield
+
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", corrupt)
+    result = invoke("archive", digest, tmp_path / "out")
+    assert result.exit_code == 1
+    assert share.UNVERIFIED in result.output
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied", "timeout"])
+def test_actual_s3_reader_only_reports_missing_for_absence(setup, tmp_path, monkeypatch, code):
+    from types import SimpleNamespace
+
+    from botocore.exceptions import ClientError
+    from sqlalchemy import select
+
+    from sutradhara.backend.s3 import S3Backend
+    from sutradhara.catalog.models import Copy
+
+    engine, digest, _, _, _ = setup
+    with session_scope(engine) as session:
+        session.scalar(select(Copy)).native_locator = {"bucket": "test", "key": "object"}
+
+    def get_object(**kwargs):
+        if code == "timeout":
+            raise TimeoutError("test transport timeout")
+        raise ClientError({"Error": {"Code": code}}, "GetObject")
+
+    backend = S3Backend("mem", bucket="test", client=SimpleNamespace(get_object=get_object))
+    monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
+    result = invoke("archive", digest, tmp_path / "out")
+    assert result.exit_code == 1
+    assert (share.MISSING if code == "NoSuchKey" else share.STOPPED) in result.output
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("fault", ["open", "read"])
+def test_stage_read_error_does_not_blame_destination(setup, tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    _, digest, _, _, stage = setup
+    original = Path.open
+
+    def read(*args):
+        raise OSError(errno.EIO, "stage read failed")
+
+    def open_stage(path, *args, **kwargs):
+        if path.name == "verified" and args == ("rb",):
+            if fault == "open":
+                read()
+            return SimpleNamespace(read=read, close=lambda: None)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", open_stage)
+    result = invoke("archive", digest, tmp_path / "out")
+    assert result.exit_code == 1
+    assert share.STOPPED in result.output
+    assert share.DESTINATION_FAILED not in result.output
+    assert not (tmp_path / "out").exists()
+    assert list(stage.iterdir()) == []

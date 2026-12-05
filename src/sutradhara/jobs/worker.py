@@ -308,11 +308,12 @@ def _execute_job(
     Crash recovery still may replay external effects; early writers retain
     their existing transaction and replay semantics.
     """
-    with Session(engine) as lookup:
-        row = lookup.get(Job, job_id)
-        restore_share = row is not None and row.kind == "restore-share"
+    restore_share = False
     for retry in range(len(_LOCK_BACKOFF) + 1):
         try:
+            with Session(engine) as lookup:
+                row = lookup.get(Job, job_id)
+                restore_share = row is not None and row.kind == "restore-share"
             return _execute_job_once(engine, job_id, granted, config)
         except OperationalError as error:
             if not is_sqlite_lock_error(error):

@@ -741,48 +741,59 @@ def restore_asset(
 
     integrity_errors: list[str] = []
     causes: list[BaseException] = []
-    with plan:
-        for member in plan.iter_members():
-            try:
-                with plan.open_member_stream(member) as chunks:
-                    atomic_write_verified_chunks(
-                        chunks,
-                        output_path,
-                        expected_sha256=member.asset_hash,
-                        expected_size_bytes=member.expected_logical_size,
+    # Defer reader-owned writes until all source contexts have closed. In
+    # particular record_media_damage flushes, which must not hold SQLite's
+    # writer slot while the next candidate's tape is read. The caller still
+    # owns commit/rollback; this introduces no reader-side transaction boundary.
+    observations: list[tuple[Copy, LogicalMemberIntegrityError | BackendMediaError]] = []
+    try:
+        with plan:
+            for member in plan.iter_members():
+                try:
+                    with plan.open_member_stream(member) as chunks:
+                        atomic_write_verified_chunks(
+                            chunks,
+                            output_path,
+                            expected_sha256=member.asset_hash,
+                            expected_size_bytes=member.expected_logical_size,
+                        )
+                    return RestoreResult(
+                        asset_hash=asset_hash,
+                        pool_id=member.pool_id,
+                        copy_id=member.copy.id,
+                        output_path=output_path,
+                        size_bytes=member.expected_logical_size,
                     )
-                return RestoreResult(
-                    asset_hash=asset_hash,
-                    pool_id=member.pool_id,
-                    copy_id=member.copy.id,
-                    output_path=output_path,
-                    size_bytes=member.expected_logical_size,
-                )
-            except LogicalMemberIntegrityError as exc:
-                causes.append(exc)
-                member.copy.health = CopyHealth.SUSPECT
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
-            except BackendMediaError as exc:
-                causes.append(exc)
+                except (LogicalMemberIntegrityError, BackendMediaError) as exc:
+                    causes.append(exc)
+                    observations.append((member.copy, exc))
+                    integrity_errors.append(
+                        f"copy id={member.copy.id} pool={member.pool_id}: {exc}"
+                    )
+                    continue
+                except (
+                    ArchiveRestoreError,
+                    BackendError,
+                    StagingError,
+                    ChunkRestoreIntegrityError,
+                ) as exc:
+                    causes.append(exc)
+                    integrity_errors.append(
+                        f"copy id={member.copy.id} pool={member.pool_id}: {exc}"
+                    )
+                    continue
+    finally:
+        for copy, observation in observations:
+            if isinstance(observation, LogicalMemberIntegrityError):
+                copy.health = CopyHealth.SUSPECT
+            else:
                 record_media_damage(
                     session,
-                    member.copy,
-                    detail=str(exc),
+                    copy,
+                    detail=str(observation),
                     source="restore",
                     execution_id=execution_id,
                 )
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
-            except (
-                ArchiveRestoreError,
-                BackendError,
-                StagingError,
-                ChunkRestoreIntegrityError,
-            ) as exc:
-                causes.append(exc)
-                integrity_errors.append(f"copy id={member.copy.id} pool={member.pool_id}: {exc}")
-                continue
 
     if integrity_errors:
         raise RestoreIntegrityError(

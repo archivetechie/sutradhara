@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import errno
 import os
-import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import BinaryIO
 
 from sqlalchemy.orm import Session
 
@@ -34,7 +34,7 @@ from sutradhara.archive_restore import (
     check_asset_restore_allowed,
     restore_asset,
 )
-from sutradhara.backend.port import BackendNotFoundError, StorageBackend
+from sutradhara.backend.port import BackendNotFoundError, BackendStoredCorruptError, StorageBackend
 from sutradhara.catalog.models import LogicalAsset
 from sutradhara.catalog.types import is_content_hash
 from sutradhara.handover_fs import rename_noreplace
@@ -54,10 +54,19 @@ STAGING_FULL = "The staging disk is full"
 DESTINATION_FAILED = "The restored folder cannot be reached"
 EXISTS = "A different file already exists here"
 PRIVATE = "Private: restore by command"
+PRIVACY_UNMAPPED = "Private mapping is not configured. Ask the archive team."
 
 
 class ShareRestoreError(ArchiveRestoreError):
     """A failure with a public message safe for the Find request read model."""
+
+
+class PublishedCleanupError(ShareRestoreError):
+    """Publication succeeded; cleanup failed and must not erase the published fact."""
+
+    def __init__(self, message: str, result: RestoreResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 def restore_backends(session: Session, artifactclass: str) -> dict[int, StorageBackend]:
@@ -106,10 +115,35 @@ def failure_message(error: BaseException, *, destination: bool = False) -> str:
     if isinstance(error, RestoreIntegrityError):
         messages = [failure_message(cause, destination=destination) for cause in error.causes]
         return messages[0] if messages and len(set(messages)) == 1 else STOPPED
-    if isinstance(error, (RestoreSourceUnavailable, BackendNotFoundError)):
+    if isinstance(error, RestoreSourceUnavailable):
         return MISSING
+    if isinstance(error, BackendNotFoundError):
+        cause = error.__cause__
+        if cause is None or isinstance(cause, FileNotFoundError):
+            return MISSING
+        # S3 wraps every object-open failure in BackendNotFoundError. Only a
+        # typed service response identifying absence is positive missing evidence.
+        try:
+            from botocore.exceptions import ClientError  # type: ignore[import-untyped]
+        except ImportError:
+            return STOPPED
+
+        if isinstance(cause, ClientError) and str(cause.response.get("Error", {}).get("Code")) in {
+            "NoSuchKey",
+            "NoSuchBucket",
+            "NotFound",
+            "404",
+        }:
+            return MISSING
+        return STOPPED
     if isinstance(
-        error, (LogicalMemberIntegrityError, StoredMemberIntegrityError, ChunkIntegrityError)
+        error,
+        (
+            LogicalMemberIntegrityError,
+            StoredMemberIntegrityError,
+            ChunkIntegrityError,
+            BackendStoredCorruptError,
+        ),
     ):
         return UNVERIFIED
     if isinstance(error, OSError):
@@ -167,6 +201,8 @@ def check_eligibility(
 
 def eligibility_reason(error: BaseException) -> str:
     """Return a console-safe admission refusal without operator diagnostics."""
+    if isinstance(error, RestoreDenied) and error.denial_kind == "privacy_unmapped":
+        return PRIVACY_UNMAPPED
     if isinstance(error, (RestoreDenied, RestoreSuspectAsset, RestoreRejectedAsset)):
         return PRIVATE
     message = failure_message(error)
@@ -222,6 +258,28 @@ def staging_run() -> Iterator[Path]:
             yield Path(raw)
     except OSError as exc:
         raise ShareRestoreError(failure_message(exc)) from exc
+
+
+def _copy_staged(staged: Path, output: BinaryIO) -> None:
+    """Distinguish local staged-source reads from destination writes."""
+    try:
+        source = staged.open("rb")
+    except OSError as exc:
+        raise ShareRestoreError(failure_message(exc)) from exc
+    try:
+        while True:
+            try:
+                chunk = source.read(1024 * 1024)
+            except OSError as exc:
+                raise ShareRestoreError(failure_message(exc)) from exc
+            if not chunk:
+                break
+            output.write(chunk)
+    finally:
+        try:
+            source.close()
+        except OSError as exc:
+            raise ShareRestoreError(failure_message(exc)) from exc
 
 
 def restore_to_share(
@@ -285,8 +343,8 @@ def restore_to_share(
         final.parent.mkdir(parents=True, exist_ok=True)
         fd, raw = tempfile.mkstemp(prefix=f".{final.name}.", suffix=".tmp", dir=final.parent)
         temporary = Path(raw)
-        with os.fdopen(fd, "wb") as output, staged.open("rb") as source:
-            shutil.copyfileobj(source, output)
+        with os.fdopen(fd, "wb") as output:
+            _copy_staged(staged, output)
             output.flush()
             os.fsync(output.fileno())
         rename_noreplace(temporary, final)
@@ -304,5 +362,7 @@ def restore_to_share(
     try:
         staged.unlink()
     except OSError as exc:
-        raise ShareRestoreError(failure_message(exc)) from exc
+        raise PublishedCleanupError(
+            failure_message(exc), replace(result, output_path=final)
+        ) from exc
     return replace(result, output_path=final)

@@ -20,7 +20,13 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from sutradhara.api.console import iso_utc, raise_console_error, require_view
+from sutradhara.api.console import (
+    iso_utc,
+    raise_console_error,
+    require_view,
+    sanitize_json,
+    sanitize_text,
+)
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_restore import ArchiveRestoreError, RemArchiveExtractor
 from sutradhara.catalog.models import IngestItem, Intake
@@ -127,14 +133,21 @@ def _original_query() -> Any:
 
 def _denial(session: Session, item: IngestItem) -> str | None:
     try:
+        backends = restore_backends(session, item.artifactclass)
+        extractor = RemArchiveExtractor()
+    except Exception as exc:
+        # This boundary only constructs metadata/configuration adapters; no byte
+        # work has begun. Include optional-adapter/config parser failures too.
+        raise ValueError("restore backend configuration is unavailable") from exc
+    try:
         relative_path(item.as_received_path)
         check_eligibility(
             session,
             asset_hash=item.logical_asset_hash,
             artifactclass=item.artifactclass,
             size_bytes=item.size_bytes,
-            backends=restore_backends(session, item.artifactclass),
-            extractor=RemArchiveExtractor(),
+            backends=backends,
+            extractor=extractor,
             identity_or_override=None,
         )
     except (ArchiveRestoreError, RestoreDenied) as exc:
@@ -178,7 +191,9 @@ def search(request: Request) -> dict[str, Any]:
     query = query.where(
         or_(
             func.casefold(IngestItem.as_received_path).like(term, escape="!"),
-            func.casefold(func.coalesce(Intake.label, "")).like(term, escape="!"),
+            func.casefold(func.coalesce(func.nullif(Intake.label, ""), Intake.intake_id)).like(
+                term, escape="!"
+            ),
         )
     )
     if start is not None:
@@ -193,9 +208,9 @@ def search(request: Request) -> dict[str, Any]:
             items.append(
                 {
                     "item_id": item.id,
-                    "intake_id": item.intake_id,
-                    "delivery": label or item.intake_id,
-                    "path": item.as_received_path,
+                    "intake_id": sanitize_text(item.intake_id),
+                    "delivery": sanitize_text(label or item.intake_id),
+                    "path": sanitize_text(item.as_received_path),
                     "size_bytes": item.size_bytes,
                     "restorable": reason is None,
                     "reason": reason,
@@ -288,7 +303,7 @@ async def admit(request: Request) -> dict[str, Any]:
                     "error": "unrestorable",
                     "detail": denied[0][1],
                     "count": len(denied),
-                    "paths": [item.as_received_path for item, _ in denied[:20]],
+                    "paths": [sanitize_text(item.as_received_path) for item, _ in denied[:20]],
                 },
             )
         request_id = str(uuid4())
@@ -303,7 +318,7 @@ async def admit(request: Request) -> dict[str, Any]:
             id=request_id,
             job_id=job.id,
             requested_at=requested_at,
-            selection_label=label,
+            selection_label=sanitize_text(label),
             selections=[{"kind": "file", "item_id": item.id} for item, _ in rows],
             state="queued",
             files_done=0,
@@ -346,7 +361,7 @@ def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str
         "request_id": record.id,
         "job_id": record.job_id,
         "requested_at": iso_utc(record.requested_at),
-        "selection_label": record.selection_label,
+        "selection_label": sanitize_text(record.selection_label),
         "selections": record.selections,
         "state": record.state,
         "queue_position": positions.get(record.job_id) if record.state == "queued" else None,
@@ -354,8 +369,8 @@ def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str
         "files_total": record.files_total,
         "bytes_done": record.bytes_done,
         "bytes_total": record.bytes_total,
-        "current_file": record.current_file,
-        "output_folders": record.output_folders,
+        "current_file": None if record.current_file is None else sanitize_text(record.current_file),
+        "output_folders": sanitize_json(record.output_folders),
         "error": record.error,
     }
 
