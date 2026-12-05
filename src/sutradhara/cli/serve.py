@@ -7,11 +7,14 @@ held by ``DeviceService.Connect``.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import socket
+import sys
 import threading
 from pathlib import Path
+from typing import TextIO
 
 import click
 import uvicorn
@@ -40,6 +43,32 @@ from sutradhara.grpc.server import (
     start_registry_sweep_loop,
     start_sweep_loop,
 )
+
+_INCOMING_WATCH_HANDLER_MARKER = "_sutradhara_incoming_watch_handler"
+
+
+class _IncomingWatchStderrHandler(logging.StreamHandler[TextIO]):
+    """Follow the current stderr, including after a CLI capture context ends."""
+
+    def __init__(self) -> None:
+        logging.Handler.__init__(self)
+
+    @property
+    def stream(self) -> TextIO:  # type: ignore[override]
+        # Like logging's last-resort handler, this stream is intentionally read-only.
+        return sys.stderr
+
+
+def _configure_incoming_watch_logging() -> None:
+    """Keep one journal-visible handler on the watcher logger for this process."""
+    logger = logging.getLogger("sutradhara.api.routes_incoming")
+    logger.setLevel(logging.INFO)
+    if any(getattr(handler, _INCOMING_WATCH_HANDLER_MARKER, False) for handler in logger.handlers):
+        return
+    handler = _IncomingWatchStderrHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    setattr(handler, _INCOMING_WATCH_HANDLER_MARKER, True)
+    logger.addHandler(handler)
 
 
 def _incoming_watch_settings() -> _WatchSettings:
@@ -143,6 +172,7 @@ def serve_cmd(
     if readback_problem is not None:
         raise click.UsageError(readback_problem)
     watch_settings = _incoming_watch_settings()
+    _configure_incoming_watch_logging()
 
     parts: GrpcServerParts | None = None
     sweep_stop: threading.Event | None = None
