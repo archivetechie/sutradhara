@@ -10,7 +10,9 @@
   key bootstrap, and reverse-proxy trust boundary.
 - [Data-model walkthrough](guide-data-model-walkthrough.md) — catalog concepts,
   relationships, and intake source/fixity provenance (ADOPT-1).
-- [CLI reference](reference-cli.md) — operator commands, including ADOPT-1 share
+- [CLI reference](reference-cli.md) — operator commands, local receive and planner
+  UTF-8/Windows admission, complete naming diagnostics, gRPC upload aborts, and
+  adoption's stricter rules and capped HTTP presentation, including ADOPT-1 share
   adoption, its configuration, residue reporting and datamover operator sheet; retention,
   offsite confirmation, revocation, correction surfaces, and server SIGTERM/SIGINT
   cleanup with five-second gRPC grace, completed-stop output and status, and

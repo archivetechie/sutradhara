@@ -760,6 +760,71 @@ pub fn build_package_tar(
     destination: &Path,
     logical_relpath: &str,
 ) -> ReceiveResult<PackageTarResult> {
+    let basename = package_root
+        .file_name()
+        .ok_or_else(|| ReceiveError::new("package has no basename"))?;
+    let basename_bytes = os_str_bytes(basename);
+    let source_name = ReceivableName {
+        display: vec![raw_diagnostic_text(&basename_bytes)],
+        components: vec![basename_bytes],
+        is_file: false,
+    };
+    let mut original = os_str_bytes(basename);
+    original.extend_from_slice(b".tar");
+    let original_name = ReceivableName {
+        display: vec![raw_diagnostic_text(&original)],
+        components: vec![original],
+        is_file: true,
+    };
+    let logical_output = format!("{logical_relpath}.tar");
+    let display: Vec<_> = logical_output.split('/').map(str::to_string).collect();
+    let components = display
+        .iter()
+        .map(|component| {
+            unescape_member_name(component).unwrap_or_else(|_| component.as_bytes().to_vec())
+        })
+        .collect();
+    let logical_name = ReceivableName {
+        components,
+        display,
+        is_file: true,
+    };
+    // The existing destination directory is the placement root. Only the leaf
+    // and missing parent suffix are created here and subject to payload naming.
+    let mut suffix = Vec::new();
+    let mut current = destination;
+    loop {
+        if let Some(name) = current.file_name() {
+            suffix.push(os_str_bytes(name));
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() || parent.is_dir() {
+            break;
+        }
+        current = parent;
+    }
+    suffix.reverse();
+    let destination_name = ReceivableName {
+        display: suffix.iter().map(|raw| escape_member_name(raw)).collect(),
+        components: suffix,
+        is_file: true,
+    };
+    // Preserve all existing output refusals before checking the unsuffixed
+    // directory too. These views do not describe coexisting payload paths.
+    for name in [original_name, logical_name, destination_name, source_name] {
+        check_receivable_names(&[name])?;
+    }
+    write_package_tar_unchecked(package_root, destination, logical_relpath)
+}
+
+/// Serialize already-admitted output; only receive's private temporary path uses this entry.
+fn write_package_tar_unchecked(
+    package_root: &Path,
+    destination: &Path,
+    logical_relpath: &str,
+) -> ReceiveResult<PackageTarResult> {
     let root_metadata = fs::symlink_metadata(package_root)?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         return Err(ReceiveError::new(format!(
@@ -904,8 +969,14 @@ where
     let receive_started = Instant::now();
     let source_root = fs::canonicalize(source)?;
     validate_source_root(&source_root)?;
+    let (entries, rejected) = admit_source(&source_root)?;
+    let source_text = receiving_marker_path(&source_root, "source")?;
+    receiving_marker_path(&canonical_landing_before_creation(landing)?, "landing")?;
     fs::create_dir_all(landing)?;
     let landing_root = fs::canonicalize(landing)?;
+    // Recheck the actual result as well, so an intervening path change cannot
+    // reach json!'s infallible Path serializer with non-UTF-8 bytes.
+    let landing_text = receiving_marker_path(&landing_root, "landing")?;
     validate_landing_relationship(&source_root, &landing_root)?;
     let intake_dir = landing_root.join(&options.intake_id);
     fs::create_dir(&intake_dir)?;
@@ -917,10 +988,10 @@ where
             "canonicalization_version": CANONICALIZATION_VERSION,
             "intake_id": options.intake_id,
             "label": options.label,
-            "landing": landing_root,
+            "landing": landing_text,
             "operator": options.operator,
             "receive_version": RECEIVE_VERSION,
-            "source": source_root,
+            "source": source_text,
             "source_kind": options.source_kind,
             "source_ref": options.source_ref,
             "started_at": options.created_at,
@@ -937,7 +1008,8 @@ where
     )];
     finish_receive(
         FinishReceiveContext {
-            source_root: &source_root,
+            entries,
+            rejected,
             intake_dir: &intake_dir,
             receiving_path: &receiving_path,
             options,
@@ -972,7 +1044,6 @@ where
     A: FnMut(&Path, &[FileReceipt]) -> ReceiveResult<()>,
 {
     let receive_started = Instant::now();
-    fs::create_dir_all(landing)?;
     let landing_root = fs::canonicalize(landing)?;
     let intake_dir = landing_root.join(intake_id);
     if intake_dir.join("intake.json").exists() {
@@ -986,6 +1057,7 @@ where
     let source_root = fs::canonicalize(PathBuf::from(source_text))?;
     validate_source_root(&source_root)?;
     validate_landing_relationship(&source_root, &landing_root)?;
+    let (entries, rejected) = admit_source(&source_root)?;
     let events = vec![format!(
         "resumed intake {intake_id} from {}",
         source_root.display()
@@ -1024,7 +1096,8 @@ where
     };
     finish_receive(
         FinishReceiveContext {
-            source_root: &source_root,
+            entries,
+            rejected,
             intake_dir: &intake_dir,
             receiving_path: &receiving_path,
             options: &resume_options,
@@ -1038,7 +1111,8 @@ where
 }
 
 struct FinishReceiveContext<'a> {
-    source_root: &'a Path,
+    entries: Vec<SourceEntry>,
+    rejected: Vec<RejectedEntry>,
     intake_dir: &'a Path,
     receiving_path: &'a Path,
     options: &'a ReceiveOptions,
@@ -1057,7 +1131,8 @@ where
     A: FnMut(&Path, &[FileReceipt]) -> ReceiveResult<()>,
 {
     let FinishReceiveContext {
-        source_root,
+        entries,
+        rejected,
         intake_dir,
         receiving_path,
         options,
@@ -1066,8 +1141,6 @@ where
         receive_started,
     } = context;
     let mut events = events;
-    let (entries, rejected) = scan_source(source_root)?;
-    check_collisions(&entries)?;
     let data_root = intake_dir.join(DATA_DIR_NAME);
     fs::create_dir_all(&data_root)?;
     if resume {
@@ -1185,9 +1258,7 @@ where
 pub fn plan_payload_units(source: &Path) -> ReceiveResult<PayloadPlan> {
     let source_root = fs::canonicalize(source)?;
     validate_source_root(&source_root)?;
-    let (entries, rejected) = scan_source(&source_root)?;
-    check_collisions(&entries)?;
-    check_windows_names(&entries, &source_root)?;
+    let (entries, rejected) = admit_source(&source_root)?;
     let units = entries
         .iter()
         .map(payload_unit_from_entry)
@@ -1956,13 +2027,165 @@ fn check_collisions(entries: &[SourceEntry]) -> ReceiveResult<()> {
     Ok(())
 }
 
-/// Validate the names that an upload plan would place on the Windows share.
+/// Render original bytes without replacing invalid UTF-8 or reinterpreting a backslash.
+fn raw_diagnostic_text(mut raw: &[u8]) -> String {
+    let mut output = String::new();
+    while !raw.is_empty() {
+        match std::str::from_utf8(raw) {
+            Ok(text) => {
+                output.push_str(text);
+                break;
+            }
+            Err(error) => {
+                let good = error.valid_up_to();
+                if let Ok(text) = std::str::from_utf8(&raw[..good]) {
+                    output.push_str(text);
+                }
+                let bad = error.error_len().unwrap_or(raw.len() - good);
+                for byte in &raw[good..good + bad] {
+                    push_hex_escape(&mut output, *byte);
+                }
+                raw = &raw[good + bad..];
+            }
+        }
+    }
+    printable_windows_name(&output)
+}
+
+/// Adapt a scan using original filesystem bytes, including a root-package basename.
+fn names_from_source(
+    entries: &[SourceEntry],
+    source_root: &Path,
+) -> ReceiveResult<Vec<ReceivableName>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let root_package = entry.source_path == source_root;
+            let mut components: Vec<Vec<u8>> = if root_package {
+                vec![os_str_bytes(source_root.file_name().ok_or_else(|| {
+                    ReceiveError::new("package has no basename")
+                })?)]
+            } else {
+                entry
+                    .source_path
+                    .strip_prefix(source_root)
+                    .map_err(|_| ReceiveError::new("source entry is outside source root"))?
+                    .components()
+                    .map(|part| os_str_bytes(part.as_os_str()))
+                    .collect()
+            };
+            if entry.entry_type == SourceEntryType::Package {
+                if let Some(last) = components.last_mut() {
+                    last.extend_from_slice(b".tar");
+                }
+            }
+            let display = if root_package {
+                components
+                    .iter()
+                    .map(|raw| raw_diagnostic_text(raw))
+                    .collect()
+            } else {
+                entry.relpath.split('/').map(str::to_string).collect()
+            };
+            Ok(ReceivableName {
+                components,
+                display,
+                is_file: true,
+            })
+        })
+        .collect()
+}
+
+/// Scan once, retain collision precedence, then admit all landed names before writes.
+fn admit_source(source_root: &Path) -> ReceiveResult<(Vec<SourceEntry>, Vec<RejectedEntry>)> {
+    if let Some(basename) = source_root.file_name() {
+        let mut raw = os_str_bytes(basename);
+        if is_package_boundary(&raw_diagnostic_text(&raw)) {
+            raw.extend_from_slice(b".tar");
+            check_receivable_names(&[ReceivableName {
+                display: vec![raw_diagnostic_text(&raw)],
+                components: vec![raw],
+                is_file: true,
+            }])?;
+        }
+    }
+    let (entries, rejected) = scan_source(source_root)?;
+    check_collisions(&entries)?;
+    // Supply identity from the output plan; diagnostic spelling is not identity.
+    let planned: Vec<Vec<String>> = entries
+        .iter()
+        .map(|entry| {
+            entry
+                .relpath
+                .split('/')
+                .map(|component| {
+                    unescape_member_name(component)
+                        .ok()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .unwrap_or_else(|| component.to_string())
+                })
+                .collect()
+        })
+        .collect();
+    check_receivable_names_with_identity(
+        &names_from_source(&entries, source_root)?,
+        Some(&planned),
+    )?;
+    Ok((entries, rejected))
+}
+
+/// Original components and their existing planned diagnostic spelling.
+///
+/// Adapters preserve bytes until admission; `is_file` also permits inventories
+/// to describe directories without pretending they are payload files.
+#[derive(Debug, Clone)]
+pub struct ReceivableName {
+    pub components: Vec<Vec<u8>>,
+    pub display: Vec<String>,
+    pub is_file: bool,
+}
+
+/// Admit a complete ordered batch before any destination mutation.
+pub fn check_receivable_names(entries: &[ReceivableName]) -> ReceiveResult<()> {
+    check_receivable_names_with_identity(entries, None)
+}
+
+/// Receive adapters can supply output identity without altering decoded validity.
+fn check_receivable_names_with_identity(
+    entries: &[ReceivableName],
+    collision_components: Option<&[Vec<String>]>,
+) -> ReceiveResult<()> {
+    let errors = receivable_name_errors(entries, true, collision_components)?;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ReceiveError::new(errors.join("\n")))
+    }
+}
+
+/// Keep the direct predicate control independent of the planner's collision pass.
+#[cfg(test)]
 fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveResult<()> {
+    check_receivable_names(&names_from_source(entries, source_root)?)
+}
+
+/// One traversal and Windows predicate set serve full admission and the legacy planner.
+fn receivable_name_errors(
+    entries: &[ReceivableName],
+    strict_utf8: bool,
+    collision_components: Option<&[Vec<String>]>,
+) -> ReceiveResult<Vec<String>> {
     use std::collections::HashMap;
+    let printable: fn(&str) -> String = if strict_utf8 {
+        printable_receivable_name
+    } else {
+        printable_windows_name
+    };
 
     #[derive(Clone, Copy)]
     struct Member<'a> {
         name: &'a str,
+        display: &'a str,
         is_file: bool,
         path_index: usize,
     }
@@ -1974,72 +2197,85 @@ fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveRe
         children: HashMap<&'a str, Directory<'a>>,
     }
 
+    if let Some(planned) = collision_components {
+        if planned.len() != entries.len()
+            || planned
+                .iter()
+                .zip(entries)
+                .any(|(parts, entry)| parts.len() != entry.components.len())
+        {
+            return Err(ReceiveError::new(
+                "invalid receivable-name component adapter",
+            ));
+        }
+    }
     let mut root = Directory::default();
-    let mut first_error = None;
-    let mut offending_paths = 0_usize;
+    let mut errors = Vec::new();
     for (path_index, entry) in entries.iter().enumerate() {
-        let is_root_package = entry.source_path == source_root;
+        if entry.components.len() != entry.display.len() || entry.components.is_empty() {
+            return Err(ReceiveError::new(
+                "invalid receivable-name component adapter",
+            ));
+        }
         let mut parent = &mut root;
-        let mut components = entry.relpath.split('/').peekable();
         let mut path_offends = false;
-        while let Some(component) = components.next() {
-            let is_file = components.peek().is_none();
+        for (index, (raw, component)) in entry.components.iter().zip(&entry.display).enumerate() {
+            let component = component.as_str();
+            // Accepted components are UTF-8. Retain the legacy planner's
+            // spelling only for bytes that full admission already refuses.
+            let decoded = std::str::from_utf8(raw).unwrap_or(component);
+            let collision_name = collision_components
+                .map(|planned| planned[path_index][index].as_str())
+                .unwrap_or(decoded);
+            let is_file = entry.is_file && index + 1 == entry.components.len();
             let member = Member {
-                name: component,
+                name: collision_name,
+                display: component,
                 is_file,
                 path_index,
             };
             // Keep the earliest witness for each fold, even on an offending path.
             let lower = parent
                 .lower
-                .entry(component.to_lowercase())
+                .entry(collision_name.to_lowercase())
                 .or_insert(member);
             let upper = parent
                 .upper
-                .entry(windows_upper_key(component))
+                .entry(windows_upper_key(collision_name))
                 .or_insert(member);
             let collision = [lower, upper]
                 .into_iter()
-                .filter(|prior| prior.name != component || prior.is_file != is_file)
+                .filter(|prior| prior.name != collision_name || prior.is_file != is_file)
                 .min_by_key(|prior| prior.path_index);
 
             if !path_offends
-                && let Some(rule) =
-                    windows_name_violation(component, is_root_package).or_else(|| {
-                        collision.map(|prior| format!(
+                && let Some(rule) = (if strict_utf8 && std::str::from_utf8(raw).is_err() {
+                    Some("is not valid UTF-8".to_string())
+                } else {
+                    windows_name_violation(raw, decoded)
+                })
+                .or_else(|| {
+                    collision.map(|prior| format!(
                     "and \"{}\" in \"{}\" are one name to Windows, which ignores letter case",
-                    printable_windows_name(prior.name),
-                    printable_windows_name(&entries[prior.path_index].relpath),
+                    printable(prior.display),
+                    printable(&entries[prior.path_index].display.join("/")),
                 ))
-                    })
+                })
             {
-                offending_paths += 1;
                 path_offends = true;
-                first_error.get_or_insert_with(|| {
-                    format!(
-                        "cannot receive \"{}\": the name \"{}\" {rule}",
-                        printable_windows_name(&entry.relpath),
-                        printable_windows_name(component),
-                    )
-                });
+                errors.push(format!(
+                    "cannot receive \"{}\": the name \"{}\" {rule}",
+                    printable(&entry.display.join("/")),
+                    printable(component),
+                ));
             }
             if !is_file {
-                parent = parent.children.entry(component).or_default();
+                parent = parent.children.entry(collision_name).or_default();
             }
         }
     }
 
-    let Some(mut message) = first_error else {
-        return Ok(());
-    };
-    match offending_paths - 1 {
-        0 => {}
-        1 => message.push_str("; 1 more path in this source breaks a Windows naming rule too"),
-        n => message.push_str(&format!(
-            "; {n} more paths in this source break Windows naming rules too"
-        )),
-    }
-    Err(ReceiveError::new(message))
+    Ok(errors)
 }
 
 fn windows_upper_key(component: &str) -> String {
@@ -2057,14 +2293,7 @@ fn windows_upper_key(component: &str) -> String {
         .collect()
 }
 
-fn windows_name_violation(component: &str, is_root_package: bool) -> Option<String> {
-    // scan_source copies a root package's basename verbatim, even a literal \x41.
-    let decoded = if is_root_package {
-        None
-    } else {
-        unescape_member_name(component).ok()
-    };
-    let spelled = decoded.as_deref().unwrap_or(component.as_bytes());
+fn windows_name_violation(spelled: &[u8], component: &str) -> Option<String> {
     if spelled.iter().any(u8::is_ascii_control) {
         return Some("contains a control character, which Windows does not allow in a name".into());
     }
@@ -2101,6 +2330,22 @@ fn windows_name_violation(component: &str, is_root_package: bool) -> Option<Stri
         ));
     }
     None
+}
+
+/// A diagnostic is one physical line even when a permitted Unicode separator
+/// shares an entry with a naming defect. This does not reject the separator.
+fn printable_receivable_name(text: &str) -> String {
+    let mut output = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_control() {
+            push_hex_escape(&mut output, ch as u8);
+        } else if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            output.push_str(&format!("\\u{:04x}", ch as u32));
+        } else {
+            output.push(ch);
+        }
+    }
+    output
 }
 
 fn printable_windows_name(text: &str) -> String {
@@ -2177,7 +2422,8 @@ where
     }
     reject_existing_unsupported_destination(&destination)?;
     let temp_path = temp_path_for(&destination)?;
-    let package = match build_package_tar(&entry.source_path, &temp_path, logical_relpath) {
+    let package = match write_package_tar_unchecked(&entry.source_path, &temp_path, logical_relpath)
+    {
         Ok(package) => package,
         Err(error) => {
             let _ = fs::remove_file(&temp_path);
@@ -2713,6 +2959,45 @@ fn is_package_boundary(relpath: &str) -> bool {
     PACKAGE_GLOBS.iter().any(|pattern| {
         let suffix = pattern.strip_prefix('*').unwrap_or(pattern).to_lowercase();
         name.ends_with(&suffix) || whole.ends_with(&suffix)
+    })
+}
+
+/// Resolve existing prefixes and symlinks without creating missing directories.
+/// Resolving each prefix also handles a missing component followed by `..`
+/// and then an existing symlink, whose target must be checked for the marker.
+fn canonical_landing_before_creation(landing: &Path) -> ReceiveResult<PathBuf> {
+    let absolute = if landing.is_absolute() {
+        landing.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(landing)
+    };
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+                match fs::canonicalize(&resolved) {
+                    Ok(canonical) => resolved = canonical,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+        }
+    }
+    Ok(resolved)
+}
+
+/// The existing receiving marker represents its paths as UTF-8 JSON strings.
+fn receiving_marker_path<'a>(path: &'a Path, role: &str) -> ReceiveResult<&'a str> {
+    path.to_str().ok_or_else(|| {
+        ReceiveError::new(format!(
+            "cannot receive: {role} path is not valid UTF-8 for receiving marker"
+        ))
     })
 }
 
@@ -3589,6 +3874,117 @@ fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ROW144 pins the pre-scan name predicate separately from planner collisions.
+    #[test]
+    fn row144_nfc_nfd_direct_name_predicate_accepts() {
+        let temporary = tempfile::tempdir().unwrap();
+        let entries: Vec<_> = ["Café.mov", "Cafe\u{301}.mov"]
+            .into_iter()
+            .map(|name| SourceEntry {
+                source_path: temporary.path().join(name),
+                relpath: name.to_string(),
+                entry_type: SourceEntryType::File,
+                logical_relpath: None,
+            })
+            .collect();
+        check_windows_names(&entries, temporary.path()).unwrap();
+    }
+
+    /// A resumed source must be admitted before any stale payload can be pruned.
+    #[cfg(unix)]
+    #[test]
+    fn row144_native_resume_refuses_without_prune() {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        fn snapshot(root: &Path) -> Vec<(PathBuf, u32, u64, u64, std::time::SystemTime, Vec<u8>)> {
+            fn walk(
+                root: &Path,
+                path: &Path,
+                rows: &mut Vec<(PathBuf, u32, u64, u64, std::time::SystemTime, Vec<u8>)>,
+            ) {
+                let metadata = fs::symlink_metadata(path).unwrap();
+                let bytes = if metadata.is_file() {
+                    fs::read(path).unwrap()
+                } else {
+                    Vec::new()
+                };
+                rows.push((
+                    path.strip_prefix(root).unwrap().to_path_buf(),
+                    metadata.mode(),
+                    metadata.ino(),
+                    metadata.len(),
+                    metadata.modified().unwrap(),
+                    bytes,
+                ));
+                if metadata.is_dir() {
+                    let mut children: Vec<_> = fs::read_dir(path)
+                        .unwrap()
+                        .map(|e| e.unwrap().path())
+                        .collect();
+                    children.sort();
+                    for child in children {
+                        walk(root, &child, rows);
+                    }
+                }
+            }
+            let mut rows = Vec::new();
+            walk(root, root, &mut rows);
+            rows
+        }
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let landing = temporary.path().join("landing");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("00-ordinary.bin"), b"ordinary").unwrap();
+        let options = ReceiveOptions {
+            intake_id: "row144-resume".into(),
+            created_at: "2026-12-05T00:00:00+00:00".into(),
+            bagging_date: "2026-12-05".into(),
+            bagging_timezone: "+00:00".into(),
+            receive_started: "2026-12-05T00:00:00+00:00".into(),
+            source_kind: "card".into(),
+            operator: "op".into(),
+            source_ref: None,
+            artifactclass: "default".into(),
+            label: None,
+            verify: VerifyMode::Staged,
+        };
+        let mut interrupt = |_temporary: &Path, final_path: &Path| {
+            if final_path.file_name() == Some(std::ffi::OsStr::new("00-ordinary.bin")) {
+                Err(ReceiveError::new("row144 deliberate interruption"))
+            } else {
+                Ok(())
+            }
+        };
+        let mut completed = |_data: &Path, _receipts: &[FileReceipt]| Ok(());
+        let error =
+            receive_source_with_hooks(&source, &landing, &options, &mut interrupt, &mut completed)
+                .unwrap_err();
+        assert_eq!(error.to_string(), "row144 deliberate interruption");
+        let intake = landing.join(&options.intake_id);
+        assert!(intake.join(".receiving.json").exists());
+        assert!(!intake.join("intake.json").exists());
+        fs::write(intake.join("data/stale.bin"), b"must not be pruned").unwrap();
+        for raw in [
+            b"back\\slash.bin".as_slice(),
+            b"bad_\xff.bin",
+            b"control_\x01.bin",
+        ] {
+            fs::write(source.join(std::ffi::OsStr::from_bytes(raw)), b"refused").unwrap();
+        }
+        let before = (snapshot(&source), snapshot(&landing));
+        let error = resume_receive_source(&landing, &options.intake_id, &options)
+            .expect_err("resumed source accepted bad names");
+        assert_eq!(
+            error.to_string(),
+            concat!(
+                "cannot receive \"back\\\\slash.bin\": the name \"back\\\\slash.bin\" contains \"\\\", which Windows does not allow in a name\n",
+                "cannot receive \"bad_\\xff.bin\": the name \"bad_\\xff.bin\" is not valid UTF-8\n",
+                "cannot receive \"control_\\x01.bin\": the name \"control_\\x01.bin\" contains a control character, which Windows does not allow in a name"
+            )
+        );
+        assert_eq!((snapshot(&source), snapshot(&landing)), before);
+    }
 
     #[test]
     fn slug_operator_matches_python_shape() {

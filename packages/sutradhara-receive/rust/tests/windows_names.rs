@@ -1,8 +1,15 @@
 #![cfg(unix)]
 //! Exercise Windows destination-name checks through the public upload planner.
 
-use std::{fs, os::unix::fs::symlink, path::Path};
-use sutradhara_receive::{RejectedEntry, plan_payload_units};
+use std::{
+    ffi::OsStr,
+    fs,
+    os::unix::{ffi::OsStrExt, fs::symlink},
+    path::Path,
+};
+use sutradhara_receive::{
+    ReceivableName, RejectedEntry, check_receivable_names, escape_member_name, plan_payload_units,
+};
 use tempfile::{TempDir, tempdir};
 
 fn source(files: &[&str]) -> TempDir {
@@ -36,6 +43,82 @@ fn assert_rule(root: &Path, path: &str, component: &str, rule: &str) {
         refusal(root),
         format!("cannot receive \"{path}\": the name \"{component}\" {rule}")
     );
+}
+
+/// Pin direct admission and the production planner against the same immutable table.
+#[test]
+fn row144_name_table() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("data/receivable_names.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let names: Vec<_> = case["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| {
+                let hex = value.as_str().unwrap();
+                let raw: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                let components: Vec<Vec<u8>> = raw
+                    .split(|byte| *byte == b'/')
+                    .map(|part| part.to_vec())
+                    .collect();
+                ReceivableName {
+                    display: components
+                        .iter()
+                        .map(|part| escape_member_name(part))
+                        .collect(),
+                    components,
+                    is_file: true,
+                }
+            })
+            .collect();
+        let source = tempdir().unwrap();
+        for name in &names {
+            let mut path = source.path().to_path_buf();
+            for component in &name.components {
+                path.push(OsStr::from_bytes(component));
+            }
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"table payload").unwrap();
+        }
+        let planned = plan_payload_units(source.path());
+        if case["planner_verdict"] == "accept" {
+            planned.unwrap_or_else(|error| panic!("{} planner: {error}", case["id"]));
+        } else {
+            let message = planned.unwrap_err().to_string();
+            if let Some(prefix) = case["planner_error_prefix"].as_str() {
+                assert!(message.starts_with(prefix), "{}: {message}", case["id"]);
+            } else {
+                let lines: Vec<_> = case["lines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|line| line.as_str().unwrap())
+                    .collect();
+                assert_eq!(message, lines.join("\n"), "{} planner", case["id"]);
+            }
+        }
+        let result = check_receivable_names(&names);
+        if case["verdict"] == "accept" {
+            result.unwrap_or_else(|error| panic!("{}: {error}", case["id"]));
+        } else {
+            let lines: Vec<_> = case["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line.as_str().unwrap())
+                .collect();
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                lines.join("\n"),
+                "{}",
+                case["id"]
+            );
+        }
+    }
 }
 
 #[test]
@@ -270,14 +353,14 @@ fn w8_first_path_and_count() {
     let message = refusal(root.path());
     assert_eq!(
         message,
-        "cannot receive \"a?.mov\": the name \"a?.mov\" contains \"?\", which Windows does not allow in a name; 2 more paths in this source break Windows naming rules too"
+        "cannot receive \"a?.mov\": the name \"a?.mov\" contains \"?\", which Windows does not allow in a name\ncannot receive \"b:1.mov\": the name \"b:1.mov\" contains \":\", which Windows does not allow in a name\ncannot receive \"c*.mov\": the name \"c*.mov\" contains \"*\", which Windows does not allow in a name"
     );
     assert!(!message.contains(root.path().to_str().unwrap()));
 
     let root = source(&["Reel1/a.mov", "reel1/b.mov", "reel1/c.mov"]);
     assert_eq!(
         refusal(root.path()),
-        "cannot receive \"reel1/b.mov\": the name \"reel1\" and \"Reel1\" in \"Reel1/a.mov\" are one name to Windows, which ignores letter case; 1 more path in this source breaks a Windows naming rule too"
+        "cannot receive \"reel1/b.mov\": the name \"reel1\" and \"Reel1\" in \"Reel1/a.mov\" are one name to Windows, which ignores letter case\ncannot receive \"reel1/c.mov\": the name \"reel1\" and \"Reel1\" in \"Reel1/a.mov\" are one name to Windows, which ignores letter case"
     );
 
     // The first path already offends. Its parent must still provide the
@@ -285,7 +368,7 @@ fn w8_first_path_and_count() {
     let root = source(&["Reel/a?:.mov", "reel/b.mov"]);
     assert_eq!(
         refusal(root.path()),
-        "cannot receive \"Reel/a?:.mov\": the name \"a?:.mov\" contains \"?\", which Windows does not allow in a name; 1 more path in this source breaks a Windows naming rule too"
+        "cannot receive \"Reel/a?:.mov\": the name \"a?:.mov\" contains \"?\", which Windows does not allow in a name\ncannot receive \"reel/b.mov\": the name \"reel\" and \"Reel\" in \"Reel/a?:.mov\" are one name to Windows, which ignores letter case"
     );
 }
 

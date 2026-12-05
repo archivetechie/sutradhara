@@ -51,7 +51,8 @@ from sutradhara_receive import (
     canonicalize_manifest_path,
     safe_payload_path,
 )
-from sutradhara_receive.core import _landing_entry_exists, mint_intake_id
+from sutradhara_receive.core import _check_receivable_names, _landing_entry_exists, mint_intake_id
+from sutradhara_receive.member_name import unescape_member_name
 
 LOG = logging.getLogger(__name__)
 LEASE_LOST_DETAIL = "source lease lost during upload"
@@ -201,6 +202,15 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             row = self._owned_row(first.intake_id, context)
             if row.state != "streaming":
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
+            # Judge decoded bytes before creating a temporary or consuming more chunks.
+            display = tuple(relpath.split("/"))
+            try:
+                _check_receivable_names(
+                    [(tuple(unescape_member_name(part) for part in display), display, True)]
+                )
+            except ReceiveError as exc:
+                self.AbortIntake(intake_pb2.AbortIntakeRequest(intake_id=row.intake_id), context)
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             runtime.in_flight += 1
         try:
             return self._receive_file(row, relpath, first, iterator, runtime, context)

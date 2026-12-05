@@ -635,13 +635,13 @@ def test_receive_escapes_invalid_source_bytes(tmp_path: Path) -> None:
     finally:
         os.close(fd)
 
-    result = receive_source(source, landing=landing, source_kind="drive", operator="op")
-
-    escaped = "bad_\\xff.bin"
-    assert (result.intake_dir / "data" / escaped).read_bytes() == b"legacy"
-    assert read_manifest_sha256(result.manifest_path) == {
-        escaped: hashlib.sha256(b"legacy").hexdigest()
-    }
+    with pytest.raises(ReceiveError) as caught:
+        receive_source(source, landing=landing, source_kind="drive", operator="op")
+    assert str(caught.value) == (
+        r'cannot receive "bad_\xff.bin": the name "bad_\xff.bin" is not valid UTF-8'
+    )
+    assert not landing.exists()
+    assert Path(os.fsdecode(raw_path)).read_bytes() == b"legacy"
 
 
 def test_blocking_receive_detects_corrupt_landed_destination_before_return(tmp_path: Path) -> None:

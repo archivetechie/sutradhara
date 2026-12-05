@@ -1333,7 +1333,7 @@ def test_c2_rollover_size_cli(tmp_path, monkeypatch):
 
 
 def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
-    """Names come from registration; sources retain physical backslash/NFD spelling."""
+    """Receive refuses unsafe names; accepted NFD and direct bags keep archive contracts."""
     from click.testing import CliRunner
 
     from sutradhara.archive_fanout import _customer_manifest_members
@@ -1344,6 +1344,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     )
     from sutradhara.cli.main import cli
     from sutradhara.rem_archive_cli import resolve_rem_bin
+    from sutradhara_receive import ReceiveError, receive_source
     from tests.test_archive_flush_map import _WriteBackend
 
     eng = _c2_cli_catalog(tmp_path, monkeypatch, target=10000)
@@ -1371,10 +1372,23 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
             assert metadata["logical_path"] == original.as_received_path
             assert Path(row.source_path) == Path(original.item_metadata["source_path"])
     awkward = {
-        "back\\slash.bin": b"back",
         "cafe\u0301.bin": b"nfd",
         "nested/plain.bin": b"different",
     }
+    refused_source = tmp_path / "refused-source"
+    refused_source.mkdir()
+    (refused_source / "back\\slash.bin").write_bytes(b"back")
+    refused_landing = tmp_path / "refused-landing"
+    with pytest.raises(ReceiveError) as caught:
+        receive_source(
+            refused_source, landing=refused_landing, source_kind="card", operator="op"
+        )
+    assert str(caught.value) == (
+        r'cannot receive "back\\slash.bin": the name "back\\slash.bin" '
+        r'contains "\", which Windows does not allow in a name'
+    )
+    assert not refused_landing.exists()
+    assert (refused_source / "back\\slash.bin").read_bytes() == b"back"
     awkward_receipts = _c2_register_bag(eng, tmp_path / "awkward", awkward)
     result = CliRunner().invoke(cli, ["archive", "bundle", "enqueue-intake", "awkward"])
     assert result.exit_code == 0, result.output or repr(result.exception)
@@ -1674,6 +1688,23 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(enqueue_module, "stage_and_enqueue_artifact", track_stage)
     for index, control in enumerate(("\t", "\n", "\x7f", "\u0085")):
         identifier = f"controls-{index}"
+        if control != "\u0085":
+            source = tmp_path / identifier
+            source.mkdir()
+            (source / "a-valid").write_bytes(b"valid")
+            (source / f"z{control}bad").write_bytes(b"bad")
+            landing = tmp_path / f"{identifier}-landing"
+            with pytest.raises(ReceiveError) as caught:
+                receive_source(source, landing=landing, source_kind="card", operator="op")
+            name = f"z\\x{ord(control):02x}bad"
+            assert str(caught.value) == (
+                f'cannot receive "{name}": the name "{name}" '
+                "contains a control character, which Windows does not allow in a name"
+            )
+            assert not landing.exists()
+            assert (source / f"z{control}bad").read_bytes() == b"bad"
+            assert appended == []
+            continue
         _c2_register_bag(
             eng, tmp_path / identifier, {"a-valid": b"valid", f"z{control}bad": b"bad"}
         )

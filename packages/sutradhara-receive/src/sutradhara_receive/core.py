@@ -19,6 +19,7 @@ import re
 import secrets
 import shutil
 import stat
+import sys
 import tarfile
 import threading
 import time
@@ -392,6 +393,175 @@ class _PackageTarResult:
     members: tuple[dict[str, Any], ...]
 
 
+def _check_receivable_names(
+    entries: Iterable[tuple[tuple[bytes, ...], tuple[str, ...], bool]],
+) -> None:
+    """Use the shared Rust batch gate, or its sole absent-native twin."""
+    batch = tuple(entries)
+    if _native is not None:
+        try:
+            _native.check_receivable_names(batch)
+        except RuntimeError as exc:
+            raise ReceiveError(str(exc)) from exc
+    else:
+        _check_receivable_names_twin(batch)
+
+
+def _check_receivable_names_twin(
+    entries: Iterable[tuple[tuple[bytes, ...], tuple[str, ...], bool]],
+    *,
+    collision_components: list[tuple[str, ...]] | None = None,
+) -> None:
+    """Absent-native implementation of the byte-preserving Rust admission rule."""
+    batch = tuple(entries)
+    directories: dict[tuple[str, ...], tuple[dict, dict]] = {}
+    errors = []
+    devices = {"CON", "PRN", "AUX", "NUL"} | {
+        prefix + digit for prefix in ("COM", "LPT") for digit in "123456789¹²³"
+    }
+    for path_index, (components, display, entry_is_file) in enumerate(batch):
+        if not components or len(components) != len(display):
+            raise ReceiveError("invalid receivable-name component adapter")
+        decoded = []
+        for raw, component in zip(components, display, strict=True):
+            try:
+                decoded.append(raw.decode("utf-8", "strict"))
+            except UnicodeDecodeError:
+                # Preserve witnesses for components that admission already refuses.
+                decoded.append(component)
+        planned = decoded if collision_components is None else collision_components[path_index]
+        offending = False
+        for index, (raw, component) in enumerate(zip(components, display, strict=True)):
+            name = decoded[index]
+            collision_name = planned[index]
+            is_file = entry_is_file and index + 1 == len(components)
+            lower, upper = directories.setdefault(tuple(planned[:index]), ({}, {}))
+            member = (collision_name, is_file, path_index, component)
+            upper_key = "".join(ch.upper() if len(ch.upper()) == 1 else ch for ch in collision_name)
+            witnesses = (
+                lower.setdefault(collision_name.lower(), member),
+                upper.setdefault(upper_key, member),
+            )
+            collision = min(
+                (prior for prior in witnesses if prior[:2] != member[:2]),
+                key=lambda prior: prior[2],
+                default=None,
+            )
+            if offending:
+                continue
+            rule = None
+            try:
+                raw.decode("utf-8", "strict")
+            except UnicodeDecodeError:
+                rule = "is not valid UTF-8"
+            if rule is None:
+                if any(byte < 32 or byte == 127 for byte in raw):
+                    rule = "contains a control character, which Windows does not allow in a name"
+                else:
+                    reserved = next((byte for byte in raw if byte in b'<>:"\\|?*'), None)
+                    if reserved is not None:
+                        rule = f'contains "{chr(reserved)}", which Windows does not allow in a name'
+            if rule is None:
+                if name.endswith(" "):
+                    rule = "ends with a space, which Windows does not allow"
+                elif name.endswith("."):
+                    rule = "ends with a dot, which Windows does not allow"
+                else:
+                    stem = name.split(".", 1)[0]
+                    ascii_upper = "".join(
+                        chr(ord(ch) - 32) if "a" <= ch <= "z" else ch for ch in stem
+                    )
+                    if ascii_upper in devices:
+                        rule = f'uses the reserved Windows device name "{stem}"'
+                    else:
+                        length = len(name.encode("utf-16-le")) // 2
+                        if length > 255:
+                            rule = f"is {length} UTF-16 code units long, and Windows allows at most 255"
+            if rule is None and collision is not None:
+                _, _, prior_index, prior_display = collision
+                prior_path = _printable_name("/".join(batch[prior_index][1]))
+                rule = (
+                    f'and "{_printable_name(prior_display)}" in "{prior_path}" '
+                    "are one name to Windows, which ignores letter case"
+                )
+            if rule is not None:
+                errors.append(
+                    f'cannot receive "{_printable_name("/".join(display))}": '
+                    f'the name "{_printable_name(component)}" {rule}'
+                )
+                offending = True
+    if errors:
+        raise ReceiveError("\n".join(errors))
+
+
+def _printable_name(text: str) -> str:
+    """Keep diagnostics on one physical line without broadening the naming rule."""
+    return "".join(
+        f"\\x{ord(ch):02x}"
+        if ord(ch) < 32 or ord(ch) == 127
+        else f"\\u{ord(ch):04x}"
+        if unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029"
+        else ch
+        for ch in text
+    )
+
+
+def _raw_name_display(raw: bytes) -> str:
+    """Render undecodable bytes visibly, preserving literal root-package backslashes."""
+    return "".join(
+        f"\\x{ord(ch) - 0xDC00:02x}"
+        if 0xDC80 <= ord(ch) <= 0xDCFF
+        else f"\\x{ord(ch):02x}"
+        if ord(ch) < 32 or ord(ch) == 127
+        else ch
+        for ch in raw.decode("utf-8", "surrogateescape")
+    )
+
+
+def _admit_source(source_root: Path) -> tuple[tuple[_SourceEntry, ...], tuple[RejectedEntry, ...]]:
+    """Scan and check collisions, then admit original bytes before local writes."""
+    entries, rejected = _scan_source(source_root)
+    _check_collisions(entries)
+    batch = []
+    planned_components = []
+    for entry in entries:
+        root_package = entry.source_path == source_root
+        parts = (
+            (source_root.name,)
+            if root_package
+            else entry.source_path.relative_to(source_root).parts
+        )
+        components = [os.fsencode(part) for part in parts]
+        if entry.entry_type == "package":
+            components[-1] += b".tar"
+        display = (
+            tuple(_raw_name_display(raw) for raw in components)
+            if root_package
+            else tuple(entry.relpath.split("/"))
+        )
+        batch.append((tuple(components), display, True))
+        # Identity comes from the actual output plan, independently of diagnostics.
+        planned = []
+        for component in entry.relpath.split("/"):
+            try:
+                planned.append(unescape_member_name(component).decode("utf-8", "strict"))
+            except (MemberNameError, UnicodeError):
+                # Invalid source bytes still reach the shared validity refusal.
+                planned.append(_raw_name_display(os.fsencode(component)))
+        planned_components.append(tuple(planned))
+    if _native is not None:
+        try:
+            _native.admit_source(
+                source_root,
+                [(*name, planned) for name, planned in zip(batch, planned_components, strict=True)],
+            )
+        except RuntimeError as exc:
+            raise ReceiveError(str(exc)) from exc
+    else:
+        _check_receivable_names_twin(batch, collision_components=planned_components)
+    return entries, rejected
+
+
 def receive_source(
     source: Path | str | None,
     *,
@@ -445,8 +615,6 @@ def receive_source(
     created_at = started_at.isoformat()
     date_labels = _bag_date_labels(started_at, zone)
     landing_root = Path(landing).resolve()
-    landing_root.mkdir(parents=True, exist_ok=True)
-    _fsync_dir(landing_root)
 
     events: list[str] = []
     if resume is None:
@@ -455,6 +623,9 @@ def receive_source(
         source_root = Path(source).resolve()
         _validate_source_root(source_root)
         _validate_landing_relationship(source_root, landing_root)
+        regulars, rejected = _admit_source(source_root)
+        landing_root.mkdir(parents=True, exist_ok=True)
+        _fsync_dir(landing_root)
         intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)
         intake_dir = landing_root / intake_id
         intake_dir.mkdir(mode=0o755)
@@ -504,11 +675,10 @@ def receive_source(
                 "Receive-Started": receive_started,
             }
         events.append(f"resumed intake {intake_id} from {source_root}")
+        regulars, rejected = _admit_source(source_root)
 
     data_root = intake_dir / DATA_DIR_NAME
     try:
-        regulars, rejected = _scan_source(source_root)
-        _check_collisions(regulars)
         data_root.mkdir(parents=True, exist_ok=True)
         _fsync_dir(data_root)
         if resume is not None:
@@ -630,15 +800,36 @@ def _receive_source_native(
 
     The id's zone stays the minter's; Rust restores a complete recorded start on resume.
     """
+    if sys.getfilesystemencoding().lower().replace("_", "-") not in {"utf-8", "utf8"}:
+        raise ReceiveError("cannot receive: receive needs a UTF-8 filesystem encoding")
     started_at = now or _utcnow()
     date_labels = _bag_date_labels(started_at, zone)
     landing_root = Path(landing).resolve()
-    landing_root.mkdir(parents=True, exist_ok=True)
-    _fsync_dir(landing_root)
     if resume is None:
         if source is None:
             raise ReceiveError("receive requires SOURCE unless --resume is used")
         source_arg: Path | None = Path(source).resolve()
+        if intake_id_minter is not None:
+            # A custom minter may enumerate the landing. Admit through the
+            # shared bridge before creating it or invoking caller code; Rust
+            # still admits the scan it will actually copy.
+            _validate_source_root(source_arg)
+            _validate_landing_relationship(source_arg, landing_root)
+            try:
+                _native.admit_source(source_arg)
+            except RuntimeError as exc:
+                _raise_native_receive_error(exc)
+            # Rust's marker stores canonical paths as UTF-8 strings. Check the
+            # resolved paths before this wrapper's own mkdir and callback too.
+            for role, path in (("source", source_arg), ("landing", landing_root)):
+                try:
+                    str(path).encode("utf-8", "strict")
+                except UnicodeEncodeError as exc:
+                    raise ReceiveError(
+                        f"cannot receive: {role} path is not valid UTF-8 for receiving marker"
+                    ) from exc
+            landing_root.mkdir(parents=True, exist_ok=True)
+            _fsync_dir(landing_root)
         intake_id = (intake_id_minter or _mint_intake_id)(operator, started_at, landing_root)
     else:
         source_arg = None
@@ -689,8 +880,7 @@ def plan_payload_units(source: Path | str) -> PayloadPlan:
             )
         except RuntimeError as exc:
             _raise_native_receive_error(exc)
-    entries, rejected = _scan_source(source_root)
-    _check_collisions(entries)
+    entries, rejected = _admit_source(source_root)
     units = tuple(_payload_unit_from_entry(entry) for entry in entries)
     return PayloadPlan(units=units, rejected=rejected)
 

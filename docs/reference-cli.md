@@ -74,6 +74,22 @@ Receive SOURCE into a landing share using a sentinel-last filesystem
 contract: payload first, `intake.json` sentinel last, so a directory with a
 sentinel is always complete.
 
+Local receive admits the complete delivery before creating the landing or intake,
+and rechecks a resumed source before pruning its partial payload. Original name
+bytes must be valid UTF-8 and meet the Windows naming rules: no reserved characters,
+ASCII controls or DEL, trailing spaces/dots, reserved device names, oversized UTF-16
+components, or Windows directory/file name conflicts. Refusal lists every offending
+entry on its own line. A canonical path collision takes precedence; correcting it
+allows the next attempt to report the remaining naming defects. These checks are
+unconditional for both verification modes and all local CLI and HTTP entry points.
+Ordinary non-ASCII and NFD names retain their existing canonicalization. Package
+output names are checked; members inside package tar payloads keep their encoding.
+
+Streaming planners apply the same complete-delivery admission before returning a
+plan, so a client can refuse before starting an intake. The gRPC server also checks
+each upload's decoded name before writing its bytes. A naming refusal aborts that
+intake through the normal abort lifecycle, removing any earlier uploaded payload.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--landing DIRECTORY` | required | Landing share where the completed intake directory will appear. |
@@ -145,8 +161,13 @@ creation permissions; adoption changes no source permissions or ownership.
 Preflight refuses symlinks, special files, empty/dir-only sources, nested mounts,
 native package directories, top-level `data` in any case, unreadable members,
 canonical name transformations/collisions, control and line-boundary characters,
-and metadata that cannot survive bag-info normalization. It lists the first 50
-distinct offending paths and the exact remainder. Original basename becomes
+and metadata that cannot survive bag-info normalization. The shared UTF-8/Windows
+name check covers the entire inventory, including directories, before hashing and
+again before moving. Its diagnostic lines are uncapped in the exception and CLI.
+Adoption's separate stricter rules still refuse NFD, C1 controls and Unicode line
+separators; their diagnostics list the first 50 distinct offending paths and the
+exact remainder. Incoming HTTP retains its generic reason/action, full problem
+count and sorted 50-name display cap. Original basename becomes
 `Label`; the absolute original path becomes `Source-Ref`; `Source-Kind` is `share`.
 The minted id must remain a safe hand-over fallback of at most 200 UTF-8 bytes.
 

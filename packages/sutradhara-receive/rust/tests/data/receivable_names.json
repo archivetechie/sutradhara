@@ -1,0 +1,88 @@
+[
+  {
+    "id": "backslash",
+    "entries": [
+      "6261636b5c736c6173682e62696e"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"back\\\\slash.bin\": the name \"back\\\\slash.bin\" contains \"\\\", which Windows does not allow in a name"
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "ascii-control",
+    "entries": [
+      "636f6e74726f6c5f012e62696e"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"control_\\x01.bin\": the name \"control_\\x01.bin\" contains a control character, which Windows does not allow in a name"
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "invalid-utf8",
+    "entries": [
+      "ff"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"\\xff\": the name \"\\xff\" is not valid UTF-8"
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "device",
+    "entries": [
+      "434f4e2e747874"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"CON.txt\": the name \"CON.txt\" uses the reserved Windows device name \"CON\""
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "trailing-dot",
+    "entries": [
+      "636c69702e"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"clip.\": the name \"clip.\" ends with a dot, which Windows does not allow"
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "trailing-space",
+    "entries": [
+      "636c697020"
+    ],
+    "verdict": "refuse",
+    "lines": [
+      "cannot receive \"clip \": the name \"clip \" ends with a space, which Windows does not allow"
+    ],
+    "planner_verdict": "refuse"
+  },
+  {
+    "id": "nfc-nfd",
+    "entries": [
+      "436166c3a92e6d6f76",
+      "43616665cc812e6d6f76"
+    ],
+    "verdict": "accept",
+    "lines": [],
+    "planner_verdict": "refuse",
+    "planner_error_prefix": "canonical receive path collision:"
+  },
+  {
+    "id": "ordinary",
+    "entries": [
+      "6f7264696e6172792e62696e"
+    ],
+    "verdict": "accept",
+    "lines": [],
+    "planner_verdict": "accept"
+  }
+]
