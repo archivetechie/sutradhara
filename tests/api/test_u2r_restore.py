@@ -408,3 +408,46 @@ def test_displayed_fallback_delivery_name_is_searchable(setup, label):
     assert response.status_code == 200
     assert len(response.json()["items"]) == 3
     assert {row["delivery"] for row in response.json()["items"]} == {"delivery"}
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_path_fields_preserve_relative_punctuation_and_redact_absolute(setup, absolute):
+    from sutradhara.catalog.models import LogicalAsset
+    from sutradhara.catalog.types import AssetValidity
+
+    client, engine, digest, _, _ = setup
+    path = "/srv/private/clip.mov" if absolute else "Shoot (1)/clip.mov"
+    shown = "<path>" if absolute else path
+    folders = [
+        {
+            "intake_id": "delivery",
+            "relative": "/srv/private/folder" if absolute else "team/restored/Shoot (2)/part",
+            "windows": r"C:\private\folder"
+            if absolute
+            else r"\\host\share\team\restored\Shoot (2)\part",
+        }
+    ]
+    with session_scope(engine) as session:
+        session.get(IngestItem, 1).as_received_path = path
+    search = client.get("/api/ui/backup-search").json()
+    assert search["items"][0]["path"] == shown
+    response = post(client, [{"kind": "file", "item_id": 2}])
+    assert response.status_code == 201
+    request_id = response.json()["request_id"]
+    with session_scope(engine) as session:
+        session.get(LogicalAsset, digest).validity = AssetValidity.SUSPECT
+        record = session.get(ShareRestoreRequest, request_id)
+        record.current_file = path
+        record.output_folders = folders
+    denied = post(client, [{"kind": "file", "item_id": 1}])
+    assert denied.status_code == 409
+    assert denied.json()["detail"]["paths"] == [shown]
+    detail = client.get("/api/ui/backup-restores/" + request_id).json()
+    recent = client.get("/api/ui/backup-restores").json()["requests"][0]
+    for payload in (detail, recent):
+        assert payload["current_file"] == shown
+        assert payload["output_folders"] == (
+            [{"intake_id": "delivery", "relative": "<path>", "windows": "<path>"}]
+            if absolute
+            else folders
+        )

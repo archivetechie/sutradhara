@@ -593,3 +593,110 @@ def test_kind_lookup_lock_is_retried_or_projected_to_terminal(setup, monkeypatch
         assert not outcomes[0].result.ok
         assert pair(engine, request) == (JobStatus.FAILED, "failed")
         assert progress(client, request)["files_done"] == 0
+
+
+@pytest.mark.parametrize("fault", ["temp-probe", "directory-close"])
+def test_post_publication_cleanup_always_counts_file(setup, monkeypatch, fault):
+    import errno
+
+    from sutradhara import share_restore as share
+
+    client, engine, _, _, root = setup
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    renamed = []
+    rename, unlink, close = share.rename_noreplace, Path.unlink, os.close
+    injected = []
+
+    def published(source, destination):
+        rename(source, destination)
+        renamed.append((source, destination))
+
+    def no_temp_probe(path, *args, **kwargs):
+        if renamed and path == renamed[0][0]:
+            injected.append("temp-probe")
+            raise OSError(errno.EIO, "post-rename temp lookup failed")
+        return unlink(path, *args, **kwargs)
+
+    def close_directory(fd):
+        if (
+            fault == "directory-close"
+            and renamed
+            and not injected
+            and os.readlink(f"/proc/self/fd/{fd}") == str(renamed[0][1].parent)
+        ):
+            close(fd)
+            injected.append("directory-close")
+            raise OSError(errno.EIO, "directory close failed after fsync")
+        return close(fd)
+
+    monkeypatch.setattr(share, "rename_noreplace", published)
+    monkeypatch.setattr(Path, "unlink", no_temp_probe)
+    monkeypatch.setattr(share.os, "close", close_directory)
+    JobWorker(engine).drain()
+    state = progress(client, request)
+    assert state["files_done"] == 1
+    assert state["bytes_done"] == 24
+    assert injected == (["directory-close"] if fault == "directory-close" else [])
+    assert pair(engine, request) == (
+        (JobStatus.FAILED, "failed")
+        if fault == "directory-close"
+        else (JobStatus.SUCCEEDED, "done")
+    )
+    folder = root.parent.parent / state["output_folders"][0]["relative"]
+    assert (folder / "A/one.mov").read_bytes() == b"original bytes from tape"
+    with session_scope(engine) as session:
+        assert session.scalar(select(ShareRestoreItem)).published is True
+
+
+@pytest.mark.parametrize("observation", ["media", "logical"])
+def test_deferred_observation_preserves_concurrent_corrupt_verdict(setup, monkeypatch, observation):
+    from sutradhara.archive_restore import LogicalMemberIntegrityError
+    from sutradhara.backend.port import BackendMediaError
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.session import make_engine
+    from sutradhara.catalog.types import CopyHealth
+
+    client, engine, _, backend, _ = setup
+    damaged_id = fallback_copy(engine)
+    monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    entered, release = Event(), Event()
+    original = backend.open_materialized_range_chunks
+
+    @contextmanager
+    def damaged_then_blocked(locator, *args, **kwargs):
+        if locator.get("candidate") != "fallback":
+            error = BackendMediaError if observation == "media" else LogicalMemberIntegrityError
+            raise error("first candidate failed")
+        entered.set()
+        assert release.wait(20)
+        with original(locator, *args, **kwargs) as chunks:
+            yield chunks
+
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", damaged_then_blocked)
+    independent = make_engine(str(engine.url), busy_timeout=1)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(JobWorker(engine).drain)
+            try:
+                assert entered.wait(20)
+                with session_scope(independent) as verifier:
+                    verifier.get(Copy, damaged_id).health = CopyHealth.CORRUPT
+                with session_scope(independent) as verifier:
+                    assert verifier.get(Copy, damaged_id).health == CopyHealth.CORRUPT
+                assert progress(client, request)["state"] == "running"
+            finally:
+                release.set()
+            outcomes = future.result(timeout=30)
+        assert all(outcome.result.ok for outcome in outcomes), outcomes
+        assert progress(client, request)["files_done"] == 1
+        with session_scope(independent) as verifier:
+            assert verifier.get(Copy, damaged_id).health == CopyHealth.CORRUPT
+            receipts = list(
+                verifier.scalars(select(VerifyReceipt).where(VerifyReceipt.copy_id == damaged_id))
+            )
+            assert [row.failure_kind for row in receipts] == (
+                ["media-damage"] if observation == "media" else []
+            )
+    finally:
+        independent.dispose()

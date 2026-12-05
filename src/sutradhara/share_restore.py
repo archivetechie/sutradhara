@@ -338,6 +338,7 @@ def restore_to_share(
     except Exception as exc:
         raise ShareRestoreError(failure_message(exc)) from exc
     temporary: Path | None = None
+    published = False
     try:
         checked_destination(final, root=bound_root)
         final.parent.mkdir(parents=True, exist_ok=True)
@@ -348,12 +349,18 @@ def restore_to_share(
             output.flush()
             os.fsync(output.fileno())
         rename_noreplace(temporary, final)
+        temporary = None
         directory = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
+            published = True
         finally:
             os.close(directory)
     except Exception as exc:
+        if published:
+            raise PublishedCleanupError(
+                failure_message(exc), replace(result, output_path=final)
+            ) from exc
         raise ShareRestoreError(failure_message(exc, destination=True)) from exc
     finally:
         if temporary is not None:
@@ -361,7 +368,7 @@ def restore_to_share(
                 temporary.unlink()
     try:
         staged.unlink()
-    except OSError as exc:
+    except Exception as exc:
         raise PublishedCleanupError(
             failure_message(exc), replace(result, output_path=final)
         ) from exc

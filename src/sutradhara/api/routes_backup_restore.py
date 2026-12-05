@@ -10,6 +10,7 @@ import datetime as dt
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import PureWindowsPath
 from typing import Any
 from uuid import uuid4
 
@@ -24,7 +25,6 @@ from sutradhara.api.console import (
     iso_utc,
     raise_console_error,
     require_view,
-    sanitize_json,
     sanitize_text,
 )
 from sutradhara.api.identity import parse_identity
@@ -71,6 +71,47 @@ class _FindRoute(APIRoute):
 
 
 router = APIRouter(route_class=_FindRoute)
+
+
+def _relative_display_path(value: str) -> bool:
+    return bool(value) and not (
+        value.startswith(("/", "\\"))
+        or PureWindowsPath(value).drive
+        or ".." in value.replace("\\", "/").split("/")
+        or "\0" in value
+    )
+
+
+def _path_text(value: str) -> str:
+    """Preserve path syntax; free-text redaction is only a fallback for unsafe paths.
+
+    The configured UNC display root is optional (absent by default), as in
+    destination_roots. Progress remains readable if destination config is absent.
+    """
+    if _relative_display_path(value):
+        return value
+    try:
+        _, _, display = destination_roots()
+    except ValueError:
+        display = None
+    if (
+        display is not None
+        and value.startswith(display + "\\")
+        and _relative_display_path(value[len(display) + 1 :])
+    ):
+        return value
+    return sanitize_text(value)
+
+
+def _path_values(value: Any) -> Any:
+    """Render every stored output-folder value using the path-field rule."""
+    if isinstance(value, str):
+        return _path_text(value)
+    if isinstance(value, dict):
+        return {sanitize_text(key): _path_values(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_path_values(item) for item in value]
+    return value
 
 
 def _configured_destination() -> tuple[str, str | None]:
@@ -210,7 +251,7 @@ def search(request: Request) -> dict[str, Any]:
                     "item_id": item.id,
                     "intake_id": sanitize_text(item.intake_id),
                     "delivery": sanitize_text(label or item.intake_id),
-                    "path": sanitize_text(item.as_received_path),
+                    "path": _path_text(item.as_received_path),
                     "size_bytes": item.size_bytes,
                     "restorable": reason is None,
                     "reason": reason,
@@ -303,7 +344,7 @@ async def admit(request: Request) -> dict[str, Any]:
                     "error": "unrestorable",
                     "detail": denied[0][1],
                     "count": len(denied),
-                    "paths": [sanitize_text(item.as_received_path) for item, _ in denied[:20]],
+                    "paths": [_path_text(item.as_received_path) for item, _ in denied[:20]],
                 },
             )
         request_id = str(uuid4())
@@ -369,8 +410,8 @@ def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str
         "files_total": record.files_total,
         "bytes_done": record.bytes_done,
         "bytes_total": record.bytes_total,
-        "current_file": None if record.current_file is None else sanitize_text(record.current_file),
-        "output_folders": sanitize_json(record.output_folders),
+        "current_file": None if record.current_file is None else _path_text(record.current_file),
+        "output_folders": _path_values(record.output_folders),
         "error": record.error,
     }
 

@@ -27,7 +27,7 @@ from typing import IO, Any, BinaryIO, Protocol, cast
 from uuid import uuid4
 
 import zstandard as zstd
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session, joinedload
 from typing_extensions import Buffer
 
@@ -784,8 +784,19 @@ def restore_asset(
                     continue
     finally:
         for copy, observation in observations:
+            # Serialize refresh/application with other writers without committing
+            # or opening a separate transaction. The no-op update takes SQLite's
+            # writer slot only after tape I/O; the caller owns its release.
+            session.execute(
+                update(Copy)
+                .where(Copy.id == copy.id)
+                .values(health=Copy.health)
+                .execution_options(synchronize_session=False)
+            )
+            session.refresh(copy)
             if isinstance(observation, LogicalMemberIntegrityError):
-                copy.health = CopyHealth.SUSPECT
+                if copy.health != CopyHealth.CORRUPT:
+                    copy.health = CopyHealth.SUSPECT
             else:
                 record_media_damage(
                     session,
