@@ -438,10 +438,30 @@ def test_sweep_qualifier_controls(control: str) -> None:
         member = replace(member, max_age_seconds=0)
     elif control == "live-flush":
         member = replace(member, status="flushing", flushed_at=BASE, claimed_by="foreground")
+    elif control == "never-fits":
+        job = replace(job, started_at=NOW, finished_at=NOW)
     cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
     assert cell.kind == (
         "fault" if control == "never-fits" else "writing" if control == "live-flush" else "in_batch"
     )
+    if control == "never-fits":
+        assert cell.code == "batch_overdue"
+        assert cell.time == NOW
+
+
+def test_fr1_unrepresentable_batch_due() -> None:
+    """An overflowing due instant proves no overdue interval."""
+    from sutradhara.api import delivery_stage as s
+
+    member = s.MemberFacts(
+        1, "b", "open", opened_at=BASE, max_age_seconds=10**12, basis=(s.PoolFacts("a", 1),)
+    )
+    job = s.JobFacts(
+        1, "bundle-sweep", "succeeded", started_at=BASE + dt.timedelta(hours=1), finished_at=NOW
+    )
+    cell = s.classify_cell(s.CellFacts(1, "a", 1, members=(member,), jobs=(job,)), NOW)
+    assert cell.kind == "in_batch"
+    assert cell.due_at is None
 
 
 def test_overdue_renderer_and_first_failed_issue() -> None:

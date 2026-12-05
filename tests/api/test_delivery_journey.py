@@ -1186,6 +1186,52 @@ def test_s1_committed_failure_and_receiptless_suspect(
     assert row["tape_checked_at"] is None
 
 
+def test_fr1_repeat_unmeasured_negative_keeps_fault_clock_unknown(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later receiptless check cannot date the original health transition."""
+    from sutradhara.api.delivery_stage import utc
+    from sutradhara.catalog.models import Copy, VerifyReceipt
+    from sutradhara.catalog.types import CopyHealth
+
+    _s1_now(monkeypatch)
+    first = TIMES[4] + dt.timedelta(microseconds=125000)
+    second = TIMES[5] + dt.timedelta(microseconds=250000)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        copy_id = _s1_landed(session, monkeypatch, _s1_bundle(session, item, [pool]), pool).id
+    with session_scope(api_engine) as session:
+        copy = session.get(Copy, copy_id)
+        # These are the two assignments made by an unmeasured negative verify.
+        copy.last_checked_at = first
+        copy.health = CopyHealth.SUSPECT
+        session.flush()
+        session.refresh(copy)
+        assert copy.health == CopyHealth.SUSPECT
+        # Align the real trigger's whole-second stamp to the pinned check,
+        # as in the existing receiptless-fault fixture above.
+        copy.health_changed_at = first.replace(microsecond=0)
+    client = TestClient(make_api_app(api_engine))
+    row = _both(client, "delivery", observe=True)
+    assert row["journey_stage"] == "needs_attention"
+    assert row["attention"]["code"] == "tape_check_failed"
+    assert row["stage_started_at"] == first.isoformat()
+    with session_scope(api_engine) as session:
+        copy = session.get(Copy, copy_id)
+        copy.last_checked_at = second
+        copy.health = CopyHealth.SUSPECT
+    with session_scope(api_engine) as session:
+        copy = session.get(Copy, copy_id)
+        assert utc(copy.health_changed_at) == first.replace(microsecond=0)
+        assert utc(copy.last_checked_at) == second
+        assert session.query(VerifyReceipt).count() == 0
+    row = _both(client, "delivery", observe=True)
+    assert row["journey_stage"] == "needs_attention"
+    assert row["attention"]["code"] == "tape_check_failed"
+    assert row["stage_started_at"] is None
+
+
 @pytest.mark.parametrize("coverage", ["receiptless", "clean", "quarantined"])
 def test_s1_released_wait_current_safety(
     api_engine: Engine, monkeypatch: pytest.MonkeyPatch, coverage: str
@@ -1457,6 +1503,55 @@ def test_s1_sweep_strict_start_routes(
         assert row["stage_started_at"] == TIMES[5].isoformat()
     else:
         assert row["attention"] is None
+
+
+@pytest.mark.parametrize("exclude", ["absent", None, "listed", "invalid-string", 23, [23]])
+def test_fr1_sweep_exclusions(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, exclude: Any
+) -> None:
+    """Null and absent exclusions both allow an overdue sweep witness."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 7200
+        job = _s1_job(
+            session, bundle, status="succeeded", started_at=TIMES[3], finished_at=TIMES[5]
+        )
+        if exclude != "absent":
+            job.params = {"exclude": [bundle.id] if exclude == "listed" else exclude}
+    row = _both(TestClient(make_api_app(api_engine)), "delivery", observe=True)
+    qualifies = exclude is None or exclude == "absent"
+    assert row["journey_stage"] == ("needs_attention" if qualifies else "in_batch")
+    if qualifies:
+        assert row["attention"]["code"] == "batch_overdue"
+        assert row["stage_started_at"] == TIMES[5].isoformat()
+    else:
+        assert row["attention"] is None
+
+
+def test_fr1_unrepresentable_batch_due_routes(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accepted huge age leaves both GETs with an unknown batch due time."""
+    from sutradhara.catalog.models import Bundle
+
+    _s1_now(monkeypatch)
+    with session_scope(api_engine) as session:
+        item = _item(session, _intake(session), "clip.mov")
+        pool = _add_pool(session, artifactclass="original", pool_id="a")
+        member = _s1_bundle(session, item, [pool], status="open")
+        bundle = session.get(Bundle, member.bundle_id)
+        bundle.max_age_seconds = 10**12
+        _s1_job(session, bundle, status="succeeded", started_at=TIMES[3], finished_at=TIMES[5])
+    row = _both(TestClient(make_api_app(api_engine)), "delivery", observe=True)
+    assert row["journey_stage"] == "in_batch"
+    assert row["stage_due_at"] is None
+    assert row["attention"] is None
 
 
 @pytest.mark.parametrize(
@@ -2049,6 +2144,29 @@ def test_s1_ambiguous_cells(
     assert row["stage_started_at"] is row["copy_index"] is row["copy_count"] is None
 
 
+@pytest.mark.parametrize("repair", [False, True])
+@pytest.mark.parametrize("clock", ["no-start", "rollback"])
+def test_fr1_ambiguous_live_work_without_clock(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch, repair: bool, clock: str
+) -> None:
+    """Ambiguity identifies implicated pools without a usable execution clock."""
+    from sqlalchemy import select
+
+    from sutradhara.catalog.models import Bundle
+    from sutradhara.jobs.models import Job
+
+    identifier = _s1_ambiguous(api_engine, monkeypatch, repair=repair)
+    with session_scope(api_engine) as session:
+        job = session.scalar(select(Job).where(Job.status == "running"))
+        bundle = session.scalar(select(Bundle))
+        job.started_at = None if clock == "no-start" else TIMES[5]
+        if not repair:
+            bundle.flushed_at = job.started_at
+    row = _both(TestClient(make_api_app(api_engine)), identifier, observe=True)
+    assert row["journey_stage"] == "writing"
+    assert row["stage_started_at"] is row["copy_index"] is row["copy_count"] is None
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -2084,14 +2202,17 @@ def test_s1_claims_and_basis(
                 monkeypatch,
                 member,
                 pool,
-                job=job,
+                job=None if case == "foreground-reclaimed" else job,
                 job_attempt=0 if case.startswith("prior-") else None,
             )
         if case in {"foreground", "foreground-reclaimed"}:
             bundle.claim_job_id = bundle.claim_job_attempt = None
             bundle.claimed_by = "foreground:1"
             if case == "foreground-reclaimed":
-                bundle.flushed_at = TIMES[4]
+                # The reclaimed command shares the old process identity and
+                # preserves the flush clock; neither identifies this issue.
+                bundle.claimed_by = "test-host:42"
+                assert bundle.flushed_at.replace(tzinfo=dt.UTC) < TIMES[3]
         if case == "dead":
             job.status = "failed"
         if case == "mismatched":
@@ -2109,13 +2230,13 @@ def test_s1_claims_and_basis(
         "waiting_retry" if case in {"dead", "mismatched", "prior-repair"} else "writing"
     )
     attributed = case in {"unknown-basis", "duplicate-basis", "drifted-basis"}
-    assert cells[0].issue_id is not None if attributed else cells[0].issue_id is None
     row = _both(TestClient(make_api_app(api_engine)), "delivery")
     assert row["journey_stage"] == expected_stage
     assert row["copy_index"] is row["copy_count"] is None
     assert row["stage_started_at"] == (
         TIMES[3].isoformat() if attributed or expected_stage == "waiting_retry" else None
     )
+    assert cells[0].issue_id is not None if attributed else cells[0].issue_id is None
     if attributed:
         assert facts[0].members[0].basis is None
 

@@ -303,9 +303,13 @@ def _execution(
 
 
 def _due(member: MemberFacts) -> dt.datetime | None:
+    """Leave the due time unknown when a positive age exceeds datetime's range."""
     if member.max_age_seconds <= 0 or member.opened_at is None:
         return None
-    return utc(member.opened_at) + dt.timedelta(seconds=member.max_age_seconds)
+    try:
+        return utc(member.opened_at) + dt.timedelta(seconds=member.max_age_seconds)
+    except OverflowError:
+        return None
 
 
 def _overdue(
@@ -583,11 +587,10 @@ def classify_cell(facts: CellFacts, now: dt.datetime) -> Cell:
                         copy_count=count,
                     )
                 )
-            elif start is not None and any(
+            elif any(
                 value.bundle_id == member.bundle_id
                 and _pair(facts, value.pool_id, value.backend_id)
                 and value.backend_matches
-                and utc(value.issued_at) >= utc(start)
                 for value in ambiguous
             ):
                 writing.append(_result(facts, "writing", member))

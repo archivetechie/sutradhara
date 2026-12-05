@@ -719,9 +719,13 @@ def _job_facts(job: Job) -> stages.JobFacts:
     params = job.params if isinstance(job.params, dict) else {}
     excluded = params.get("exclude", [])
     exclusions = (
-        tuple(excluded)
-        if isinstance(excluded, list) and all(isinstance(value, str) for value in excluded)
-        else None
+        ()
+        if excluded is None
+        else (
+            tuple(excluded)
+            if isinstance(excluded, list) and all(isinstance(value, str) for value in excluded)
+            else None
+        )
     )
     target = params.get("bundle_id")
     return stages.JobFacts(
@@ -967,7 +971,7 @@ def _load_cell_facts(
             stages.utc(checked)
             if checked is not None
             and stages.utc(checked).replace(microsecond=0)
-            >= stages.utc(copy.health_changed_at).replace(microsecond=0)
+            == stages.utc(copy.health_changed_at).replace(microsecond=0)
             else None
         )
         placement_facts[original, pool_id].append(
