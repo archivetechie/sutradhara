@@ -74,6 +74,17 @@ Receive SOURCE into a landing share using a sentinel-last filesystem
 contract: payload first, `intake.json` sentinel last, so a directory with a
 sentinel is always complete.
 
+Local receive admits the complete delivery before creating the landing or intake,
+and rechecks a resumed source before pruning its partial payload. Original name
+bytes must be valid UTF-8 and meet the Windows naming rules: no reserved characters,
+ASCII controls or DEL, trailing spaces/dots, reserved device names, oversized UTF-16
+components, or Windows directory/file name conflicts. Refusal lists every offending
+entry on its own line. A canonical path collision takes precedence; correcting it
+allows the next attempt to report the remaining naming defects. These checks are
+unconditional for both verification modes and all local CLI and HTTP entry points.
+Ordinary non-ASCII and NFD names retain their existing canonicalization. Package
+output names are checked; members inside package tar payloads keep their encoding.
+
 | Flag | Default | Meaning |
 |---|---|---|
 | `--landing DIRECTORY` | required | Landing share where the completed intake directory will appear. |

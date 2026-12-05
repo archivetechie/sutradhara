@@ -4,6 +4,200 @@
 //! therefore checked against the same public contract that will gate the later
 //! write-side, binary, and PyO3 wheel migration stages.
 
+#[cfg(unix)]
+mod row144 {
+    //! Producer-level refusal evidence, independent of the admission predicate.
+    use super::*;
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::path::PathBuf;
+
+    const MESSAGE: &str = concat!(
+        "cannot receive \"back\\\\slash.bin\": the name \"back\\\\slash.bin\" contains \"\\\", which Windows does not allow in a name\n",
+        "cannot receive \"bad_\\xff.bin\": the name \"bad_\\xff.bin\" is not valid UTF-8\n",
+        "cannot receive \"control_\\x01.bin\": the name \"control_\\x01.bin\" contains a control character, which Windows does not allow in a name"
+    );
+
+    fn bad_source(root: &Path) {
+        fs::create_dir_all(root).unwrap();
+        for raw in [
+            b"00-ordinary.bin".as_slice(),
+            b"back\\slash.bin",
+            b"bad_\xff.bin",
+            b"control_\x01.bin",
+        ] {
+            fs::write(root.join(std::ffi::OsStr::from_bytes(raw)), b"payload").unwrap();
+        }
+    }
+
+    fn snapshot(root: &Path) -> Vec<(PathBuf, u32, u64, u64, SystemTime, Vec<u8>)> {
+        fn walk(
+            root: &Path,
+            path: &Path,
+            rows: &mut Vec<(PathBuf, u32, u64, u64, SystemTime, Vec<u8>)>,
+        ) {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            let bytes = if metadata.is_file() {
+                fs::read(path).unwrap()
+            } else {
+                Vec::new()
+            };
+            rows.push((
+                path.strip_prefix(root).unwrap().to_path_buf(),
+                metadata.mode(),
+                metadata.ino(),
+                metadata.len(),
+                metadata.modified().unwrap(),
+                bytes,
+            ));
+            if metadata.is_dir() {
+                let mut children: Vec<_> = fs::read_dir(path)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect();
+                children.sort();
+                for child in children {
+                    walk(root, &child, rows);
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        if root.exists() {
+            walk(root, root, &mut rows);
+        }
+        rows
+    }
+
+    #[test]
+    fn row144_native_receive_refuses_all_before_writes() {
+        for existing in [false, true] {
+            let temporary = tempfile::tempdir().unwrap();
+            let source = temporary.path().join("source");
+            let landing = temporary.path().join("landing");
+            bad_source(&source);
+            if existing {
+                fs::create_dir_all(landing.join("sibling")).unwrap();
+                fs::write(landing.join("sibling/keep"), b"unrelated").unwrap();
+            }
+            let before = (snapshot(&source), snapshot(&landing));
+            let error = receive_source(&source, &landing, &receive_options("row144"))
+                .expect_err("native receive accepted bad delivery");
+            assert_eq!(error.to_string(), MESSAGE);
+            assert_eq!((snapshot(&source), snapshot(&landing)), before);
+        }
+    }
+
+    #[test]
+    fn row144_native_planner_lists_all() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        bad_source(&source);
+        let before = snapshot(&source);
+        let error = plan_payload_units(&source).expect_err("native planner accepted bad delivery");
+        assert_eq!(error.to_string(), MESSAGE);
+        assert_eq!(snapshot(&source), before);
+    }
+
+    fn public_writer_defect(raw: &[u8], escaped: &str, reason: &str) {
+        for position in ["source", "logical", "destination", "parent"] {
+            let temporary = tempfile::tempdir().unwrap();
+            let root = temporary.path();
+            let name = std::ffi::OsStr::from_bytes(raw);
+            let package = root.join(if position == "source" {
+                name
+            } else {
+                std::ffi::OsStr::new("Good.fcpbundle")
+            });
+            fs::create_dir(&package).unwrap();
+            fs::write(package.join("ordinary.bin"), b"package member").unwrap();
+            // Interiors remain unrestricted even when the public output is checked.
+            fs::write(
+                package.join(std::ffi::OsStr::from_bytes(b"interior_\xff_\x01")),
+                b"member",
+            )
+            .unwrap();
+            let destination = match position {
+                "destination" => root.join(name),
+                "parent" => root.join(name).join("Good.fcpbundle.tar"),
+                _ => root.join("output/Good.fcpbundle.tar"),
+            };
+            // The public logical path is UTF-8 canonical spelling, including byte escapes.
+            let logical = if position == "logical" {
+                escaped
+            } else {
+                "Good.fcpbundle"
+            };
+            let before = snapshot(root);
+            let result = build_package_tar(&package, &destination, logical);
+            let error = result
+                .expect_err("public writer accepted a bad output")
+                .to_string();
+            let component = match position {
+                "source" | "logical" => format!("{escaped}.tar"),
+                _ if raw.contains(&b'\\') => escaped.replace('\\', r"\\"),
+                _ => escaped.to_string(),
+            };
+            let path = if position == "parent" {
+                format!("{component}/Good.fcpbundle.tar")
+            } else {
+                component.clone()
+            };
+            assert_eq!(
+                error,
+                format!("cannot receive \"{path}\": the name \"{component}\" {reason}"),
+                "{position}"
+            );
+            assert_eq!(snapshot(root), before, "{position}");
+        }
+    }
+
+    #[test]
+    fn row144_public_package_writer_refuses_before_writes_utf8() {
+        public_writer_defect(
+            b"bad_\xff.fcpbundle",
+            r"bad_\xff.fcpbundle",
+            "is not valid UTF-8",
+        );
+    }
+
+    #[test]
+    fn row144_public_package_writer_refuses_before_writes_backslash() {
+        public_writer_defect(
+            b"back\\slash.fcpbundle",
+            r"back\slash.fcpbundle",
+            r#"contains "\", which Windows does not allow in a name"#,
+        );
+    }
+
+    #[test]
+    fn row144_public_package_writer_refuses_before_writes_control() {
+        public_writer_defect(
+            b"control_\x01.fcpbundle",
+            r"control_\x01.fcpbundle",
+            "contains a control character, which Windows does not allow in a name",
+        );
+    }
+
+    #[test]
+    fn row144_public_package_writer_preserves_golden_bytes_with_nfd_output() {
+        let temporary = tempfile::tempdir().unwrap();
+        let package = temporary.path().join("Cafe\u{301}.fcpbundle");
+        write_package_fixture(&package);
+        let before = snapshot(&package);
+        let destination = temporary.path().join("日本語/Cafe\u{301}.fcpbundle.tar");
+        let result = build_package_tar(&package, &destination, "GOLDEN.fcpbundle").unwrap();
+        let fixture = read_fixture("writer_outputs.json");
+        assert_eq!(
+            result.digest,
+            fixture["package_tar"]["sha256"].as_str().unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(result.members).unwrap(),
+            fixture["package_tar"]["package_index"]["packages"][0]["members"]
+        );
+        assert_eq!(snapshot(&package), before);
+    }
+}
+
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;

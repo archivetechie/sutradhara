@@ -1,0 +1,617 @@
+"""ROW144 production admission contracts, kept red at the pre-admission base.
+
+These tests drive real receive, CLI, HTTP, planner, upload and adoption entries.
+Names and expected diagnostic lines are independent of the admission code.
+Filesystem snapshots exclude only access time, which inspection may change.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from click.testing import CliRunner
+from fastapi.testclient import TestClient
+
+from sutradhara import intake_adopt as adopt
+from sutradhara._proto import intake_pb2
+from sutradhara.cli.main import cli
+from sutradhara_receive import cli as receive_cli
+from sutradhara_receive import core
+from tests.api.conftest import api_engine as api_engine
+from tests.api.conftest import make_api_app, post_headers
+from tests.api.test_incoming_routes import app as app
+from tests.api.test_incoming_routes import client as client
+from tests.api.test_incoming_routes import folder, post
+from tests.api.test_incoming_routes import site as site
+from tests.api.test_receive import _prepare_roots
+from tests.test_grpc_servicer import _Abort, _c1_state, _c1_upload
+from tests.test_grpc_servicer import c1_receive as c1_receive
+from tests.test_intake_adopt import _cli_args
+from tests.test_intake_adopt import adopt_site as adopt_site
+from tests.test_intake_adopt import adopt_template as adopt_template
+
+BAD_NAMES = (b"back\\slash.bin", b"bad_\xff.bin", b"control_\x01.bin")
+BAD_LINES = (
+    r'cannot receive "back\\slash.bin": the name "back\\slash.bin" contains "\", which Windows does not allow in a name',
+    r'cannot receive "bad_\xff.bin": the name "bad_\xff.bin" is not valid UTF-8',
+    r'cannot receive "control_\x01.bin": the name "control_\x01.bin" contains a control character, which Windows does not allow in a name',
+)
+MESSAGE = "\n".join(BAD_LINES)
+ROOT = Path(__file__).resolve().parents[1]
+BINARY = ROOT / "packages/sutradhara-receive/target/debug/sutra-receive"
+NAME_TABLE = ROOT / "packages/sutradhara-receive/rust/tests/data/receivable_names.json"
+
+
+class _Observer(core.AtomicWriteObserver):
+    """Adapt a test callback to the existing native/Python observer protocol."""
+
+    def __init__(self, callback):
+        self.callback = callback
+
+    def before_rename(self, temporary, final):
+        self.callback(temporary, final)
+
+
+def _name_batch(paths):
+    batch = []
+    for path in paths:
+        parts = tuple(path.split(b"/"))
+        batch.append((parts, tuple(core.escape_member_name(part) for part in parts), True))
+    return batch
+
+
+@pytest.mark.parametrize("case", json.loads(NAME_TABLE.read_text()), ids=lambda case: case["id"])
+@pytest.mark.parametrize("implementation", ["bridge", "fallback"])
+def test_row144_name_table_native_and_twin(monkeypatch, case, implementation):
+    assert core._native is not None
+    batch = _name_batch([bytes.fromhex(raw) for raw in case["entries"]])
+    if implementation == "fallback":
+        monkeypatch.setattr(core, "_native", None)
+    if case["verdict"] == "accept":
+        core._check_receivable_names(batch)
+    else:
+        with pytest.raises(core.ReceiveError) as caught:
+            core._check_receivable_names(batch)
+        assert str(caught.value).split("\n") == case["lines"]
+
+
+def _parity_corpus():
+    cases = [[b"a" + bytes([byte]) + b"b.bin"] for byte in [*range(32), 127, 255]]
+    cases += [[b"a" + bytes([byte]) + b"b.bin"] for byte in b'<>:"\\|?*']
+    cases += [
+        [prefix + digit + b".mov"]
+        for prefix in [b"COM", b"LPT"]
+        for digit in [bytes([d]) for d in range(49, 58)]
+        + ["¹".encode(), "²".encode(), "³".encode()]
+    ]
+    cases += [
+        [name]
+        for name in [
+            b"CON",
+            b"prn.txt",
+            b"Aux.tar.gz",
+            b"nul",
+            b"trail.",
+            b"trail ",
+            b"literal\\x41",
+            b"a" * 255,
+            b"a" * 256,
+            "😀".encode() * 127 + b"a",
+            "😀".encode() * 128,
+            b"bad_\xc0\xaf",
+            b"bad_\xff_\x01",
+            b"parent\\x41/leaf.bin",
+            b"Edit.fcpbundle.tar",
+        ]
+    ]
+    cases += [
+        [name.encode() for name in group]
+        for group in [
+            ["Café", "Cafe\u0301"],
+            ["a\u0085b", "a\u2028b"],
+            ["日本語.mov"],
+            ["Reel/a.mov", "reel/b.mov", "reel/c.mov"],
+            ["Reel/a?.mov", "reel/b.mov"],
+            ["a", "A/b.mov"],
+            ["\u03b1\u03c2.mov", "\u03b1\u03c3.mov"],
+            ["ß.mov", "SS.mov"],
+            ["ß/a.mov", "ẞ/b.mov"],
+            ["ᾳ/a.mov", "ᾼ/b.mov"],
+        ]
+    ]
+    cases.append(list(BAD_NAMES))
+    return cases
+
+
+@pytest.mark.parametrize("paths", _parity_corpus())
+def test_row144_native_fallback_name_parity(monkeypatch, paths):
+    assert core._native is not None
+    batch = _name_batch(paths)
+    messages = []
+    for absent in [False, True]:
+        with monkeypatch.context() as patch:
+            if absent:
+                patch.setattr(core, "_native", None)
+            try:
+                core._check_receivable_names(batch)
+            except core.ReceiveError as exc:
+                messages.append(str(exc))
+            else:
+                messages.append(None)
+    assert messages[0] == messages[1]
+
+
+@pytest.mark.parametrize("implementation", ["bridge", "fallback"])
+def test_row144_diagnostics_stay_on_one_line(monkeypatch, implementation):
+    assert core._native is not None
+    if implementation == "fallback":
+        monkeypatch.setattr(core, "_native", None)
+    with pytest.raises(core.ReceiveError) as caught:
+        core._check_receivable_names(_name_batch(["bad\u0085\u2028?.bin".encode()]))
+    assert str(caught.value) == (
+        r'cannot receive "bad\u0085\u2028?.bin": the name "bad\u0085\u2028?.bin" '
+        'contains "?", which Windows does not allow in a name'
+    )
+    assert len(str(caught.value).splitlines()) == 1
+
+
+def _snapshot(root):
+    """Record each entry's identity and bytes, without following symlinks."""
+    if not root.exists():
+        return None
+    result = {}
+    for path in [root, *sorted(root.rglob("*"))]:
+        info = path.lstat()
+        content = None
+        if stat.S_ISREG(info.st_mode):
+            content = path.read_bytes()
+        elif stat.S_ISLNK(info.st_mode):
+            content = os.fsencode(os.readlink(path))
+        result[os.fsencode(path.relative_to(root))] = (
+            info.st_mode,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            content,
+        )
+    return result
+
+
+def _bad_source(source):
+    source.mkdir(exist_ok=True, parents=True)
+    (source / "00-ordinary.bin").write_bytes(b"first ordinary entry")
+    for raw in BAD_NAMES:
+        (source / os.fsdecode(raw)).write_bytes(b"refused payload")
+    return source
+
+
+def _select_route(monkeypatch, route):
+    assert core._native is not None, "the provisioned native branch must run"
+    if route == "twin":
+        monkeypatch.setattr(core, "_native", None)
+    elif route == "python-copy":
+        original = core._stat_snapshot
+
+        def observed_snapshot(path):
+            return original(path)
+
+        monkeypatch.setattr(core, "_stat_snapshot", observed_snapshot)
+
+
+def _partial(source, landing):
+    """Interrupt a real receive at its first payload atomic publication."""
+    source.mkdir()
+    (source / "00-ordinary.bin").write_bytes(b"first ordinary entry")
+
+    def interrupt(temporary, final):
+        if final.name == "00-ordinary.bin":
+            raise RuntimeError("row144 deliberate interruption")
+
+    with pytest.raises((core.ReceiveError, RuntimeError), match="row144 deliberate interruption"):
+        core.receive_source(
+            source,
+            landing=landing,
+            source_kind="card",
+            operator="op",
+            atomic_observer=_Observer(interrupt),
+        )
+    partials = [path for path in landing.iterdir() if (path / ".receiving.json").exists()]
+    assert len(partials) == 1
+    partial = partials[0]
+    assert not (partial / "intake.json").exists()
+    (partial / "data" / "stale.bin").write_bytes(b"must not be pruned")
+    _bad_source(source)
+    return partial.name
+
+
+@pytest.mark.parametrize("route", ["native", "twin", "python-copy"])
+@pytest.mark.parametrize("verify", ["staged", "blocking"])
+@pytest.mark.parametrize("state", ["absent", "existing", "resume"])
+@pytest.mark.parametrize("callbacks", [False, True])
+def test_row144_local_receive_entry_matrix(tmp_path, monkeypatch, route, verify, state, callbacks):
+    _select_route(monkeypatch, route)
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    resume = _partial(source, landing) if state == "resume" else None
+    if state != "resume":
+        _bad_source(source)
+    if state == "existing":
+        sibling = landing / "other-delivery"
+        sibling.mkdir(parents=True)
+        (sibling / "keep").write_bytes(b"unrelated")
+    before = _snapshot(source), _snapshot(landing)
+    publications, completed = [], []
+    kwargs = {}
+    if callbacks:
+        kwargs = dict(
+            atomic_observer=_Observer(
+                lambda temporary, final: publications.append((temporary, final))
+            ),
+            after_copy_hook=lambda data, receipts: completed.append((data, receipts)),
+        )
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(
+            None if resume else source,
+            landing=landing,
+            source_kind="card",
+            operator="op",
+            resume=resume,
+            verify=verify,
+            **kwargs,
+        )
+    assert str(caught.value) == MESSAGE
+    assert (_snapshot(source), _snapshot(landing)) == before
+    assert publications == []
+    assert completed == []
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("entry", ["runner", "python-main", "sutra", "binary"])
+@pytest.mark.parametrize("invocation", ["source", "fake-source", "resume"])
+def test_row144_cli_entry_matrix(tmp_path, monkeypatch, capsys, route, entry, invocation):
+    if entry == "binary" and route == "twin":
+        # A Rust executable always uses Rust. Still execute it; never skip a branch.
+        route = "native"
+    _select_route(monkeypatch, route)
+    source, landing = tmp_path / "source", tmp_path / "landing"
+    resume = _partial(source, landing) if invocation == "resume" else None
+    if resume is None:
+        _bad_source(source)
+    before = _snapshot(source), _snapshot(landing)
+    arguments = ["--landing", str(landing), "--source-kind", "card", "--operator", "op"]
+    if resume:
+        arguments += ["--resume", resume]
+    elif invocation == "fake-source":
+        arguments += ["--fake-source", str(source)]
+    else:
+        arguments.insert(0, str(source))
+    if entry == "runner":
+        with pytest.raises(receive_cli.ReceiveCliRuntimeError) as caught:
+            receive_cli.run_receive_command(
+                source if invocation == "source" else None,
+                fake_source=source if invocation == "fake-source" else None,
+                landing=landing,
+                source_kind="card",
+                operator="op",
+                resume=resume,
+            )
+        assert str(caught.value) == MESSAGE
+    elif entry == "python-main":
+        assert receive_cli.main(arguments) == 1
+        assert capsys.readouterr().err == f"error: {MESSAGE}\n"
+    elif entry == "sutra":
+        result = CliRunner().invoke(cli, ["receive", *arguments])
+        assert result.exit_code == 1
+        assert MESSAGE in result.output
+    else:
+        assert BINARY.is_file()
+        result = subprocess.run([str(BINARY), *arguments], capture_output=True, text=True)
+        assert result.returncode == 1
+        assert MESSAGE in result.stderr
+    assert (_snapshot(source), _snapshot(landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_http_local_receive(api_engine, tmp_path, monkeypatch, route):
+    _select_route(monkeypatch, route)
+    _prepare_roots(tmp_path, monkeypatch)
+    source = _bad_source(tmp_path / "sources" / "card-a")
+    landing = tmp_path / "landings" / "main"
+    before = _snapshot(source), _snapshot(landing)
+    with TestClient(make_api_app(api_engine)) as client:
+        response = client.post(
+            "/api/receive",
+            headers=post_headers("operator"),
+            json={
+                "sourceId": "card-a",
+                "landingId": "main",
+                "artifactclass": "s-masters",
+                "idempotencyKey": str(uuid4()),
+            },
+        )
+    assert response.status_code == 400
+    assert response.json()["detail"] == MESSAGE
+    assert (_snapshot(source), _snapshot(landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_planner_entry_matrix(tmp_path, monkeypatch, route):
+    _select_route(monkeypatch, route)
+    source = _bad_source(tmp_path / "source")
+    before = _snapshot(source)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.plan_payload_units(source)
+    assert str(caught.value) == MESSAGE
+    assert _snapshot(source) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_grpc_planned_delivery_preflight(tmp_path, monkeypatch, route):
+    _select_route(monkeypatch, route)
+    source = _bad_source(tmp_path / "source")
+    starts = []
+    before = _snapshot(source)
+
+    def client_preflight():
+        plan = core.plan_payload_units(source)
+        starts.append(plan)  # The client would invoke StartIntake only after obtaining a plan.
+
+    with pytest.raises(core.ReceiveError) as caught:
+        client_preflight()
+    assert str(caught.value) == MESSAGE
+    assert starts == []
+    assert _snapshot(source) == before
+
+
+@pytest.mark.parametrize(
+    ("wire", "line"),
+    list(zip([r"back\\slash.bin", r"bad_\xff.bin", r"control_\x01.bin"], BAD_LINES, strict=True)),
+)
+@pytest.mark.parametrize("prior_upload", [False, True])
+def test_row144_grpc_decoded_relpath_refused(c1_receive, monkeypatch, wire, line, prior_upload):
+    service, context, request = c1_receive
+    if prior_upload:
+        _c1_upload(service, context, request)
+    opened = []
+    original = Path.open
+
+    def observe_open(path, mode="r", *args, **kwargs):
+        if any(flag in mode for flag in "wax+") and path.is_relative_to(
+            service.config.landing_root
+        ):
+            opened.append((path, mode))
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", observe_open)
+
+    def chunks():
+        yield intake_pb2.FileChunk(
+            intake_id=request.intake_id,
+            relpath=wire,
+            data=b"refused",
+            offset=0,
+            file_size=20,
+            is_last=False,
+        )
+        pytest.fail("naming refusal consumed a further upload chunk")
+
+    with pytest.raises(_Abort) as caught:
+        service.UploadFile(chunks(), context)
+    assert caught.value.details == line
+    assert opened == []
+    assert _c1_state(service, request.intake_id) == "aborted"
+    assert not (service.config.landing_root / request.intake_id).exists()
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("entry", ["core", "cli"])
+def test_row144_adoption_entry_matrix(adopt_site, monkeypatch, route, entry):
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    _bad_source(site.source)
+    before = _snapshot(site.source), _snapshot(site.landing)
+    if entry == "core":
+        with pytest.raises(adopt.AdoptionRefused) as caught:
+            adopt.adopt_intake(site.source, **site.kwargs())
+        message = str(caught.value)
+    else:
+        result = CliRunner().invoke(cli, _cli_args(site))
+        assert result.exit_code != 0
+        message = result.output
+    for line in BAD_LINES:
+        assert line in message
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before
+
+
+def test_row144_incoming_http_admission(client, site, monkeypatch):
+    _bad_source(site.source)
+    before = _snapshot(site.source), _snapshot(site.landing)
+    observed = []
+    inventory = adopt._inventory
+
+    def observe_inventory(*args, **kwargs):
+        try:
+            return inventory(*args, **kwargs)
+        except adopt.AdoptionRefused as exc:
+            observed.append(str(exc))
+            raise
+
+    monkeypatch.setattr(adopt, "_inventory", observe_inventory)
+    row = folder(client, site)
+    assert row["state"] == "refused"
+    assert row["eligible"] is False
+    assert observed
+    for line in BAD_LINES:
+        assert line in observed[-1]
+    response = post(
+        client,
+        {
+            "folder_id": site.source.name,
+            "revision": "0" * 64,
+            "name": "Named delivery",
+            "idempotency_key": str(uuid4()),
+        },
+    )
+    assert response.status_code == 409
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin", "progress"])
+def test_row144_validate_escaped_landed_name_is_invalid(tmp_path, monkeypatch, route):
+    _select_route(monkeypatch, "twin" if route == "twin" else "native")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "ordinary.bin").write_bytes(b"payload")
+    bag = core.receive_source(
+        source, landing=tmp_path / "landing", source_kind="card", operator="op"
+    ).intake_dir
+    assert core.validate_bag(bag).valid
+    physical = bag / "data" / r"bad_\xff.bin"
+    (bag / "data" / "ordinary.bin").rename(physical)
+    core.write_bagit_files(
+        bag,
+        entries={r"bad_\xff.bin": hashlib.sha256(b"payload").hexdigest()},
+        metadata=core.read_bag_info(bag / "bag-info.txt"),
+    )
+    progress = []
+    result = core.validate_bag(
+        bag,
+        progress=(lambda done, total: progress.append((done, total)))
+        if route == "progress"
+        else None,
+    )
+    assert result.valid is False
+    assert r"bad_\xff.bin" in str(result.details()) or r"bad_\\xff.bin" in str(result.details())
+    if route == "progress":
+        assert progress
+
+
+@pytest.mark.parametrize("route", ["native", "twin", "python-copy"])
+@pytest.mark.parametrize("verify", ["staged", "blocking"])
+def test_row144_receivable_positive(tmp_path, monkeypatch, route, verify):
+    _select_route(monkeypatch, route)
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ["Cafe\u0301.mov", "日本語.bin", "plain.bin"]:
+        (source / name).write_bytes(name.encode())
+    package = source / "Edit.fcpbundle"
+    package.mkdir()
+    (package / os.fsdecode(b"member_\xff_\x01")).write_bytes(b"tar interior")
+    before = _snapshot(source)
+    result = core.receive_source(
+        source,
+        landing=tmp_path / "landing",
+        source_kind="card",
+        operator="op",
+        verify=verify,
+    )
+    assert core.validate_bag(result.intake_dir).valid
+    assert (result.intake_dir / "data" / "Café.mov").read_bytes() == "Cafe\u0301.mov".encode()
+    assert (result.intake_dir / "data" / "日本語.bin").read_bytes() == "日本語.bin".encode()
+    assert (result.intake_dir / "data" / "Edit.fcpbundle.tar").is_file()
+    assert _snapshot(source) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_collision_first_then_all_names(tmp_path, monkeypatch, route):
+    _select_route(monkeypatch, route)
+    source = _bad_source(tmp_path / "source")
+    for name in ["Café.mov", "Cafe\u0301.mov"]:
+        (source / name).write_bytes(b"collision")
+    landing = tmp_path / "landing"
+    before = _snapshot(source), _snapshot(landing)
+    with pytest.raises(core.CollisionError, match="canonical receive path collision:"):
+        core.receive_source(source, landing=landing, source_kind="card", operator="op")
+    assert (_snapshot(source), _snapshot(landing)) == before
+    (source / "Cafe\u0301.mov").rename(source / "distinct.mov")
+    before = _snapshot(source), _snapshot(landing)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(source, landing=landing, source_kind="card", operator="op")
+    assert str(caught.value) == MESSAGE
+    assert (_snapshot(source), _snapshot(landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("entry", ["receive", "runner", "adopt", "adopt-cli"])
+def test_row144_more_than_fifty_names(adopt_site, monkeypatch, route, entry):
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    names = [f"bad-{index:02d}?" for index in range(51)]
+    for name in names:
+        (site.source / name).write_bytes(b"refused")
+    expected = [
+        f'cannot receive "{name}": the name "{name}" contains "?", which Windows does not allow in a name'
+        for name in names
+    ]
+    before = _snapshot(site.source), _snapshot(site.landing)
+    if entry == "adopt-cli":
+        result = CliRunner().invoke(cli, _cli_args(site))
+        assert result.exit_code != 0
+        message = result.output
+    else:
+
+        def produce():
+            if entry == "adopt":
+                return adopt.adopt_intake(site.source, **site.kwargs())
+            producer = receive_cli.run_receive_command if entry == "runner" else core.receive_source
+            return producer(site.source, landing=site.landing, source_kind="card", operator="op")
+
+        with pytest.raises(
+            (core.ReceiveError, receive_cli.ReceiveCliRuntimeError, adopt.AdoptionRefused)
+        ) as caught:
+            produce()
+        message = str(caught.value)
+    for line in expected:
+        assert line in message
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("kind", ["parent", "root-package", "nested-package"])
+@pytest.mark.parametrize(
+    ("raw", "spelling", "reason"),
+    [
+        (b"bad_\xff", r"bad_\xff", "is not valid UTF-8"),
+        (b"back\\slash", r"back\\slash", r'contains "\", which Windows does not allow in a name'),
+        (
+            b"control_\x01",
+            r"control_\x01",
+            "contains a control character, which Windows does not allow in a name",
+        ),
+    ],
+)
+def test_row144_parent_and_package_names(tmp_path, monkeypatch, route, kind, raw, spelling, reason):
+    _select_route(monkeypatch, route)
+    source = tmp_path / "source"
+    source.mkdir()
+    if kind == "parent":
+        parent = source / os.fsdecode(raw)
+        parent.mkdir()
+        for leaf in ["a.bin", "b.bin"]:
+            (parent / leaf).write_bytes(b"refused")
+        expected = "\n".join(
+            f'cannot receive "{spelling}/{leaf}": the name "{spelling}" {reason}'
+            for leaf in ["a.bin", "b.bin"]
+        )
+    else:
+        package = source / os.fsdecode(raw + b".fcpbundle")
+        package.mkdir()
+        (package / "member.bin").write_bytes(b"refused")
+        if kind == "root-package":
+            source = package
+            if raw == b"back\\slash":
+                spelling = r"back\slash"
+        spelling += ".fcpbundle.tar"
+        expected = f'cannot receive "{spelling}": the name "{spelling}" {reason}'
+    landing = tmp_path / "landing"
+    before = _snapshot(source), _snapshot(landing)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.receive_source(source, landing=landing, source_kind="card", operator="op")
+    assert str(caught.value) == expected
+    assert (_snapshot(source), _snapshot(landing)) == before
