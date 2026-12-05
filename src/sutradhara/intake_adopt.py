@@ -218,7 +218,8 @@ def _residue_folder(path: Path) -> str:
 def _residue_listing(
     landing: Path, *, running_intake_id: Callable[[], str | None] | None = None
 ) -> list[str]:
-    """List hidden entries without following links, optionally excluding the live wrapper."""
+    """List hidden entries, exempting exact wrappers active at scan start or examination."""
+    scan_start_id = running_intake_id() if running_intake_id is not None else None
     lines = []
     entries: list[os.DirEntry[str]] = []
     try:
@@ -234,7 +235,9 @@ def _residue_listing(
             continue
         if running_intake_id is not None:
             identifier = running_intake_id()
-            if identifier is not None and entry.name == f".adopt-{identifier}":
+            if (identifier is not None and entry.name == f".adopt-{identifier}") or (
+                scan_start_id is not None and entry.name == f".adopt-{scan_start_id}"
+            ):
                 continue
         path = landing / entry.name
         children: list[os.DirEntry[str]] = []
@@ -578,8 +581,9 @@ def inspect_folder(
     `open_probe=False` is for a listing only: it leaves out the read-only open of each
     file (see `_inventory`), so a file that cannot be opened is found by the detail and
     by a Receive, not by the listing.
-    `running_intake_id` lets inspection ignore only the active receive's exact wrapper;
-    it is read anew for each hidden adoption entry, never cached before the scan.
+    `running_intake_id` is read before the scan and again for each hidden adoption
+    entry; exact wrappers matching either ID are ignored, including one renamed
+    away by a receive that finishes before its collected entry is examined.
     """
     now = dt.datetime.now(dt.UTC)
     with Session(engine) as session:

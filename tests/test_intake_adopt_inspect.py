@@ -163,7 +163,7 @@ def test_uf_s_inspection_ignores_only_exact_running_residue(adopt_site, entry, r
 
 @pytest.mark.parametrize("transition", ["minted", "finished"])
 def test_uf_s_inspection_reads_running_id_during_scan(adopt_site, monkeypatch, transition):
-    """An ID minted or cleared as the scan begins must replace the pre-scan state."""
+    """Use both scan-start and entry-time IDs; a failed run's leftover refuses next check."""
     site = adopt_site
     (site.landing / ".adopt-X").mkdir()
     running = None if transition == "minted" else "X"
@@ -181,19 +181,25 @@ def test_uf_s_inspection_reads_running_id_during_scan(adopt_site, monkeypatch, t
             yield entries
 
     def current_id():
-        assert scanned, "running ID was read before the landing scan"
-        reads.append(running)
+        reads.append((scanned, running))
         return running
 
     monkeypatch.setattr(adopt.os, "scandir", scan)
     options = site.kwargs() | {"running_intake_id": current_id}
-    if transition == "minted":
-        assert adopt.inspect_folder(site.source, label=site.source.name, **options).file_count == 1
-    else:
+    assert adopt.inspect_folder(site.source, label=site.source.name, **options).file_count == 1
+    assert reads == [(False, None if transition == "minted" else "X"), (True, running)]
+    if transition == "finished":
+        # A failed receive left its wrapper: runtime guards still refuse this very check.
+        with pytest.raises(adopt.AdoptionRefused) as guarded:
+            adopt.adopt_intake(site.source, **site.kwargs())
+        assert guarded.value.code == "adoption_residue"
+        # The next observational check has no live ID to exempt the leftover.
+        reads.clear()
+        scanned = False
         with pytest.raises(adopt.AdoptionRefused) as caught:
             adopt.inspect_folder(site.source, label=site.source.name, **options)
         assert caught.value.code == "adoption_residue"
-    assert reads == [running]
+        assert reads == [(False, None), (True, None)]
 
 
 def test_uf_s_inspection_reads_running_id_for_each_hidden_entry(adopt_site):
@@ -201,7 +207,7 @@ def test_uf_s_inspection_reads_running_id_for_each_hidden_entry(adopt_site):
     site = adopt_site
     for name in (".adopt-A", ".adopt-B"):
         (site.landing / name).mkdir()
-    values = iter(["A", None])
+    values = iter([None, "A", None])
     reads = []
 
     def current_id():
@@ -213,10 +219,56 @@ def test_uf_s_inspection_reads_running_id_for_each_hidden_entry(adopt_site):
         adopt.inspect_folder(
             site.source, label=site.source.name, running_intake_id=current_id, **site.kwargs()
         )
-    assert reads == ["A", None]
+    assert reads == [None, "A", None]
     assert caught.value.code == "adoption_residue"
     assert ".adopt-A" not in str(caught.value)
     assert ".adopt-B" in str(caught.value)
+
+
+@pytest.mark.parametrize("wrapper_id", ["X", "Y"])
+def test_fr2_inspection_after_receive_finishes_during_scan(adopt_site, monkeypatch, wrapper_id):
+    """Complete X after scandir collects its old name; unrelated residue must still refuse."""
+    site = adopt_site
+    expected = adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    wrapper = site.landing / f".adopt-{wrapper_id}"
+    wrapper.mkdir()
+    with pytest.raises(adopt.AdoptionRefused) as original:
+        adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
+    running = "X"
+    completed = False
+    reads = []
+    real_scan = os.scandir
+
+    @contextmanager
+    def scan(path):
+        nonlocal running, completed
+        with real_scan(path) as entries:
+            yield entries
+        if path == site.landing:
+            # _residue_listing has collected DirEntries, but has not examined them.
+            if wrapper_id == "X":
+                wrapper.rename(site.landing / "X")
+            running = None
+            completed = True
+
+    def current_id():
+        reads.append(running)
+        return running
+
+    monkeypatch.setattr(adopt.os, "scandir", scan)
+    options = site.kwargs() | {"running_intake_id": current_id}
+    if wrapper_id == "X":
+        assert adopt.inspect_folder(site.source, label=site.source.name, **options) == expected
+        assert not wrapper.exists()
+        assert (site.landing / "X").is_dir()
+    else:
+        with pytest.raises(adopt.AdoptionRefused) as caught:
+            adopt.inspect_folder(site.source, label=site.source.name, **options)
+        assert caught.value.code == original.value.code == "adoption_residue"
+        assert str(caught.value) == str(original.value)
+        assert wrapper.is_dir()
+    assert completed
+    assert reads[-1] is None
 
 
 def test_native_and_callback_payload_receipts_and_manifest_match(adopt_site):

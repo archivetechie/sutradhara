@@ -2879,7 +2879,7 @@ def test_iw_t3_zero_pause_still_waits_each_busy_poll(watch_site, app, monkeypatc
             assert len(polls) == 3
             assert driver.waits == [1, 1, 1, 60]
             assert busy_polls.count(True) == driver.waits.count(1)
-            assert busy_polls == [True, True, True, False, False]
+            assert busy_polls == [True, True, True, False, False, False]
             assert preflights == ["configuration", "date"]
             assert (watch_site.source.parent, watch_site.source.name) in state.settle.entries
     finally:
