@@ -47,9 +47,12 @@ from sutradhara_receive.core import (
     BAGIT_TEXT,
     INTAKE_ID_ALPHABET,
     INTAKE_ID_SUFFIX_LENGTH,
+    _check_receivable_names,
     _is_package_boundary,
+    _printable_name,
     format_intake_id,
 )
+from sutradhara_receive.member_name import escape_member_name
 
 LOG = logging.getLogger(__name__)
 
@@ -368,6 +371,7 @@ def _inventory(
     rows: list[tuple[str, str, int, int]] = []
     errors: dict[str, set[str]] = {}
     keys: dict[str, list[str]] = {}
+    names: dict[str, tuple[tuple[bytes, ...], tuple[str, ...], bool]] = {}
     pending = [source]
     source_device = _device(source)
     regular_count = 0
@@ -396,6 +400,10 @@ def _inventory(
         for entry in sorted(entries, key=lambda entry: entry.name):
             path = directory / entry.name
             relative = path.relative_to(source).as_posix()
+            components = tuple(os.fsencode(part) for part in path.relative_to(source).parts)
+            display = tuple(escape_member_name(part) for part in components)
+            # Include even stat-denied entries; their access error must survive too.
+            names[relative] = (components, display, True)
             if directory == source and entry.name.casefold() == "data":
                 bad(relative, "top-level data is reserved")
             if not _representable(relative):
@@ -416,6 +424,7 @@ def _inventory(
                 bad(relative, f"stat error: {exc}")
                 continue
             kind = _kind(found)
+            names[relative] = (components, display, kind != "directory")
             rows.append((relative, kind, found.st_size, found.st_mtime_ns))
             if kind == "directory":
                 if _is_package_boundary(relative):
@@ -440,11 +449,35 @@ def _inventory(
                 bad(member, "canonical path collision")
     if not regular_count:
         bad(".", "source contains no regular file")
-    if errors:
-        names = sorted(errors)
-        lines = [f"{name!r}: {'; '.join(sorted(errors[name]))}" for name in names[:50]]
-        lines.append(f"{max(0, len(names) - 50)} additional offending paths")
-        raise AdoptionRefused("\n".join(lines), code="folder_contents", problems=tuple(errors))
+    shared_lines: list[str] = []
+    shared_paths: set[str] = set()
+    ordered_names = sorted(names)
+    try:
+        _check_receivable_names(names[name] for name in ordered_names)
+    except ReceiveError as exc:
+        shared_lines = str(exc).split("\n")
+        # The shared gate emits at most one line per entry, in batch order. Match
+        # its known display prefix without decoding a diagnostic back into a path.
+        # Match backwards: a later name containing quotes may start with an
+        # earlier valid name's diagnostic prefix, but has its own refusal line.
+        remaining = iter(reversed(shared_lines))
+        line = next(remaining, None)
+        for name in reversed(ordered_names):
+            display_path = _printable_name("/".join(names[name][1]))
+            if line is not None and line.startswith(f'cannot receive "{display_path}": '):
+                shared_paths.add(name)
+                line = next(remaining, None)
+    if errors or shared_lines:
+        other_names = sorted(errors)
+        lines = shared_lines + [
+            f"{name!r}: {'; '.join(sorted(errors[name]))}" for name in other_names[:50]
+        ]
+        lines.append(f"{max(0, len(other_names) - 50)} additional offending paths")
+        raise AdoptionRefused(
+            "\n".join(lines),
+            code="folder_contents",
+            problems=tuple(sorted(set(errors) | shared_paths)),
+        )
     return tuple(sorted(rows))
 
 

@@ -7,7 +7,7 @@ import os
 
 import pytest
 
-from sutradhara_receive import SourceMutationError, plan_payload_units
+from sutradhara_receive import ReceiveError, SourceMutationError, member_name, plan_payload_units
 from sutradhara_receive import core as receive_core
 
 
@@ -70,8 +70,12 @@ def test_planner_uses_native_scanner_when_available(tmp_path, monkeypatch) -> No
     assert [unit.relpath for unit in plan.units] == ["clip.mov"]
 
 
-def test_native_planner_preserves_invalid_source_path_bytes(tmp_path) -> None:
+@pytest.mark.parametrize("native", [True, False])
+def test_native_planner_preserves_invalid_source_path_bytes(tmp_path, monkeypatch, native) -> None:
     assert receive_core._native is not None
+    if not native:
+        monkeypatch.setattr(receive_core, "_native", None)
+        monkeypatch.setattr(member_name, "_native", None)
     source = tmp_path / "source"
     source.mkdir()
     raw_path = os.fsencode(source) + b"/bad_\xff.bin"
@@ -81,10 +85,13 @@ def test_native_planner_preserves_invalid_source_path_bytes(tmp_path) -> None:
     finally:
         os.close(fd)
 
-    plan = plan_payload_units(source)
-
-    assert [unit.relpath for unit in plan.units] == ["bad_\\xff.bin"]
-    assert plan.units[0].source_path.read_bytes() == b"legacy"
+    with pytest.raises(ReceiveError) as caught:
+        plan_payload_units(source)
+    assert str(caught.value) == (
+        r'cannot receive "bad_\xff.bin": the name "bad_\xff.bin" is not valid UTF-8'
+    )
+    with open(raw_path, "rb") as stream:
+        assert stream.read() == b"legacy"
 
 
 def test_file_unit_stat_guard_fails_if_source_mutates_mid_read(tmp_path) -> None:

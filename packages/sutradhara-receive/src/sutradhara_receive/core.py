@@ -880,8 +880,7 @@ def plan_payload_units(source: Path | str) -> PayloadPlan:
             )
         except RuntimeError as exc:
             _raise_native_receive_error(exc)
-    entries, rejected = _scan_source(source_root)
-    _check_collisions(entries)
+    entries, rejected = _admit_source(source_root)
     units = tuple(_payload_unit_from_entry(entry) for entry in entries)
     return PayloadPlan(units=units, rejected=rejected)
 

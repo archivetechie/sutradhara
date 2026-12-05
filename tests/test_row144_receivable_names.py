@@ -7,6 +7,7 @@ Filesystem snapshots exclude only access time, which inspection may change.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -18,10 +19,14 @@ from uuid import uuid4
 import pytest
 from click.testing import CliRunner
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from sutradhara import intake_adopt as adopt
 from sutradhara._proto import intake_pb2
+from sutradhara.api.store import IdempotencyRecord
 from sutradhara.cli.main import cli
+from sutradhara.grpc import servicer
 from sutradhara_receive import cli as receive_cli
 from sutradhara_receive import core, member_name
 from tests.api.conftest import api_engine as api_engine
@@ -31,7 +36,7 @@ from tests.api.test_incoming_routes import client as client
 from tests.api.test_incoming_routes import folder, post
 from tests.api.test_incoming_routes import site as site
 from tests.api.test_receive import _prepare_roots
-from tests.test_grpc_servicer import _Abort, _c1_state, _c1_upload
+from tests.test_grpc_servicer import _Abort, _authorize_receive_intent, _c1_state, _c1_upload
 from tests.test_grpc_servicer import c1_receive as c1_receive
 from tests.test_intake_adopt import _cli_args
 from tests.test_intake_adopt import adopt_site as adopt_site
@@ -645,6 +650,8 @@ def test_row144_adoption_entry_matrix(adopt_site, monkeypatch, route, entry):
 
 
 def test_row144_incoming_http_admission(client, site, monkeypatch):
+    from sutradhara.api import routes_incoming as incoming
+
     _bad_source(site.source)
     before = _snapshot(site.source), _snapshot(site.landing)
     observed = []
@@ -673,7 +680,14 @@ def test_row144_incoming_http_admission(client, site, monkeypatch):
             "idempotency_key": str(uuid4()),
         },
     )
-    assert response.status_code == 409
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "refused",
+        **incoming._refusal(
+            "folder_contents", problems=tuple(sorted(os.fsdecode(name) for name in BAD_NAMES))
+        ),
+    }
+    assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
 
 
@@ -830,3 +844,337 @@ def test_row144_parent_and_package_names(tmp_path, monkeypatch, route, kind, raw
         core.receive_source(source, landing=landing, source_kind="card", operator="op")
     assert str(caught.value) == expected
     assert (_snapshot(source), _snapshot(landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_adoption_admission_before_minted_and_hash(adopt_site, monkeypatch, route):
+    """Initial naming refusal precedes the activity minter, hashing and all moves."""
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    _bad_source(site.source)
+    before = _snapshot(site.source), _snapshot(site.landing)
+    calls = []
+    original_hash, original_rename = adopt.hash_payload_tree, adopt._rename
+
+    def hashing(*args, **kwargs):
+        calls.append("hash")
+        return original_hash(*args, **kwargs)
+
+    def renaming(*args, **kwargs):
+        calls.append("rename")
+        return original_rename(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "hash_payload_tree", hashing)
+    monkeypatch.setattr(adopt, "_rename", renaming)
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(
+            site.source, minted=lambda identifier: calls.append(identifier), **site.kwargs()
+        )
+    for line in BAD_LINES:
+        assert line in str(caught.value)
+    assert calls == []
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_adoption_pre_move_rechecks_shared_names(adopt_site, monkeypatch, route):
+    """A name introduced after hashing is refused before the source rename."""
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    original_hash, original_rename = adopt.hash_payload_tree, adopt._rename
+    moves = []
+
+    def hashing(*args, **kwargs):
+        receipts = original_hash(*args, **kwargs)
+        _bad_source(site.source)
+        return receipts
+
+    def renaming(*args, **kwargs):
+        moves.append(args)
+        return original_rename(*args, **kwargs)
+
+    monkeypatch.setattr(adopt, "hash_payload_tree", hashing)
+    monkeypatch.setattr(adopt, "_rename", renaming)
+    with pytest.raises(adopt.AdoptionFailed) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    for line in BAD_LINES:
+        assert line in str(caught.value)
+    assert moves == []
+    assert site.source.is_dir()
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_inventory_shared_names_keep_access_errors(adopt_site, monkeypatch, route):
+    """Inspection retains full names and access errors, including unstatable paths."""
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    _bad_source(site.source)
+    (site.source / "CON").mkdir()
+    before = _snapshot(site.source), _snapshot(site.landing)
+    original = adopt._lstat
+
+    def denied(path):
+        if path.name == os.fsdecode(b"bad_\xff.bin"):
+            raise PermissionError(errno.EACCES, "inventory stat denial")
+        return original(path)
+
+    monkeypatch.setattr(adopt, "_lstat", denied)
+    messages = []
+    for open_probe in (True, False):
+        with pytest.raises(adopt.AdoptionRefused) as caught:
+            adopt.inspect_folder(
+                site.source, label=site.source.name, open_probe=open_probe, **site.kwargs()
+            )
+        messages.append(str(caught.value))
+        for line in BAD_LINES:
+            assert line in messages[-1]
+        assert (
+            'cannot receive "CON": the name "CON" uses the reserved Windows device name "CON"'
+            in messages[-1]
+        )
+        assert "inventory stat denial" in messages[-1]
+        assert set(caught.value.problems) == {"CON", *(os.fsdecode(name) for name in BAD_NAMES)}
+    assert messages[0] == messages[1]
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert str(caught.value) == messages[0]
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before
+
+
+def test_row144_grpc_backstop_matches_explicit_abort(c1_receive, monkeypatch):
+    """A malicious upload aborts prior good bytes and its intent, just like AbortIntake."""
+    service, context, refused = c1_receive
+    _c1_upload(service, context, refused)
+    _authorize_receive_intent(service.config.engine, key="explicit-abort", device_id="mac-1")
+    explicit = service.StartIntake(
+        intake_pb2.StartIntakeRequest(
+            idempotency_key="explicit-abort",
+            source_plan_digest="b" * 64,
+            artifactclass="pre-archive-backup",
+            source_kind="card",
+        ),
+        context,
+    )
+    _c1_upload(service, context, intake_pb2.CommitIntakeRequest(intake_id=explicit.intake_id))
+    service.AbortIntake(intake_pb2.AbortIntakeRequest(intake_id=explicit.intake_id), context)
+    writes = []
+    original_open, original_receipt = servicer.open_incoming, servicer._append_receipt
+
+    def incoming(*args, **kwargs):
+        writes.append("incoming")
+        return original_open(*args, **kwargs)
+
+    def receipt(*args, **kwargs):
+        writes.append("receipt")
+        return original_receipt(*args, **kwargs)
+
+    monkeypatch.setattr(servicer, "open_incoming", incoming)
+    monkeypatch.setattr(servicer, "_append_receipt", receipt)
+    with pytest.raises(_Abort) as caught:
+        _c1_upload(service, context, refused, relpath=r"bad_\xff.bin", payload=b"must not write")
+    assert caught.value.details == BAD_LINES[1]
+    assert writes == []
+    with Session(service.config.engine) as session:
+        states = dict(
+            session.execute(select(IdempotencyRecord.intake_id, IdempotencyRecord.status)).all()
+        )
+    for identifier in (refused.intake_id, explicit.intake_id):
+        assert _c1_state(service, identifier) == "aborted"
+        assert states[identifier] == "aborted"
+        assert not (service.config.landing_root / identifier).exists()
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_adoption_quote_in_display_keeps_problem_attribution(adopt_site, monkeypatch, route):
+    """A refused quoted name cannot attribute its diagnostic to an ordinary prefix."""
+    _select_route(monkeypatch, route)
+    site = adopt_site
+    name = 'ok": the name "x'
+    (site.source / "ok").write_bytes(b"valid")
+    (site.source / name).write_bytes(b"refused")
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert caught.value.problems == (name,)
+    assert (
+        'cannot receive "ok": the name "x": the name "ok": the name "x" '
+        'contains """, which Windows does not allow in a name'
+    ) in str(caught.value)
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_planner_positive_units_and_package_metadata(tmp_path, monkeypatch, route):
+    """Both planners preserve positive names, bytes and opaque package interiors."""
+    _select_route(monkeypatch, route)
+    source = tmp_path / "source"
+    source.mkdir()
+    payloads = {"Cafe\u0301.mov": b"nfd", "日本語.bin": b"unicode", "ordinary.bin": b"plain"}
+    for name, payload in payloads.items():
+        (source / name).write_bytes(payload)
+    package = source / "Edit.fcpbundle"
+    package.mkdir()
+    (package / os.fsdecode(b"member_\xff_\x01")).write_bytes(b"opaque member")
+    before = _snapshot(source)
+    plan = core.plan_payload_units(source)
+    units = {unit.relpath: unit for unit in plan.units}
+    assert set(units) == {"Café.mov", "日本語.bin", "ordinary.bin", "Edit.fcpbundle.tar"}
+    for name, payload in {
+        "Café.mov": b"nfd",
+        "日本語.bin": b"unicode",
+        "ordinary.bin": b"plain",
+    }.items():
+        assert b"".join(units[name].byte_chunks(1024)) == payload
+    unit = units["Edit.fcpbundle.tar"]
+    tar_bytes = b"".join(unit.byte_chunks(1024))
+    index = unit.package_index(hashlib.sha256(tar_bytes).hexdigest())
+    assert index["logical_member_path"] == "Edit.fcpbundle"
+    assert index["stored_member_path"] == "Edit.fcpbundle.tar"
+    assert unit.is_package
+    assert plan.rejected == ()
+    assert _snapshot(source) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+@pytest.mark.parametrize("kind", ["parent", "root-package", "nested-package"])
+@pytest.mark.parametrize(
+    ("raw", "spelling", "reason"),
+    [
+        (b"bad_\xff", r"bad_\xff", "is not valid UTF-8"),
+        (b"back\\slash", r"back\\slash", r'contains "\", which Windows does not allow in a name'),
+        (
+            b"control_\x01",
+            r"control_\x01",
+            "contains a control character, which Windows does not allow in a name",
+        ),
+    ],
+)
+def test_row144_planner_parent_package_admission(
+    tmp_path, monkeypatch, route, kind, raw, spelling, reason
+):
+    """Planner adapters preserve original bytes before package-name conversion."""
+    _select_route(monkeypatch, route)
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "000-ordinary.bin").write_bytes(b"ordinary")
+    suffix = b".fcpbundle" if kind != "parent" else b""
+    directory = source / os.fsdecode(raw + suffix)
+    directory.mkdir()
+    (directory / "clip.mov").write_bytes(b"payload")
+    if kind == "root-package":
+        source = directory
+        if raw == b"back\\slash":
+            spelling = r"back\slash"
+    component = spelling + (".fcpbundle.tar" if kind != "parent" else "")
+    entry = component + ("/clip.mov" if kind == "parent" else "")
+    before = _snapshot(tmp_path)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.plan_payload_units(source)
+    assert str(caught.value) == f'cannot receive "{entry}": the name "{component}" {reason}'
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_planner_collision_retry_and_uncapped_lines(tmp_path, monkeypatch, route):
+    """Collision precedence survives the full planner naming rule and its uncapped output."""
+    _select_route(monkeypatch, route)
+    source = _bad_source(tmp_path / "source")
+    for name in ("Café.mov", "Cafe\u0301.mov"):
+        (source / name).write_bytes(b"collision")
+    before = _snapshot(source)
+    with pytest.raises(core.CollisionError, match="canonical receive path collision:"):
+        core.plan_payload_units(source)
+    assert _snapshot(source) == before
+    (source / "Cafe\u0301.mov").rename(source / "renamed.mov")
+    before = _snapshot(source)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.plan_payload_units(source)
+    assert str(caught.value) == MESSAGE
+    assert _snapshot(source) == before
+    for raw in BAD_NAMES:
+        (source / os.fsdecode(raw)).unlink()
+    names = [f"bad-{i:02d}?" for i in range(51)]
+    for name in names:
+        (source / name).write_bytes(b"refused")
+    before = _snapshot(source)
+    with pytest.raises(core.ReceiveError) as caught:
+        core.plan_payload_units(source)
+    assert str(caught.value).splitlines() == [
+        f'cannot receive "{name}": the name "{name}" contains "?", which Windows does not allow in a name'
+        for name in names
+    ]
+    assert _snapshot(source) == before
+
+
+@pytest.mark.parametrize("route", ["native", "twin"])
+def test_row144_planned_grpc_positive(c1_receive, tmp_path, monkeypatch, route):
+    """Plan before starting a delivery, then upload, commit and verify its real bytes."""
+    _select_route(monkeypatch, route)
+    service, context, _ = c1_receive
+    source = tmp_path / "positive-source"
+    source.mkdir()
+    (source / "Cafe\u0301.mov").write_bytes(b"nfd")
+    (source / "日本語.bin").write_bytes(b"unicode")
+    before = _snapshot(source)
+    plan = core.plan_payload_units(source)
+    _authorize_receive_intent(service.config.engine, key="planned-positive", device_id="mac-1")
+    started = service.StartIntake(
+        intake_pb2.StartIntakeRequest(
+            idempotency_key="planned-positive",
+            source_plan_digest=core.source_plan_digest(plan),
+            artifactclass="pre-archive-backup",
+            source_kind="card",
+        ),
+        context,
+    )
+    request = intake_pb2.CommitIntakeRequest(
+        intake_id=started.intake_id,
+        receive_facts=intake_pb2.ReceiveFacts(canonicalization_version="receive-bagit-path-v2"),
+    )
+    for unit in plan.units:
+        _c1_upload(
+            service,
+            context,
+            request,
+            relpath=unit.relpath,
+            payload=b"".join(unit.byte_chunks(1024)),
+        )
+    assert service.CommitIntake(request, context).status == "verifying"
+    bag = service.config.landing_root / started.intake_id
+    assert core.validate_bag(bag).valid
+    assert (bag / "data" / "Café.mov").read_bytes() == b"nfd"
+    assert (bag / "data" / "日本語.bin").read_bytes() == b"unicode"
+    assert _snapshot(source) == before
+
+
+def test_row144_incoming_fifty_name_display_full_count(client, site):
+    """Listing, detail and POST preserve the same capped/redacted refusal contract."""
+    from sutradhara.api import routes_incoming as incoming
+    from tests.api.test_incoming_routes import LIST
+
+    names = tuple(f"bad-{i:02d}?" for i in range(51))
+    for name in reversed(names):
+        (site.source / name).write_bytes(b"refused")
+    before = _snapshot(site.source), _snapshot(site.landing)
+    expected = incoming._refusal("folder_contents", problems=names)
+    listing = client.get(LIST)
+    assert listing.status_code == 200
+    listed = next(row for row in listing.json()["folders"] if row["id"] == site.source.name)
+    detailed = folder(client, site)
+    for row in (listed, detailed):
+        assert row["state"] == "refused"
+        assert row["eligible"] is False
+        assert row["refusal"] == expected
+        assert row["refusal"]["problems"] == list(names[:50])
+        assert row["refusal"]["problem_count"] == 51
+    response = post(
+        client,
+        {
+            "folder_id": site.source.name,
+            "revision": "0" * 64,
+            "name": "Named delivery",
+            "idempotency_key": str(uuid4()),
+        },
+    )
+    assert response.status_code == 200
+    assert response.json() == {"status": "refused", **expected}
+    assert str(site.base) not in response.text
+    assert (_snapshot(site.source), _snapshot(site.landing)) == before

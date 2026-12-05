@@ -1258,9 +1258,7 @@ where
 pub fn plan_payload_units(source: &Path) -> ReceiveResult<PayloadPlan> {
     let source_root = fs::canonicalize(source)?;
     validate_source_root(&source_root)?;
-    let (entries, rejected) = scan_source(&source_root)?;
-    check_collisions(&entries)?;
-    check_windows_names(&entries, &source_root)?;
+    let (entries, rejected) = admit_source(&source_root)?;
     let units = entries
         .iter()
         .map(payload_unit_from_entry)
@@ -2165,44 +2163,10 @@ fn check_receivable_names_with_identity(
     }
 }
 
-/// The legacy planner keeps its pre-ROW144 verdict/presentation until dispatch 2.
-/// It shares the Windows predicates and traversal, never a second rule copy.
+/// Keep the direct predicate control independent of the planner's collision pass.
+#[cfg(test)]
 fn check_windows_names(entries: &[SourceEntry], source_root: &Path) -> ReceiveResult<()> {
-    let names: Vec<_> = entries
-        .iter()
-        .map(|entry| {
-            let display: Vec<_> = entry.relpath.split('/').map(str::to_string).collect();
-            let components = display
-                .iter()
-                .map(|component| {
-                    if entry.source_path == source_root {
-                        component.as_bytes().to_vec()
-                    } else {
-                        unescape_member_name(component)
-                            .unwrap_or_else(|_| component.as_bytes().to_vec())
-                    }
-                })
-                .collect();
-            ReceivableName {
-                components,
-                display,
-                is_file: true,
-            }
-        })
-        .collect();
-    let errors = receivable_name_errors(&names, false, None)?;
-    let Some(first) = errors.first() else {
-        return Ok(());
-    };
-    let mut message = first.clone();
-    match errors.len() - 1 {
-        0 => {}
-        1 => message.push_str("; 1 more path in this source breaks a Windows naming rule too"),
-        n => message.push_str(&format!(
-            "; {n} more paths in this source break Windows naming rules too"
-        )),
-    }
-    Err(ReceiveError::new(message))
+    check_receivable_names(&names_from_source(entries, source_root)?)
 }
 
 /// One traversal and Windows predicate set serve full admission and the legacy planner.

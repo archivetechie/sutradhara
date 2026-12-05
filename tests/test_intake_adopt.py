@@ -277,7 +277,10 @@ def test_adopt_member_refusals(adopt_site, monkeypatch, case, native):
         "directory-collision": "canonical path collision",
         "line": "line boundary",
         "control": "control",
-        "bad-component": "name rejected by registration",
+        "bad-component": (
+            r'cannot receive "a\\b": the name "a\\b" contains "\", '
+            "which Windows does not allow in a name"
+        ),
     }[case]
     _assert_refused(site, contains=cause)
 
