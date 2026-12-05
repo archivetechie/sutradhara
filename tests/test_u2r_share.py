@@ -330,3 +330,45 @@ def test_stage_read_error_does_not_blame_destination(setup, tmp_path, monkeypatc
     assert share.DESTINATION_FAILED not in result.output
     assert not (tmp_path / "out").exists()
     assert list(stage.iterdir()) == []
+
+
+@pytest.mark.parametrize("kind", ["archive", "virtual"])
+@pytest.mark.parametrize(("size", "delta"), [(len(DATA), -1), (len(DATA), 0), (200 * 1024**3, -1)])
+def test_cli_staging_space_bound_precedes_reader(setup, tmp_path, monkeypatch, kind, size, delta):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    engine, digest, _, backend, stage = setup
+    if size != len(DATA):
+        with session_scope(engine) as session:
+            session.get(LogicalAsset, digest).size_bytes = size
+    checks = []
+
+    def space(path):
+        checks.append(Path(path))
+        assert Path(path).parent == stage
+        assert not (Path(path) / "verified").exists()
+        return SimpleNamespace(
+            f_bavail=size + max(1024**3, size // 100) + delta, f_frsize=1, f_bsize=4096
+        )
+
+    header = Mock(wraps=backend.read_range)
+    stream = Mock(wraps=backend.open_materialized_range_chunks)
+    monkeypatch.setattr(backend, "read_range", header)
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", stream)
+    monkeypatch.setattr(share.os, "statvfs", space)
+    final = tmp_path / "out"
+    result = invoke(kind, digest, final)
+    assert len(checks) == 1
+    if delta < 0:
+        header.assert_not_called()
+        stream.assert_not_called()
+        assert result.exit_code == 1, result.output
+        assert share.STAGING_NO_ROOM in result.output
+        assert not final.exists()
+    else:
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert header.called
+        assert stream.called
+        assert final.read_bytes() == DATA
+    assert list(stage.iterdir()) == []

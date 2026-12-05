@@ -700,3 +700,57 @@ def test_deferred_observation_preserves_concurrent_corrupt_verdict(setup, monkey
             )
     finally:
         independent.dispose()
+
+
+@pytest.mark.parametrize("completed", [0, 1, 3])
+def test_staging_space_is_checked_per_file_before_tape(setup, monkeypatch, completed):
+    from sutradhara import share_restore as share
+
+    client, engine, _, backend, root = setup
+    checks, reads = [], []
+    staging = Path(os.environ["SUTRA_RESTORE_STAGING_ROOT"])
+    original_header = backend.read_range
+    original_stream = backend.open_materialized_range_chunks
+
+    def space(path):
+        checks.append(Path(path))
+        assert Path(path).parent == staging
+        assert not (Path(path) / "verified").exists()
+        # Exactly enough for one file, less than the three-file request total.
+        blocks = (24 + 1024**3) // 8 - (len(checks) > completed)
+        return SimpleNamespace(f_bavail=blocks, f_frsize=8, f_bsize=4096)
+
+    def header(*args, **kwargs):
+        reads.append(len(checks))
+        return original_header(*args, **kwargs)
+
+    def stream(*args, **kwargs):
+        reads.append(len(checks))
+        return original_stream(*args, **kwargs)
+
+    monkeypatch.setattr(share.os, "statvfs", space)
+    monkeypatch.setattr(backend, "read_range", header)
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", stream)
+    request = admitted(client)
+    assert checks == []
+    JobWorker(engine).drain()
+    assert set(reads) == set(range(1, completed + 1))
+    assert len(checks) == min(completed + 1, 3)
+    assert len(set(checks)) == 1
+    state = progress(client, request)
+    assert state["files_done"] == completed
+    assert state["bytes_done"] == 24 * completed
+    assert state["files_total"] == 3
+    recent = client.get("/api/ui/backup-restores").json()["requests"][0]
+    if completed < 3:
+        assert pair(engine, request) == (JobStatus.FAILED, "failed")
+        assert state["error"] == share.STAGING_NO_ROOM
+        assert recent["error"] == "Not enough free space on the staging disk. Ask the archive team."
+    else:
+        assert pair(engine, request) == (JobStatus.SUCCEEDED, "done")
+        assert recent["error"] is None
+    assert recent["files_done"] == completed
+    files = list(root.rglob("*.mov"))
+    assert len(files) == completed
+    assert all(path.read_bytes() == b"original bytes from tape" for path in files)
+    assert list(staging.iterdir()) == []

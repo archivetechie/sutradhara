@@ -51,6 +51,7 @@ STOPPED = "Restore stopped. Restore again."
 MISSING = "The required tape is not available"
 UNVERIFIED = "The file could not be verified"
 STAGING_FULL = "The staging disk is full"
+STAGING_NO_ROOM = "Not enough free space on the staging disk. Ask the archive team."
 DESTINATION_FAILED = "The restored folder cannot be reached"
 EXISTS = "A different file already exists here"
 PRIVATE = "Private: restore by command"
@@ -208,7 +209,8 @@ def eligibility_reason(error: BaseException) -> str:
     message = failure_message(error)
     return (
         message
-        if message in {STOPPED, MISSING, UNVERIFIED, STAGING_FULL, DESTINATION_FAILED, EXISTS}
+        if message
+        in {STOPPED, MISSING, UNVERIFIED, STAGING_FULL, STAGING_NO_ROOM, DESTINATION_FAILED, EXISTS}
         else STOPPED
     )
 
@@ -325,6 +327,16 @@ def restore_to_share(
             )
     staged = stage / "verified"
     try:
+        asset = session.get(LogicalAsset, asset_hash)
+        if asset is None:
+            raise ShareRestoreError(STOPPED)
+        # Staging holds one logical file at a time. S1 fixes the reserve at
+        # max(1 GiB, 1%) for this release; it is not a request-total reservation.
+        space = os.statvfs(stage)
+        if space.f_bavail * space.f_frsize < asset.size_bytes + max(
+            1024**3, asset.size_bytes // 100
+        ):
+            raise ShareRestoreError(STAGING_NO_ROOM)
         result = restore_asset(
             session,
             asset_hash=asset_hash,
