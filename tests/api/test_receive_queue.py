@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import threading
 import time
 from contextlib import contextmanager
@@ -90,6 +91,165 @@ def make_folder(site, name, data=b"payload"):
     folder.mkdir()
     (folder / "clip.mov").write_bytes(data)
     return folder
+
+
+@pytest.mark.parametrize("code", ["empty", "folder_contents"])
+def test_receive_press_logs_only_refused_item(app, client, site, monkeypatch, caplog, code):
+    """A mixed press logs the refusal and its inspection count, never the queued item."""
+    refused = make_folder(site, "Refused")
+    (refused / "clip.mov").unlink()
+    if code == "folder_contents":
+        (refused / "link-a").symlink_to("missing")
+        (refused / "link-b").symlink_to("missing")
+    bodies = [item(client, path.name) for path in (site.source, refused)]
+    with dispatcher(app, monkeypatch, paused=True):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=queue.LOG.name):
+            response = submit(client, *bodies)
+        assert response.status_code == 202
+        queued, outcome = response.json()["items"]
+        assert queued["disposition"] == "queued"
+        assert outcome["disposition"] == "refused"
+        assert outcome["code"] == code
+        # With no regular files, the folder itself is a problem alongside its links.
+        count = 1 if code == "empty" else 3
+        assert [r for r in caplog.record_tuples if r[0] == queue.LOG.name] == [
+            (
+                queue.LOG.name,
+                logging.INFO,
+                f"Receive press refused for ada: {refused.name!r} ({code}): "
+                f"{outcome['line']} · {count} items",
+            )
+        ]
+
+
+def test_receive_press_logs_nothing_when_all_queued(app, client, site, monkeypatch, caplog):
+    """Successful admission of multiple items produces no Receive press log."""
+    other = make_folder(site, "Other")
+    bodies = [item(client, path.name) for path in (site.source, other)]
+    with dispatcher(app, monkeypatch, paused=True):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=queue.LOG.name):
+            response = submit(client, *bodies)
+        assert response.status_code == 202
+        assert [row["disposition"] for row in response.json()["items"]] == ["queued", "queued"]
+        assert not [r for r in caplog.records if r.getMessage().startswith("Receive press")]
+
+
+def test_receive_press_logs_already_queued(app, client, site, monkeypatch, caplog):
+    """A second press is logged once with the final duplicate refusal."""
+    body = item(client, site.source.name)
+    with dispatcher(app, monkeypatch, paused=True):
+        first = submit(client, body)
+        assert first.status_code == 202
+        assert first.json()["items"][0]["disposition"] == "queued"
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=queue.LOG.name):
+            response = submit(client, body)
+        assert response.status_code == 202
+        outcome = response.json()["items"][0]
+        assert outcome["disposition"] == "refused"
+        assert outcome["code"] == "already_queued"
+        assert [r for r in caplog.record_tuples if r[0] == queue.LOG.name] == [
+            (
+                queue.LOG.name,
+                logging.INFO,
+                f"Receive press refused for ada: {site.source.name!r} (already_queued): "
+                f"{outcome['line']}",
+            )
+        ]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing_dispatcher", "unavailable", "configuration", "queue_read", "queue_write", "guard"],
+)
+def test_receive_press_logs_whole_failure(app, client, site, monkeypatch, caplog, fault):
+    """Every escaping admission HTTP error has one WARNING with the response detail."""
+    body = item(client, site.source.name)
+
+    def fail_read(*args, **kwargs):
+        raise RuntimeError("queue read failed")
+
+    def fail_commit(session):
+        if any(isinstance(row, ReceiveQueueItem) for row in session.identity_map.values()):
+            raise RuntimeError("queue write failed")
+
+    def press():
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=queue.LOG.name):
+            response = submit(client, body)
+        assert response.status_code == 503
+        detail = response.json()["detail"]
+        records = [
+            (r.name, r.levelno, r.getMessage())
+            for r in caplog.records
+            if r.getMessage().startswith("Receive press")
+        ]
+        assert records == [
+            (
+                queue.LOG.name,
+                logging.WARNING,
+                f"Receive press failed for ada: {detail['error']}: {detail['detail']}",
+            )
+        ]
+
+    if fault == "missing_dispatcher":
+        press()
+        return
+    with dispatcher(app, monkeypatch, paused=True) as (worker, _):
+        if fault == "unavailable":
+            worker.available = False
+        elif fault == "configuration":
+            monkeypatch.delenv("SUTRA_INCOMING_ROOT")
+        elif fault == "queue_read":
+            monkeypatch.setattr(Session, "scalars", fail_read)
+        elif fault == "guard":
+            real = incoming._find
+
+            def become_unavailable(*args, **kwargs):
+                result = real(*args, **kwargs)
+                worker.available = False
+                return result
+
+            monkeypatch.setattr(incoming, "_find", become_unavailable)
+        if fault == "queue_write":
+            event.listen(Session, "before_commit", fail_commit)
+        try:
+            press()
+        finally:
+            if fault == "queue_write":
+                event.remove(Session, "before_commit", fail_commit)
+
+
+def test_receive_press_logs_refusals_in_input_order(app, client, site, monkeypatch, caplog):
+    """Multiple pre-guard refusals each produce one line, including quoted folder IDs."""
+    bodies = [
+        {"folder_id": "missing'folder", "revision": "x", "name": ""},
+        {"folder_id": "../invalid", "revision": "x", "name": ""},
+        item(client, site.source.name, name="../invalid"),
+    ]
+    with dispatcher(app, monkeypatch, paused=True):
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=queue.LOG.name):
+            response = submit(client, *bodies)
+        assert response.status_code == 202
+        outcomes = response.json()["items"]
+        assert [row["code"] for row in outcomes] == [
+            "folder_missing",
+            "folder_missing",
+            "name_invalid",
+        ]
+        assert all(row["disposition"] == "refused" for row in outcomes)
+        assert [r for r in caplog.record_tuples if r[0] == queue.LOG.name] == [
+            (
+                queue.LOG.name,
+                logging.INFO,
+                f"Receive press refused for ada: {row['folder_id']!r} ({row['code']}): "
+                f"{row['line']}",
+            )
+            for row in outcomes
+        ]
 
 
 def test_batch_commits_waiting_snapshots_and_moves_in_order(app, client, site, monkeypatch):
