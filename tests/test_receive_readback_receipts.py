@@ -26,7 +26,7 @@ from tests.test_pre_archive_handover_schema import (
     _upgrade,
 )
 
-OLD = "e8f0a2b4c6d9"
+OLD = "u2r157_mvp_restore"
 NEW = "f9b1c3d5e7a0"
 DIAGNOSTIC = "cannot downgrade receive readback origin: fixity_origin=receive_readback is in use"
 

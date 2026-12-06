@@ -11,7 +11,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "f9b1c3d5e7a0"
-down_revision = "e8f0a2b4c6d9"
+down_revision = "u2r157_mvp_restore"
 branch_labels = depends_on = None
 
 _SOURCE = "source_kind IN ('card', 'drive', 'upload', 'handoff', 'download', 'other', 'share')"
