@@ -217,6 +217,11 @@ class _IncomingState:
         self.failed: deque[dict[str, Any]] = deque(maxlen=20)
         self.settle = _SettleStore()
 
+    def _running_intake_id(self) -> str | None:
+        """Read the current ID under the lock without holding it during filesystem scans."""
+        with self.state_lock:
+            return self.current.get("intake_id") if self.current is not None else None
+
     def adoption(self) -> dict[str, Any] | None:
         with self.state_lock:
             if self.current is None:
@@ -470,6 +475,8 @@ def _resolve(
     store: _SettleStore,
     number: int,
     open_probe: bool = True,
+    *,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> _Resolved:
     """Resolve the folder `segments`, whose parent has passed the walk and holds `names`.
 
@@ -487,6 +494,7 @@ def _resolve(
             label,
             engine,
             open_probe=open_probe,
+            running_intake_id=running_intake_id,
         )
         observed_at = _now()
         if result.inspection is not None:
@@ -513,6 +521,7 @@ def _find(
     store: _SettleStore,
     *,
     open_probe: bool = True,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> _Resolved:
     """One folder for the detail and the Receive: reserve, walk to its parent, resolve it."""
     number = store.reserve_listing()
@@ -523,7 +532,16 @@ def _find(
     if names is None:
         return _Resolved(code="unreadable", observed_at=_now())
     return _resolve(
-        config, segments, names, operator, label, engine, store, number, open_probe=open_probe
+        config,
+        segments,
+        names,
+        operator,
+        label,
+        engine,
+        store,
+        number,
+        open_probe=open_probe,
+        running_intake_id=running_intake_id,
     )
 
 
@@ -563,6 +581,8 @@ def _inspect_child(
     label: str,
     engine: Engine,
     open_probe: bool = True,
+    *,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> _Resolved:
     """The folder's own level (rows 10-13), then row 14: adoption's inspection."""
     failure = _check_level(config, child)
@@ -580,6 +600,7 @@ def _inspect_child(
             label=label,
             engine=engine,
             open_probe=open_probe,
+            running_intake_id=running_intake_id,
         )
         return _Resolved(inspection=inspection)
     except Exception as exc:
@@ -774,6 +795,7 @@ def _sample_level(
     on_child: Callable[[tuple[str, ...], _Resolved], None],
     *,
     admit: Callable[[bool], str | None] | None = None,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> str:
     """Publish one listing's observations, closing its engine before any early return.
 
@@ -800,7 +822,16 @@ def _sample_level(
             # Sampling moves nothing, so leave out the open of every payload file;
             # the detail and a Receive keep it, as does adoption itself.
             result = _resolve(
-                config, child, names, operator, name, engine, store, number, open_probe=False
+                config,
+                child,
+                names,
+                operator,
+                name,
+                engine,
+                store,
+                number,
+                open_probe=False,
+                running_intake_id=running_intake_id,
             )
             on_child(child, result)
     return "completed"
@@ -949,6 +980,7 @@ def start_incoming_watch_loop(
                                 app_engine,
                                 on_child,
                                 admit=admit,
+                                running_intake_id=state._running_intake_id,
                             )
                     except Exception as exc:
                         outcome = "failed"
@@ -1063,7 +1095,7 @@ def list_incoming(request: Request, parent: str | None = None) -> dict[str, Any]
 def incoming_detail(
     folder_id: str, request: Request, purpose: Literal["listing", "detail"] = "detail"
 ) -> dict[str, Any]:
-    """Check one guarded folder; listing enrichment omits only regular-file opens."""
+    """Inspect with the live wrapper exempted; listing also omits regular-file opens."""
     operator = _viewer(request)
     config = _configuration(request.app.state.engine)
     _check_handover_date_settings()
@@ -1071,6 +1103,7 @@ def incoming_detail(
     if segments is None:
         _error(404, "not_found", "This incoming folder was not found.")
     state: _IncomingState = request.app.state.incoming
+
     with _read_engine(request.app.state.engine) as engine:
         result = _find(
             config,
@@ -1080,6 +1113,7 @@ def incoming_detail(
             engine,
             state.settle,
             open_probe=purpose != "listing",
+            running_intake_id=state._running_intake_id,
         )
     if result.hidden:
         _error(404, "not_found", "This incoming folder was not found.")

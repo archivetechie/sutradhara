@@ -175,6 +175,123 @@ def test_failed_folder_allows_later_folder(app, client, site, monkeypatch):
         assert str(site.base) not in client.get(QUEUE).text
 
 
+@pytest.mark.parametrize("extra", [None, "other"])
+def test_fr1_admission_during_receive(app, client, site, monkeypatch, extra):
+    """Add to the real running queue, but never overlook an unrelated leftover."""
+    other = make_folder(site, "Other")
+    bodies = [item(client, path.name) for path in (site.source, other)]
+    entered, release = threading.Event(), threading.Event()
+    real_stat = adopt._lstat
+
+    def pause_at_wrapper(path):
+        found = real_stat(path)
+        if (
+            threading.current_thread().name == "sutra-receive-queue"
+            and path.parent == site.landing
+            and path.name.startswith(".adopt-")
+            and not entered.is_set()
+        ):
+            entered.set()
+            assert release.wait(12), "admission did not release the active receive"
+        return found
+
+    monkeypatch.setattr(adopt, "_lstat", pause_at_wrapper)
+    residue = None
+    with dispatcher(app, monkeypatch):
+        try:
+            first = submit(client, bodies[0])
+            assert first.status_code == 202, first.text
+            assert first.json()["items"][0]["disposition"] == "queued"
+            assert entered.wait(10), "receive did not create its wrapper"
+            with app.state.incoming.state_lock:
+                identifier = app.state.incoming.current["intake_id"]
+            assert identifier is not None
+            assert (site.landing / f".adopt-{identifier}").is_dir()
+            if extra is not None:
+                residue = site.landing / ".adopt-other"
+                residue.mkdir()
+            response = submit(client, bodies[1])
+            assert response.status_code == 202, response.text
+            outcome = response.json()["items"][0]
+            if extra is None:
+                assert outcome["disposition"] == "queued", outcome
+                assert outcome["item"]["state"] == "waiting"
+                assert client.get(QUEUE).json()["current"]["folder_id"] == site.source.name
+            else:
+                assert outcome["disposition"] == "refused"
+                assert outcome["code"] == "adoption_residue"
+                assert outcome["line"] == "Receive needs the archive administrator"
+        finally:
+            if residue is not None:
+                residue.rmdir()
+            release.set()
+        count = 2 if extra is None else 1
+        final = wait_for(client, lambda value: len(value["recent"]) == count)
+        assert all(row["state"] == "done" for row in final["recent"])
+        assert other.exists() is (extra is not None)
+
+
+def test_fr1_admission_without_receive_keeps_residue(app, client, site, monkeypatch):
+    """The same hidden wrapper is an admission refusal when nothing is running."""
+    body = item(client, site.source.name)
+    (site.landing / ".adopt-X").mkdir()
+    with dispatcher(app, monkeypatch):
+        assert app.state.incoming.current is None
+        response = submit(client, body)
+        assert response.status_code == 202, response.text
+        outcome = response.json()["items"][0]
+        assert outcome["disposition"] == "refused"
+        assert outcome["code"] == "adoption_residue"
+        assert outcome["line"] == "Receive needs the archive administrator"
+        assert client.get(QUEUE).json()["waiting"] == []
+
+
+def test_fr1_worker_refuses_residue_left_by_failed_receive(app, client, site, monkeypatch):
+    """A queued successor must refuse at execution after its predecessor leaves residue."""
+    other = make_folder(site, "Other")
+    bodies = [item(client, path.name) for path in (site.source, other)]
+    real_stat, real_adopt, real_find = adopt._lstat, adopt.adopt_intake, incoming._find
+    leftovers, adoptions, worker_checks = [], [], []
+
+    def fail_after_wrapper_creation(path):
+        found = real_stat(path)
+        if path.parent == site.landing and path.name.startswith(".adopt-") and not leftovers:
+            leftovers.append(path)
+            raise OSError("injected failure after wrapper creation")
+        return found
+
+    def record_adoption(path, **kwargs):
+        adoptions.append(path)
+        return real_adopt(path, **kwargs)
+
+    def record_inspection(config, segments, *args, **kwargs):
+        if threading.current_thread().name == "sutra-receive-queue":
+            worker_checks.append((segments, kwargs.get("running_intake_id")))
+        return real_find(config, segments, *args, **kwargs)
+
+    monkeypatch.setattr(adopt, "_lstat", fail_after_wrapper_creation)
+    monkeypatch.setattr(adopt, "adopt_intake", record_adoption)
+    monkeypatch.setattr(incoming, "_find", record_inspection)
+    with dispatcher(app, monkeypatch, paused=True) as (_, release):
+        response = submit(client, *bodies)
+        assert response.status_code == 202, response.text
+        assert [row["disposition"] for row in response.json()["items"]] == ["queued", "queued"]
+        release.set()
+        final = wait_for(client, lambda value: len(value["recent"]) == 2)
+        rows = {row["folder_id"]: row for row in final["recent"]}
+        assert rows[site.source.name]["state"] == "failed"
+        assert rows[site.source.name]["code"] == "adoption_failed"
+        assert rows[other.name]["state"] == "failed"
+        assert rows[other.name]["code"] == "adoption_residue"
+        assert rows[other.name]["line"] == "Receive needs the archive administrator"
+        assert adoptions == [site.source]
+        assert worker_checks == [((site.source.name,), None), ((other.name,), None)]
+        assert len(leftovers) == 1
+        assert leftovers[0].is_dir()
+        assert (site.source / "clip.mov").read_bytes() == b"original bytes"
+        assert (other / "clip.mov").read_bytes() == b"payload"
+
+
 def test_active_duplicate_precedes_readiness_and_is_rechecked(app, client, site, monkeypatch):
     body = item(client, site.source.name)
     with dispatcher(app, monkeypatch, paused=True):

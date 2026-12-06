@@ -172,6 +172,91 @@ def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
     assert client.get(detail(site.source.name)).json()["directories"] == []
 
 
+@pytest.mark.parametrize("extra", [None, "other", "case"])
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_uf_s_inspection_during_receive(client, site, app, monkeypatch, extra, purpose):
+    """The real queue's live wrapper is harmless to inspection; another leftover is not."""
+    body = receive_body(client, site)
+    other = other_folder(client, site)
+    entered, release = threading.Event(), threading.Event()
+    real_stat, real_scan = adopt._lstat, os.scandir
+    state = app.state.incoming
+    scanned = []
+
+    def pause_at_wrapper(path):
+        found = real_stat(path)
+        if (
+            threading.current_thread().name == "sutra-receive-queue"
+            and path.parent == site.landing
+            and path.name.startswith(".adopt-")
+            and not entered.is_set()
+        ):
+            entered.set()
+            assert release.wait(12), "listing did not release the active receive"
+        return found
+
+    def unlocked_scan(path):
+        if path == site.landing and threading.current_thread().name != "sutra-receive-queue":
+            assert state.state_lock.acquire(blocking=False), "listing holds the receive lock"
+            state.state_lock.release()
+            scanned.append(path)
+        return real_scan(path)
+
+    monkeypatch.setattr(adopt, "_lstat", pause_at_wrapper)
+    monkeypatch.setattr(adopt.os, "scandir", unlocked_scan)
+    residue = None
+    with call_thread(lambda: post(client, body)) as holder:
+        try:
+            assert entered.wait(10), "receive did not create its wrapper"
+            with state.state_lock:
+                identifier = state.current["intake_id"]
+            assert identifier is not None
+            assert (site.landing / f".adopt-{identifier}").is_dir()
+            if extra is not None:
+                name = ".adopt-other" if extra == "other" else f".ADOPT-{identifier}"
+                residue = site.landing / name
+                residue.mkdir()
+            response = client.get(detail(other["folder_id"]), params={"purpose": purpose})
+            assert response.status_code == 200, response.text
+            row = response.json()["folder"]
+            assert scanned
+            if extra is None:
+                assert row["state"] == "ready"
+                assert row["eligible"] is True
+                assert row["refusal"] is None
+                assert row["status_line"] == "Ready to receive"
+            else:
+                assert_refused(row, "adoption_residue")
+                assert row["status_line"] == "Receive needs the archive administrator"
+        finally:
+            if residue is not None:
+                residue.rmdir()
+            release.set()
+    assert queue_result(holder[0])["state"] == "done"
+    assert_free(app)
+
+
+@pytest.mark.parametrize("unminted", [False, True])
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_uf_s_inspection_without_running_id_keeps_residue(client, site, app, unminted, purpose):
+    """An idle slot or an unminted receive cannot excuse a hidden leftover."""
+    (site.landing / ".adopt-X").mkdir()
+    state = app.state.incoming
+    with state.state_lock:
+        assert state.current is None
+        if unminted:
+            state.current = {"intake_id": None}
+    try:
+        response = client.get(detail(site.source.name), params={"purpose": purpose})
+        assert response.status_code == 200, response.text
+        row = response.json()["folder"]
+        assert_refused(row, "adoption_residue")
+        assert row["status_line"] == "Receive needs the archive administrator"
+    finally:
+        with state.state_lock:
+            state.current = None
+
+
 def test_folder_contents_redacts_oserror_and_undecodable_name(client, site, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="sutradhara.api.routes_incoming")
     nested = site.source / "nested"
@@ -2440,6 +2525,40 @@ def _iw_preflights(monkeypatch, *, trace=None):
     return calls
 
 
+def test_fr1_watcher_inspects_after_receive_starts(watch_site, app, monkeypatch, caplog):
+    """A receive starting after the watcher's idle check must not poison its sample."""
+    site = watch_site
+    state = app.state.incoming
+    original = incoming._resolve
+    results = []
+    publications = _iw_publications(monkeypatch, app)
+    wrapper = site.landing / ".adopt-X"
+
+    def receive_starts(config, child, *args, **kwargs):
+        assert _iw_thread()
+        with state.state_lock:
+            assert state.current is None
+            state.current = {"intake_id": "X"}
+        wrapper.mkdir()
+        try:
+            result = original(config, child, *args, **kwargs)
+            results.append(result)
+            return result
+        finally:
+            wrapper.rmdir()
+            with state.state_lock:
+                state.current = None
+
+    monkeypatch.setattr(incoming, "_resolve", receive_starts)
+    with _iw_loop(monkeypatch, app, depth=1) as driver:
+        _iw_pass(driver)
+    assert len(results) == 1
+    assert results[0].ready
+    assert results[0].code is None
+    assert [(owner, name) for owner, name, *_ in publications] == [("watch", site.source.name)]
+    assert not any(record.exc_info for record in caplog.records)
+
+
 def test_iw_t1_first_console_listing_is_warm(watch_site, app, client, monkeypatch, caplog):
     """T1: the watcher seeds depth two; enrichment still inventories and Receive still adopts."""
     site = watch_site
@@ -2760,7 +2879,7 @@ def test_iw_t3_zero_pause_still_waits_each_busy_poll(watch_site, app, monkeypatc
             assert len(polls) == 3
             assert driver.waits == [1, 1, 1, 60]
             assert busy_polls.count(True) == driver.waits.count(1)
-            assert busy_polls == [True, True, True, False, False]
+            assert busy_polls == [True, True, True, False, False, False]
             assert preflights == ["configuration", "date"]
             assert (watch_site.source.parent, watch_site.source.name) in state.settle.entries
     finally:

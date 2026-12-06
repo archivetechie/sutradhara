@@ -215,8 +215,11 @@ def _residue_folder(path: Path) -> str:
         return f"an unnamed folder (bag-info.txt: {exc})"
 
 
-def _residue_listing(landing: Path) -> list[str]:
-    """List hidden entries and describe their payloads without following links."""
+def _residue_listing(
+    landing: Path, *, running_intake_id: Callable[[], str | None] | None = None
+) -> list[str]:
+    """List hidden entries, exempting exact wrappers active at scan start or examination."""
+    scan_start_id = running_intake_id() if running_intake_id is not None else None
     lines = []
     entries: list[os.DirEntry[str]] = []
     try:
@@ -230,6 +233,12 @@ def _residue_listing(landing: Path) -> list[str]:
     for entry in sorted(entries, key=lambda entry: entry.name):
         if not entry.name.casefold().startswith(".adopt-"):
             continue
+        if running_intake_id is not None:
+            identifier = running_intake_id()
+            if (identifier is not None and entry.name == f".adopt-{identifier}") or (
+                scan_start_id is not None and entry.name == f".adopt-{scan_start_id}"
+            ):
+                continue
         path = landing / entry.name
         children: list[os.DirEntry[str]] = []
         real_data = False
@@ -273,9 +282,9 @@ def _residue_listing(landing: Path) -> list[str]:
     return lines
 
 
-def _residue(landing: Path) -> None:
+def _residue(landing: Path, *, running_intake_id: Callable[[], str | None] | None = None) -> None:
     """Refuse hidden adoption entries or listing errors with the shared listing."""
-    lines = _residue_listing(landing)
+    lines = _residue_listing(landing, running_intake_id=running_intake_id)
     if lines:
         raise AdoptionRefused(
             "\n".join([*lines, "send this listing to the archive administrator"]),
@@ -565,12 +574,16 @@ def inspect_folder(
     label: str,
     engine: Engine,
     open_probe: bool = True,
+    running_intake_id: Callable[[], str | None] | None = None,
 ) -> FolderInspection:
     """Run adoption's admission checks without minting, collisions, hashing or writes.
 
     `open_probe=False` is for a listing only: it leaves out the read-only open of each
     file (see `_inventory`), so a file that cannot be opened is found by the detail and
     by a Receive, not by the listing.
+    `running_intake_id` is read before the scan and again for each hidden adoption
+    entry; exact wrappers matching either ID are ignored, including one renamed
+    away by a receive that finishes before its collected entry is examined.
     """
     now = dt.datetime.now(dt.UTC)
     with Session(engine) as session:
@@ -585,7 +598,7 @@ def inspect_folder(
         for p in (share_root, landing_root, team_root, restored_root, previews_root)
     )
     share_root, landing_root, team_root, restored_root, previews_root = roots
-    _residue(landing_root)
+    _residue(landing_root, running_intake_id=running_intake_id)
     source = _real_directory(folder, code="not_a_folder")
     _check_roots(source, roots)
     identifier = format_intake_id(

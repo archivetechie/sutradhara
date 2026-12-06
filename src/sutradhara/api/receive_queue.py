@@ -155,7 +155,13 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
                 try:
                     with incoming._read_engine(engine) as read_engine:
                         result = incoming._find(
-                            config, segments, operator, name, read_engine, app.state.incoming.settle
+                            config,
+                            segments,
+                            operator,
+                            name,
+                            read_engine,
+                            app.state.incoming.settle,
+                            running_intake_id=app.state.incoming._running_intake_id,
                         )
                 except HTTPException:
                     result = incoming._Resolved(code="unreadable")
