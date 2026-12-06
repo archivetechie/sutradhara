@@ -1307,11 +1307,12 @@ def _hash_payload_tree(
     reject_native_packages: bool,
     progress: Callable[[int, int], None] | None,
     validation: bool,
+    payload_hash: Callable[[Path, str, os.stat_result], str] | None = None,
 ) -> list[FileReceipt]:
     """Share hashing while keeping strict traversal and classification validation-only."""
 
     root = Path(payload_root)
-    if _native is not None and progress is None:
+    if _native is not None and progress is None and payload_hash is None:
         try:
             records = json.loads(
                 _native.hash_payload_tree_json(
@@ -1408,7 +1409,11 @@ def _hash_payload_tree(
                 source_path=path,
                 relpath=relpath,
                 destination_path=path,
-                sha256_hex=sha256_file(path, progress=file_progress if progress else None),
+                sha256_hex=(
+                    sha256_file(path, progress=file_progress if progress else None)
+                    if payload_hash is None
+                    else payload_hash(path, relpath, stat_result)
+                ),
                 size_bytes=stat_result.st_size,
                 st_dev=getattr(stat_result, "st_dev", None),
                 st_ino=getattr(stat_result, "st_ino", None),
@@ -1679,6 +1684,17 @@ def validate_bag(
 ) -> BagValidationResult:
     """Validate BagIt completeness and checksum validity for an intake bag."""
 
+    return _validate_bag(bag_root, progress=progress, payload_hash=None)
+
+
+def _validate_bag(
+    bag_root: Path | str,
+    *,
+    progress: Callable[[int, int], None] | None,
+    payload_hash: Callable[[Path, str, os.stat_result], str] | None,
+) -> BagValidationResult:
+    """Keep every BagIt check while allowing a caller to bind payload hash evidence."""
+
     root = Path(bag_root)
     data_root = root / DATA_DIR_NAME
     errors: list[str] = []
@@ -1695,6 +1711,7 @@ def validate_bag(
                     reject_native_packages=True,
                     progress=progress,
                     validation=True,
+                    payload_hash=payload_hash,
                 )
             )
         except ReceiveError as exc:

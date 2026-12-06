@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -44,6 +45,7 @@ from sutradhara.catalog.types import (
     RetentionState,
 )
 from sutradhara.durability import AssetTarget, placement_status
+from sutradhara.grpc import evidence
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.models import LIVE_JOB_STATUS_VALUES, Job
 from sutradhara.jobs.reconcilers.profiles import known_profile_names
@@ -60,6 +62,9 @@ from sutradhara_receive import (
     read_bag_info,
     validate_bag,
 )
+from sutradhara_receive.core import _validate_bag
+
+LOG = logging.getLogger(__name__)
 
 VIDEO_EXTENSIONS = {
     ".3gp",
@@ -189,6 +194,7 @@ class _ValidatedPayload:
     details: dict[str, Any]
     skipped_count: int | None = None
     bag_intake_id: str | None = None
+    fixity_origin: IntakeFixityOrigin = IntakeFixityOrigin.LANDED_READ
 
 
 @dataclass(frozen=True)
@@ -218,7 +224,7 @@ def inspect_intake(
     """Validate one intake directory and report readiness without mutating catalog rows."""
 
     ctx = _read_intake_context(intake_dir)
-    validated = _validate_payload(ctx, verification_progress=verification_progress)
+    validated = _validate_payload(ctx, session=session, verification_progress=verification_progress)
     return _inspect_report(session, ctx, validated)
 
 
@@ -231,7 +237,7 @@ def inspect_intake_attempt(
     """Inspect once and retain the validated records for the watcher's deciding transaction."""
 
     ctx = _read_intake_context(intake_dir)
-    validated = _validate_payload(ctx, verification_progress=verification_progress)
+    validated = _validate_payload(ctx, session=session, verification_progress=verification_progress)
     folder = ctx.root.name
     label = validated.bag_intake_id
     sentinel = ctx.sentinel.get("intake_id")
@@ -338,7 +344,9 @@ def register_intake(
         raise ValueError("adoption staging is not an admissible intake")
     if attempt is None:
         ctx = _read_intake_context(intake_dir)
-        validated = _validate_payload(ctx, verification_progress=verification_progress)
+        validated = _validate_payload(
+            ctx, session=session, verification_progress=verification_progress
+        )
     else:
         ctx = attempt._context
         if ctx.root != Path(intake_dir).resolve():
@@ -409,7 +417,7 @@ def register_intake(
         metadata=metadata,
         manifest_path=ctx.manifest_path,
         status=IntakeStatus.VERIFYING,
-        fixity_origin=IntakeFixityOrigin.LANDED_READ,
+        fixity_origin=validated.fixity_origin,
         sentinel=ctx.sentinel,
     )
     for record in validated.records:
@@ -786,10 +794,26 @@ def _read_intake_context(intake_dir: str | Path) -> _IntakeContext:
 def _validate_payload(
     ctx: _IntakeContext,
     *,
+    session: Session,
     verification_progress: VerificationProgressSink | None = None,
 ) -> _ValidatedPayload:
+    """Use receive evidence only on complete agreement; otherwise retain the full read."""
     if ctx.is_bag:
-        validation = validate_bag(ctx.root, progress=verification_progress)
+        from sutradhara.grpc.store import GrpcIntake
+
+        origin = IntakeFixityOrigin.LANDED_READ
+        try:
+            row = session.get(GrpcIntake, ctx.root.name)
+            payload_hash = evidence.payload_hash(session, ctx.root, row)
+            validation = _validate_bag(
+                ctx.root, progress=verification_progress, payload_hash=payload_hash
+            )
+            evidence.after_walk(ctx.root, ctx.sentinel, validation)
+        except evidence.EvidenceMiss as miss:
+            LOG.info("receive_readback miss: intake_id=%s member=%s", ctx.root.name, miss.member)
+            validation = validate_bag(ctx.root, progress=verification_progress)
+        else:
+            origin = IntakeFixityOrigin.RECEIVE_READBACK
         metadata = _intake_metadata_from_labels(validation.metadata, ctx.sentinel, ctx.root)
         digest = (
             _sha256_file(ctx.manifest_path)
@@ -806,7 +830,9 @@ def _validate_payload(
             details=validation.details(),
             skipped_count=_parse_skipped_count(validation.metadata.get("Skipped-Count")),
             bag_intake_id=validation.metadata.get("Intake-Id"),
+            fixity_origin=origin,
         )
+    LOG.info("receive_readback miss: intake_id=%s member=G1", ctx.root.name)
     records = _hash_payload(ctx.payload_root, verification_progress=verification_progress)
     return _ValidatedPayload(
         intake_id=ctx.intake_id,

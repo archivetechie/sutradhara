@@ -136,7 +136,7 @@ class Intake(Base):
             name="ck_intake_source_kind",
         ),
         CheckConstraint(
-            "fixity_origin IN ('landed_read', 'legacy_unknown')",
+            "fixity_origin IN ('landed_read', 'legacy_unknown', 'receive_readback')",
             name="ck_intake_fixity_origin",
         ),
         CheckConstraint(

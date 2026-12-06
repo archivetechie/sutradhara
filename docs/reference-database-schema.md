@@ -103,7 +103,7 @@ as evidence but creates no registered `ingest_item` rows.
 | `intake_id` | text, PK | Stable identifier for the received batch. |
 | `operator` | text | Operator associated with receipt. |
 | `source_kind` | enum | `card`, `drive`, `upload`, `handoff`, `download`, `other`, or `share`. |
-| `fixity_origin` | VARCHAR(32), NOT NULL | `landed_read` or `legacy_unknown`; ORM and SQL default to `legacy_unknown`. |
+| `fixity_origin` | VARCHAR(32), NOT NULL | `landed_read`, `legacy_unknown`, or `receive_readback`; ORM and SQL default to `legacy_unknown`. |
 | `source_ref` | text, optional | Human/source-system reference. |
 | `card_id` | text, optional, indexed | Opaque physical-card identity used for duplicate-receive history. |
 | `device_id` | text, optional | Enrolled helper/device that reported the card. |
@@ -130,6 +130,10 @@ membership or transport attestation. Registration assigns it on insert only;
 re-registration, quarantine repair and later lifecycle updates preserve the
 first value. Package labels cannot choose it. The intake API exposes it; the
 `intake.verified.json` receipt does not.
+
+`receive_readback` means that when the intake was first registered, registration took each payload file's hash from the receive server's evidence instead of reading the file. The server had read each file back through its read-back mount and found it equal to what arrived, and the files registration found (names, sizes, file numbers, modification times), the manifest, the receipt ledger, the commit's counts and digest and a single server run all agreed. When any of them disagrees, registration reads the payload itself, and a new intake records `landed_read`. Like `landed_read`, the value is set on insert only.
+
+Migration `f9b1c3d5e7a0` (SQLite only) admits `receive_readback` and adds `grpc_intake.commit_session`; downgrade refuses any `receive_readback` row.
 
 Migration `e8f0a2b4c6d9` (SQLite only) backfills every existing intake with
 `legacy_unknown`, preserving all old fields and child rows. Named CHECKs
@@ -235,6 +239,7 @@ marker is only a watcher/sweep hint; this row is the authority through commit.
 | `operator`, `device_id` | text | Authorized operator and enrolled helper. |
 | `state` | enum | `streaming`, `committing`, `committed`, or `aborted`. |
 | `manifest_digest` | text, optional | SHA-256 hex digest after commit. |
+| `commit_session` | VARCHAR(32), nullable, no default | Identifier of the server run that committed the intake; null on a row that never committed or that committed before the column existed. |
 | `card_id` | text, optional, indexed | Card identity for history/projection. |
 | `idempotency_key`, `source_plan_digest` | text | Receive intent and the selected-source plan digest. |
 | `artifactclass`, `source_kind` | text | Archive policy class and declared source category. |
