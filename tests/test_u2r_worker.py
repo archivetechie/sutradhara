@@ -176,10 +176,28 @@ def test_first_failure_preserves_completed_file_and_stops(setup, monkeypatch):
     assert pair(engine, request) == (JobStatus.FAILED, "failed")
 
 
-def test_absent_tape_socket_failure_evidence(setup, monkeypatch, tmp_path):
-    """C0: record the real backend exception before choosing a public mapping."""
-    import traceback
+@pytest.fixture(params=["absent-socket", "reachable-internal"])
+def tape_read_failure(request, tmp_path):
+    """Use a missing socket or the adapter suite's reachable INTERNAL server."""
+    import grpc
 
+    from tests.test_remanence_adapter import _ReadSession, _serve_read
+
+    if request.param == "absent-socket":
+        endpoint = tmp_path / "missing.sock"
+        assert not endpoint.exists()
+        yield f"unix:{endpoint}", grpc.StatusCode.UNAVAILABLE
+    else:
+        servicer = _ReadSession(b"x", read_error=grpc.StatusCode.INTERNAL)
+        with _serve_read(servicer) as endpoint:
+            yield endpoint, grpc.StatusCode.INTERNAL
+        assert servicer.opened
+        assert servicer.read_requests
+        assert servicer.closed
+
+
+def test_tape_read_failure_reports_public_reason(setup, monkeypatch, tape_read_failure):
+    """Persist the safe reason through the real reader, handler and worker."""
     import grpc
 
     from sutradhara.archive_restore import RestoreIntegrityError
@@ -190,12 +208,15 @@ def test_absent_tape_socket_failure_evidence(setup, monkeypatch, tmp_path):
     from sutradhara.share_restore import eligibility_reason
 
     client, engine, digest, _, root = setup
-    endpoint = tmp_path / "missing.sock"
-    assert not endpoint.exists()
+    endpoint, rpc_status = tape_read_failure
+    expected = (
+        "The archive could not read this from tape, so nothing was restored. "
+        "Try again later; if it keeps happening, tell the archive administrator."
+    )
     with session_scope(engine) as session:
         backend = session.scalar(select(Backend))
         backend.kind = BackendKind.REM_TAPE
-        backend.config = {"daemon_endpoint": f"unix:{endpoint}"}
+        backend.config = {"daemon_endpoint": endpoint}
         copy = session.scalar(select(Copy))
         copy.native_locator = {
             "tape_uuid": "11" * 16,
@@ -216,15 +237,48 @@ def test_absent_tape_socket_failure_evidence(setup, monkeypatch, tmp_path):
     outcomes = JobWorker(engine).drain()
     assert len(outcomes) == len(observed) == 1
     error = observed[0]
-    traceback.print_exception(error)
     aggregate = error.__cause__
     assert isinstance(aggregate, RestoreIntegrityError)
     assert len(aggregate.causes) == 1
     backend_error = aggregate.causes[0]
-    traceback.print_exception(backend_error)
     assert type(backend_error) is BackendUnavailableError
     assert isinstance(backend_error.__cause__, grpc.RpcError)
-    assert backend_error.__cause__.code() == grpc.StatusCode.UNAVAILABLE
+    assert backend_error.__cause__.code() == rpc_status
+    state = progress(client, request)
+    assert state["error"] == expected
+    assert state["files_done"] == state["bytes_done"] == 0
+    assert pair(engine, request) == (JobStatus.FAILED, "failed")
+    assert list(root.rglob("*.mov")) == []
+    with session_scope(engine) as session:
+        assert session.get(ShareRestoreRequest, request["request_id"]).error == expected
+        assert session.scalar(select(ShareRestoreItem)).published is False
+
+
+@pytest.mark.parametrize("other_cause", ["integrity", "missing", "unverified", "unknown"])
+def test_mixed_tape_read_failure_keeps_existing_reason(setup, monkeypatch, other_cause):
+    """One unavailable backend must not hide a different candidate failure."""
+    from sutradhara.archive_restore import RestoreIntegrityError, StoredMemberIntegrityError
+    from sutradhara.backend.port import BackendStoredCorruptError, BackendUnavailableError
+
+    client, engine, _, backend, root = setup
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    other = {
+        "integrity": StoredMemberIntegrityError("member digest mismatch"),
+        "missing": BackendNotFoundError("missing member"),
+        "unverified": BackendStoredCorruptError("unverified member"),
+        "unknown": RuntimeError("unknown reader failure"),
+    }[other_cause]
+
+    @contextmanager
+    def fail_read(*args, **kwargs):
+        raise RestoreIntegrityError(
+            "candidate failures",
+            causes=(BackendUnavailableError("backend diagnostic"), other),
+        )
+        yield
+
+    monkeypatch.setattr(backend, "open_materialized_range_chunks", fail_read)
+    JobWorker(engine).drain()
     state = progress(client, request)
     assert state["error"] == STOPPED
     assert state["files_done"] == state["bytes_done"] == 0
