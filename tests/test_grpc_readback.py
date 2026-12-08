@@ -1002,6 +1002,9 @@ def test_t1_evidence(rig: _Rig) -> None:
             "bytes": size,
             "server_sha256": _sha(payload),
             "readback_sha256": _sha(payload),
+            "ino": os.lstat(rig.intake_dir / "data" / relpath).st_ino,
+            "mtime_ns": os.lstat(rig.intake_dir / "data" / relpath).st_mtime_ns,
+            "server_session": rig.service.server_session,
         }
         assert rig.ledger_lines()[-1] == (
             json.dumps(line, sort_keys=True, separators=(",", ":")) + "\n"

@@ -75,6 +75,7 @@ class GrpcIntake(Base):
     # them had a receipt carrying read-back evidence. Null on a row that never committed.
     committed_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     readback_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    commit_session: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class GrpcLogicalDevice(Base):
@@ -383,6 +384,15 @@ def set_readback_counts(
         raise KeyError(intake_id)
     row.committed_file_count = committed_file_count
     row.readback_file_count = readback_file_count
+
+
+def set_commit_session(session: Session, intake_id: str, commit_session: str) -> None:
+    """Bind the commit to its server run inside the caller's transaction."""
+
+    row = session.get(GrpcIntake, intake_id)
+    if row is None:
+        raise KeyError(intake_id)
+    row.commit_session = commit_session
 
 
 def set_committed_digest(session: Session, intake_id: str, manifest_digest: str) -> None:

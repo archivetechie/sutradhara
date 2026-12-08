@@ -193,7 +193,11 @@ def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
         outcome = register_intake(session, bag.intake_dir, cloud_backend_name="none")
     validation = receive_core.validate_bag(bag.intake_dir)
     if case.startswith("native-"):
-        assert outcome.status == "registered"
+        if case == "native-aux-eacces":
+            assert outcome.status == "quarantined"
+            assert outcome.reason == "bag-invalid"
+        else:
+            assert outcome.status == "registered"
         assert {record.relpath for record in validation.actual_records} == {
             "top.mov",
             "nested/clip.mov",
@@ -209,6 +213,9 @@ def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
         assert outcome.status == "quarantined"
         assert {record.relpath for record in validation.actual_records} == {"top.mov"}
         assert validation.missing == ["nested/clip.mov"]
+    if case in {"open-eacces", "native-aux-eacces"}:
+        assert "cannot list data/nested: c1 enumeration" in validation.errors
+        assert validation.valid is False
 
 
 def test_c1f1_validation_walk_is_not_bounded_by_recursion(tmp_path):

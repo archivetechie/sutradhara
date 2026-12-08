@@ -113,7 +113,8 @@ must it be stored." (That authority will live somewhere better; hold the thought
 
 The source category also includes `share` for a folder adopted in place. The
 separate `fixity_origin` records the catalogue's registration procedure:
-`landed_read` on new registrations, `legacy_unknown` for historical rows.
+`landed_read` or `receive_readback` on new registrations, `legacy_unknown` for
+historical rows.
 Read it alongside status and discrepancies; a quarantined registration can
 carry `landed_read` even when the missing payload prevented a read. The first
 origin survives retries and cannot be selected by a label in the delivery.
