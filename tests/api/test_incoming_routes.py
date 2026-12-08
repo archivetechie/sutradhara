@@ -294,6 +294,63 @@ def test_fifty_problems_sorted_before_byte_display(client, site):
     assert row["refusal"]["problems"] == ["a\\xff", *[f"z{i:02}\n" for i in range(49)]]
 
 
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_u3_s2a_highest_offending_folder(client, site, purpose):
+    """Incoming diagnostics collapse a bad subtree while counting every bad item."""
+    bad = site.source / "bad?"
+    (bad / "nested").mkdir(parents=True)
+    (bad / "nested" / "clip.mov").write_bytes(b"bad")
+    (bad / "other.mov").write_bytes(b"bad")
+    response = client.get(detail(site.source.name), params={"purpose": purpose})
+    assert response.status_code == 200
+    row = response.json()["folder"]
+    assert_refused(row, "folder_contents")
+    assert row["refusal"]["problems"] == ["bad?"]
+    assert row["refusal"]["problem_count"] == 4
+
+
+def test_u3_s2a_ancestry_uses_path_segments():
+    """A shared string prefix must not hide a distinct offending sibling."""
+    refusal = incoming._refusal(
+        "folder_contents",
+        problems=("a/bc", "a/b/deep/file", "a/b-1", "a/b", "a/b/deep", "a/b"),
+    )
+    assert refusal["problems"] == ["a/b", "a/b-1", "a/bc"]
+    assert refusal["problem_count"] == 5
+
+
+def test_u3_s2a_reduces_before_fifty_item_cap():
+    """Hidden descendants must not consume the visible diagnostic budget."""
+    siblings = tuple(f"z{i:02}" for i in range(55))
+    descendants = tuple(f"a/file{i:02}" for i in range(60))
+    refusal = incoming._refusal(
+        "folder_contents", problems=(*reversed(siblings), *descendants, "a", "a")
+    )
+    assert refusal["problems"] == ["a", *siblings[:49]]
+    assert refusal["problem_count"] == 116
+
+
+def test_u3_s2a_empty_problems_are_not_reduced():
+    """The empty-folder refusal retains its existing distinct-path diagnostics."""
+    refusal = incoming._refusal("empty", problems=("a/b", "a", "a"))
+    assert refusal["problems"] == ["a", "a/b"]
+    assert refusal["problem_count"] == 2
+
+
+def test_u3_s2a_metadata_explains_names_and_escalation(client, site):
+    """A name with trailing whitespace gets actionable, broadly valid wording."""
+    site.source = site.source.rename(site.source.with_name(site.source.name + " "))
+    row = folder(client, site)
+    assert_refused(row, "metadata")
+    expected = (
+        "Some text for this delivery cannot be stored by the archive, for example a space "
+        "at the end of the folder or delivery name. Check both names; if they look right, "
+        "tell the archive administrator."
+    )
+    assert row["refusal"]["reason"] == expected
+    assert row["status_line"] == expected
+
+
 def test_empty_folder_problem(client, site):
     (site.source / "clip.mov").unlink()
     row = folder(client, site)
