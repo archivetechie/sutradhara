@@ -14,7 +14,7 @@ import stat
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI, Request
@@ -113,22 +113,48 @@ def _dispatcher(app: FastAPI) -> ReceiveDispatcher:
     return dispatcher
 
 
-def _outcome(folder_id: str, code: str, item: dict[str, Any] | None = None) -> dict[str, Any]:
-    return {
+def _outcome(
+    folder_id: str,
+    code: str,
+    item: dict[str, Any] | None = None,
+    *,
+    problems: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Include folder-view problem details only for content and empty refusals."""
+    result = {
         "folder_id": folder_id,
         "disposition": "queued" if item is not None else "refused",
         "item": item,
         "code": code,
         "line": _line(code),
     }
+    if item is None and code in {"folder_contents", "empty"}:
+        refusal = incoming._refusal(code, problems=problems)
+        result.update(problems=refusal["problems"], problem_count=refusal["problem_count"])
+    return result
 
 
 def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> dict[str, Any]:
+    """Log whole-press HTTP failures once, preserving the admission response."""
+    try:
+        return _admit(app, operator, items)
+    except HTTPException as exc:
+        detail = cast(dict[str, Any], exc.detail)  # incoming._error's structured payload
+        LOG.warning(
+            "Receive press failed for %s: %s: %s",
+            operator,
+            detail["error"],
+            detail["detail"],
+        )
+        raise
+
+
+def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> dict[str, Any]:
     """Inspect without a writer, then recheck duplicates and commit in input order."""
     dispatcher = _dispatcher(app)
     engine: Engine = app.state.engine
     config = incoming._configuration(engine)
-    prepared: list[tuple[incoming._ReceiveItem, str, str | None]] = []
+    prepared: list[tuple[incoming._ReceiveItem, str, str | None, tuple[str, ...]]] = []
     try:
         with Session(engine) as session:
             active = set(
@@ -142,6 +168,7 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
     for body in items:
         name = body.name
         code = None
+        problems: tuple[str, ...] = ()
         segments = incoming._parse_id(body.folder_id)
         if body.folder_id in active:
             code = "already_queued"
@@ -167,11 +194,13 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
                     result = incoming._Resolved(code="unreadable")
                 if result.inspection is None:
                     code = result.code or "refused"
+                    if code in {"folder_contents", "empty"}:
+                        problems = result.problems
                 elif result.inspection.revision != body.revision:
                     code = "folder_changed"
                 elif not result.ready:
                     code = "still_being_written"
-        prepared.append((body, name, code))
+        prepared.append((body, name, code, problems))
         if code is None:
             active.add(body.folder_id)
     try:
@@ -180,13 +209,27 @@ def admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> di
             with _writer(engine) as session:
                 position = session.scalar(select(func.max(ReceiveQueueItem.position))) or 0
                 outcomes = []
-                for body, name, code in prepared:
+                for body, name, code, problems in prepared:
                     if _active(session, body.folder_id):
                         code = "already_queued"
                     elif code == "already_queued":
                         code = "folder_changed"
                     if code is not None:
-                        outcomes.append(_outcome(body.folder_id, code))
+                        problem_count = len(set(problems))
+                        suffix = (
+                            f" · {problem_count} items"
+                            if code in {"folder_contents", "empty"} and problem_count
+                            else ""
+                        )
+                        LOG.info(
+                            "Receive press refused for %s: %r (%s): %s%s",
+                            operator,
+                            body.folder_id,
+                            code,
+                            _line(code),
+                            suffix,
+                        )
+                        outcomes.append(_outcome(body.folder_id, code, problems=problems))
                         continue
                     position += 1
                     now = incoming._now()

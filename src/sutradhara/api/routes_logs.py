@@ -462,11 +462,11 @@ def _query_page(client: VictoriaLogsClient, plan: _QueryPlan) -> tuple[list[dict
     if plan.cursor is not None:
         filters.append(_cursor_filter(plan.cursor))
     order = (
-        "sort by (_time desc, source desc, seq desc)"
+        f"first {plan.limit + 1} by (_time desc, source desc, seq desc)"
         if order_desc
-        else "sort by (_time, source, seq)"
+        else f"first {plan.limit + 1} by (_time, source, seq)"
     )
-    rows = client.query(f"{' '.join(filters)} | {order} {FIELD_PIPE} | limit {plan.limit + 1}")
+    rows = client.query(f"{' '.join(filters)} | {order} {FIELD_PIPE}")
     has_adjacent = len(rows) > plan.limit
     page = rows[: plan.limit]
     if order_desc:
@@ -513,7 +513,7 @@ def _query_histogram(
 
 def _bucket_seconds(start: dt.datetime, end: dt.datetime) -> int:
     seconds = max((end - start).total_seconds(), 1.0)
-    return max(1, min(300, math.ceil(seconds / 60)))
+    return max(1, math.ceil(seconds / 60))
 
 
 def _record_payload(row: dict[str, Any], *, is_admin: bool) -> dict[str, object]:

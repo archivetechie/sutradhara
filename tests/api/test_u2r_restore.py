@@ -11,7 +11,7 @@ from sqlalchemy import event, func, select
 from sutradhara.api import routes_backup_restore as routes
 from sutradhara.api.app import create_app
 from sutradhara.backend.memory import MemoryBackend
-from sutradhara.catalog.models import IngestItem, Intake
+from sutradhara.catalog.models import Copy, IngestItem, Intake
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.jobs.models import Job
 from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
@@ -82,6 +82,31 @@ def counts(engine):
 
 def post(client, selections):
     return client.post("/api/ui/backup-restores", json={"selections": selections})
+
+
+@pytest.mark.parametrize("query", ["", "STRASSE"])
+def test_search_page_bounds_loaded_copies(setup, query):
+    """Eligibility for three hits must not load every copy on their shared backend."""
+    client, engine, _, _, _ = setup
+    with session_scope(engine) as session:
+        for index in range(24):
+            _seed_archived_asset(session, data=f"unrelated archived asset {index}".encode())
+    loaded = []
+
+    def copy_loaded(copy, context):
+        loaded.append(copy.id)
+
+    event.listen(Copy, "load", copy_loaded)
+    try:
+        response = client.get("/api/ui/backup-search", params={"q": query})
+    finally:
+        event.remove(Copy, "load", copy_loaded)
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert len(items) == 3
+    assert all(item["restorable"] for item in items)
+    # At most two page-local reads per result; unrelated copies are never needed.
+    assert len(loaded) <= 2 * len(items), loaded
 
 
 def test_search_unicode_literal_scope_dates_and_sql_limit(setup):

@@ -63,7 +63,11 @@ _REFUSALS = {
     "not_a_folder": "This is not an ordinary folder",
     "protected_area": "This folder belongs to the archive's working area",
     "location": "This folder cannot be received from here",
-    "metadata": "The delivery details contain unsupported text",
+    "metadata": (
+        "Some text for this delivery cannot be stored by the archive, for example a space "
+        "at the end of the folder or delivery name. Check both names; if they look right, "
+        "tell the archive administrator."
+    ),
     "name_invalid": "Choose a name without slashes or control characters",
     "id_collision": "Could not assign a delivery ID; try again",
     "unreadable": "Folder could not be read",

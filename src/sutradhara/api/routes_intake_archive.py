@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, lazyload
 
 from sutradhara.api.console import (
     iso_utc,
@@ -58,6 +58,23 @@ DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 INTAKE_STATUSES = frozenset(status.value for status in IntakeStatus)
 INTAKE_STAGES = frozenset({"archived", "registered_unarchived"})
+INTAKE_JOURNEY_STAGES = frozenset(
+    {
+        "copying_in",
+        "checking",
+        "waiting_to_batch",
+        "in_batch",
+        "writing",
+        "waiting_retry",
+        "on_tape",
+        "tape_checked",
+        "making_previews",
+        "handing_over",
+        "done",
+        "needs_attention",
+        "not_tracked",
+    }
+)
 # ``void`` is the terminal seal for an empty orphan accumulator whose
 # fingerprint no longer derives from any live policy (design §4 / §7.6).
 BUNDLE_STATUSES = frozenset({"open", "flushing", "sealed", "held", "void", "aborted"})
@@ -99,12 +116,14 @@ def get_intakes(
     stage: str | None = None,
     days: str | None = None,
     limit: str | None = None,
+    journey_stage: str | None = None,
 ) -> dict[str, object]:
-    """Return intake rows newest-first with aggregate item counts."""
+    """Return newest-first intake rows, filtering emitted journeys before paging."""
 
     require_view(parse_identity(request.headers))
     status_filter = _optional_enum(status, INTAKE_STATUSES, field="status")
     stage_filter = _optional_enum(stage, INTAKE_STAGES, field="stage")
+    journey_filter = _optional_enum(journey_stage, INTAKE_JOURNEY_STAGES, field="journey_stage")
     days_filter = _optional_days(days)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
@@ -123,8 +142,8 @@ def get_intakes(
                 func.count().over().label("total"),
             )
             .outerjoin(aggregates, aggregates.c.intake_id == Intake.intake_id)
+            .options(lazyload("*"))
             .order_by(Intake.created_at.desc(), Intake.intake_id.desc())
-            .limit(page_limit)
         )
         if status_filter is not None:
             query = query.where(Intake.status == status_filter)
@@ -136,9 +155,23 @@ def get_intakes(
                 query = query.where(~archived)
         if days_filter is not None:
             query = query.where(Intake.created_at >= days_filter)
+        if journey_filter is None:
+            query = query.limit(page_limit)
         rows = list(session.execute(query))
-        summaries = novelty_summaries(session, [row[0].intake_id for row in rows])
-        journeys = _journey_payloads(session, [row[0] for row in rows])
+        if journey_filter is None:
+            total = int(rows[0][5]) if rows else 0
+            summaries = novelty_summaries(session, [row[0].intake_id for row in rows])
+            journeys = _journey_payloads(session, [row[0] for row in rows])
+        else:
+            # The journey is a projection, so SQL cannot limit candidates before
+            # matching. Reuse these exact fields when rendering the returned rows.
+            journeys = _journey_payloads(session, [row[0] for row in rows])
+            rows = [
+                row for row in rows if _matches_journey(journeys[row[0].intake_id], journey_filter)
+            ]
+            total = len(rows)
+            rows = rows[:page_limit]
+            summaries = novelty_summaries(session, [row[0].intake_id for row in rows])
         intakes = [
             _intake_payload(
                 session,
@@ -152,8 +185,17 @@ def get_intakes(
             )
             for row in rows
         ]
-        total = int(rows[0][5]) if rows else 0
     return {"total": total, "truncated": total > len(intakes), "intakes": intakes}
+
+
+def _matches_journey(journey: _Journey, selected: str) -> bool:
+    """Match the console's stage keys against the fields emitted on its list row."""
+    stage = journey.fields["journey_stage"]
+    if selected == "not_tracked":
+        return stage is None
+    return stage == selected or (
+        selected == "needs_attention" and journey.fields["attention"] is not None
+    )
 
 
 @router.get("/api/ui/intakes/{intake_id}")

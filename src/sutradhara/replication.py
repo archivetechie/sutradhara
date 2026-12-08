@@ -19,7 +19,7 @@ from typing import Any, Literal, Protocol, TypedDict, TypeVar, runtime_checkable
 from uuid import uuid4
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, lazyload
 
 from sutradhara.backend.port import BackendError, CopyRecord, StorageBackend
 from sutradhara.catalog.copies import add_copy
@@ -168,6 +168,7 @@ def target_pools(
     memberships = list(
         session.scalars(
             select(ArtifactClassPool)
+            .options(lazyload("*"))
             .options(joinedload(ArtifactClassPool.pool).joinedload(Pool.backend))
             .where(*predicates)
             .order_by(ArtifactClassPool.sort_order, ArtifactClassPool.pool_id)

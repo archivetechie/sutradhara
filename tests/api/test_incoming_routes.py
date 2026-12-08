@@ -294,6 +294,45 @@ def test_fifty_problems_sorted_before_byte_display(client, site):
     assert row["refusal"]["problems"] == ["a\\xff", *[f"z{i:02}\n" for i in range(49)]]
 
 
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_u3_s2a_mixed_cause_offending_folders(client, site, purpose):
+    """Incoming diagnostics retain a native package beneath a badly named parent."""
+    package = site.source / "bad?" / "Project.fcpbundle"
+    package.mkdir(parents=True)
+    (package / "clip.mov").write_bytes(b"bad")
+    response = client.get(detail(site.source.name), params={"purpose": purpose})
+    assert response.status_code == 200
+    row = response.json()["folder"]
+    assert_refused(row, "folder_contents")
+    assert row["refusal"]["problems"] == [
+        "bad?",
+        "bad?/Project.fcpbundle",
+        "bad?/Project.fcpbundle/clip.mov",
+    ]
+    assert row["refusal"]["problem_count"] == 3
+
+
+def test_u3_s2a_empty_problems_are_not_reduced():
+    """The empty-folder refusal retains its existing distinct-path diagnostics."""
+    refusal = incoming._refusal("empty", problems=("a/b", "a", "a"))
+    assert refusal["problems"] == ["a", "a/b"]
+    assert refusal["problem_count"] == 2
+
+
+def test_u3_s2a_metadata_explains_names_and_escalation(client, site):
+    """A name with trailing whitespace gets actionable, broadly valid wording."""
+    site.source = site.source.rename(site.source.with_name(site.source.name + " "))
+    row = folder(client, site)
+    assert_refused(row, "metadata")
+    expected = (
+        "Some text for this delivery cannot be stored by the archive, for example a space "
+        "at the end of the folder or delivery name. Check both names; if they look right, "
+        "tell the archive administrator."
+    )
+    assert row["refusal"]["reason"] == expected
+    assert row["status_line"] == expected
+
+
 def test_empty_folder_problem(client, site):
     (site.source / "clip.mov").unlink()
     row = folder(client, site)
@@ -892,14 +931,17 @@ def queue_result(response):
     return response.extensions.get("queue_item", response.json())
 
 
-def short_refusal(code, folder_id="Finished Folder"):
-    return {
+def short_refusal(code, folder_id="Finished Folder", *, problems=()):
+    result = {
         "folder_id": folder_id,
         "disposition": "refused",
         "item": None,
         "code": code,
         "line": incoming._refusal(code)["reason"],
     }
+    if code in {"folder_contents", "empty"}:
+        result.update(problems=list(problems), problem_count=len(problems))
+    return result
 
 
 def assert_failed(response, code="adoption_failed"):
@@ -1240,7 +1282,9 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
     if calls_expected:
         assert_failed(response, code)
     else:
-        assert queue_result(response) == short_refusal(code, body["folder_id"])
+        assert queue_result(response) == short_refusal(
+            code, body["folder_id"], problems=("pipe",) if case == "contents" else ()
+        )
     assert len(calls) == calls_expected
     assert str(site.base) not in response.text
     if case == "changed_after_inspection":
@@ -2248,7 +2292,9 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     monkeypatch.setattr(adopt, "adopt_intake", receive)
     before = _tree(site.share)
     response = post(client, nested_body("Batch/Disk1", listed["revision"]))
-    assert queue_result(response) == short_refusal("folder_contents", "Batch/Disk1")
+    assert queue_result(response) == short_refusal(
+        "folder_contents", "Batch/Disk1", problems=("day1/a",)
+    )
     assert calls == []
     assert _tree(site.share) == before
     assert sorted(os.listdir(site.landing)) == []

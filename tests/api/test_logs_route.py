@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any
 
 import pytest
@@ -102,6 +104,46 @@ def test_logs_route_per_source_floors_are_rendered_as_safe_logsql(
     assert '(source:="remanence" level:in("error", "fatal"))' in row_query
 
 
+@pytest.mark.parametrize(
+    ("direction", "cursor_filter", "sort_fields"),
+    [
+        (None, "", "_time desc, source desc, seq desc"),
+        (
+            "prev",
+            " (_time:<2026-07-05T12:00:02.000000Z OR (_time:=2026-07-05T12:00:02.000000Z seq:<2))",
+            "_time desc, source desc, seq desc",
+        ),
+        (
+            "next",
+            " (_time:>2026-07-05T12:00:02.000000Z OR (_time:=2026-07-05T12:00:02.000000Z seq:>2))",
+            "_time, source, seq",
+        ),
+    ],
+    ids=["initial-desc", "prev-desc", "next-asc"],
+)
+def test_logs_route_page_query_uses_bounded_first(
+    api_engine: Engine, direction: str | None, cursor_filter: str, sort_fields: str
+) -> None:
+    """Keep the page limit inside the store's ordered top-N operation."""
+    fake = _FakeLogStore(rows=[])
+    app = make_api_app(api_engine)
+    app.state.log_store_client = fake
+    client = TestClient(app)
+    params = {"limit": "2"}
+    if direction is not None:
+        payload = json.dumps({"d": direction, "ts": "2026-07-05T12:00:02.000000Z", "seq": 2})
+        params["cursor"] = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+
+    response = client.get("/api/ui/logs", params=params, headers=auth_headers("troubleshoot"))
+
+    assert response.status_code == 200
+    assert fake.row_queries == [
+        f"*{cursor_filter} | first 3 by ({sort_fields}) "
+        "| fields _time, ingest_ts, seq, source, host, unit, container, severity, "
+        "level, trace_id, message, _msg, attrs, attrs.*, entity_refs, raw"
+    ]
+
+
 def test_logs_route_cursor_pages_round_trip_ts_seq_boundary(api_engine: Engine) -> None:
     fake = _FakeLogStore(
         rows=[_row(seq=3), _row(seq=2), _row(seq=1)],
@@ -163,6 +205,38 @@ def test_logs_route_histogram_shape(api_engine: Engine) -> None:
             "count": 12,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    ("end", "bucket_seconds"),
+    [("2026-10-03T12:00:00Z", 129600), ("2026-07-05T13:00:00Z", 60)],
+    ids=["90-days", "one-hour"],
+)
+def test_logs_route_histogram_bucket_scales_with_range(
+    api_engine: Engine, end: str, bucket_seconds: int
+) -> None:
+    """Use about sixty time buckets even when the requested range spans months."""
+    fake = _FakeLogStore(rows=[])
+    app = make_api_app(api_engine)
+    app.state.log_store_client = fake
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/ui/logs",
+            params={
+                "from": "2026-07-05T12:00:00Z",
+                "to": end,
+                "histogram": "source,level",
+            },
+            headers=auth_headers("troubleshoot"),
+        )
+
+    assert response.status_code == 200
+    histogram_queries = [query for query in fake.queries if "| stats by (_time:" in query]
+    assert len(histogram_queries) == 1
+    assert (
+        f" | stats by (_time:{bucket_seconds}s, source, level) "
+        "count() as count | sort by (_time, source, level)"
+    ) in histogram_queries[0]
 
 
 def test_logs_route_escapes_search_text_in_logsql(api_engine: Engine) -> None:

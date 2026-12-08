@@ -969,7 +969,9 @@ def _load_cell_facts(
             )
     pools = {
         pool.id: pool
-        for pool in session.scalars(select(Pool).where(Pool.id.in_(_json_ids(pool_ids))))
+        for pool in session.scalars(
+            select(Pool).options(lazyload("*")).where(Pool.id.in_(_json_ids(pool_ids)))
+        )
     }
     bases = {bundle_id: _basis(bundle.group_basis, pools) for bundle_id, bundle in bundles.items()}
     written: dict[str, set[str]] = defaultdict(set)
@@ -1107,7 +1109,12 @@ def _media_ids_for_intakes(session: Session, intakes: Sequence[Intake]) -> dict[
     by_intake = _covering_copy_ids_for_intakes(session, intakes)
     ids = {copy_id for copy_ids in by_intake.values() for copy_id in copy_ids}
     result: dict[int, str] = {}
-    copies = session.scalars(select(Copy).where(Copy.id.in_(ids)).options(joinedload(Copy.backend)))
+    copies = session.scalars(
+        select(Copy)
+        .options(lazyload("*"))
+        .where(Copy.id.in_(ids))
+        .options(joinedload(Copy.backend))
+    )
     for copy in copies:
         try:
             identity = copy_media_identity(copy)

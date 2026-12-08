@@ -9,7 +9,7 @@ from typing import Any
 
 import grpc
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, event
 
 from sutradhara._proto import layer5_pb2
 from sutradhara.api.routes_library import MAX_LIMIT
@@ -135,6 +135,40 @@ def test_library_disks_cap_total_and_truncated(api_engine: Engine) -> None:
     assert body["total"] == MAX_LIMIT + 3
     assert body["truncated"] is True
     assert len(body["disks"]) == MAX_LIMIT
+
+
+def test_library_tapes_bounds_collection_statements(api_engine: Engine) -> None:
+    """Grouping scans copies once, without backend/pool collection reloads."""
+    with session_scope(api_engine) as session:
+        backend, pool = _add_backend_pool(session, "tape", BackendKind.REM_TAPE, "tape-pool")
+        for index in range(24):
+            _add_copy(
+                session,
+                backend,
+                pool,
+                f"asset-{index}",
+                locator={"tape_uuid": f"{index:032x}", "tape_file_number": 1},
+                health=CopyHealth.OK,
+            )
+    statements = []
+
+    def executed(conn, cursor, statement, params, context, many):
+        statements.append(statement)
+
+    # No configured catalogue override: exercise the real endpoint lookup too.
+    # This fixture has no daemon endpoint, so no remote call is possible.
+    with TestClient(make_api_app(api_engine)) as client:
+        event.listen(api_engine, "before_cursor_execute", executed)
+        try:
+            response = client.get("/api/ui/library/tapes?limit=1", headers=auth_headers("admin"))
+        finally:
+            event.remove(api_engine, "before_cursor_execute", executed)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 24
+    assert len(body["tapes"]) == 1
+    # Endpoint lookup, offsite confirmations, and the intended Copy/Backend join.
+    assert len(statements) <= 3, statements
 
 
 def test_library_tapes_grouping_opacity_admin_shaping_and_offsite_match(

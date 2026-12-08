@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, event, func, select
 from sqlalchemy.pool import QueuePool
 
 from sutradhara.api.routes_intake_archive import MAX_LIMIT, _intake_payload
@@ -20,6 +20,7 @@ from sutradhara.archive_predicate import intake_archive_state_expr
 from sutradhara.catalog.models import (
     Arrangement,
     ArtifactClassPolicyRecord,
+    ArtifactClassPool,
     AssetDerivation,
     AssetLocator,
     Backend,
@@ -48,6 +49,8 @@ from sutradhara.catalog.types import (
 )
 from sutradhara.grpc import status as grpc_status
 from sutradhara.grpc import store as grpc_store
+from sutradhara.occurrence import obligated_member_name
+from sutradhara.sealing.port import Representation
 from tests.api.conftest import auth_headers, make_api_app, seed_artifactclass
 from tests.bundle_group_helpers import bundle_kwargs
 
@@ -148,6 +151,77 @@ CATALOG_KEYS = {
     "health_rollup",
     "last_checked_at",
 }
+
+
+def test_intakes_page_bounds_loaded_copies(api_engine: Engine) -> None:
+    """A one-delivery page must not materialize other deliveries' pool copies."""
+    base = dt.datetime(2026, 7, 4, 8, 0, tzinfo=dt.UTC)
+    with session_scope(api_engine) as session:
+        backend, pool = _add_backend_pool(session, "tape", BackendKind.REM_TAPE, "s-masters")
+        pool.representation = Representation.RAW_BYTES.value
+        session.add(ArtifactClassPool(artifactclass="s-masters", pool_id=pool.id, active=True))
+        for index in range(24):
+            identifier = f"delivery-{index:02}"
+            digest = _digest(identifier)
+            _add_asset(session, digest, size=10)
+            intake = _add_intake(session, identifier, artifactclass="s-masters", created_at=base)
+            intake.handover_team_root = "/team"
+            _add_item(
+                session,
+                intake_id=identifier,
+                digest=digest,
+                artifactclass="s-masters",
+                virtual_path="clip.mov",
+                as_received_path="clip.mov",
+                created_at=base,
+            )
+            bundle = _add_bundle(
+                session,
+                identifier,
+                artifactclass="s-masters",
+                status="sealed",
+                total_bytes=10,
+                member_count=1,
+                opened_at=base,
+                sealed_at=base,
+            )
+            member_path = obligated_member_name(identifier, "clip.mov")
+            _add_bundle_member(session, bundle, digest, size=10, member_path=member_path)
+            copy = _add_bundle_copy(
+                session, bundle, backend, pool, locator={"tape_uuid": f"{index:032x}"}
+            )
+            copy.last_measured_digest = copy.integrity_hash
+            copy.last_measured_at = base
+            session.add(
+                AssetLocator(
+                    logical_asset_hash=digest,
+                    pool_id=pool.id,
+                    copy_id=copy.id,
+                    bundle_id=bundle.id,
+                    native_locator=copy.native_locator,
+                    member_path=member_path,
+                    representation=pool.representation,
+                )
+            )
+
+    loaded = []
+
+    def copy_loaded(copy, context):
+        loaded.append(copy.id)
+
+    with TestClient(make_api_app(api_engine)) as client:
+        event.listen(Copy, "load", copy_loaded)
+        try:
+            response = client.get("/api/ui/intakes?limit=1", headers=auth_headers("viewer"))
+        finally:
+            event.remove(Copy, "load", copy_loaded)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 24
+    assert [row["intake_id"] for row in body["intakes"]] == ["delivery-23"]
+    assert body["intakes"][0]["tape_media_ids"] == [f"{23:032x}"]
+    # Allow repeated page-local evidence reads, but never a 24-copy collection.
+    assert len(loaded) <= 4, loaded
 
 
 def test_intake_contract_detail_uses_virtual_paths_and_cross_intake_derivations(

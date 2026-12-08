@@ -34,7 +34,12 @@ from sutradhara.archive_restore import (
     check_asset_restore_allowed,
     restore_asset,
 )
-from sutradhara.backend.port import BackendNotFoundError, BackendStoredCorruptError, StorageBackend
+from sutradhara.backend.port import (
+    BackendNotFoundError,
+    BackendStoredCorruptError,
+    BackendUnavailableError,
+    StorageBackend,
+)
 from sutradhara.catalog.models import LogicalAsset
 from sutradhara.catalog.types import is_content_hash
 from sutradhara.handover_fs import rename_noreplace
@@ -48,6 +53,10 @@ from sutradhara.hdcache.manager import (
 from sutradhara.restore import RestoreIntegrityError as ChunkIntegrityError
 
 STOPPED = "Restore stopped. Restore again."
+TAPE_READ_FAILED = (
+    "The archive could not read this from tape, so nothing was restored. "
+    "Try again later; if it keeps happening, tell the archive administrator."
+)
 MISSING = "The required tape is not available"
 UNVERIFIED = "The file could not be verified"
 STAGING_FULL = "The staging disk is full"
@@ -116,6 +125,8 @@ def failure_message(error: BaseException, *, destination: bool = False) -> str:
     if isinstance(error, RestoreIntegrityError):
         messages = [failure_message(cause, destination=destination) for cause in error.causes]
         return messages[0] if messages and len(set(messages)) == 1 else STOPPED
+    if isinstance(error, BackendUnavailableError):
+        return TAPE_READ_FAILED
     if isinstance(error, RestoreSourceUnavailable):
         return MISSING
     if isinstance(error, BackendNotFoundError):
@@ -210,7 +221,16 @@ def eligibility_reason(error: BaseException) -> str:
     return (
         message
         if message
-        in {STOPPED, MISSING, UNVERIFIED, STAGING_FULL, STAGING_NO_ROOM, DESTINATION_FAILED, EXISTS}
+        in {
+            STOPPED,
+            TAPE_READ_FAILED,
+            MISSING,
+            UNVERIFIED,
+            STAGING_FULL,
+            STAGING_NO_ROOM,
+            DESTINATION_FAILED,
+            EXISTS,
+        }
         else STOPPED
     )
 
