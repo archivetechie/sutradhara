@@ -1483,13 +1483,16 @@ def _open_rem_encrypt_plaintext_stream(
     committed.
     """
 
+    native = dict(locator.native_locator)
+    size = _size_bytes(native)
+    if size == 0:
+        yield iter(())
+        return
     if not isinstance(backend, StreamingStorageBackend):
         raise ArchiveRestoreError(
             "REM-OBJECT AEAD streaming restore requires a native streaming backend"
         )
     command = [rem_bin, "archive", "extract-stream", "--private-key", str(private_key)]
-    native = dict(locator.native_locator)
-    size = _size_bytes(native)
     plaintext_range: tuple[int, int] | None = None
     if locator.bundle_id is not None or member_byte_base(native) != 0:
         plaintext_range = (member_byte_base(native), size)
@@ -2048,6 +2051,7 @@ def _extract_rem_object_materialized_member_to_path(
     rem_bin: str | Path,
     keys: KeyRegistry,
 ) -> None:
+    """Extract one materialized member; an empty member has no first chunk."""
     member_path = _member_path(locator.native_locator)
     size = _size_bytes(locator.native_locator)
     with tempfile.TemporaryDirectory(prefix="sutradhara-rem-member-") as raw:
@@ -2063,14 +2067,18 @@ def _extract_rem_object_materialized_member_to_path(
             str(dest_dir),
             "--path",
             member_path,
-            "--first-chunk-lba",
-            str(_first_chunk_lba(locator.native_locator)),
-            "--file-size-bytes",
-            str(size),
-            "--range",
-            f"0:{size}",
-            "--overwrite",
         ]
+        if size > 0:
+            cmd.extend(["--first-chunk-lba", str(_first_chunk_lba(locator.native_locator))])
+        cmd.extend(
+            [
+                "--file-size-bytes",
+                str(size),
+                "--range",
+                f"0:{size}",
+                "--overwrite",
+            ]
+        )
         format_plugin = _format_plugin(copy.storage_metadata)
         if format_plugin is not None:
             cmd.extend(["--format", format_plugin])

@@ -326,6 +326,21 @@ def test_cut_refusal_records_reason_and_does_not_reopen_ranged_session(
     assert read.open_count == 1
 
 
+def test_rem_object_empty_member_accepts_null_first_chunk() -> None:
+    """EMPTY-1/T6: PFR represents an empty member without asking for its base."""
+
+    class Reader:
+        def read_range(self, byte_range: ByteRange) -> bytes:
+            pytest.fail("an empty PFR source must not read its backend")
+
+    copy, locator = _copy_and_locator(member_size=0, first_chunk_lba=1)
+    locator.native_locator = {**locator.native_locator, "first_chunk_lba": None}
+    source = RemObject(reader=Reader(), copy=copy, locator=locator)
+    assert source.size() == 0
+    assert source.read(0, 1) == b""
+    assert source.identity()["member_byte_base"] == 0
+
+
 def test_rem_object_uses_shared_member_base_and_translates_session_invalid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

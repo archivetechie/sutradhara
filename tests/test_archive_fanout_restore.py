@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, select
 
-from sutradhara import archive_fanout
+from sutradhara import archive_fanout, archive_restore
 from sutradhara.archive_bundle import bundle_due, enqueue_artifact
 from sutradhara.archive_fanout import (
     ArchiveFanoutError,
@@ -947,6 +947,222 @@ def test_rem_manifest_cannot_rehash_an_input(tmp_path: Path) -> None:
 
     with pytest.raises(ArchiveFanoutError, match="rehashed member"):
         _members_from_manifest(manifest, inputs)
+
+
+@pytest.mark.parametrize(
+    ("payload", "lba_fields", "invalid"),
+    [
+        (b"", {"first_chunk_lba": None}, False),
+        (b"", {}, False),
+        (b"", {"first_chunk_lba": 0}, True),
+        (b"", {"first_chunk_lba": 5}, True),
+        (b"non-empty", {"first_chunk_lba": None}, True),
+    ],
+    ids=["empty-null", "empty-absent", "empty-zero", "empty-five", "nonempty-null"],
+)
+def test_rem_manifest_empty_member_locator_contract(
+    tmp_path: Path, payload: bytes, lba_fields: dict[str, Any], invalid: bool
+) -> None:
+    """EMPTY-1/T2: empty members accept null or an absent first chunk."""
+    inputs, manifest = _manifest_inputs(tmp_path)
+    member = replace(
+        inputs[0],
+        size_bytes=len(payload),
+        file_sha256=_digest(payload),
+        logical_asset_hash=_digest(payload),
+    )
+    manifest["members"] = [
+        {
+            "path": member.member_path,
+            "size_bytes": member.size_bytes,
+            "sha256": member.file_sha256.hex(),
+            **lba_fields,
+        }
+    ]
+    if invalid:
+        with pytest.raises(ArchiveFanoutError) as caught:
+            _members_from_manifest(manifest, [member])
+        assert str(caught.value) == (
+            f"rem manifest returned invalid first_chunk_lba for member {member.member_path!r}"
+        )
+    else:
+        [built] = _members_from_manifest(manifest, [member])
+        assert built.native_locator == {
+            "member_path": member.member_path,
+            "first_chunk_lba": None,
+            "size_bytes": 0,
+        }
+
+
+@pytest.mark.parametrize(
+    ("lba_fields", "expected"),
+    [
+        ({"first_chunk_lba": "7"}, 7),
+        ({"first_chunk_lba": True}, 1),
+        ({"first_chunk_lba": 1.5}, 1),
+        ({}, 0),
+    ],
+    ids=["string", "bool", "float", "absent"],
+)
+def test_rem_manifest_nonempty_lba_coercion_is_unchanged(
+    tmp_path: Path, lba_fields: dict[str, Any], expected: int
+) -> None:
+    """EMPTY-1/T2: preserve the existing non-empty members-row conversion rules."""
+    inputs, manifest = _manifest_inputs(tmp_path)
+    manifest["members"][0].pop("first_chunk_lba")
+    manifest["members"][0].update(lba_fields)
+    built = _members_from_manifest(manifest, inputs)
+    assert built[0].native_locator["first_chunk_lba"] == expected
+
+
+@pytest.mark.parametrize("payload", [b"", b"member bytes"], ids=["empty", "nonempty"])
+@pytest.mark.parametrize(
+    "representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1]
+)
+def test_readback_extract_command_omits_empty_first_chunk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    representation: Representation,
+) -> None:
+    """EMPTY-1/T3: capture the real builder argv and materialize its checked output."""
+    member = BuiltMember(
+        logical_asset_hash=_digest(payload),
+        member_path="SONY/SONYCARD.IND",
+        size_bytes=len(payload),
+        file_sha256=_digest(payload),
+        native_locator={
+            "member_path": "SONY/SONYCARD.IND",
+            "first_chunk_lba": 7 if payload else None,
+            "size_bytes": len(payload),
+        },
+    )
+    key_path = tmp_path / "private-key"
+    keys = _FakeKeyRegistry(key_path)
+    object_path = tmp_path / "bundle.rem-object"
+    commands: list[list[str]] = []
+
+    def extract(cmd: list[str]) -> None:
+        commands.append(list(cmd))
+        dest = Path(cmd[cmd.index("--dest") + 1])
+        output = dest / cmd[cmd.index("--path") + 1]
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(payload)
+
+    # Use the process-boundary double from the encrypted read-back tests.
+    monkeypatch.setattr(archive_fanout, "resolve_rem_bin", lambda _: "rem")
+    monkeypatch.setattr(archive_fanout, "_run_rem", extract)
+    builder = RemArchiveBuilder(keys=keys)  # type: ignore[arg-type]
+    with builder.extract_member_from_path(
+        object_path=object_path,
+        member=member,
+        representation=representation,
+        storage_metadata={"recipient_epochs": ["archive-" + "1" * 32]},
+        work_dir=tmp_path,
+    ) as restored:
+        assert restored.read_bytes() == payload
+    [command] = commands
+    expected = [
+        "rem",
+        "archive",
+        "extract",
+        "--object",
+        str(object_path),
+        "--dest",
+        command[command.index("--dest") + 1],
+        "--path",
+        member.member_path,
+    ]
+    if payload:
+        expected.extend(["--first-chunk-lba", "7"])
+    expected.extend(
+        ["--file-size-bytes", str(len(payload)), "--range", f"0:{len(payload)}", "--overwrite"]
+    )
+    expected.extend(
+        ["--chunk-size", str(REM_OBJECT_CHUNK_SIZE)]
+        if representation is Representation.REM_OBJECT_V1
+        else ["--private-key", str(key_path)]
+    )
+    assert command == expected
+    assert not restored.exists()
+
+
+@pytest.mark.parametrize("payload", [b"", b"member bytes"], ids=["empty", "nonempty"])
+@pytest.mark.parametrize(
+    "representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1]
+)
+def test_materialized_extract_command_omits_empty_first_chunk(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: bytes,
+    representation: Representation,
+) -> None:
+    """EMPTY-1/T4: materialized extraction keeps the full argv except an empty LBA."""
+    member_path = "SONY/SONYCARD.IND"
+    locator = AssetLocator(
+        member_path=member_path,
+        native_locator={
+            "member_path": member_path,
+            "first_chunk_lba": 7 if payload else None,
+            "size_bytes": len(payload),
+        },
+    )
+    copy = Copy(
+        storage_metadata={"recipient_epochs": ["archive-" + "1" * 32], "format_plugin": "mxf"}
+    )
+    object_path = tmp_path / "bundle.rem-object"
+    destination = tmp_path / "SONYCARD.IND"
+    key_path = tmp_path / "private-key"
+    commands: list[list[str]] = []
+
+    def extract(cmd: list[str]) -> None:
+        commands.append(list(cmd))
+        output = Path(cmd[cmd.index("--dest") + 1]) / cmd[cmd.index("--path") + 1]
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(payload)
+
+    monkeypatch.setattr(archive_restore, "_run_rem", extract)
+    archive_restore._extract_rem_object_materialized_member_to_path(
+        object_path=object_path,
+        copy=copy,
+        locator=locator,
+        representation=representation,
+        destination=destination,
+        rem_bin="rem",
+        keys=_FakeKeyRegistry(key_path),  # type: ignore[arg-type]
+    )
+    assert destination.read_bytes() == payload
+    [command] = commands
+    expected = [
+        "rem",
+        "archive",
+        "extract",
+        "--object",
+        str(object_path),
+        "--dest",
+        command[command.index("--dest") + 1],
+        "--path",
+        member_path,
+    ]
+    if payload:
+        expected.extend(["--first-chunk-lba", "7"])
+    expected.extend(
+        [
+            "--file-size-bytes",
+            str(len(payload)),
+            "--range",
+            f"0:{len(payload)}",
+            "--overwrite",
+            "--format",
+            "mxf",
+        ]
+    )
+    expected.extend(
+        ["--chunk-size", str(REM_OBJECT_CHUNK_SIZE)]
+        if representation is Representation.REM_OBJECT_V1
+        else ["--private-key", str(key_path)]
+    )
+    assert command == expected
 
 
 def test_restore_uses_policy_preference_and_falls_back_to_d2(
@@ -1916,9 +2132,7 @@ def _readback_build(kwargs: dict[str, Any], *, wrong_lba: bool = False) -> RemAr
                 "sha256": sha256,
                 # An empty member's arbitrary base must not be checked as an interval.
                 "first_chunk_lba": (
-                    10**12
-                    if not data
-                    else first_lba + int(wrong_lba and archive_path == "large.bin")
+                    None if not data else first_lba + int(wrong_lba and archive_path == "large.bin")
                 ),
             }
         )
@@ -2277,6 +2491,16 @@ def test_encrypted_readback_fetches_once_and_cleans_each_extraction(
         if outcome == "ok":
             assert copy.health == CopyHealth.OK
             assert copy.last_measured_digest == copy.integrity_hash
+            empty_locator = session.scalars(
+                select(AssetLocator).where(
+                    AssetLocator.copy_id == copy.id, AssetLocator.member_path == "empty.bin"
+                )
+            ).one()
+            assert empty_locator.native_locator == {
+                "member_path": "empty.bin",
+                "first_chunk_lba": None,
+                "size_bytes": 0,
+            }
         else:
             assert copy.health == CopyHealth.SUSPECT
             assert result.condition_reason == "post-write-pool-failure"
