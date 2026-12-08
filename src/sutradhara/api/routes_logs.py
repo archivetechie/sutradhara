@@ -462,11 +462,11 @@ def _query_page(client: VictoriaLogsClient, plan: _QueryPlan) -> tuple[list[dict
     if plan.cursor is not None:
         filters.append(_cursor_filter(plan.cursor))
     order = (
-        "sort by (_time desc, source desc, seq desc)"
+        f"first {plan.limit + 1} by (_time desc, source desc, seq desc)"
         if order_desc
-        else "sort by (_time, source, seq)"
+        else f"first {plan.limit + 1} by (_time, source, seq)"
     )
-    rows = client.query(f"{' '.join(filters)} | {order} {FIELD_PIPE} | limit {plan.limit + 1}")
+    rows = client.query(f"{' '.join(filters)} | {order} {FIELD_PIPE}")
     has_adjacent = len(rows) > plan.limit
     page = rows[: plan.limit]
     if order_desc:

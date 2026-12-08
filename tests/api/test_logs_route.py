@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from typing import Any
 
 import pytest
@@ -100,6 +102,46 @@ def test_logs_route_per_source_floors_are_rendered_as_safe_logsql(
     assert 'source:in("sutra-worker", "remanence")' in row_query
     assert '(source:="sutra-worker" level:in("warn", "error", "fatal"))' in row_query
     assert '(source:="remanence" level:in("error", "fatal"))' in row_query
+
+
+@pytest.mark.parametrize(
+    ("direction", "cursor_filter", "sort_fields"),
+    [
+        (None, "", "_time desc, source desc, seq desc"),
+        (
+            "prev",
+            " (_time:<2026-07-05T12:00:02.000000Z OR (_time:=2026-07-05T12:00:02.000000Z seq:<2))",
+            "_time desc, source desc, seq desc",
+        ),
+        (
+            "next",
+            " (_time:>2026-07-05T12:00:02.000000Z OR (_time:=2026-07-05T12:00:02.000000Z seq:>2))",
+            "_time, source, seq",
+        ),
+    ],
+    ids=["initial-desc", "prev-desc", "next-asc"],
+)
+def test_logs_route_page_query_uses_bounded_first(
+    api_engine: Engine, direction: str | None, cursor_filter: str, sort_fields: str
+) -> None:
+    """Keep the page limit inside the store's ordered top-N operation."""
+    fake = _FakeLogStore(rows=[])
+    app = make_api_app(api_engine)
+    app.state.log_store_client = fake
+    client = TestClient(app)
+    params = {"limit": "2"}
+    if direction is not None:
+        payload = json.dumps({"d": direction, "ts": "2026-07-05T12:00:02.000000Z", "seq": 2})
+        params["cursor"] = base64.urlsafe_b64encode(payload.encode()).decode().rstrip("=")
+
+    response = client.get("/api/ui/logs", params=params, headers=auth_headers("troubleshoot"))
+
+    assert response.status_code == 200
+    assert fake.row_queries == [
+        f"*{cursor_filter} | first 3 by ({sort_fields}) "
+        "| fields _time, ingest_ts, seq, source, host, unit, container, severity, "
+        "level, trace_id, message, _msg, attrs, attrs.*, entity_refs, raw"
+    ]
 
 
 def test_logs_route_cursor_pages_round_trip_ts_seq_boundary(api_engine: Engine) -> None:
