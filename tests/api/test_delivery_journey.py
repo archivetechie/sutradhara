@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import sqlite3
@@ -143,7 +144,7 @@ def _both(client: TestClient, intake_id: str, *, observe: bool = False) -> dict[
 
 def _catalogue_snapshot(engine: Engine) -> tuple[str, ...]:
     """Keep every catalogue row value, including tables outside the intake projection."""
-    with sqlite3.connect(engine.url.database) as connection:
+    with contextlib.closing(sqlite3.connect(engine.url.database)) as connection:
         return tuple(connection.iterdump())
 
 

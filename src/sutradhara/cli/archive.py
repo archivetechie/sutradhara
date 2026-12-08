@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import click
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from sutradhara.archive_bundle import (
     MemberNamingError,
@@ -866,7 +866,11 @@ def _restore_backends(
         )
     ]
     wanted = [*pool_ids, *(pool_id for pool_id in active_pool_ids if pool_id not in pool_ids)]
-    rows = list(session.scalars(select(Backend).join(Backend.pools).where(Pool.id.in_(wanted))))
+    rows = list(
+        session.scalars(
+            select(Backend).options(lazyload("*")).join(Backend.pools).where(Pool.id.in_(wanted))
+        )
+    )
     return {row.id: backend_from_row(row) for row in rows}
 
 

@@ -18,7 +18,7 @@ import grpc
 from fastapi import APIRouter, Request
 from google.protobuf.empty_pb2 import Empty
 from sqlalchemy import case, func, select
-from sqlalchemy.orm import contains_eager
+from sqlalchemy.orm import contains_eager, lazyload
 
 from sutradhara._proto import layer5_pb2, layer5_pb2_grpc
 from sutradhara.api.console import iso_utc, raise_console_error, require_view, sanitize_text
@@ -166,6 +166,7 @@ def get_library_tapes(request: Request, limit: str | None = None) -> dict[str, o
         copy_rows = list(
             session.execute(
                 select(Copy, Backend)
+                .options(lazyload("*"))
                 .join(Backend, Copy.backend_id == Backend.id)
                 .options(contains_eager(Copy.backend))
                 .where(Backend.kind.in_(TAPE_BACKENDS), Copy.deleted_at.is_(None))
@@ -612,6 +613,7 @@ def _remanence_endpoint(request: Request) -> str | None:
         rows = list(
             session.scalars(
                 select(Backend)
+                .options(lazyload("*"))
                 .where(Backend.kind == BackendKind.REM_TAPE)
                 .order_by(Backend.name, Backend.id)
             )

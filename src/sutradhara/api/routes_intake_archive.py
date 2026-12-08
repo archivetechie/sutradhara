@@ -16,7 +16,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, lazyload
 
 from sutradhara.api.console import (
     iso_utc,
@@ -123,6 +123,7 @@ def get_intakes(
                 func.count().over().label("total"),
             )
             .outerjoin(aggregates, aggregates.c.intake_id == Intake.intake_id)
+            .options(lazyload("*"))
             .order_by(Intake.created_at.desc(), Intake.intake_id.desc())
             .limit(page_limit)
         )
