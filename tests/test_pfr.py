@@ -328,6 +328,7 @@ def test_cut_refusal_records_reason_and_does_not_reopen_ranged_session(
 
 def test_rem_object_empty_member_accepts_null_first_chunk() -> None:
     """EMPTY-1/T6: PFR represents an empty member without asking for its base."""
+
     class Reader:
         def read_range(self, byte_range: ByteRange) -> bytes:
             pytest.fail("an empty PFR source must not read its backend")

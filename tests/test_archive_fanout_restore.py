@@ -966,7 +966,10 @@ def test_rem_manifest_empty_member_locator_contract(
     """EMPTY-1/T2: only empty members accept an absent or explicit null first chunk."""
     inputs, manifest = _manifest_inputs(tmp_path)
     member = replace(
-        inputs[0], size_bytes=len(payload), file_sha256=_digest(payload), logical_asset_hash=_digest(payload)
+        inputs[0],
+        size_bytes=len(payload),
+        file_sha256=_digest(payload),
+        logical_asset_hash=_digest(payload),
     )
     manifest["members"] = [
         {
@@ -993,7 +996,12 @@ def test_rem_manifest_empty_member_locator_contract(
 
 @pytest.mark.parametrize(
     ("lba_fields", "expected"),
-    [({"first_chunk_lba": "7"}, 7), ({"first_chunk_lba": True}, 1), ({"first_chunk_lba": 1.5}, 1), ({}, 0)],
+    [
+        ({"first_chunk_lba": "7"}, 7),
+        ({"first_chunk_lba": True}, 1),
+        ({"first_chunk_lba": 1.5}, 1),
+        ({}, 0),
+    ],
     ids=["string", "bool", "float", "absent"],
 )
 def test_rem_manifest_nonempty_lba_coercion_is_unchanged(
@@ -1008,7 +1016,9 @@ def test_rem_manifest_nonempty_lba_coercion_is_unchanged(
 
 
 @pytest.mark.parametrize("payload", [b"", b"member bytes"], ids=["empty", "nonempty"])
-@pytest.mark.parametrize("representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1])
+@pytest.mark.parametrize(
+    "representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1]
+)
 def test_readback_extract_command_omits_empty_first_chunk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1053,12 +1063,21 @@ def test_readback_extract_command_omits_empty_first_chunk(
         assert restored.read_bytes() == payload
     [command] = commands
     expected = [
-        "rem", "archive", "extract", "--object", str(object_path),
-        "--dest", command[command.index("--dest") + 1], "--path", member.member_path,
+        "rem",
+        "archive",
+        "extract",
+        "--object",
+        str(object_path),
+        "--dest",
+        command[command.index("--dest") + 1],
+        "--path",
+        member.member_path,
     ]
     if payload:
         expected.extend(["--first-chunk-lba", "7"])
-    expected.extend(["--file-size-bytes", str(len(payload)), "--range", f"0:{len(payload)}", "--overwrite"])
+    expected.extend(
+        ["--file-size-bytes", str(len(payload)), "--range", f"0:{len(payload)}", "--overwrite"]
+    )
     expected.extend(
         ["--chunk-size", str(REM_OBJECT_CHUNK_SIZE)]
         if representation is Representation.REM_OBJECT_V1
@@ -1069,7 +1088,9 @@ def test_readback_extract_command_omits_empty_first_chunk(
 
 
 @pytest.mark.parametrize("payload", [b"", b"member bytes"], ids=["empty", "nonempty"])
-@pytest.mark.parametrize("representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1])
+@pytest.mark.parametrize(
+    "representation", [Representation.REM_OBJECT_V1, Representation.REM_ENCRYPT_V1]
+)
 def test_materialized_extract_command_omits_empty_first_chunk(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1086,7 +1107,9 @@ def test_materialized_extract_command_omits_empty_first_chunk(
             "size_bytes": len(payload),
         },
     )
-    copy = Copy(storage_metadata={"recipient_epochs": ["archive-" + "1" * 32], "format_plugin": "mxf"})
+    copy = Copy(
+        storage_metadata={"recipient_epochs": ["archive-" + "1" * 32], "format_plugin": "mxf"}
+    )
     object_path = tmp_path / "bundle.rem-object"
     destination = tmp_path / "SONYCARD.IND"
     key_path = tmp_path / "private-key"
@@ -1111,12 +1134,29 @@ def test_materialized_extract_command_omits_empty_first_chunk(
     assert destination.read_bytes() == payload
     [command] = commands
     expected = [
-        "rem", "archive", "extract", "--object", str(object_path),
-        "--dest", command[command.index("--dest") + 1], "--path", member_path,
+        "rem",
+        "archive",
+        "extract",
+        "--object",
+        str(object_path),
+        "--dest",
+        command[command.index("--dest") + 1],
+        "--path",
+        member_path,
     ]
     if payload:
         expected.extend(["--first-chunk-lba", "7"])
-    expected.extend(["--file-size-bytes", str(len(payload)), "--range", f"0:{len(payload)}", "--overwrite", "--format", "mxf"])
+    expected.extend(
+        [
+            "--file-size-bytes",
+            str(len(payload)),
+            "--range",
+            f"0:{len(payload)}",
+            "--overwrite",
+            "--format",
+            "mxf",
+        ]
+    )
     expected.extend(
         ["--chunk-size", str(REM_OBJECT_CHUNK_SIZE)]
         if representation is Representation.REM_OBJECT_V1
@@ -2092,9 +2132,7 @@ def _readback_build(kwargs: dict[str, Any], *, wrong_lba: bool = False) -> RemAr
                 "sha256": sha256,
                 # An empty member's arbitrary base must not be checked as an interval.
                 "first_chunk_lba": (
-                    None
-                    if not data
-                    else first_lba + int(wrong_lba and archive_path == "large.bin")
+                    None if not data else first_lba + int(wrong_lba and archive_path == "large.bin")
                 ),
             }
         )

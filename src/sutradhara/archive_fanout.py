@@ -899,7 +899,9 @@ class RemArchiveBuilder:
                 member.member_path,
             ]
             if member.size_bytes > 0:
-                cmd.extend(["--first-chunk-lba", str(_member_first_chunk_lba(member.native_locator))])
+                cmd.extend(
+                    ["--first-chunk-lba", str(_member_first_chunk_lba(member.native_locator))]
+                )
             cmd.extend(
                 [
                     "--file-size-bytes",
