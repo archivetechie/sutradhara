@@ -679,7 +679,11 @@ def test_row144_incoming_http_admission(client, site, monkeypatch):
         },
     )
     assert response.status_code == 202
-    assert queue_result(response) == short_refusal("folder_contents", site.source.name)
+    assert queue_result(response) == {
+        **short_refusal("folder_contents", site.source.name),
+        "problems": [r"back\slash.bin", r"bad_\xff.bin", "control_\x01.bin"],
+        "problem_count": 3,
+    }
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
 
@@ -1170,6 +1174,10 @@ def test_row144_incoming_fifty_name_display_full_count(client, site):
         },
     )
     assert response.status_code == 202
-    assert queue_result(response) == short_refusal("folder_contents", site.source.name)
+    assert queue_result(response) == {
+        **short_refusal("folder_contents", site.source.name),
+        "problems": expected["problems"],
+        "problem_count": expected["problem_count"],
+    }
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
