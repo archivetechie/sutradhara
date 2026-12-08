@@ -176,6 +176,65 @@ def test_first_failure_preserves_completed_file_and_stops(setup, monkeypatch):
     assert pair(engine, request) == (JobStatus.FAILED, "failed")
 
 
+def test_absent_tape_socket_failure_evidence(setup, monkeypatch, tmp_path):
+    """C0: record the real backend exception before choosing a public mapping."""
+    import traceback
+
+    import grpc
+
+    from sutradhara.archive_restore import RestoreIntegrityError
+    from sutradhara.backend.port import BackendUnavailableError
+    from sutradhara.catalog.models import Backend, Copy
+    from sutradhara.catalog.session import locator_key
+    from sutradhara.catalog.types import BackendKind
+    from sutradhara.share_restore import eligibility_reason
+
+    client, engine, digest, _, root = setup
+    endpoint = tmp_path / "missing.sock"
+    assert not endpoint.exists()
+    with session_scope(engine) as session:
+        backend = session.scalar(select(Backend))
+        backend.kind = BackendKind.REM_TAPE
+        backend.config = {"daemon_endpoint": f"unix:{endpoint}"}
+        copy = session.scalar(select(Copy))
+        copy.native_locator = {
+            "tape_uuid": "11" * 16,
+            "object_id": "22" * 16,
+            "tape_file_number": 1,
+            "first_body_lba": 0,
+            "content_sha256": digest.hex(),
+        }
+        copy.native_locator_key = locator_key(copy.native_locator)
+    request = admitted(client, [{"kind": "file", "item_id": 1}])
+    observed = []
+
+    def observe(error):
+        observed.append(error)
+        return eligibility_reason(error)
+
+    monkeypatch.setattr("sutradhara.jobs.handlers.restore_share.eligibility_reason", observe)
+    outcomes = JobWorker(engine).drain()
+    assert len(outcomes) == len(observed) == 1
+    error = observed[0]
+    traceback.print_exception(error)
+    aggregate = error.__cause__
+    assert isinstance(aggregate, RestoreIntegrityError)
+    assert len(aggregate.causes) == 1
+    backend_error = aggregate.causes[0]
+    traceback.print_exception(backend_error)
+    assert type(backend_error) is BackendUnavailableError
+    assert isinstance(backend_error.__cause__, grpc.RpcError)
+    assert backend_error.__cause__.code() == grpc.StatusCode.UNAVAILABLE
+    state = progress(client, request)
+    assert state["error"] == STOPPED
+    assert state["files_done"] == state["bytes_done"] == 0
+    assert pair(engine, request) == (JobStatus.FAILED, "failed")
+    assert list(root.rglob("*.mov")) == []
+    with session_scope(engine) as session:
+        assert session.get(ShareRestoreRequest, request["request_id"]).error == STOPPED
+        assert session.scalar(select(ShareRestoreItem)).published is False
+
+
 @pytest.mark.parametrize("requested_stop", [False, True])
 def test_restart_after_one_file_fails_pair_without_second_read(setup, monkeypatch, requested_stop):
     client, engine, _, backend, _ = setup
