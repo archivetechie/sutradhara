@@ -1264,8 +1264,8 @@ def hash_payload_tree(
     )
 
 
-def _validation_payload_paths(root: Path) -> Iterator[Path]:
-    """Classify validation traversal faults without changing non-transient outcomes."""
+def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator[Path]:
+    """Retain readable paths and record directories validation could not list."""
 
     # An explicit stack, so a deep payload cannot exhaust the interpreter's recursion limit.
     pending = [root]
@@ -1276,6 +1276,10 @@ def _validation_payload_paths(root: Path) -> Iterator[Path]:
         except OSError as exc:
             if is_transient_share_error(exc):
                 raise ShareTransientError(str(exc)) from exc
+            listing_errors.append(
+                f"cannot list {DATA_DIR_NAME}/{current.relative_to(root).as_posix()}: "
+                f"{exc.strerror or str(exc)}"
+            )
             continue
         with scan:
             try:
@@ -1308,10 +1312,14 @@ def _hash_payload_tree(
     progress: Callable[[int, int], None] | None,
     validation: bool,
     payload_hash: Callable[[Path, str, os.stat_result], str] | None = None,
+    listing_errors: list[str] | None = None,
 ) -> list[FileReceipt]:
     """Share hashing while keeping strict traversal and classification validation-only."""
 
     root = Path(payload_root)
+    if listing_errors is None:
+        listing_errors = []
+    readable_paths: list[Path] | None = None
     if _native is not None and progress is None and payload_hash is None:
         try:
             records = json.loads(
@@ -1321,50 +1329,63 @@ def _hash_payload_tree(
                 )
             )
         except RuntimeError as exc:
-            raise ReceiveError(str(exc)) from exc
-        receipts: list[FileReceipt] = []
-        actual_paths: dict[str, Path] = {}
-        paths = _validation_payload_paths(root) if validation else root.rglob("*")
-        for candidate in sorted(paths):
-            try:
-                is_file = candidate.is_file()
-            except OSError as exc:
-                if validation and is_transient_share_error(exc):
-                    raise ShareTransientError(str(exc)) from exc
-                raise
-            if is_file:
-                actual_paths[canonicalize_filesystem_path(candidate, root)] = candidate
-        for record in records:
-            relpath = str(record["relpath"])
-            destination = actual_paths.get(relpath, safe_payload_path(root, relpath))
-            try:
-                stat_result = destination.lstat()
-            except FileNotFoundError:
-                st_dev = None
-                st_ino = None
-            except OSError as exc:
-                if validation and is_transient_share_error(exc):
-                    raise ShareTransientError(str(exc)) from exc
-                raise
-            else:
-                st_dev = getattr(stat_result, "st_dev", None)
-                st_ino = getattr(stat_result, "st_ino", None)
-            receipts.append(
-                FileReceipt(
-                    source_path=destination,
-                    relpath=relpath,
-                    destination_path=destination,
-                    sha256_hex=str(record["sha256_hex"]),
-                    size_bytes=int(record["size_bytes"]),
-                    st_dev=st_dev,
-                    st_ino=st_ino,
-                    copied=False,
-                )
+            if not validation or is_transient_share_error(exc):
+                raise ReceiveError(str(exc)) from exc
+            # Native hashing can fail before its auxiliary walk. If a directory
+            # cannot be listed, retain the readable files through the Python path.
+            readable_paths = sorted(_validation_payload_paths(root, listing_errors))
+            if not listing_errors:
+                raise ReceiveError(str(exc)) from exc
+        else:
+            receipts: list[FileReceipt] = []
+            actual_paths: dict[str, Path] = {}
+            paths = (
+                _validation_payload_paths(root, listing_errors) if validation else root.rglob("*")
             )
-        return receipts
+            for candidate in sorted(paths):
+                try:
+                    is_file = candidate.is_file()
+                except OSError as exc:
+                    if validation and is_transient_share_error(exc):
+                        raise ShareTransientError(str(exc)) from exc
+                    raise
+                if is_file:
+                    actual_paths[canonicalize_filesystem_path(candidate, root)] = candidate
+            for record in records:
+                relpath = str(record["relpath"])
+                destination = actual_paths.get(relpath, safe_payload_path(root, relpath))
+                try:
+                    stat_result = destination.lstat()
+                except FileNotFoundError:
+                    st_dev = None
+                    st_ino = None
+                except OSError as exc:
+                    if validation and is_transient_share_error(exc):
+                        raise ShareTransientError(str(exc)) from exc
+                    raise
+                else:
+                    st_dev = getattr(stat_result, "st_dev", None)
+                    st_ino = getattr(stat_result, "st_ino", None)
+                receipts.append(
+                    FileReceipt(
+                        source_path=destination,
+                        relpath=relpath,
+                        destination_path=destination,
+                        sha256_hex=str(record["sha256_hex"]),
+                        size_bytes=int(record["size_bytes"]),
+                        st_dev=st_dev,
+                        st_ino=st_ino,
+                        copied=False,
+                    )
+                )
+            return receipts
 
     entries: list[tuple[Path, str, os.stat_result]] = []
-    paths = _validation_payload_paths(root) if validation else root.rglob("*")
+    paths = (
+        readable_paths
+        if readable_paths is not None
+        else (_validation_payload_paths(root, listing_errors) if validation else root.rglob("*"))
+    )
     for path in sorted(paths):
         relpath = canonicalize_filesystem_path(path, root)
         try:
@@ -1698,6 +1719,7 @@ def _validate_bag(
     root = Path(bag_root)
     data_root = root / DATA_DIR_NAME
     errors: list[str] = []
+    listing_errors: list[str] = []
     metadata: dict[str, str] = {}
     manifest: dict[str, str] = {}
     actual_records: tuple[FileReceipt, ...] = ()
@@ -1712,12 +1734,14 @@ def _validate_bag(
                     progress=progress,
                     validation=True,
                     payload_hash=payload_hash,
+                    listing_errors=listing_errors,
                 )
             )
         except ReceiveError as exc:
             if is_transient_share_error(exc):
                 raise ShareTransientError(str(exc)) from exc
             errors.append(f"complete: cannot hash {DATA_DIR_NAME}/: {exc}")
+    errors.extend(sorted(listing_errors))
     actual = {record.relpath: record.sha256_hex for record in actual_records}
 
     try:

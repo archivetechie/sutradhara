@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import stat
 from pathlib import Path
 
 import grpc
@@ -622,3 +623,107 @@ def test_fr1_row167_added_file_committed_tags(delivery, route):
             assert row is None
         else:
             assert row.status == "quarantined"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list directories with mode zero")
+@pytest.mark.parametrize("route", ["direct", "watch"])
+def test_fr1_unlistable_payload_directory(delivery, request, route):
+    """An invisible extra file must invalidate an otherwise anchored desk delivery."""
+    bag = delivery()
+    folder = bag.root / "data/imported"
+    folder.mkdir()
+    (folder / "extra.mov").write_bytes(b"not in the committed receipts")
+    mode = stat.S_IMODE(folder.stat().st_mode)
+    request.addfinalizer(lambda: folder.chmod(mode))
+    folder.chmod(0)
+    if route == "direct":
+        with session_scope(bag.engine) as session:
+            outcome = register_intake(session, bag.root, cloud_backend_name="none")
+        assert outcome.status == "quarantined"
+        assert outcome.reason == "bag-invalid"
+        marker = outcome.marker.payload
+    else:
+        events = _watch(bag)
+        assert [event.event for event in events] == ["intake-quarantined"]
+        assert events[0].reason == "bag-invalid"
+        marker = json.loads((bag.root / "intake.quarantined.json").read_text())
+    assert marker["reason"] == "bag-invalid"
+    assert any(
+        error.startswith("cannot list data/imported: ") for error in marker["details"]["errors"]
+    )
+    with session_scope(bag.engine) as session:
+        assert list(session.scalars(select(IngestItem))) == []
+        assert session.get(Intake, bag.intake_id).status == "quarantined"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list directories with mode zero")
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+def test_fr1_unlistable_directories_sorted(delivery, request, monkeypatch, native):
+    """Both validators retain readable receipts and sort every directory-open error."""
+    bag = delivery()
+    for name in ("z-imported", "a-imported"):
+        folder = bag.root / "data" / name
+        folder.mkdir()
+        (folder / "extra.mov").write_bytes(b"not in the committed receipts")
+        mode = stat.S_IMODE(folder.stat().st_mode)
+        request.addfinalizer(lambda folder=folder, mode=mode: folder.chmod(mode))
+        folder.chmod(0)
+    if native:
+        assert core._native is not None
+    else:
+        monkeypatch.setattr(core, "_native", None)
+    validation = core.validate_bag(bag.root)
+    assert validation.valid is False
+    assert validation.complete is True
+    assert validation.missing == []
+    assert {record.relpath for record in validation.actual_records} == set(bag.files)
+    assert [error.split(":", 1)[0] for error in validation.errors] == [
+        "cannot list data/a-imported",
+        "cannot list data/z-imported",
+    ]
+
+
+@pytest.mark.parametrize("route", ["direct", "watch"])
+def test_fr1_row167_added_file_regenerated_tags(delivery, route):
+    """Regenerated bag tags cannot expand a desk receive's committed file set."""
+    bag = delivery()
+    expected = _expected_digest(bag)
+    (bag.root / "data/stray.bin").write_bytes(b"added after CommitIntake")
+    observed = _records_digest(_retag(bag))
+    assert observed != expected
+    if route == "direct":
+        with session_scope(bag.engine) as session:
+            outcome = register_intake(session, bag.root, cloud_backend_name="none")
+        assert outcome.status == "quarantined"
+        assert outcome.reason == "anchor-disagrees"
+        marker = outcome.marker.payload
+    else:
+        events = _watch(bag)
+        assert [event.event for event in events] == ["intake-quarantined"]
+        assert events[0].reason == "anchor-disagrees"
+        marker = json.loads((bag.root / "intake.quarantined.json").read_text())
+    assert marker["reason"] == "anchor-disagrees"
+    assert "anchor disagrees: manifest_digest" in marker["details"]["errors"]
+    assert marker["details"]["expected"]["manifest_digest"] == expected
+    assert marker["details"]["observed"]["manifest_digest"] == observed
+    with session_scope(bag.engine) as session:
+        assert list(session.scalars(select(IngestItem))) == []
+        assert session.get(Intake, bag.intake_id).status == "quarantined"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list directories with mode zero")
+def test_fr1_native_transient_with_unlistable_directory(tmp_path, request, monkeypatch):
+    """An unlistable directory cannot mask a transient failure of native hashing."""
+    folder = tmp_path / "data/imported"
+    folder.mkdir(parents=True)
+    mode = stat.S_IMODE(folder.stat().st_mode)
+    request.addfinalizer(lambda: folder.chmod(mode))
+    folder.chmod(0)
+    assert core._native is not None
+
+    def failed_hash(*args, **kwargs):
+        raise RuntimeError("payload read failed (os error 5)")
+
+    monkeypatch.setattr(core._native, "hash_payload_tree_json", failed_hash)
+    with pytest.raises(core.ShareTransientError):
+        core.validate_bag(tmp_path)

@@ -24,7 +24,9 @@
 - [Database schema reference](reference-database-schema.md) — authoritative tables,
   constraints, evidence projections, retention receipts, and compatibility
   downgrade export policy, including ADOPT-1's share source and immutable
-  registration origin, the `receive_readback` origin, conservative backfill, and guarded SQLite migration.
+  registration origin, the `receive_readback` origin and its G12 hand-over rule,
+  full-read fallback and terminal desk-receive anchor checks, conservative
+  backfill, and guarded SQLite migration.
 - [Retention evidence journal](reference-retention-journal.md) — locked chained
   export, append-only DR shipping, checking, corrections, and ops alarms.
 - [Glossary](reference-glossary.md) — project terminology, including the canonical
