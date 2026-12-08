@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import logging
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
@@ -93,6 +95,57 @@ def make_folder(site, name, data=b"payload"):
     return folder
 
 
+@pytest.mark.parametrize(
+    ("folder_id", "paths"),
+    [
+        ("Card", ("clip.mov",)),
+        ("Batch/Card", ("Day 2/z.mov", "Day 1/a.mov")),
+        ("Card", tuple(f"clip-{number:02}.mov" for number in reversed(range(60)))),
+    ],
+    ids=["unreadable", "nested", "sixty"],
+)
+def test_receive_press_names_unreadable_items(app, client, site, monkeypatch, folder_id, paths):
+    """A ready folder refused at the press names paths using the folder-view funnel."""
+    folder = site.source.parent / folder_id
+    for relative in paths:
+        path = folder / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"payload")
+    ready = client.get("/api/ui/incoming-folders/" + folder_id).json()["folder"]
+    assert ready["state"] == "ready"
+    body = {"folder_id": folder_id, "revision": ready["revision"], "name": ""}
+    denied = {folder / relative for relative in paths}
+    real_open = adopt.os.open
+
+    def deny_open(path, *args, **kwargs):
+        if Path(path) in denied:
+            raise PermissionError(errno.EACCES, "private open denial", str(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(adopt.os, "open", deny_open)
+    expected = incoming._refusal("folder_contents", problems=paths)
+    found = client.get("/api/ui/incoming-folders/" + folder_id).json()["folder"]
+    assert found["refusal"] == expected
+    with dispatcher(app, monkeypatch, paused=True):
+        response = submit(client, body)
+        assert response.status_code == 202
+        outcome = response.json()["items"][0]
+        assert outcome == {
+            "folder_id": folder_id,
+            "disposition": "refused",
+            "item": None,
+            "code": "folder_contents",
+            "line": "Some items cannot be received",
+            "problems": expected["problems"],
+            "problem_count": expected["problem_count"],
+        }
+        assert outcome["problems"] == sorted(paths)[:50]
+        assert outcome["problem_count"] == len(paths)
+        assert client.get(QUEUE).json()["waiting"] == []
+        assert "private open denial" not in response.text
+        assert str(site.base) not in response.text
+
+
 @pytest.mark.parametrize("code", ["empty", "folder_contents"])
 def test_receive_press_logs_only_refused_item(app, client, site, monkeypatch, caplog, code):
     """A mixed press logs the refusal and its inspection count, never the queued item."""
@@ -108,11 +161,14 @@ def test_receive_press_logs_only_refused_item(app, client, site, monkeypatch, ca
             response = submit(client, *bodies)
         assert response.status_code == 202
         queued, outcome = response.json()["items"]
+        assert set(queued) == {"folder_id", "disposition", "item", "code", "line"}
         assert queued["disposition"] == "queued"
         assert outcome["disposition"] == "refused"
         assert outcome["code"] == code
         # With no regular files, the folder itself is a problem alongside its links.
         count = 1 if code == "empty" else 3
+        assert outcome["problems"] == (["."] if code == "empty" else [".", "link-a", "link-b"])
+        assert outcome["problem_count"] == count
         assert [r for r in caplog.record_tuples if r[0] == queue.LOG.name] == [
             (
                 queue.LOG.name,
@@ -282,6 +338,8 @@ def test_batch_commits_waiting_snapshots_and_moves_in_order(app, client, site, m
             "item": None,
             "code": "empty",
             "line": "Empty folder",
+            "problems": ["."],
+            "problem_count": 1,
         }
         accepted = [outcomes[i]["item"] for i in (0, 2)]
         assert [row["position"] for row in accepted] == [1, 2]
