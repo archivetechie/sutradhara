@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 from collections.abc import Iterator
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine, func, select
+from sqlalchemy.orm import Session
 
 import sutradhara.intake as intake_module
 from sutradhara.catalog.models import IngestItem, Intake, LogicalAsset
@@ -30,7 +32,11 @@ from sutradhara_receive import (
     BAG_PROFILE,
     PACKAGE_INDEX_NAME,
     bag_info_metadata,
+    bag_info_text,
+    read_bag_info,
     receive_source,
+    tagmanifest_text,
+    validate_bag,
     write_bagit_files,
 )
 from tests.policy_helpers import seed_policy_rows
@@ -137,6 +143,156 @@ def test_register_good_manifest_creates_catalog_and_cloud_only(
         assert {job.dedupe_key for job in jobs} == {f"cloud-blob:{intake.intake_id}"}
 
     assert clip.exists()
+
+
+@pytest.fixture
+def identity_delivery(engine: Engine, tmp_path: Path) -> Path:
+    """Provide a real Y bag beside the catalog identity of quarantined delivery X."""
+    clip = _write_intake(
+        tmp_path / "landing",
+        "delivery-y",
+        source_kind="card",
+        files={"clip.mov": b"delivery y video"},
+        manifest=True,
+    )
+    root = clip.parents[1]
+    with session_scope(engine) as session:
+        session.add(
+            Intake(
+                intake_id="delivery-x",
+                operator="tester",
+                source_kind="card",
+                artifactclass="camera-original",
+                status=IntakeStatus.QUARANTINED,
+                manifest_path=str(root.parent / "delivery-x" / "manifest-sha256.txt"),
+            )
+        )
+    return root
+
+
+def _set_bag_intake_id(root: Path, intake_id: str) -> None:
+    """Change only the bag identity and refresh its tag checksums."""
+    path = root / "bag-info.txt"
+    labels = read_bag_info(path)
+    path.write_text(bag_info_text({**labels, "Intake-Id": intake_id}), encoding="utf-8")
+    (root / "tagmanifest-sha256.txt").write_text(
+        tagmanifest_text(root, ["bagit.txt", "bag-info.txt", "manifest-sha256.txt"]),
+        encoding="utf-8",
+    )
+
+
+def _assert_identity_refusal_unchanged(session: Session, root: Path) -> None:
+    """Check refusal before rollback could conceal catalog writes."""
+    session.flush()
+    session.expire_all()
+    original = session.get(Intake, "delivery-x")
+    assert original is not None
+    assert original.status == IntakeStatus.QUARANTINED
+    assert original.artifactclass == "camera-original"
+    assert original.manifest_path == str(root.parent / "delivery-x" / "manifest-sha256.txt")
+    assert session.get(Intake, root.name) is None
+    assert session.scalar(select(func.count()).select_from(Intake)) == 1
+    assert session.scalar(select(func.count()).select_from(IngestItem)) == 0
+    assert session.scalar(select(func.count()).select_from(LogicalAsset)) == 0
+    assert session.scalar(select(func.count()).select_from(Job)) == 0
+
+
+def test_register_identity_rewrite_during_hash(engine: Engine, identity_delivery: Path) -> None:
+    """T-ID1: a label corrected during hashing must not promote the preliminary id."""
+    root = identity_delivery
+    _set_bag_intake_id(root, "delivery-x")
+    rewritten = False
+
+    def correct_label(_done: int, _total: int) -> None:
+        nonlocal rewritten
+        if not rewritten:
+            _set_bag_intake_id(root, root.name)
+            rewritten = True
+
+    with session_scope(engine) as session:
+        with pytest.raises(ValueError, match="intake identity changed") as caught:
+            register_intake(
+                session, root, cloud_backend_name="none", verification_progress=correct_label
+            )
+        assert rewritten
+        message = str(caught.value)
+        assert f"folder {root.name!r}" in message
+        assert "'delivery-x' before validation" in message
+        assert f"{root.name!r} after" in message
+        assert "nothing registered" in message
+        _assert_identity_refusal_unchanged(session, root)
+
+    validation = validate_bag(root)
+    assert validation.valid
+    assert validation.metadata["Intake-Id"] == root.name
+    with session_scope(engine) as session:
+        _assert_identity_refusal_unchanged(session, root)
+
+
+def test_register_identity_preliminary_estale(
+    engine: Engine, identity_delivery: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-ID2: one failed preliminary label read cannot assign Y's payload to X."""
+    root = identity_delivery
+    sentinel_path = root / "intake.json"
+    sentinel = json.loads(sentinel_path.read_text(encoding="utf-8"))
+    sentinel_path.write_text(json.dumps({**sentinel, "intake_id": "delivery-x"}), encoding="utf-8")
+    original_reader = intake_module.read_bag_info
+    calls = 0
+
+    def fail_first_read(path: str | Path) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        assert Path(path) == root / "bag-info.txt"
+        if calls == 1:
+            raise OSError(errno.ESTALE, "Stale file handle")
+        return original_reader(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(intake_module, "read_bag_info", fail_first_read)
+        with session_scope(engine) as session:
+            with pytest.raises(ValueError, match="intake identity changed") as caught:
+                register_intake(session, root, cloud_backend_name="none")
+            assert calls == 1
+            message = str(caught.value)
+            assert f"folder {root.name!r}" in message
+            assert "'delivery-x' before validation" in message
+            assert f"{root.name!r} after" in message
+            assert "nothing registered" in message
+            _assert_identity_refusal_unchanged(session, root)
+
+    with session_scope(engine) as session:
+        _assert_identity_refusal_unchanged(session, root)
+        outcome = register_intake(session, root, cloud_backend_name="none")
+    assert outcome.status == IntakeStatus.REGISTERED.value
+    assert outcome.intake_id == root.name
+    with session_scope(engine) as session:
+        assert list(session.scalars(select(IngestItem.intake_id))) == [root.name]
+        original = session.get(Intake, "delivery-x")
+        assert original is not None
+        assert original.status == IntakeStatus.QUARANTINED
+        assert original.artifactclass == "camera-original"
+        assert original.manifest_path == str(root.parent / "delivery-x" / "manifest-sha256.txt")
+
+
+def test_register_identity_stable_label(engine: Engine, identity_delivery: Path) -> None:
+    """T-ID3: the installed stable label X still registers under X despite folder Y."""
+    root = identity_delivery
+    _set_bag_intake_id(root, "delivery-x")
+    with session_scope(engine) as session:
+        outcome = register_intake(session, root, cloud_backend_name="none")
+    assert outcome.status == IntakeStatus.REGISTERED.value
+    assert outcome.intake_id == "delivery-x"
+    assert outcome.item_count == 1
+    with session_scope(engine) as session:
+        original = session.get(Intake, "delivery-x")
+        assert original is not None
+        assert original.status == IntakeStatus.REGISTERED
+        assert original.artifactclass == "video-master"
+        assert original.manifest_path == str(root / "manifest-sha256.txt")
+        assert session.get(Intake, root.name) is None
+        assert session.scalar(select(func.count()).select_from(Intake)) == 1
+        assert list(session.scalars(select(IngestItem.intake_id))) == ["delivery-x"]
 
 
 def test_register_receive_package_registers_one_logical_item(

@@ -364,6 +364,7 @@ def register_intake(
         validated = _validate_payload(
             ctx, session=session, verification_progress=verification_progress, anchor=anchor
         )
+        _check_registration_identity(ctx, validated)
     else:
         validated = _apply_anchor(ctx, replace(attempt._validated, intake_id=ctx.root.name), anchor)
     if anchor is not None:
@@ -417,6 +418,7 @@ def register_intake(
             allow_readback=False,
             anchor=anchor,
         )
+        _check_registration_identity(ctx, validated)
         metadata = {**validated.metadata, "artifactclass": resolved_class}
         if existing is not None and existing.label is not None:
             metadata["label"] = existing.label
@@ -504,6 +506,17 @@ def register_intake(
         artifactclass=resolved_class,
         marker=marker,
     )
+
+
+def _check_registration_identity(ctx: _IntakeContext, validated: _ValidatedPayload) -> None:
+    """Refuse a changed registration identity while preserving folder-bound results."""
+    payload_intake_id = str(validated.metadata.get("intake_id") or ctx.intake_id)
+    if validated.intake_id != ctx.root.name and validated.intake_id != payload_intake_id:
+        raise ValueError(
+            f"intake identity changed during registration: folder {ctx.root.name!r}: "
+            f"read {validated.intake_id!r} before validation, {payload_intake_id!r} after; "
+            "nothing registered"
+        )
 
 
 def prepare_intake(
