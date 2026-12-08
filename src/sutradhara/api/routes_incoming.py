@@ -100,19 +100,10 @@ def _error(status: int, code: str, detail: str) -> NoReturn:
 def _refusal(
     code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
 ) -> dict[str, Any]:
-    """Show highest offending paths while retaining the full distinct-item count."""
     if code not in _REFUSALS:
         code = "refused"
     reason = _REFUSALS[code]
     keys = sorted(set(problems)) if code in {"folder_contents", "empty"} else []
-    problem_count = len(keys)
-    if code == "folder_contents":
-        problem_paths = set(keys)
-        keys = [
-            key
-            for key in keys
-            if not any(parent.as_posix() in problem_paths for parent in Path(key).parents)
-        ]
     return {
         "code": code,
         "reason": reason,
@@ -121,7 +112,7 @@ def _refusal(
             key.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
             for key in keys[:50]
         ],
-        "problem_count": problem_count,
+        "problem_count": len(keys),
     }
 
 

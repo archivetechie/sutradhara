@@ -295,39 +295,21 @@ def test_fifty_problems_sorted_before_byte_display(client, site):
 
 
 @pytest.mark.parametrize("purpose", ["listing", "detail"])
-def test_u3_s2a_highest_offending_folder(client, site, purpose):
-    """Incoming diagnostics collapse a bad subtree while counting every bad item."""
-    bad = site.source / "bad?"
-    (bad / "nested").mkdir(parents=True)
-    (bad / "nested" / "clip.mov").write_bytes(b"bad")
-    (bad / "other.mov").write_bytes(b"bad")
+def test_u3_s2a_mixed_cause_offending_folders(client, site, purpose):
+    """Incoming diagnostics retain a native package beneath a badly named parent."""
+    package = site.source / "bad?" / "Project.fcpbundle"
+    package.mkdir(parents=True)
+    (package / "clip.mov").write_bytes(b"bad")
     response = client.get(detail(site.source.name), params={"purpose": purpose})
     assert response.status_code == 200
     row = response.json()["folder"]
     assert_refused(row, "folder_contents")
-    assert row["refusal"]["problems"] == ["bad?"]
-    assert row["refusal"]["problem_count"] == 4
-
-
-def test_u3_s2a_ancestry_uses_path_segments():
-    """A shared string prefix must not hide a distinct offending sibling."""
-    refusal = incoming._refusal(
-        "folder_contents",
-        problems=("a/bc", "a/b/deep/file", "a/b-1", "a/b", "a/b/deep", "a/b"),
-    )
-    assert refusal["problems"] == ["a/b", "a/b-1", "a/bc"]
-    assert refusal["problem_count"] == 5
-
-
-def test_u3_s2a_reduces_before_fifty_item_cap():
-    """Hidden descendants must not consume the visible diagnostic budget."""
-    siblings = tuple(f"z{i:02}" for i in range(55))
-    descendants = tuple(f"a/file{i:02}" for i in range(60))
-    refusal = incoming._refusal(
-        "folder_contents", problems=(*reversed(siblings), *descendants, "a", "a")
-    )
-    assert refusal["problems"] == ["a", *siblings[:49]]
-    assert refusal["problem_count"] == 116
+    assert row["refusal"]["problems"] == [
+        "bad?",
+        "bad?/Project.fcpbundle",
+        "bad?/Project.fcpbundle/clip.mov",
+    ]
+    assert row["refusal"]["problem_count"] == 3
 
 
 def test_u3_s2a_empty_problems_are_not_reduced():
