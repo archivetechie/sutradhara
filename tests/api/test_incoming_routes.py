@@ -892,14 +892,17 @@ def queue_result(response):
     return response.extensions.get("queue_item", response.json())
 
 
-def short_refusal(code, folder_id="Finished Folder"):
-    return {
+def short_refusal(code, folder_id="Finished Folder", *, problems=()):
+    result = {
         "folder_id": folder_id,
         "disposition": "refused",
         "item": None,
         "code": code,
         "line": incoming._refusal(code)["reason"],
     }
+    if code in {"folder_contents", "empty"}:
+        result.update(problems=list(problems), problem_count=len(problems))
+    return result
 
 
 def assert_failed(response, code="adoption_failed"):
@@ -1240,7 +1243,9 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
     if calls_expected:
         assert_failed(response, code)
     else:
-        assert queue_result(response) == short_refusal(code, body["folder_id"])
+        assert queue_result(response) == short_refusal(
+            code, body["folder_id"], problems=("pipe",) if case == "contents" else ()
+        )
     assert len(calls) == calls_expected
     assert str(site.base) not in response.text
     if case == "changed_after_inspection":
@@ -2248,7 +2253,9 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     monkeypatch.setattr(adopt, "adopt_intake", receive)
     before = _tree(site.share)
     response = post(client, nested_body("Batch/Disk1", listed["revision"]))
-    assert queue_result(response) == short_refusal("folder_contents", "Batch/Disk1")
+    assert queue_result(response) == short_refusal(
+        "folder_contents", "Batch/Disk1", problems=("day1/a",)
+    )
     assert calls == []
     assert _tree(site.share) == before
     assert sorted(os.listdir(site.landing)) == []
