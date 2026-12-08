@@ -1902,10 +1902,105 @@ def test_fr1_d3a_derivation_collision(engine, tmp_path, multiple):
         )
 
 
+def test_fr1_du4_standing_hold_screens(engine, tmp_path, monkeypatch):
+    """Both public reads and CLI screens report the last sweep's inventory hold."""
+    from sutradhara.cli.main import cli
+
+    intake_id = "fr1-screens"
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, intake_id)
+        item = session.scalars(select(IngestItem)).one()
+        extra = Path(item.item_metadata["payload_root"]) / "unlisted.mov"
+        extra.write_bytes(b"unlisted")
+        result = sweep_staging(session, intake_id, actor="ops")
+        assert not result.purged
+        assert result.reason == "staging-unlisted:1:unlisted.mov"
+        assert root.is_dir()
+        assert extra.read_bytes() == b"unlisted"
+        assessed_at = _now()
+        monkeypatch.setattr(retention_module, "_utcnow", lambda: assessed_at)
+        gate = retention_status(session, intake_id)
+        purge = retention_module.purge_status(session, intake_id)
+        assert gate.holds == ()
+        assert not gate.releasable
+        assert gate.purge_status.assessed_at == purge.assessed_at == assessed_at
+
+    monkeypatch.setattr(retention_cli, "make_engine", lambda: engine)
+    monkeypatch.setenv("SUTRADHARA_RETENTION_JOURNAL_DIR", str(tmp_path / "journal"))
+    runner = CliRunner()
+    status_text = runner.invoke(cli, ["retention", "status", "--intake", intake_id])
+    sitrep_text = runner.invoke(cli, ["retention", "sitrep"])
+    sitrep_json = runner.invoke(cli, ["retention", "sitrep", "--json"])
+    for response in (status_text, sitrep_text, sitrep_json):
+        assert response.exit_code == 0, response.output
+    blocked = f"blocked:{result.reason}"
+    assert {
+        "retention_status": gate.purge_status.status,
+        "purge_status": purge.status,
+        "status_disposition": f"purge={blocked}" in status_text.output,
+        "status_hold": f"hold: purge:{result.reason}" in status_text.output,
+        "sitrep_hold": f"retention hold: {intake_id}: {blocked}" in sitrep_text.output,
+        "standing_holds": json.loads(sitrep_json.output)["standing_holds"],
+    } == {
+        "retention_status": blocked,
+        "purge_status": blocked,
+        "status_disposition": True,
+        "status_hold": True,
+        "sitrep_hold": True,
+        "standing_holds": [{"intake_id": intake_id, "reasons": [blocked]}],
+    }
+
+
+def test_fr1_du4_standing_hold_retried(engine, tmp_path):
+    """An actual batch retries and purges a delivery after its unlisted file is removed."""
+    intake_id = "fr1-retry"
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, intake_id)
+        item = session.scalars(select(IngestItem)).one()
+        extra = Path(item.item_metadata["payload_root"]) / "unlisted.mov"
+        extra.write_bytes(b"unlisted")
+        held = sweep_staging(session, intake_id, actor="ops")
+        assert not held.purged
+        assert held.reason == "staging-unlisted:1:unlisted.mov"
+        assert root.is_dir()
+        extra.unlink()
+        batch = retention_module.sweep_staging_batch(session, actor="ops")
+        assert batch.candidate_count == 1
+        assert [candidate.intake_id for candidate in batch.candidates] == [intake_id]
+        assert not batch.dry_run
+        assert not batch.refused
+        assert len(batch.results) == 1
+        assert batch.results[0].purged
+        assert session.get(Intake, intake_id).retention_state == RetentionState.PURGED
+        assert not root.exists()
+
+
+def test_fr1_du4_older_cycle_hold(engine, tmp_path):
+    """A held event from before the current release cannot block its status."""
+    intake_id = "fr1-old-cycle"
+    with session_scope(engine) as session:
+        _seed_released_intake_for_purge(session, tmp_path, intake_id)
+        row = session.get(Intake, intake_id)
+        retention_module._add_event(
+            session,
+            intake_id=intake_id,
+            subject_type="intake",
+            subject_id=intake_id,
+            action="staging_purge_held",
+            operation_id=f"purge:{intake_id}",
+            actor="ops",
+            at=row.released_at - dt.timedelta(seconds=1),
+            detail={"reasons": ["staging-unlisted:1:old.mov"]},
+        )
+    with session_scope(engine) as session:
+        assert retention_status(session, intake_id).purge_status.status == "eligible"
+        assert retention_module.purge_status(session, intake_id).status == "eligible"
+
+
 @pytest.mark.parametrize(
-    "data_state", ["file", "empty-directory", "empty", "missing", "unreadable"]
+    "data_state", ["file", "empty-directory", "empty", "missing", "unreadable", "listing-enoent"]
 )
-def test_fr1_d3b_no_received_root(engine, tmp_path, request, data_state):
+def test_fr1_d3b_no_received_root(engine, tmp_path, request, monkeypatch, data_state):
     """Derivation-only metadata cannot authorize deleting an unaccounted-for data tree."""
     if data_state == "unreadable" and os.geteuid() == 0:
         pytest.skip("root can list directories with mode zero")
@@ -1945,6 +2040,16 @@ def test_fr1_d3b_no_received_root(engine, tmp_path, request, data_state):
 
             request.addfinalizer(restore_mode)
             payload_root.chmod(0)
+        elif data_state == "listing-enoent":
+            assert stat.S_ISDIR(payload_root.lstat().st_mode)
+            real_scandir = os.scandir
+
+            def missing_listing(path):
+                if path == payload_root:
+                    raise FileNotFoundError("data listing vanished after lstat")
+                return real_scandir(path)
+
+            monkeypatch.setattr(os, "scandir", missing_listing)
         result = sweep_staging(session, "fr1-no-root", actor="ops")
         if data_state in {"empty", "missing"}:
             assert result.purged
@@ -1952,7 +2057,7 @@ def test_fr1_d3b_no_received_root(engine, tmp_path, request, data_state):
         else:
             reason = (
                 "staging-unlisted:unreadable:data"
-                if data_state == "unreadable"
+                if data_state in {"unreadable", "listing-enoent"}
                 else "staging-unlisted:no-received-root"
             )
             assert result.reason == reason

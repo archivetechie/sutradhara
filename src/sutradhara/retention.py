@@ -19,7 +19,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Generic, Literal, TypeVar
 
@@ -590,7 +590,9 @@ def retention_status(
     grace_days: int = DEFAULT_STAGING_GRACE_DAYS,
 ) -> IntakeGateStatus:
     """Report gate truth; witness failures become hold reasons, never errors."""
-    return _assess_intake(session, intake, grace_days=grace_days).status
+    row = _get_intake(session, intake)
+    status = _assess_intake(session, row, grace_days=grace_days).status
+    return replace(status, purge_status=_standing_staging_hold(session, row, status.purge_status))
 
 
 def purge_status(
@@ -610,7 +612,38 @@ def purge_status(
         return PurgeStatus("not-applicable", now)
     if row.handover_team_root is not None:
         return PurgeStatus("not-applicable", now)
-    return _assess_intake(session, row, grace_days=grace_days).status.purge_status
+    status = _assess_intake(session, row, grace_days=grace_days).status.purge_status
+    return _standing_staging_hold(session, row, status)
+
+
+def _standing_staging_hold(session: Session, row: Intake, status: PurgeStatus) -> PurgeStatus:
+    """Show the latest sweep's path or inventory hold in public status reads only.
+
+    Batch candidate selection must retain the live projection so a later sweep
+    can retry the delivery and clear a hold whose cause has been removed.
+    """
+    if status.status != "eligible" or row.released_at is None:
+        return status
+    event = session.scalar(
+        select(RetentionEvent)
+        .where(
+            RetentionEvent.action == "staging_purge_held",
+            RetentionEvent.intake_id == row.intake_id,
+            RetentionEvent.operation_id == f"purge:{row.intake_id}",
+        )
+        .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
+        .limit(1)
+    )
+    if event is None or _as_utc(event.at) < _as_utc(row.released_at):
+        return status
+    reasons = (event.detail or {}).get("reasons")
+    if isinstance(reasons, list):
+        for reason in reasons:
+            if isinstance(reason, str) and reason.startswith(
+                ("staging-unlisted:", "staging-path:")
+            ):
+                return replace(status, status=f"blocked:{reason}")
+    return status
 
 
 def run_retention(
@@ -934,11 +967,14 @@ def _staging_unlisted_hold(session: Session, row: Intake) -> str | None:
         try:
             if not stat.S_ISDIR(data_root.lstat().st_mode):
                 return "staging-unlisted:unreadable:data"
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "staging-unlisted:unreadable:data"
+        try:
             with os.scandir(data_root) as scan:
                 if next(scan, None) is not None:
                     return "staging-unlisted:no-received-root"
-        except FileNotFoundError:
-            pass
         except OSError:
             return "staging-unlisted:unreadable:data"
 

@@ -73,6 +73,8 @@ unexported entries. Pending evidence older than
 `SUTRADHARA_RETENTION_JOURNAL_STALE_SECONDS` (default two hours) opens the
 `retention_journal_alarm/export-stale` condition.
 
+A staging inventory or path hold found by the last sweep is shown as `blocked:<reason>` until a later sweep finds the folder complete.
+
 When a check fails, compare the local segments with the dated DR copies and head
 anchors, compare both with the source database rows, and use the database WAL
 point-in-time state to find the first divergence. Do not rewrite a published
