@@ -207,6 +207,38 @@ def test_logs_route_histogram_shape(api_engine: Engine) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("end", "bucket_seconds"),
+    [("2026-10-03T12:00:00Z", 129600), ("2026-07-05T13:00:00Z", 60)],
+    ids=["90-days", "one-hour"],
+)
+def test_logs_route_histogram_bucket_scales_with_range(
+    api_engine: Engine, end: str, bucket_seconds: int
+) -> None:
+    """Use about sixty time buckets even when the requested range spans months."""
+    fake = _FakeLogStore(rows=[])
+    app = make_api_app(api_engine)
+    app.state.log_store_client = fake
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/ui/logs",
+            params={
+                "from": "2026-07-05T12:00:00Z",
+                "to": end,
+                "histogram": "source,level",
+            },
+            headers=auth_headers("troubleshoot"),
+        )
+
+    assert response.status_code == 200
+    histogram_queries = [query for query in fake.queries if "| stats by (_time:" in query]
+    assert len(histogram_queries) == 1
+    assert (
+        f" | stats by (_time:{bucket_seconds}s, source, level) "
+        "count() as count | sort by (_time, source, level)"
+    ) in histogram_queries[0]
+
+
 def test_logs_route_escapes_search_text_in_logsql(api_engine: Engine) -> None:
     fake = _FakeLogStore(rows=[])
     app = make_api_app(api_engine)
