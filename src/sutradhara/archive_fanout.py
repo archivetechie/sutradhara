@@ -897,14 +897,18 @@ class RemArchiveBuilder:
                 str(dest),
                 "--path",
                 member.member_path,
-                "--first-chunk-lba",
-                str(_member_first_chunk_lba(member.native_locator)),
-                "--file-size-bytes",
-                str(member.size_bytes),
-                "--range",
-                f"0:{member.size_bytes}",
-                "--overwrite",
             ]
+            if member.size_bytes > 0:
+                cmd.extend(["--first-chunk-lba", str(_member_first_chunk_lba(member.native_locator))])
+            cmd.extend(
+                [
+                    "--file-size-bytes",
+                    str(member.size_bytes),
+                    "--range",
+                    f"0:{member.size_bytes}",
+                    "--overwrite",
+                ]
+            )
             if representation is Representation.REM_OBJECT_V1:
                 cmd.extend(["--chunk-size", str(REM_OBJECT_CHUNK_SIZE)])
                 _run_rem(cmd)
@@ -2953,8 +2957,14 @@ def _members_from_manifest(
             ) from None
         if reported_digest != source.file_sha256:
             raise ArchiveFanoutError(f"rem manifest rehashed member {path!r}")
+        first_chunk_lba: int | None
         try:
-            first_chunk_lba = int(item.get("first_chunk_lba", 0))
+            if source.size_bytes == 0:
+                if item.get("first_chunk_lba") is not None:
+                    raise ValueError
+                first_chunk_lba = None
+            else:
+                first_chunk_lba = int(item.get("first_chunk_lba", 0))
         except (TypeError, ValueError):
             raise ArchiveFanoutError(
                 f"rem manifest returned invalid first_chunk_lba for member {path!r}"

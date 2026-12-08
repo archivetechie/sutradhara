@@ -2042,6 +2042,90 @@ def _executable_rem_for_test():
         pytest.skip("needs a Remanence 0.2.0 `rem`: set REM_BIN")
 
 
+def test_empty_dd01_member_flushes_and_restores_through_real_rem(tmp_path, monkeypatch):
+    """EMPTY-1/T1: a Sony marker with no first chunk seals beside both clip sizes."""
+    from sutradhara.archive_enqueue import enqueue_intake_batch
+    from sutradhara.archive_restore import restore_asset
+    from sutradhara.catalog.models import AssetLocator
+    from tests.test_archive_enqueue import _C2_TAG_FILES, _c2_cli_catalog, _c2_register_bag
+
+    rem_bin = _executable_rem_for_test()
+    # Follow test_fr1_confinement_compatibility's ledger case, retaining one bundle.
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=1 << 30)
+    payloads = {
+        "SONY/SONYCARD.IND": b"",
+        "CLIP/A.MXF": b"A" * 1000,
+        "CLIP/B.MXF": b"B" * (REM_OBJECT_CHUNK_SIZE + 17),
+    }
+    backend = _WriteBackend()
+    monkeypatch.setattr("sutradhara.archive_fanout.probe_share", lambda *a, **kw: True)
+    try:
+        _c2_register_bag(engine, tmp_path / "dd01", payloads)
+        with session_scope(engine) as session:
+            enqueue_intake_batch(session, intake_id="dd01")
+            bundle_id = session.scalars(
+                select(BundleMember.bundle_id).where(
+                    BundleMember.member_path == "dd01/data/SONY/SONYCARD.IND"
+                )
+            ).one()
+            expected_paths = {f"dd01/data/{path}" for path in payloads} | {
+                f"dd01/{path}" for path in _C2_TAG_FILES
+            }
+            assert {
+                row.member_path
+                for row in session.scalars(
+                    select(BundleMember).where(BundleMember.bundle_id == bundle_id)
+                )
+            } == expected_paths
+
+        with session_scope(engine) as session:
+            result = flush_bundle(
+                session,
+                bundle_id=bundle_id,
+                builder=RemArchiveBuilder(rem_bin=rem_bin),
+                backends=_backends_for(session, backend),
+            )
+            assert not result.partial
+            assert len(result.copy_ids) == 1
+            assert session.get(Bundle, bundle_id).status == "sealed"
+            [copy] = list(session.scalars(select(Copy)))
+            assert copy.id == result.copy_ids[0]
+
+        with session_scope(engine) as session:
+            locators = {
+                locator.member_path: locator
+                for locator in session.scalars(
+                    select(AssetLocator).where(AssetLocator.bundle_id == bundle_id)
+                )
+            }
+            assert set(locators) == expected_paths
+            assert {locator.copy_id for locator in locators.values()} == set(result.copy_ids)
+            assert locators["dd01/data/SONY/SONYCARD.IND"].native_locator == {
+                "member_path": "dd01/data/SONY/SONYCARD.IND",
+                "first_chunk_lba": None,
+                "size_bytes": 0,
+            }
+            for path, locator in locators.items():
+                if path != "dd01/data/SONY/SONYCARD.IND":
+                    lba = locator.native_locator["first_chunk_lba"]
+                    assert isinstance(lba, int)
+                    assert lba >= 1
+            for path in ("SONY/SONYCARD.IND", "CLIP/A.MXF"):
+                destination = tmp_path / "restored" / Path(path).name
+                restored = restore_asset(
+                    session,
+                    asset_hash=_digest(payloads[path]),
+                    artifactclass="photos",
+                    destination=destination,
+                    backends=_backends_for(session, backend),
+                )
+                assert restored.copy_id == result.copy_ids[0]
+                assert restored.output_path == destination
+                assert restored.output_path.read_bytes() == payloads[path]
+    finally:
+        engine.dispose()
+
+
 def test_fr1_shrunk_compression_source_refused_by_rem(engine, tmp_path, monkeypatch):
     """No-read staging retains registered facts for REM's before-write verification."""
     import sutradhara.rem_archive_cli as wrapper

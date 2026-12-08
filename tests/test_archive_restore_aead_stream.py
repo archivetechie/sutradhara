@@ -266,6 +266,40 @@ def _transient_member(
     return copy, locator
 
 
+@pytest.mark.parametrize("streaming_backend", [True, False])
+def test_empty_aead_member_stream_needs_no_process_or_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streaming_backend: bool
+) -> None:
+    """EMPTY-1/T5: a null empty-member LBA returns before capability or I/O checks."""
+    backend = _StreamingObjectBackend()
+    copy, locator = _transient_member(
+        object_id="empty-object",
+        stored_size=1024,
+        member_path="empty.bin",
+        plaintext_start=0,
+        plaintext_len=0,
+    )
+    locator.native_locator = {**locator.native_locator, "first_chunk_lba": None}
+    process_calls = []
+
+    def start_process(*args, **kwargs):
+        process_calls.append((args, kwargs))
+        pytest.fail("an empty encrypted member must not start rem")
+
+    monkeypatch.setattr(archive_restore_module.subprocess, "Popen", start_process)
+    with archive_restore_module._open_rem_encrypt_plaintext_stream(
+        backend=backend if streaming_backend else object(),  # type: ignore[arg-type]
+        copy=copy,
+        locator=locator,
+        rem_bin="rem-must-not-start",
+        private_key=tmp_path / "unused-private-key",
+    ) as chunks:
+        assert list(chunks) == []
+    assert process_calls == []
+    assert backend.range_requests == []
+    assert backend.whole_reads == 0
+
+
 def test_aead_member_reads_only_rust_covering_stored_range(tmp_path: Path) -> None:
     plaintext = b"byte-identical member plaintext"
     plaintext_start = REM_OBJECT_CHUNK_SIZE

@@ -154,8 +154,8 @@ class RemObject(ByteRangeSource):
     ) -> None:
         native_locator = dict(locator.native_locator)
         self._reader = reader
-        self._base = member_byte_base(native_locator)
         self._size = _locator_size(native_locator)
+        self._base = member_byte_base(native_locator) if self._size else 0
         self._identity = {
             "kind": "rem_object",
             "copy_id": copy.id,
