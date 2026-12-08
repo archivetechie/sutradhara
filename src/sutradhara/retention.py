@@ -890,6 +890,69 @@ def _commit_move(
         return move.finish(session, row)
 
 
+def _staging_unlisted_hold(session: Session, row: Intake) -> str | None:
+    """Refuse a purge unless every payload entry belongs to the received catalogue.
+
+    Inspect names and lstat types only; derivations live in the job cache. Missing
+    metadata or unreadable directories cannot establish a complete inventory.
+    """
+    roots: set[Path] = set()
+    listed: set[Path] = set()
+    unreadable: set[str] = set()
+    for item in _intake_items(session, row):
+        metadata = item.item_metadata or {}
+        if "generated_by" in metadata:
+            continue
+        source = metadata.get("source_path")
+        payload = metadata.get("payload_root")
+        if not isinstance(source, str) or not source or not isinstance(payload, str) or not payload:
+            unreadable.add(item.as_received_path)
+            continue
+        roots.add(Path(payload).absolute())
+        listed.add(Path(source).absolute())
+        index = metadata.get("package_index_path")
+        if index is not None:
+            if isinstance(index, str) and index:
+                listed.add(Path(index).absolute())
+            else:
+                unreadable.add(item.as_received_path)
+    if unreadable:
+        return f"staging-unlisted:unreadable:{min(unreadable)}"
+
+    unlisted: dict[Path, str] = {}
+    for root in sorted(roots):
+        try:
+            _assert_no_symlink_components(root)
+        except (OSError, ValueError, RetentionError):
+            unreadable.add(str(root))
+            continue
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as scan:
+                    paths = sorted(Path(entry.path) for entry in scan)
+            except OSError:
+                unreadable.add(directory.relative_to(root).as_posix())
+                continue
+            for path in paths:
+                relpath = path.relative_to(root).as_posix()
+                try:
+                    mode = path.lstat().st_mode
+                except OSError:
+                    unreadable.add(relpath)
+                    continue
+                if stat.S_ISDIR(mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(mode) or path not in listed:
+                    unlisted.setdefault(path, relpath)
+    if unreadable:
+        return f"staging-unlisted:unreadable:{min(unreadable)}"
+    if unlisted:
+        return f"staging-unlisted:{len(unlisted)}:{min(unlisted.values())}"
+    return None
+
+
 class _PurgeMove(_Move[StagingSweepResult]):
     """The purge move: tombstone the staging root, then garbage-collect it."""
 
@@ -911,6 +974,10 @@ class _PurgeMove(_Move[StagingSweepResult]):
         except RetentionError as exc:
             holds.append(f"staging-path:{exc}")
             self._paths = None
+        if self._paths is not None and self._paths[0].exists():
+            hold = _staging_unlisted_hold(session, row)
+            if hold is not None:
+                holds.append(hold)
 
     def held(self, session: Session, row: Intake, reasons: list[str]) -> StagingSweepResult:
         _record_purge_hold(session, row, actor=self.actor, reasons=reasons)
@@ -935,6 +1002,10 @@ class _PurgeMove(_Move[StagingSweepResult]):
         # Unguarded as it always was: a RetentionError here leaves the caller
         # to roll the transaction back.
         self._paths = _preflight_staging_paths(row)
+        if self._paths[0].exists():
+            hold = _staging_unlisted_hold(session, row)
+            if hold is not None:
+                return [hold]
         return []
 
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[StagingSweepResult]:

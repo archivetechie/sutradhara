@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -1448,7 +1450,10 @@ def _add_intake_with_item(
         virtual_path=relpath,
         size_bytes=len(data),
         artifactclass=artifactclass,
-        item_metadata={"source_path": str(source)},
+        item_metadata={
+            "source_path": str(source),
+            "payload_root": str(intake_root / "data"),
+        },
     )
     session.add(item)
     session.flush()
@@ -1640,3 +1645,194 @@ def test_ordinary_release_rejects_a_witness_for_the_previous_locator(
         result = run_retention(session, "relocated", actor="ops")
     assert not result.released, "not released"
     assert result.reason.endswith(":pool:witness-pool:rem-unconfirmed")
+
+
+@pytest.mark.parametrize("case", ["clean", "extra", "between", "unreadable", "derivation"])
+def test_fr1_staging_sweep_inventory(engine, tmp_path, monkeypatch, request, case):
+    """Both purge passes preserve unlisted bytes, while catalogued staging still sweeps."""
+    if case == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root can list directories with mode zero")
+    intake_id = "fr1-inventory"
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, intake_id)
+        item = session.scalars(select(IngestItem)).one()
+        payload_root = Path(item.item_metadata["payload_root"])
+        extra = payload_root / "imported/stray.bin"
+        if case in {"extra", "between", "unreadable"}:
+            extra.parent.mkdir()
+        if case in {"extra", "unreadable"}:
+            extra.write_bytes(b"not in the catalogue")
+        if case == "between":
+            prepare = retention_module._PurgeMove.prepare
+
+            def prepare_then_add(move, session, row, holds):
+                prepare(move, session, row, holds)
+                assert holds == []
+                extra.write_bytes(b"added between pre-pass and lock")
+
+            monkeypatch.setattr(retention_module._PurgeMove, "prepare", prepare_then_add)
+        if case == "unreadable":
+            mode = stat.S_IMODE(extra.parent.stat().st_mode)
+
+            def restore_mode():
+                # Deliberate red proofs may already have renamed the delivery.
+                for folder in [
+                    extra.parent,
+                    *tmp_path.glob(".retention-tombstones/*/data/imported"),
+                ]:
+                    if folder.exists():
+                        folder.chmod(mode)
+
+            request.addfinalizer(restore_mode)
+            extra.parent.chmod(0)
+        if case == "derivation":
+            derived_path = tmp_path / "job-cache/derived.mov"
+            derived_path.parent.mkdir()
+            derived_path.write_bytes(b"payload")
+            session.add(
+                IngestItem(
+                    intake_id=intake_id,
+                    logical_asset_hash=item.logical_asset_hash,
+                    as_received_path="derived.mov",
+                    virtual_path="derived.mov",
+                    size_bytes=item.size_bytes,
+                    artifactclass=item.artifactclass,
+                    item_metadata={"source_path": str(derived_path), "generated_by": "test-job"},
+                )
+            )
+            session.flush()
+        result = sweep_staging(session, intake_id, actor="ops")
+        actions = list(
+            session.scalars(
+                select(RetentionEvent.action).where(RetentionEvent.intake_id == intake_id)
+            )
+        )
+        row = session.get(Intake, intake_id)
+        if case in {"clean", "derivation"}:
+            assert result.purged
+            assert not root.exists()
+            assert row.retention_state == RetentionState.PURGED
+            assert actions.count("staging_deleted") == 1
+            if case == "derivation":
+                assert derived_path.read_bytes() == b"payload"
+        else:
+            assert not result.purged
+            if case == "unreadable":
+                assert result.reason == "staging-unlisted:unreadable:imported"
+                extra.parent.chmod(mode)
+            else:
+                assert result.reason == "staging-unlisted:1:imported/stray.bin"
+            assert root.is_dir()
+            assert extra.is_file()
+            assert row.retention_state == RetentionState.RELEASED
+            assert row.staging_tombstone_path is None
+            assert row.staging_deleted_at is None
+            assert "staging_tombstoned" not in actions
+            assert "staging_deleted" not in actions
+            if case != "between":
+                assert "purge_attempted" not in actions
+            held = session.scalars(
+                select(RetentionEvent).where(RetentionEvent.action == "staging_purge_held")
+            ).one()
+            assert result.reason in held.detail["reasons"]
+
+
+@pytest.mark.parametrize("case", ["symlink", "fifo", "source_path", "payload_root", "lstat"])
+def test_fr1_staging_sweep_uncertain_inventory(engine, tmp_path, monkeypatch, case):
+    """Special entries and incomplete metadata hold even when other gates allow purge."""
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, "fr1-uncertain")
+        item = session.scalars(select(IngestItem)).one()
+        payload = Path(item.item_metadata["payload_root"])
+        entry = payload / "unexpected"
+        if case == "symlink":
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            (outside / "keep.bin").write_bytes(b"outside the payload")
+            entry.symlink_to(outside, target_is_directory=True)
+            scandir = os.scandir
+
+            def scan(path):
+                assert path not in {entry, outside}, "must not follow a payload symlink"
+                return scandir(path)
+
+            monkeypatch.setattr(os, "scandir", scan)
+        elif case == "fifo":
+            os.mkfifo(entry)
+        elif case in {"source_path", "payload_root"}:
+            item.item_metadata = {
+                key: value for key, value in item.item_metadata.items() if key != case
+            }
+        else:
+            original = Path.lstat
+
+            def fail_stat(path, *args, **kwargs):
+                if path == payload / "clip.mov":
+                    raise OSError("cannot inspect payload entry")
+                return original(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "lstat", fail_stat)
+        result = sweep_staging(session, "fr1-uncertain", actor="ops")
+        assert not result.purged
+        assert root.is_dir()
+        if case in {"symlink", "fifo"}:
+            assert result.reason == "staging-unlisted:1:unexpected"
+        else:
+            assert result.reason == "staging-unlisted:unreadable:clip.mov"
+        assert (
+            session.scalar(
+                select(RetentionEvent.event_id).where(RetentionEvent.action == "purge_attempted")
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_fr1_staging_sweep_distinct_roots_and_index(engine, tmp_path, monkeypatch, extra):
+    """Scan every distinct payload root, count sorted extras, and admit named sidecars."""
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, "fr1-roots")
+        item = session.scalars(select(IngestItem)).one()
+        first = Path(item.item_metadata["payload_root"])
+        second = root / "second-payload"
+        second.mkdir()
+        (second / "clip.mov").write_bytes(b"payload")
+        (second / "empty").mkdir()
+        index = first / "package-index.json"
+        index.write_text("{}")
+        session.add(
+            IngestItem(
+                intake_id=item.intake_id,
+                logical_asset_hash=item.logical_asset_hash,
+                as_received_path="second.mov",
+                virtual_path="second.mov",
+                size_bytes=item.size_bytes,
+                artifactclass=item.artifactclass,
+                item_metadata={
+                    "source_path": str(second / "clip.mov"),
+                    "payload_root": str(second),
+                    "package_index_path": str(index),
+                },
+            )
+        )
+        if extra:
+            (first / "z-extra").write_bytes(b"extra")
+            (second / "a-extra").write_bytes(b"extra")
+        # The pre-existing path preflight may read tags, but no payload file.
+        original_open = Path.open
+
+        def no_payload_read(path, *args, **kwargs):
+            assert not path.is_relative_to(first)
+            assert not path.is_relative_to(second)
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", no_payload_read)
+        result = sweep_staging(session, "fr1-roots", actor="ops")
+        if extra:
+            assert not result.purged
+            assert result.reason == "staging-unlisted:2:a-extra"
+            assert (first / "z-extra").exists()
+            assert (second / "a-extra").exists()
+        else:
+            assert result.purged
+            assert not root.exists()
