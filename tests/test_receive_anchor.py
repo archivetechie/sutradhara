@@ -11,12 +11,14 @@ from pathlib import Path
 
 import grpc
 import pytest
+from click.testing import CliRunner
 from sqlalchemy import select
 
 from sutradhara import intake, intake_watch
 from sutradhara._proto import intake_pb2
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, IngestItem, Intake
 from sutradhara.catalog.session import session_scope
+from sutradhara.cli.main import cli
 from sutradhara.grpc import evidence, store
 from sutradhara.intake import inspect_intake_attempt, register_intake
 from sutradhara.jobs.models import Job
@@ -557,3 +559,66 @@ def test_d2_cli_class_remains_operator_error(delivery):
             register_intake(session, bag.root, artifactclass="contradictory-class")
         assert session.get(Intake, bag.intake_id) is None
     assert not (bag.root / "intake.quarantined.json").exists()
+
+
+@pytest.mark.parametrize("route", ["direct", "cli"])
+@pytest.mark.parametrize("kind", ["absent", "file"])
+def test_fr1_registration_requires_directory(delivery, tmp_path, route, kind):
+    """A desk id cannot turn an absent or non-directory path into a quarantine."""
+    bag = delivery()
+    presented = tmp_path / "other-landing" / bag.intake_id
+    if kind == "file":
+        presented.parent.mkdir()
+        presented.write_bytes(b"not a delivery directory")
+    error = FileNotFoundError if kind == "absent" else NotADirectoryError
+    if route == "direct":
+        with session_scope(bag.engine) as session, pytest.raises(error) as caught:
+            register_intake(session, presented, cloud_backend_name="none")
+        assert str(presented) in str(caught.value)
+    else:
+        result = CliRunner().invoke(cli, ["intake", "register", str(presented)])
+        if kind == "absent":
+            assert result.exit_code == 2, result.output
+            assert f"error: {presented}" in result.output
+        else:
+            assert result.exit_code != 0
+            assert isinstance(result.exception, NotADirectoryError)
+            assert str(presented) in str(result.exception)
+    with session_scope(bag.engine) as session:
+        assert session.get(Intake, bag.intake_id) is None
+        assert list(session.scalars(select(IngestItem))) == []
+    if kind == "absent":
+        assert not presented.exists()
+        assert not presented.parent.exists()
+    else:
+        assert presented.read_bytes() == b"not a delivery directory"
+    assert not (bag.root / "intake.quarantined.json").exists()
+    assert not (bag.root / "intake.verified.json").exists()
+
+
+@pytest.mark.parametrize("route", ["direct", "watch"])
+def test_fr1_row167_added_file_committed_tags(delivery, route):
+    """An added file with the committed tags stays incomplete and never gets items."""
+    bag = delivery()
+    (bag.root / "data/stray.bin").write_bytes(b"added after CommitIntake")
+    if route == "direct":
+        with session_scope(bag.engine) as session:
+            outcome = register_intake(session, bag.root, cloud_backend_name="none")
+        assert outcome.status == "quarantined"
+        assert outcome.reason == "bag-incomplete"
+        assert outcome.marker.payload["reason"] == "bag-incomplete"
+        assert outcome.marker.payload["details"]["extra"] == ["stray.bin"]
+    else:
+        events = _watch(bag)
+        assert [event.event for event in events] == ["intake-validation-retry"]
+        assert events[0].reason == "bag-incomplete"
+        assert events[0].details["extra"] == ["stray.bin"]
+        assert not (bag.root / "intake.quarantined.json").exists()
+        assert not (bag.root / "intake.verified.json").exists()
+    with session_scope(bag.engine) as session:
+        assert list(session.scalars(select(IngestItem))) == []
+        row = session.get(Intake, bag.intake_id)
+        if route == "watch":
+            assert row is None
+        else:
+            assert row.status == "quarantined"

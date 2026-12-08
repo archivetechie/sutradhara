@@ -815,6 +815,10 @@ def _read_registration_context(
     from sutradhara.grpc.store import GrpcIntake
 
     root = Path(intake_dir).resolve()
+    if not root.exists():
+        raise FileNotFoundError(root)
+    if not root.is_dir():
+        raise NotADirectoryError(root)
     row = session.get(GrpcIntake, root.name)
     existing = session.get(Intake, root.name) if row is not None else None
     anchor = (
