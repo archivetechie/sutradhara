@@ -294,6 +294,45 @@ def test_fifty_problems_sorted_before_byte_display(client, site):
     assert row["refusal"]["problems"] == ["a\\xff", *[f"z{i:02}\n" for i in range(49)]]
 
 
+@pytest.mark.parametrize("purpose", ["listing", "detail"])
+def test_u3_s2a_mixed_cause_offending_folders(client, site, purpose):
+    """Incoming diagnostics retain a native package beneath a badly named parent."""
+    package = site.source / "bad?" / "Project.fcpbundle"
+    package.mkdir(parents=True)
+    (package / "clip.mov").write_bytes(b"bad")
+    response = client.get(detail(site.source.name), params={"purpose": purpose})
+    assert response.status_code == 200
+    row = response.json()["folder"]
+    assert_refused(row, "folder_contents")
+    assert row["refusal"]["problems"] == [
+        "bad?",
+        "bad?/Project.fcpbundle",
+        "bad?/Project.fcpbundle/clip.mov",
+    ]
+    assert row["refusal"]["problem_count"] == 3
+
+
+def test_u3_s2a_empty_problems_are_not_reduced():
+    """The empty-folder refusal retains its existing distinct-path diagnostics."""
+    refusal = incoming._refusal("empty", problems=("a/b", "a", "a"))
+    assert refusal["problems"] == ["a", "a/b"]
+    assert refusal["problem_count"] == 2
+
+
+def test_u3_s2a_metadata_explains_names_and_escalation(client, site):
+    """A name with trailing whitespace gets actionable, broadly valid wording."""
+    site.source = site.source.rename(site.source.with_name(site.source.name + " "))
+    row = folder(client, site)
+    assert_refused(row, "metadata")
+    expected = (
+        "Some text for this delivery cannot be stored by the archive, for example a space "
+        "at the end of the folder or delivery name. Check both names; if they look right, "
+        "tell the archive administrator."
+    )
+    assert row["refusal"]["reason"] == expected
+    assert row["status_line"] == expected
+
+
 def test_empty_folder_problem(client, site):
     (site.source / "clip.mov").unlink()
     row = folder(client, site)
