@@ -20,6 +20,7 @@ import sutradhara.cli.retention as retention_cli
 import sutradhara.retention as retention_module
 from sutradhara.arrangement import ArrangementError, create_from_intake
 from sutradhara.backend.port import ByteRange, VerifyObserver, VerifyResult, WitnessResult
+from sutradhara.catalog.facts import record_derivation
 from sutradhara.catalog.models import (
     Arrangement,
     ArtifactClassPolicyRecord,
@@ -46,6 +47,7 @@ from sutradhara.catalog.types import (
     CopySource,
     IntakeSourceKind,
     IntakeStatus,
+    MediaKind,
     RetentionState,
     SubmissionStatus,
 )
@@ -1836,3 +1838,139 @@ def test_fr1_staging_sweep_distinct_roots_and_index(engine, tmp_path, monkeypatc
         else:
             assert result.purged
             assert not root.exists()
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_fr1_d3a_derivation_collision(engine, tmp_path, multiple):
+    """The production derivation merge must not hide a received payload root from purge."""
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, "fr1-collision")
+        item = session.scalars(select(IngestItem)).one()
+        payload_root = Path(item.item_metadata["payload_root"])
+        received = [item]
+        if multiple:
+            (payload_root / "a-collision.mov").write_bytes(b"payload")
+            other = IngestItem(
+                intake_id=item.intake_id,
+                logical_asset_hash=item.logical_asset_hash,
+                as_received_path="a-collision.mov",
+                virtual_path="a-collision.mov",
+                size_bytes=item.size_bytes,
+                artifactclass=item.artifactclass,
+                item_metadata={
+                    "source_path": str(payload_root / "a-collision.mov"),
+                    "payload_root": str(payload_root),
+                },
+            )
+            session.add(other)
+            session.flush()
+            received.append(other)
+        cached = tmp_path / "job-cache/mezz.mov"
+        cached.parent.mkdir()
+        # Keep the existing covering copy applicable so only the new gate can hold.
+        cached.write_bytes(b"payload")
+        for source in received:
+            merged = record_derivation(
+                session,
+                source_item=source,
+                output_path=cached,
+                relpath=source.as_received_path,
+                kind="mezzanine",
+                artifactclass=source.artifactclass,
+                media_kind=MediaKind.VIDEO,
+                generated_by="test-job",
+            )
+            assert merged.id == source.id
+            assert merged.item_metadata["payload_root"] == str(payload_root)
+            assert merged.item_metadata["source_path"] == str(cached)
+            assert merged.item_metadata["generated_by"] == "test-job"
+        result = sweep_staging(session, "fr1-collision", actor="ops")
+        first = "a-collision.mov" if multiple else "clip.mov"
+        assert result.reason == f"staging-unlisted:derivation-collision:{first}"
+        assert not result.purged
+        assert root.is_dir()
+        assert (payload_root / "clip.mov").read_bytes() == b"payload"
+        if multiple:
+            assert (payload_root / "a-collision.mov").read_bytes() == b"payload"
+        assert cached.read_bytes() == b"payload"
+        assert session.get(Intake, "fr1-collision").retention_state == RetentionState.RELEASED
+        assert (
+            session.scalar(
+                select(RetentionEvent.event_id).where(RetentionEvent.action == "purge_attempted")
+            )
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "data_state", ["file", "empty-directory", "empty", "missing", "unreadable"]
+)
+def test_fr1_d3b_no_received_root(engine, tmp_path, request, data_state):
+    """Derivation-only metadata cannot authorize deleting an unaccounted-for data tree."""
+    if data_state == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root can list directories with mode zero")
+    with session_scope(engine) as session:
+        root = _seed_released_intake_for_purge(session, tmp_path, "fr1-no-root")
+        original = session.scalars(select(IngestItem)).one()
+        payload_root = Path(original.item_metadata["payload_root"])
+        cached = tmp_path / "job-cache/derived.mov"
+        cached.parent.mkdir()
+        cached.write_bytes(b"payload")
+        session.add(
+            IngestItem(
+                intake_id=original.intake_id,
+                logical_asset_hash=original.logical_asset_hash,
+                as_received_path="derived.mov",
+                virtual_path="derived.mov",
+                size_bytes=original.size_bytes,
+                artifactclass=original.artifactclass,
+                item_metadata={"source_path": str(cached), "generated_by": "test-job"},
+            )
+        )
+        session.delete(original)
+        session.flush()
+        if data_state in {"empty-directory", "empty", "missing"}:
+            (payload_root / "clip.mov").unlink()
+        if data_state == "empty-directory":
+            (payload_root / "unaccounted-directory").mkdir()
+        elif data_state == "missing":
+            payload_root.rmdir()
+        elif data_state == "unreadable":
+            mode = stat.S_IMODE(payload_root.stat().st_mode)
+
+            def restore_mode():
+                for folder in [payload_root, *tmp_path.glob(".retention-tombstones/*/data")]:
+                    if folder.exists():
+                        folder.chmod(mode)
+
+            request.addfinalizer(restore_mode)
+            payload_root.chmod(0)
+        result = sweep_staging(session, "fr1-no-root", actor="ops")
+        if data_state in {"empty", "missing"}:
+            assert result.purged
+            assert not root.exists()
+        else:
+            reason = (
+                "staging-unlisted:unreadable:data"
+                if data_state == "unreadable"
+                else "staging-unlisted:no-received-root"
+            )
+            assert result.reason == reason
+            assert not result.purged
+            assert root.is_dir()
+            if data_state == "unreadable":
+                payload_root.chmod(mode)
+            if data_state == "empty-directory":
+                assert (payload_root / "unaccounted-directory").is_dir()
+            else:
+                assert (payload_root / "clip.mov").read_bytes() == b"payload"
+            assert session.get(Intake, "fr1-no-root").retention_state == RetentionState.RELEASED
+            assert (
+                session.scalar(
+                    select(RetentionEvent.event_id).where(
+                        RetentionEvent.action == "purge_attempted"
+                    )
+                )
+                is None
+            )
+        assert cached.read_bytes() == b"payload"

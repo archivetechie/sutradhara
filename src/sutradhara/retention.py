@@ -896,12 +896,17 @@ def _staging_unlisted_hold(session: Session, row: Intake) -> str | None:
     Inspect names and lstat types only; derivations live in the job cache. Missing
     metadata or unreadable directories cannot establish a complete inventory.
     """
+    from sutradhara_receive.core import DATA_DIR_NAME
+
     roots: set[Path] = set()
     listed: set[Path] = set()
     unreadable: set[str] = set()
+    collisions: set[str] = set()
     for item in _intake_items(session, row):
         metadata = item.item_metadata or {}
         if "generated_by" in metadata:
+            if "payload_root" in metadata:
+                collisions.add(item.as_received_path)
             continue
         source = metadata.get("source_path")
         payload = metadata.get("payload_root")
@@ -916,8 +921,26 @@ def _staging_unlisted_hold(session: Session, row: Intake) -> str | None:
                 listed.add(Path(index).absolute())
             else:
                 unreadable.add(item.as_received_path)
+    if collisions:
+        return f"staging-unlisted:derivation-collision:{min(collisions)}"
     if unreadable:
         return f"staging-unlisted:unreadable:{min(unreadable)}"
+
+    if not roots:
+        staging_root = _staging_root_for_intake(row)
+        if staging_root is None:
+            return "staging-unlisted:unreadable:data"
+        data_root = staging_root / DATA_DIR_NAME
+        try:
+            if not stat.S_ISDIR(data_root.lstat().st_mode):
+                return "staging-unlisted:unreadable:data"
+            with os.scandir(data_root) as scan:
+                if next(scan, None) is not None:
+                    return "staging-unlisted:no-received-root"
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return "staging-unlisted:unreadable:data"
 
     unlisted: dict[Path, str] = {}
     for root in sorted(roots):
