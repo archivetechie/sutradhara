@@ -963,7 +963,7 @@ def test_rem_manifest_cannot_rehash_an_input(tmp_path: Path) -> None:
 def test_rem_manifest_empty_member_locator_contract(
     tmp_path: Path, payload: bytes, lba_fields: dict[str, Any], invalid: bool
 ) -> None:
-    """EMPTY-1/T2: only empty members accept an absent or explicit null first chunk."""
+    """EMPTY-1/T2: empty members accept null or an absent first chunk."""
     inputs, manifest = _manifest_inputs(tmp_path)
     member = replace(
         inputs[0],
