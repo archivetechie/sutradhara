@@ -513,7 +513,7 @@ def _query_histogram(
 
 def _bucket_seconds(start: dt.datetime, end: dt.datetime) -> int:
     seconds = max((end - start).total_seconds(), 1.0)
-    return max(1, min(300, math.ceil(seconds / 60)))
+    return max(1, math.ceil(seconds / 60))
 
 
 def _record_payload(row: dict[str, Any], *, is_admin: bool) -> dict[str, object]:
