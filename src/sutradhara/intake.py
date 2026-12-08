@@ -18,8 +18,8 @@ import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from pathlib import Path
-from typing import Any, Literal, cast
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
@@ -46,6 +46,7 @@ from sutradhara.catalog.types import (
 )
 from sutradhara.durability import AssetTarget, placement_status
 from sutradhara.grpc import evidence
+from sutradhara.grpc.status import source_is_partial
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.models import LIVE_JOB_STATUS_VALUES, Job
 from sutradhara.jobs.reconcilers.profiles import known_profile_names
@@ -58,11 +59,16 @@ from sutradhara_receive import (
     MANIFEST_NAME,
     FileReceipt,
     ReceiveError,
+    canonicalize_manifest_path,
     hash_payload_tree,
+    manifest_digest,
     read_bag_info,
     validate_bag,
 )
 from sutradhara_receive.core import _validate_bag
+
+if TYPE_CHECKING:
+    from sutradhara.grpc.store import GrpcIntake
 
 LOG = logging.getLogger(__name__)
 
@@ -195,6 +201,7 @@ class _ValidatedPayload:
     skipped_count: int | None = None
     bag_intake_id: str | None = None
     fixity_origin: IntakeFixityOrigin = IntakeFixityOrigin.LANDED_READ
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -223,8 +230,10 @@ def inspect_intake(
 ) -> InspectReport:
     """Validate one intake directory and report readiness without mutating catalog rows."""
 
-    ctx = _read_intake_context(intake_dir)
-    validated = _validate_payload(ctx, session=session, verification_progress=verification_progress)
+    ctx, anchor = _read_registration_context(session, intake_dir)
+    validated = _validate_payload(
+        ctx, session=session, verification_progress=verification_progress, anchor=anchor
+    )
     return _inspect_report(session, ctx, validated)
 
 
@@ -236,8 +245,10 @@ def inspect_intake_attempt(
 ) -> IntakeAttempt:
     """Inspect once and retain the validated records for the watcher's deciding transaction."""
 
-    ctx = _read_intake_context(intake_dir)
-    validated = _validate_payload(ctx, session=session, verification_progress=verification_progress)
+    ctx, anchor = _read_registration_context(session, intake_dir)
+    validated = _validate_payload(
+        ctx, session=session, verification_progress=verification_progress, anchor=anchor
+    )
     folder = ctx.root.name
     label = validated.bag_intake_id
     sentinel = ctx.sentinel.get("intake_id")
@@ -269,6 +280,10 @@ def _inspect_report(
         status = "already-registered"
         reason = status
         item_count = len(existing.items)
+    elif validated.reason == "anchor-disagrees":
+        status = "invalid"
+        reason = validated.reason
+        item_count = 0
     elif existing is not None and existing.status == IntakeStatus.QUARANTINED:
         status = "quarantined"
         reason = status
@@ -342,17 +357,25 @@ def register_intake(
         for path in (Path(intake_dir), Path(intake_dir).resolve())
     ):
         raise ValueError("adoption staging is not an admissible intake")
+    ctx, anchor = _read_registration_context(
+        session, intake_dir, context=attempt._context if attempt is not None else None
+    )
     if attempt is None:
-        ctx = _read_intake_context(intake_dir)
         validated = _validate_payload(
-            ctx, session=session, verification_progress=verification_progress
+            ctx, session=session, verification_progress=verification_progress, anchor=anchor
         )
     else:
-        ctx = attempt._context
-        if ctx.root != Path(intake_dir).resolve():
-            raise ValueError(f"intake attempt is for {ctx.root}, not {intake_dir}")
-        validated = attempt._validated
-    resolved_class = _resolve_artifactclass(ctx, validated.metadata, artifactclass)
+        validated = _apply_anchor(ctx, replace(attempt._validated, intake_id=ctx.root.name), anchor)
+    if anchor is not None:
+        requested_class = _optional_str(artifactclass)
+        if requested_class is not None and requested_class != anchor.artifactclass:
+            raise ValueError(
+                f"artifactclass mismatch: anchor has {anchor.artifactclass!r}, "
+                f"register was given {requested_class!r}"
+            )
+        resolved_class = anchor.artifactclass
+    else:
+        resolved_class = _resolve_artifactclass(ctx, validated.metadata, artifactclass)
     metadata = {**validated.metadata, "artifactclass": resolved_class}
     existing = session.get(Intake, validated.intake_id)
     if existing is not None and existing.label is not None:
@@ -377,10 +400,29 @@ def register_intake(
         _transition_receive_intent(session, validated.intake_id, "committed")
         return outcome
 
-    get_artifactclass_policy(session, resolved_class)
+    handover_team_root = None
+    if validated.reason != "anchor-disagrees":
+        policy_record = get_artifactclass_policy(session, resolved_class)
+        handover_team_root = policy_record.handover_team_root
+    if (
+        validated.fixity_origin != IntakeFixityOrigin.LANDED_READ
+        and validated.valid
+        and handover_team_root is None
+        and not source_is_partial(session, validated.intake_id)
+    ):
+        validated = _validate_payload(
+            ctx,
+            session=session,
+            verification_progress=verification_progress,
+            allow_readback=False,
+            anchor=anchor,
+        )
+        metadata = {**validated.metadata, "artifactclass": resolved_class}
+        if existing is not None and existing.label is not None:
+            metadata["label"] = existing.label
 
     if not validated.valid:
-        reason = "bag-incomplete" if not validated.complete else "bag-invalid"
+        reason = validated.reason or ("bag-incomplete" if not validated.complete else "bag-invalid")
         intake = _upsert_intake(
             session,
             intake_id=validated.intake_id,
@@ -428,10 +470,7 @@ def register_intake(
     intake.quarantined_at = None
     intake.updated_at = intake.registered_at
     intake.skipped_count = validated.skipped_count
-    policy_record = session.get(ArtifactClassPolicyRecord, resolved_class)
-    intake.handover_team_root = (
-        policy_record.handover_team_root if policy_record is not None else None
-    )
+    intake.handover_team_root = handover_team_root
     session.flush()
     # SQLite drops timezone metadata on round-trip. The atomic Core insert above
     # flushes catalog state earlier than the former ORM-only path, so normalize
@@ -761,6 +800,54 @@ def _iter_intake_dirs(landing_root: str | Path) -> list[Path]:
     )
 
 
+def _read_registration_context(
+    session: Session,
+    intake_dir: str | Path,
+    *,
+    context: _IntakeContext | None = None,
+) -> tuple[_IntakeContext, GrpcIntake | None]:
+    """Decide anchoring from the database before interpreting anything on the share.
+
+    Every gRPC row binds registration to the folder id, even when it is not an
+    anchor. Only a registered catalogue row exempts a committed digest from D3.
+    A retained watcher context keeps the existing one-inspection contract.
+    """
+    from sutradhara.grpc.store import GrpcIntake
+
+    root = Path(intake_dir).resolve()
+    row = session.get(GrpcIntake, root.name)
+    existing = session.get(Intake, root.name) if row is not None else None
+    anchor = (
+        row
+        if row is not None
+        and row.state == "committed"
+        and bool(row.manifest_digest)
+        and (existing is None or existing.status != IntakeStatus.REGISTERED)
+        else None
+    )
+    if context is not None:
+        if context.root != root:
+            raise ValueError(f"intake attempt is for {context.root}, not {intake_dir}")
+        ctx = context
+    elif anchor is not None and not _is_bag_intake(root):
+        sentinel_path = root / "intake.json"
+        sentinel = _read_json(sentinel_path) if sentinel_path.exists() else {}
+        ctx = _IntakeContext(
+            root=root,
+            sentinel=sentinel,
+            is_bag=False,
+            payload_root=root / DATA_DIR_NAME,
+            manifest_path=None,
+            metadata=_intake_metadata_from_mapping(sentinel, root),
+            intake_id=root.name,
+        )
+    else:
+        ctx = _read_intake_context(root)
+    if row is not None:
+        ctx = replace(ctx, intake_id=root.name)
+    return ctx, anchor
+
+
 def _read_intake_context(intake_dir: str | Path) -> _IntakeContext:
     root = Path(intake_dir).resolve()
     sentinel_path = root / "intake.json"
@@ -796,6 +883,8 @@ def _validate_payload(
     *,
     session: Session,
     verification_progress: VerificationProgressSink | None = None,
+    allow_readback: bool = True,
+    anchor: GrpcIntake | None = None,
 ) -> _ValidatedPayload:
     """Use receive evidence only on complete agreement; otherwise retain the full read."""
     if ctx.is_bag:
@@ -803,25 +892,33 @@ def _validate_payload(
 
         origin = IntakeFixityOrigin.LANDED_READ
         try:
+            if not allow_readback:
+                raise evidence.EvidenceMiss("G12")
             row = session.get(GrpcIntake, ctx.root.name)
-            payload_hash = evidence.payload_hash(session, ctx.root, row)
-            validation = _validate_bag(
-                ctx.root, progress=verification_progress, payload_hash=payload_hash
+            expected_relpaths: set[str] = set()
+            payload_hash = evidence.payload_hash(
+                session, ctx.root, row, expected_relpaths=expected_relpaths
             )
-            evidence.after_walk(ctx.root, ctx.sentinel, validation)
+            validation = _validate_bag(ctx.root, progress=None, payload_hash=payload_hash)
+            evidence.after_walk(
+                ctx.root, ctx.sentinel, validation, expected_relpaths=expected_relpaths
+            )
         except evidence.EvidenceMiss as miss:
             LOG.info("receive_readback miss: intake_id=%s member=%s", ctx.root.name, miss.member)
             validation = validate_bag(ctx.root, progress=verification_progress)
         else:
             origin = IntakeFixityOrigin.RECEIVE_READBACK
+            if verification_progress is not None:
+                total = sum(record.size_bytes for record in validation.actual_records)
+                verification_progress(total, total)
         metadata = _intake_metadata_from_labels(validation.metadata, ctx.sentinel, ctx.root)
         digest = (
             _sha256_file(ctx.manifest_path)
             if ctx.manifest_path and ctx.manifest_path.exists()
             else None
         )
-        return _ValidatedPayload(
-            intake_id=str(metadata.get("intake_id") or ctx.intake_id),
+        validated = _ValidatedPayload(
+            intake_id=ctx.intake_id,
             metadata=metadata,
             records=list(validation.actual_records) if validation.valid else [],
             valid=validation.valid,
@@ -832,9 +929,14 @@ def _validate_payload(
             bag_intake_id=validation.metadata.get("Intake-Id"),
             fixity_origin=origin,
         )
+        return _apply_anchor(ctx, validated, anchor)
     LOG.info("receive_readback miss: intake_id=%s member=G1", ctx.root.name)
-    records = _hash_payload(ctx.payload_root, verification_progress=verification_progress)
-    return _ValidatedPayload(
+    records = (
+        []
+        if anchor is not None
+        else _hash_payload(ctx.payload_root, verification_progress=verification_progress)
+    )
+    validated = _ValidatedPayload(
         intake_id=ctx.intake_id,
         metadata=ctx.metadata,
         records=records,
@@ -843,6 +945,81 @@ def _validate_payload(
         manifest_digest=_legacy_manifest_digest(records),
         details={},
     )
+    return _apply_anchor(ctx, validated, anchor)
+
+
+def _anchor_digest(records: list[PayloadRecord]) -> str:
+    """Project full-read records exactly as G7 projects the retained receipts."""
+    return manifest_digest(
+        {"relpath": record.relpath, "client_sha256": record.sha256_hex, "bytes": record.size_bytes}
+        for record in records
+    )
+
+
+def _anchor_wire_relpath(relpath: str) -> bool:
+    """Apply UploadFile's wire rule without a gRPC context or any RPC side effects."""
+    pure = PurePosixPath(relpath)
+    if relpath.startswith(f"{DATA_DIR_NAME}/") or pure.is_absolute():
+        return False
+    if any(part in {"", ".", ".."} for part in pure.parts):
+        return False
+    try:
+        return relpath == canonicalize_manifest_path(relpath)
+    except ReceiveError:
+        return False
+
+
+def _apply_anchor(
+    ctx: _IntakeContext, validated: _ValidatedPayload, anchor: GrpcIntake | None
+) -> _ValidatedPayload:
+    """Make contradictions terminal under database identity, before class/policy resolution."""
+    if anchor is None:
+        return validated
+    trusted = replace(
+        validated,
+        intake_id=ctx.root.name,
+        metadata={
+            **validated.metadata,
+            "intake_id": ctx.root.name,
+            "artifactclass": anchor.artifactclass,
+        },
+    )
+    if validated.reason == "anchor-disagrees":
+        return trusted
+
+    def disagrees(key: str, expected: Any, observed: Any) -> _ValidatedPayload:
+        return replace(
+            trusted,
+            valid=False,
+            complete=True,
+            records=[],
+            reason="anchor-disagrees",
+            fixity_origin=IntakeFixityOrigin.LANDED_READ,
+            details={
+                **validated.details,
+                "errors": [*validated.details.get("errors", []), f"anchor disagrees: {key}"],
+                "expected": {key: expected},
+                "observed": {key: observed},
+            },
+        )
+
+    if not ctx.is_bag:
+        return disagrees("format", "bag", "not a bag")
+    if validated.bag_intake_id != ctx.root.name:
+        return disagrees("bag_intake_id", ctx.root.name, validated.bag_intake_id)
+    if ctx.sentinel.get("intake_id") != ctx.root.name:
+        return disagrees("sentinel_intake_id", ctx.root.name, ctx.sentinel.get("intake_id"))
+    observed_class = validated.metadata.get("artifactclass")
+    if observed_class != anchor.artifactclass:
+        return disagrees("artifactclass", anchor.artifactclass, observed_class)
+    if validated.valid and validated.fixity_origin == IntakeFixityOrigin.LANDED_READ:
+        for record in validated.records:
+            if not _anchor_wire_relpath(record.relpath):
+                return disagrees("relpath", "canonical UploadFile relpath", record.relpath)
+        observed_digest = _anchor_digest(validated.records)
+        if observed_digest != anchor.manifest_digest:
+            return disagrees("manifest_digest", anchor.manifest_digest, observed_digest)
+    return trusted
 
 
 def _parse_skipped_count(raw: str | None) -> int | None:

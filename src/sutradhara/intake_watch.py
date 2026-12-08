@@ -673,7 +673,10 @@ def _inspect_with_retries(
         verification_progress=verification_progress,
     )
     for _ in range(1, attempts):
-        if attempt.report.status not in {"incomplete", "invalid"}:
+        if attempt.report.reason == "anchor-disagrees" or attempt.report.status not in {
+            "incomplete",
+            "invalid",
+        }:
             break
         attempt = _inspect_once(
             candidate,

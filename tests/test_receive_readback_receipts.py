@@ -48,9 +48,10 @@ def test_t1_bound_receipt(make_rig):
 def test_t2_post_rename_identity_refusal(make_rig, monkeypatch, caplog, earlier):
     """Refusing the new name never receipts or removes it, including on re-upload."""
     rig = make_rig()
-    relpath, payload = "clip.mov", b"same bytes"
+    relpath, payload = "clip.mov", b"replacement bytes"
     if earlier:
-        rig.upload(relpath, payload)
+        rig.upload(relpath, b"original bytes")
+        original_inode = (rig.intake_dir / "data" / relpath).stat().st_ino
     before = rig.ledger_lines()
     destination = rig.intake_dir / "data" / relpath
     real_lstat = os.lstat
@@ -75,6 +76,7 @@ def test_t2_post_rename_identity_refusal(make_rig, monkeypatch, caplog, earlier)
     assert rig.intake_id in caplog.text
     assert relpath in caplog.text
     if earlier:
+        assert destination.stat().st_ino != original_inode
         assert rig.listed() == [relpath]
     else:
         response = rig.commit({relpath: payload})

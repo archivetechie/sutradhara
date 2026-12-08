@@ -12,13 +12,14 @@ from click.testing import CliRunner
 
 from sutradhara import handover_fs
 from sutradhara._proto import intake_pb2
-from sutradhara.catalog.models import Intake
+from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from sutradhara.catalog.session import session_scope
 from sutradhara.cli.main import cli
 from sutradhara.grpc import store
 from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer
 from sutradhara.intake import register_intake
 from sutradhara_receive import core
+from tests.policy_helpers import seed_policy_rows
 from tests.test_grpc_readback import _Context
 from tests.test_grpc_servicer import _authorize_receive_intent, _c1_upload
 from tests.test_intake import _write_intake
@@ -30,6 +31,12 @@ from tests.test_pools import _c1_migrate_catalog
 def delivery(tmp_path, monkeypatch):
     """Use deployed migrations and actual RPC entry points with a recording mount check."""
     engine = _c1_migrate_catalog(tmp_path, monkeypatch)
+    seed_policy_rows(engine, "seg-original", "video-master")
+    with session_scope(engine) as session:
+        session.get(ArtifactClassPolicyRecord, "seg-original").handover_team_root = str(
+            tmp_path / "handover"
+        )
+        session.get(ArtifactClassPolicyRecord, "seg-original").handover_name_rule = "label-or-id"
     monkeypatch.setenv("SUTRA_SHARE_KIND", "local")
     context = _Context()
     with session_scope(engine) as session:
@@ -254,17 +261,40 @@ def test_t6_miss_reads_payload(delivery, monkeypatch, tmp_path, miss):
     if miss in {"manual", "identity"}:
         with session_scope(bag.engine) as session:
             outcome = register_intake(session, bag.root, cloud_backend_name="none")
-            assert outcome.status == "registered"
+            if miss == "identity":
+                assert outcome.status == "quarantined"
+                assert outcome.reason == "anchor-disagrees"
+                assert outcome.intake_id == bag.intake_id
+                assert (
+                    outcome.marker.payload["details"]["expected"]["bag_intake_id"] == bag.intake_id
+                )
+                assert (
+                    outcome.marker.payload["details"]["observed"]["bag_intake_id"] == registered_id
+                )
+                assert session.get(Intake, registered_id) is None
+            else:
+                assert outcome.status == "registered"
     else:
-        event = _watch(bag)
+        if miss == "digest":
+            result = CliRunner().invoke(cli, _c1_watch_command(bag))
+            assert result.exit_code == 1, result.output
+            events = [json.loads(line) for line in result.output.splitlines()]
+            assert len(events) == 1
+            event = events[0]
+        else:
+            event = _watch(bag)
         if miss in {"extra", "manifest"}:
             assert event["event"] == "intake-validation-retry", event
             with session_scope(bag.engine) as session:
                 assert session.get(Intake, bag.intake_id) is None
+        elif miss == "digest":
+            assert event["event"] == "intake-quarantined", event
+            assert event["reason"] == "anchor-disagrees"
+            assert event["details"]["expected"]["manifest_digest"] == "f" * 64
         else:
             assert event["event"] == "intake-registered", event
     assert calls, "a miss must take the full payload read"
-    if miss not in {"extra", "manifest"}:
+    if miss not in {"extra", "manifest", "digest", "identity"}:
         _assert_registered(bag, "landed_read", intake_id=registered_id)
 
 

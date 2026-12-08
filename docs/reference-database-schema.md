@@ -131,9 +131,17 @@ re-registration, quarantine repair and later lifecycle updates preserve the
 first value. Package labels cannot choose it. The intake API exposes it; the
 `intake.verified.json` receipt does not.
 
-`receive_readback` means that when the intake was first registered, registration took each payload file's hash from the receive server's evidence instead of reading the file. The server had read each file back through its read-back mount and found it equal to what arrived, and the files registration found (names, sizes, file numbers, modification times), the manifest, the receipt ledger, the commit's counts and digest and a single server run all agreed. When any of them disagrees, registration reads the payload itself, and a new intake records `landed_read`. Like `landed_read`, the value is set on insert only.
+`receive_readback` means that when the intake was first registered, registration took
+each payload file's hash from the receive server's evidence instead of reading the file.
+The server had read each file back through its read-back mount and found it equal to
+what arrived, and the files registration found (names, sizes, file numbers, modification
+times), the manifest, the receipt ledger, the commit's counts and digest and a single
+server run all agreed. When any of them disagrees, registration reads the payload
+itself, and a new intake records `landed_read`. Like `landed_read`, the value is set on
+insert only.
 
-Migration `f9b1c3d5e7a0` (SQLite only) admits `receive_readback` and adds `grpc_intake.commit_session`; downgrade refuses any `receive_readback` row.
+Migration `f9b1c3d5e7a0` (SQLite only) admits `receive_readback` and adds
+`grpc_intake.commit_session`; downgrade refuses any `receive_readback` row.
 
 Migration `e8f0a2b4c6d9` (SQLite only) backfills every existing intake with
 `legacy_unknown`, preserving all old fields and child rows. Named CHECKs

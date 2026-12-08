@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy.orm import Session
 
 from sutradhara import handover_fs
-from sutradhara.catalog.models import Intake
+from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
+from sutradhara.grpc.status import source_is_partial
 from sutradhara_receive import (
     MANIFEST_NAME,
     BagValidationResult,
@@ -96,9 +97,13 @@ def _require(agrees: bool, member: str) -> None:
 
 
 def payload_hash(
-    session: Session, root: Path, row: GrpcIntake | None
+    session: Session,
+    root: Path,
+    row: GrpcIntake | None,
+    *,
+    expected_relpaths: set[str],
 ) -> Callable[[Path, str, os.stat_result], str]:
-    """Check G2-G7 in order, then supply G8 to the existing strict payload walk."""
+    """Check G2-G7 and G12, then supply G8 to the strict payload walk."""
     with _member("G2"):
         if row is None:
             raise EvidenceMiss("G2")
@@ -107,10 +112,16 @@ def payload_hash(
             and isinstance(row.commit_session, str)
             and bool(row.commit_session)
             and isinstance(row.manifest_digest, str)
-            and bool(row.manifest_digest)
-            and (Path(row.landing_root) / row.intake_id).resolve() == root,
+            and bool(row.manifest_digest),
             "G2",
         )
+        try:
+            stored_root = (Path(row.landing_root) / row.intake_id).resolve()
+        except (RuntimeError, OSError) as exc:
+            if is_transient_share_error(exc):
+                raise ShareTransientError(str(exc)) from exc
+            raise EvidenceMiss("G2") from exc
+        _require(stored_root == root, "G2")
     # SQL exceptions must propagate, even if an underlying driver uses one of
     # the record exception types handled by _member.
     _require(session.get(Intake, row.intake_id) is None, "G3")
@@ -155,6 +166,14 @@ def payload_hash(
                 }
             )
         _require(manifest_digest(entries) == row.manifest_digest, "G7")
+        expected_relpaths.update(latest)
+
+    policy = session.get(ArtifactClassPolicyRecord, row.artifactclass)
+    _require(
+        source_is_partial(session, row.intake_id)
+        or (policy is not None and policy.handover_team_root is not None),
+        "G12",
+    )
 
     def from_receipt(path: Path, relpath: str, named: os.stat_result) -> str:
         # No record-error catch belongs here: only EvidenceMiss may leave the
@@ -172,8 +191,18 @@ def payload_hash(
     return from_receipt
 
 
-def after_walk(root: Path, sentinel: dict[str, Any], validation: BagValidationResult) -> None:
+def after_walk(
+    root: Path,
+    sentinel: dict[str, Any],
+    validation: BagValidationResult,
+    *,
+    expected_relpaths: set[str],
+) -> None:
     """Require server inode numbers, valid BagIt checks and bound identity (G9-G11)."""
+    # FileReceipt.relpath is the exact relpath supplied to from_receipt. Do not
+    # canonicalize it here: that would erase a leading data/ alias.
+    walked = [record.relpath for record in validation.actual_records]
+    _require(len(walked) == len(expected_relpaths) and set(walked) == expected_relpaths, "D4")
     # Existing SUTRA_SHARE_KIND defaults to cifs; local uses its own inode numbers.
     with _member("G9"):
         _require(

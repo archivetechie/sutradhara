@@ -252,6 +252,12 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             )
         if row.state == "aborted":
             _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is aborted")
+        seen_relpaths: set[str] = set()
+        for item in request.files:
+            relpath = canonicalize_manifest_path(str(item.relpath))
+            if relpath in seen_relpaths:
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, f"duplicate relpath: {relpath}")
+            seen_relpaths.add(relpath)
         runtime = self._runtime_for(row.intake_id)
         with runtime.lock:
             if runtime.in_flight:
