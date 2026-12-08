@@ -138,7 +138,7 @@ what arrived, and the files registration found (names, sizes, file numbers, modi
 times), the manifest, the receipt ledger, the commit's counts and digest and a single
 server run all agreed. G12 also requires a whole source to have its class's
 hand-over root configured; a partial source is exempt from that requirement.
-When a member disagrees, registration performs a full payload read. Depending on
+When a member of a recognised bag disagrees, registration performs a full payload read. Depending on
 the result, the delivery registers with `landed_read`, the watcher retries it
 without an intake row, or it is quarantined. Like `landed_read`, the value is set
 on insert only.
@@ -146,7 +146,8 @@ on insert only.
 For a delivery not already registered, a committed desk receive's digest in
 `grpc_intake` remains the registration anchor even when receive read-back
 evidence cannot be used. A contradiction with that anchor terminally quarantines
-the delivery as `anchor-disagrees`.
+the delivery as `anchor-disagrees`; a delivery that is no longer a bag contradicts
+it at once, without a payload read.
 
 Migration `f9b1c3d5e7a0` (SQLite only) admits `receive_readback` and adds
 `grpc_intake.commit_session`; downgrade refuses any `receive_readback` row.
