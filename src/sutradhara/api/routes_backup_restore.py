@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from sutradhara.api.console import (
     iso_utc,
     raise_console_error,
+    require_restore,
     require_view,
     sanitize_text,
 )
@@ -323,7 +324,7 @@ def queue_positions(session: Session) -> dict[int, int]:
 
 @router.post("/api/ui/backup-restores", status_code=201)
 async def admit(request: Request) -> dict[str, Any]:
-    require_view(parse_identity(request.headers))
+    require_restore(parse_identity(request.headers))
     try:
         body = await request.json()
     except (ValueError, json.JSONDecodeError):

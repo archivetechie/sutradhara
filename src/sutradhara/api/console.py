@@ -29,6 +29,15 @@ def require_view(identity: Identity) -> Identity:
     return identity
 
 
+def require_restore(identity: Identity) -> Identity:
+    """Require console read access and permission to start a restore."""
+
+    require_view(identity)
+    if not identity.has_capability("can_restore"):
+        raise_console_error(403, "forbidden", "your group doesn't permit this")
+    return identity
+
+
 def raise_console_error(status_code: int, error: str, detail: str) -> NoReturn:
     """Raise a FastAPI error using the restore-console nested detail shape."""
 

@@ -110,6 +110,29 @@ def test_enroll_mint_rejects_invalid_device_id_charset(
     assert _enroll_token_count(api_engine) == 0
 
 
+@pytest.mark.parametrize("path", ["/api/enroll/token", "/api/enroll/bundle"])
+def test_enroll_restore_scope_refuses_desk_over_http(
+    api_engine: Engine,
+    tmp_path: Path,
+    path: str,
+) -> None:
+    """Neither enrollment endpoint grants a restore credential to the desk role."""
+    app = make_api_app(api_engine)
+    if path == "/api/enroll/bundle":
+        _configure_agent_bundle(app, tmp_path)
+    client = TestClient(app)
+
+    response = client.post(
+        path,
+        headers=post_headers("operator"),
+        json={"device_id": "restore-1", "scopes": ["restore"]},
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["error"] == "forbidden"
+    assert _enroll_token_count(api_engine) == 0
+
+
 def test_enroll_bundle_authenticates_before_device_id_or_config_checks(
     api_engine: Engine,
 ) -> None:

@@ -19,7 +19,7 @@ from tests.test_hdcache_restore_manager import _seed_archived_asset
 
 HEADERS = {
     "X-Authentik-Username": "viewer",
-    "X-Authentik-Groups": "sutradhara-oversight",
+    "X-Authentik-Groups": "sutradhara-restore",
     "Origin": "http://testserver",
 }
 
@@ -82,6 +82,21 @@ def counts(engine):
 
 def post(client, selections):
     return client.post("/api/ui/backup-restores", json={"selections": selections})
+
+
+@pytest.mark.parametrize("group", ["sutradhara-ingest", "sutradhara-oversight"])
+def test_backup_restore_requires_can_restore_without_writing_rows(setup, group):
+    """Find refuses non-restoring roles before queuing any restore work."""
+    client, engine, _, _, _ = setup
+    client.headers["X-Authentik-Groups"] = group
+
+    response = post(client, [{"kind": "file", "item_id": 2}])
+
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "detail": {"error": "forbidden", "detail": "your group doesn't permit this"}
+    }
+    assert counts(engine) == (0, 0, 0)
 
 
 @pytest.mark.parametrize("query", ["", "STRASSE"])
