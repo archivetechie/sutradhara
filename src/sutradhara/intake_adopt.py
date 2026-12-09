@@ -94,6 +94,10 @@ class AdoptionFailed(RuntimeError):
     """Operational failure, with observed paths for the archive administrator."""
 
 
+class _WrapperLocationError(AdoptionFailed):
+    """A pre-recovery location claim that automatic put-back may make obsolete."""
+
+
 def effective_name(label: str | None, folder_name: str) -> str:
     """The name a delivery gets: the label without surrounding space, else the folder's own."""
     stripped = label.strip() if label is not None else ""
@@ -685,12 +689,13 @@ def put_back_wrapper(
     identifier = _wrapper_id(name)
     if identifier is None:
         return _recovery_refused(landing_root, "Invalid adoption wrapper name")
+    result: WrapperRecovery | None = None
     try:
         landing_root = _real_directory(landing_root)
         share_root = _real_directory(share_root)
         lock = adoption_lock_directory(engine) / f"{identifier}.lock"
         with exclusive_process_lock(lock, purpose="adoption"):
-            return _put_back_wrapper(
+            result = _put_back_wrapper(
                 name,
                 landing_root=landing_root,
                 share_root=share_root,
@@ -698,11 +703,19 @@ def put_back_wrapper(
                 previews_root=previews_root,
                 engine=engine,
             )
-    except ProcessLockHeld:
-        return _recovery_refused(
-            landing_root, "this receive is still running", code="adoption_running"
-        )
+        return result  # noqa: RET504 - preserve the answer if lock release raises
     except Exception as exc:
+        if result is not None:
+            return WrapperRecovery(
+                result.status,
+                f"{result.line}\nReleasing the put-back lock reported an error: {exc}",
+                result.listing,
+                result.code,
+            )
+        if isinstance(exc, ProcessLockHeld):
+            return _recovery_refused(
+                landing_root, "this receive is still running", code="adoption_running"
+            )
         return _recovery_refused(landing_root, f"Put-back refused: {exc}")
 
 
@@ -1364,6 +1377,7 @@ def _adopt_intake(
                     f"the folder is inside {wrapper}/data; its five description files are "
                     "complete; nothing was registered"
                 )
+                raise _WrapperLocationError(message)
             elif state == "moved" and interrupted:
                 message = (
                     f"the delivery is in the receiving area at {final}; the watcher registers it"
@@ -1535,7 +1549,10 @@ def _adopt_intake(
                         previews_root=previews_root,
                         engine=engine,
                     )
-                    if recovery.status == "put-back":
+                    if isinstance(exc, _WrapperLocationError) and not (
+                        recovery.status == "refused"
+                        and recovery.line.startswith("Put-back refused: ")
+                    ):
                         lines.clear()
                     lines.append(f"{recovery.status}: {recovery.line}")
                 if (

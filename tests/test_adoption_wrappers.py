@@ -7,6 +7,7 @@ import hashlib
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -673,3 +674,187 @@ def test_r3_no_data_listing_reports_absence(adopt_site):
         f"  the folder adopted from {site.source} (start unknown) is not inside it (no data folder)"
     ) in result.listing
     assert all("the adoption did not move" not in line for line in result.listing)
+
+
+@pytest.mark.parametrize("boundary", ["wrapper", "source-parent"])
+def test_r4_automatic_put_back_keeps_sync_error(adopt_site, monkeypatch, boundary):
+    """The real post-move error precedes the recovery line without a location claim."""
+    site = adopt_site
+    before = _tree(site.source)
+    sync = adopt._sync_directory
+    failures = []
+    error = f"injected post-move {boundary} sync failure"
+
+    def fail_sync(path):
+        at_boundary = (
+            path.parent == site.landing and path.name.startswith(".adopt-")
+            if boundary == "wrapper"
+            else path == site.source.parent
+        )
+        if not site.source.exists() and at_boundary:
+            failures.append(path)
+            raise OSError(errno.EIO, error)
+        sync(path)
+
+    monkeypatch.setattr(adopt, "_sync_directory", fail_sync)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1, result.output
+    assert len(failures) == 1
+    recovery_line = f"put-back: Delivery put back at {site.source}"
+    assert error in result.output
+    assert recovery_line in result.output
+    assert result.output.index(error) < result.output.index(recovery_line)
+    assert "the folder is inside" not in result.output
+    assert _tree(site.source) == before
+    assert list(site.landing.iterdir()) == []
+
+
+@pytest.mark.parametrize("failure", ["unreadable-source", "pre-rename"])
+def test_r4_automatic_location_follows_put_back_observation(adopt_site, monkeypatch, failure):
+    """Only a confirmed still-inside refusal may keep the pre-recovery location line."""
+    site = adopt_site
+    before = _tree(site.source)
+    rename, lstat, inventory = adopt._rename, adopt._lstat, adopt._inventory
+    put_back = adopt.handover_fs.rename_noreplace
+    attempted = False
+
+    def fail_exposure(source, destination):
+        if source.parent == site.landing:
+            raise OSError(errno.EPERM, "exposure denied")
+        rename(source, destination)
+
+    def fail_put_back(source, destination):
+        nonlocal attempted
+        if destination == site.source:
+            attempted = True
+            raise OSError("automatic put-back rename failed")
+        put_back(source, destination)
+
+    def observe(path):
+        if attempted and path == site.source:
+            raise PermissionError("source observation denied")
+        return lstat(path)
+
+    def fail_inventory(*args, **kwargs):
+        if kwargs.get("open_probe") is False:
+            raise OSError("pre-put-back inventory denied")
+        return inventory(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_rename", fail_exposure)
+        if failure == "unreadable-source":
+            patch.setattr(adopt.handover_fs, "rename_noreplace", fail_put_back)
+            patch.setattr(adopt, "_lstat", observe)
+        else:
+            patch.setattr(adopt, "_inventory", fail_inventory)
+        result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1, result.output
+    if failure == "unreadable-source":
+        assert attempted
+        assert (
+            "refused: Put back could not confirm where the delivery is: "
+            "automatic put-back rename failed"
+        ) in result.output
+        assert "the folder is inside" not in result.output
+    else:
+        assert not attempted
+        assert "refused: Put-back refused: pre-put-back inventory denied" in result.output
+        assert "the folder is inside" in result.output
+    (waiting,) = site.landing.iterdir()
+    assert _tree(waiting / "data") == before
+    assert not site.source.exists()
+
+
+def fail_put_back_lock_exit(monkeypatch, *, before_yield=False):
+    """Raise on entry or after a real lock's normal release, without leaving it held."""
+    lock = adopt.exclusive_process_lock
+
+    @contextmanager
+    def fail_exit(*args, **kwargs):
+        with lock(*args, **kwargs) as held:
+            if before_yield:
+                raise OSError("lock entry failed")
+            yield held
+        raise OSError("lock exit failed")
+
+    monkeypatch.setattr(adopt, "exclusive_process_lock", fail_exit)
+
+
+@pytest.mark.parametrize("kind", ["B", "A", "missing", "held"])
+def test_r4_lock_exit_preserves_recovery_answer(adopt_site, monkeypatch, kind):
+    """Release errors append diagnostics while retaining status, own line and listing."""
+    site = adopt_site
+    before = _tree(site.source)
+    name = ".adopt-waiting"
+    if kind != "missing":
+        waiting = wrapper(site, moved=kind == "B")
+        if kind == "held":
+            (waiting / "foreign").write_bytes(b"held")
+    with monkeypatch.context() as patch:
+        fail_put_back_lock_exit(patch)
+        result = adopt.put_back_wrapper(name, **recovery_options(site))
+    assert (
+        result.status
+        == {"B": "put-back", "A": "removed", "missing": "nothing", "held": "refused"}[kind]
+    )
+    own_line = {
+        "B": f"Delivery put back at {site.source}",
+        "A": "Empty adoption wrapper removed",
+        "missing": "No adoption wrapper remains",
+        "held": "Send this listing to the archive administrator",
+    }[kind]
+    assert (
+        result.line
+        == own_line + "\nReleasing the put-back lock reported an error: lock exit failed"
+    )
+    assert result.code == ("adoption_residue" if kind == "held" else None)
+    assert _tree(site.source) == before
+    if kind == "held":
+        assert any("foreign" in line for line in result.listing)
+        assert _tree(waiting / "data") == {}
+    else:
+        assert result.listing == []
+        assert list(site.landing.iterdir()) == []
+        assert adopt.put_back_wrapper(name, **recovery_options(site)).status == "nothing"
+
+
+@pytest.mark.parametrize("phase", ["entry", "core"])
+def test_r4_lock_failure_before_answer_still_refuses(adopt_site, monkeypatch, phase):
+    """An entry or core exception has no completed answer to preserve."""
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    before = _tree(waiting)
+
+    def fail_core(*args, **kwargs):
+        raise OSError("core failed")
+
+    fail_put_back_lock_exit(monkeypatch, before_yield=phase == "entry")
+    if phase == "core":
+        monkeypatch.setattr(adopt, "_put_back_wrapper", fail_core)
+    result = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert result.status == "refused"
+    assert result.line == f"Put-back refused: {'lock entry' if phase == 'entry' else 'core'} failed"
+    assert result.listing
+    assert _tree(waiting) == before
+    assert not site.source.exists()
+
+
+def test_r4_cli_lock_exit_after_move_exits_zero(adopt_site, monkeypatch):
+    """CLI success follows the completed move even when the lock release reports an error."""
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    fail_put_back_lock_exit(monkeypatch)
+    args = ["intake", "put-back", waiting.name]
+    for key, value in recovery_options(site).items():
+        if key != "engine":
+            args.extend(["--" + key.replace("_", "-"), str(value)])
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"put-back: Delivery put back at {site.source}\n"
+        "Releasing the put-back lock reported an error: lock exit failed\n"
+    )
+    assert result.stderr == ""
+    assert _tree(site.source) == before
+    assert not waiting.exists()

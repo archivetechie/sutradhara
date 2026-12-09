@@ -235,3 +235,27 @@ def test_r3_route_cleanup_failure_reports_put_back(client, site, monkeypatch):
     assert again.status_code == 200, again.text
     assert again.json()["status"] == "removed"
     assert _tree(site.source) == before
+
+
+def test_r4_route_lock_exit_after_move_reports_put_back(client, site, monkeypatch):
+    """The route keeps the successful move and appends the lock-release diagnostic."""
+    from tests.test_adoption_wrappers import fail_put_back_lock_exit, wrapper
+    from tests.test_intake_adopt import _tree
+
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    with monkeypatch.context() as patch:
+        fail_put_back_lock_exit(patch)
+        response = client.post(
+            WRAPPERS + f"/{waiting.name}/put-back", headers=post_headers("admin"), json={}
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "put-back"
+    assert result["line"] == (
+        f"Delivery put back at {site.source}\n"
+        "Releasing the put-back lock reported an error: lock exit failed"
+    )
+    assert result["listing"] == []
+    assert _tree(site.source) == before
+    assert not waiting.exists()
