@@ -99,6 +99,28 @@ def test_backup_restore_requires_can_restore_without_writing_rows(setup, group):
     assert counts(engine) == (0, 0, 0)
 
 
+@pytest.mark.parametrize("group", ["sutradhara-ingest", "sutradhara-oversight"])
+def test_view_only_login_reads_all_find_gets(setup, group):
+    """View-only Find logins can search and read admitted restore requests."""
+    client, _, _, _, _ = setup
+    response = post(client, [{"kind": "file", "item_id": 1}])
+    assert response.status_code == 201, response.text
+    request_id = response.json()["request_id"]
+
+    client.headers["X-Authentik-Groups"] = group
+
+    response = client.get("/api/ui/backup-search")
+    assert response.status_code == 200, response.text
+
+    response = client.get("/api/ui/backup-restores")
+    assert response.status_code == 200, response.text
+    assert request_id in [row["request_id"] for row in response.json()["requests"]], response.text
+
+    response = client.get("/api/ui/backup-restores/" + request_id)
+    assert response.status_code == 200, response.text
+    assert response.json()["request_id"] == request_id, response.text
+
+
 @pytest.mark.parametrize("query", ["", "STRASSE"])
 def test_search_page_bounds_loaded_copies(setup, query):
     """Eligibility for three hits must not load every copy on their shared backend."""
