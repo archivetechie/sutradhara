@@ -2,8 +2,9 @@
 
 Adoption hashes in place, creates only its five description files, then moves
 source and wrapper with two no-replace renames. It never registers or copies
-payloads. Failed renames are observed before retrying. After any failure, adoption
-removes nothing and reports the hidden entries for the archive administrator.
+payloads. Failed renames are observed before retrying. Owned empty wrappers are
+journaled and removed; confirmed unexposed deliveries can be put back under their
+wrapper lock. Other failures retain diagnostics for the archive administrator.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ import os
 import stat
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +31,11 @@ from sutradhara import handover_fs
 from sutradhara.catalog.models import ArtifactClassPolicyRecord, Intake
 from sutradhara.grpc.servicer import _mint_intake_id
 from sutradhara.grpc.store import GrpcIntake
+from sutradhara.jobs.worker_lock import (
+    ProcessLockHeld,
+    exclusive_process_lock,
+    process_lockfile_for,
+)
 from sutradhara.share_probe import is_transient_share_error
 from sutradhara.site_zone import site_zone
 from sutradhara_receive import (
@@ -73,7 +80,7 @@ class AdoptionResult:
 
 
 class AdoptionRefused(ValueError):
-    """Read-only admission refused; source and landing were not changed."""
+    """Admission refused; the source was not moved (idle A wrappers may be swept)."""
 
     def __init__(
         self, message: str, *, code: str = "refused", problems: tuple[str, ...] = ()
@@ -215,10 +222,31 @@ def _residue_folder(path: Path) -> str:
         return f"an unnamed folder (bag-info.txt: {exc})"
 
 
-def _residue_listing(
-    landing: Path, *, running_intake_id: Callable[[], str | None] | None = None
-) -> list[str]:
-    """List hidden entries, exempting exact wrappers active at scan start or examination."""
+@dataclass
+class _WrapperScan:
+    """One landing enumeration shared by cleanup, refusal, and diagnostic formatting."""
+
+    paths: list[Path]
+    errors: list[str]
+    running_intake_id: Callable[[], str | None] | None = None
+    scan_start_id: str | None = None
+
+    def examined_paths(self) -> Iterator[Path]:
+        """Re-read the live ID immediately before each wrapper is examined."""
+        for path in self.paths:
+            if self.running_intake_id is not None:
+                identifier = self.running_intake_id()
+                if (identifier is not None and path.name == f".adopt-{identifier}") or (
+                    self.scan_start_id is not None and path.name == f".adopt-{self.scan_start_id}"
+                ):
+                    continue
+            yield path
+
+
+def _scan_wrappers(
+    landing: Path, running_intake_id: Callable[[], str | None] | None = None
+) -> _WrapperScan:
+    """Keep the scan-start and entry-time exact running-ID exemptions."""
     scan_start_id = running_intake_id() if running_intake_id is not None else None
     lines = []
     entries: list[os.DirEntry[str]] = []
@@ -230,16 +258,25 @@ def _residue_listing(
                 lines.append(f"{str(landing)!r}: listing error: {exc}")
     except OSError as exc:
         lines.append(f"{str(landing)!r}: listing error: {exc}")
+    paths = []
     for entry in sorted(entries, key=lambda entry: entry.name):
         if not entry.name.casefold().startswith(".adopt-"):
             continue
-        if running_intake_id is not None:
-            identifier = running_intake_id()
-            if (identifier is not None and entry.name == f".adopt-{identifier}") or (
-                scan_start_id is not None and entry.name == f".adopt-{scan_start_id}"
-            ):
-                continue
-        path = landing / entry.name
+        paths.append(landing / entry.name)
+    return _WrapperScan(paths, lines, running_intake_id, scan_start_id)
+
+
+def _residue_listing(
+    landing: Path,
+    *,
+    running_intake_id: Callable[[], str | None] | None = None,
+    scan: _WrapperScan | None = None,
+) -> list[str]:
+    """List hidden entries with the established administrator diagnostics."""
+    if scan is None:
+        scan = _scan_wrappers(landing, running_intake_id)
+    lines = list(scan.errors)
+    for path in scan.examined_paths():
         children: list[os.DirEntry[str]] = []
         real_data = False
         incomplete = False
@@ -249,8 +286,8 @@ def _residue_listing(
             if stat.S_ISDIR(found.st_mode):
                 listing_error = None
                 try:
-                    with os.scandir(path) as scan:
-                        children.extend(scan)
+                    with os.scandir(path) as child_scan:
+                        children.extend(child_scan)
                 except OSError as exc:
                     incomplete = True
                     listing_error = str(exc)
@@ -282,14 +319,350 @@ def _residue_listing(
     return lines
 
 
-def _residue(landing: Path, *, running_intake_id: Callable[[], str | None] | None = None) -> None:
-    """Refuse hidden adoption entries or listing errors with the shared listing."""
-    lines = _residue_listing(landing, running_intake_id=running_intake_id)
-    if lines:
+_WRAPPER_FILES = frozenset(
+    {"bagit.txt", "bag-info.txt", "manifest-sha256.txt", "tagmanifest-sha256.txt", "intake.json"}
+)
+
+
+def _wrapper_id(name: str) -> str | None:
+    """Accept only the exact, safe one-component adoption-wrapper spelling."""
+    if not name.startswith(".adopt-"):
+        return None
+    identifier = name.removeprefix(".adopt-")
+    return identifier if handover_fs.safe_component(identifier) else None
+
+
+def adoption_lock_directory(engine: Engine) -> Path:
+    """Use one catalogue-adjacent lock directory for read-only and writable SQLite URLs.
+
+    Other databases retain process_lockfile_for's configured state-directory default.
+    Lock files persist; their path must continue to name the flocked inode.
+    """
+    url = engine.url
+    if url.get_backend_name() == "sqlite":
+        url = url.set(
+            database=url.database.removeprefix("file:") if url.database else url.database,
+            query={key: value for key, value in url.query.items() if key not in {"mode", "uri"}},
+        )
+    lockfile = process_lockfile_for(url.render_as_string(hide_password=False), namespace="adoption")
+    return lockfile.with_name(lockfile.name.removesuffix(".lock") + "-locks")
+
+
+@dataclass(frozen=True)
+class WrapperClassification:
+    """A removable metadata wrapper, a put-back candidate, or an unexplained entry."""
+
+    state: str
+    intake_id: str | None
+    source_ref: str | None
+    info: dict[str, str]
+
+
+def classify_wrapper(wrapper: Path) -> WrapperClassification:
+    """Classify by lstat, never treating a link as a directory or description file."""
+    identifier = _wrapper_id(wrapper.name)
+    info: dict[str, str] = {}
+    state = "held"
+    try:
+        if not stat.S_ISDIR(_lstat(wrapper).st_mode):
+            return WrapperClassification(state, identifier, None, info)
+        info_path = wrapper / "bag-info.txt"
+        try:
+            if stat.S_ISREG(_lstat(info_path).st_mode):
+                info = read_bag_info(info_path)
+        except (OSError, ValueError, ReceiveError):
+            pass
+        if identifier is not None:
+            with os.scandir(wrapper) as entries:
+                modes = {entry.name: _lstat(wrapper / entry.name).st_mode for entry in entries}
+            names = set(modes)
+            metadata_regular = all(
+                stat.S_ISREG(mode) for name, mode in modes.items() if name != "data"
+            )
+            if names <= _WRAPPER_FILES and metadata_regular:
+                bagit_ok = "bagit.txt" not in names or (
+                    wrapper / "bagit.txt"
+                ).read_bytes() == BAGIT_TEXT.encode("utf-8")
+                if bagit_ok and (
+                    ("bag-info.txt" not in names and names <= {"bagit.txt"})
+                    or (
+                        info.get("Intake-Id") == identifier
+                        and info.get("Source-Ref")
+                        and stat.S_ISDIR(_lstat(Path(info["Source-Ref"])).st_mode)
+                    )
+                ):
+                    state = "A"
+            elif (
+                names == _WRAPPER_FILES | {"data"}
+                and metadata_regular
+                and stat.S_ISDIR(modes["data"])
+                and info.get("Intake-Id") == identifier
+                and info.get("Source-Ref")
+            ):
+                absent = 0
+                for path in (Path(info["Source-Ref"]), wrapper.parent / identifier):
+                    try:
+                        _lstat(path)
+                    except FileNotFoundError:
+                        absent += 1
+                if absent == 2:
+                    state = "B"
+    except (OSError, ValueError, ReceiveError):
+        pass
+    return WrapperClassification(state, identifier, info.get("Source-Ref") or None, info)
+
+
+def _remove_wrapper(
+    wrapper: Path,
+    *,
+    expected_identity: tuple[int, int] | None = None,
+    owned: dict[str, bytes] | None = None,
+    partial: str | None = None,
+) -> None:
+    """Journal then unlink only the five regular metadata files, bag-info last.
+
+    Failure cleanup supplies its written bytes and wrapper identity. A failed
+    create may have written a prefix; foreign bytes or entries preserve all files.
+    All child operations are relative to the no-follow directory descriptor.
+    """
+    descriptor = os.open(wrapper, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        opened = os.fstat(descriptor)
+        identity = opened.st_dev, opened.st_ino
+        if expected_identity is not None and identity != expected_identity:
+            raise ValueError("wrapper identity changed before cleanup")
+        names = sorted(os.listdir(descriptor), key=lambda name: (name == "bag-info.txt", name))
+        if not set(names) <= _WRAPPER_FILES:
+            raise ValueError("wrapper contains an entry not created by adoption")
+        details = []
+        observations = {}
+        for name in names:
+            found = os.lstat(name, dir_fd=descriptor)
+            if not stat.S_ISREG(found.st_mode):
+                raise ValueError(f"wrapper entry is not a regular file: {name!r}")
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+            with os.fdopen(fd, "rb") as stream:
+                digest = hashlib.sha256()
+                size = lines = 0
+                text = bytearray()
+                last = b""
+                expected = owned.get(name) if owned is not None else None
+                if owned is not None and expected is None:
+                    raise ValueError(f"wrapper entry is not owned: {name!r}")
+                while chunk := stream.read(65536):
+                    if expected is not None and chunk != expected[size : size + len(chunk)]:
+                        raise ValueError(f"wrapper entry has foreign bytes: {name!r}")
+                    size += len(chunk)
+                    digest.update(chunk)
+                    lines += chunk.count(b"\n")
+                    last = chunk[-1:]
+                    if size <= 65536:
+                        text.extend(chunk)
+                if expected is not None and name != partial and size != len(expected):
+                    raise ValueError(f"wrapper entry is incomplete: {name!r}")
+                if last and last != b"\n":
+                    lines += 1
+                summary = f"{name!r}: size={size} sha256={digest.hexdigest()}"
+                summary += (
+                    f" text={bytes(text).decode('utf-8', 'backslashreplace')!r}"
+                    if size <= 65536
+                    else f" lines={lines}"
+                )
+                details.append(summary)
+                observations[name] = found
+        LOG.warning("adoption wrapper cleanup: %r; %s", str(wrapper), "; ".join(details))
+        for name in names:
+            found = os.lstat(name, dir_fd=descriptor)
+            if not stat.S_ISREG(found.st_mode):
+                raise ValueError(f"wrapper entry is not a regular file: {name!r}")
+            previous = observations[name]
+            if (found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns) != (
+                previous.st_dev,
+                previous.st_ino,
+                previous.st_size,
+                previous.st_mtime_ns,
+            ):
+                raise ValueError(f"wrapper entry changed before unlink: {name!r}")
+            os.unlink(name, dir_fd=descriptor)
+        found = os.lstat(wrapper)
+        if (found.st_dev, found.st_ino) != identity:
+            raise ValueError("wrapper identity changed before rmdir")
+        os.rmdir(wrapper)
+    finally:
+        os.close(descriptor)
+
+
+def _residue(
+    landing: Path,
+    source: Path,
+    *,
+    running_intake_id: Callable[[], str | None] | None = None,
+    sweep_engine: Engine | None = None,
+) -> None:
+    """Sweep idle A wrappers only at adoption start, and refuse only related deliveries."""
+    scan = _scan_wrappers(landing, running_intake_id)
+    refused = bool(scan.errors)
+    remaining = []
+    for wrapper in scan.examined_paths():
+        classification = classify_wrapper(wrapper)
+        if sweep_engine is not None and classification.state == "A":
+            assert classification.intake_id is not None
+            lock = adoption_lock_directory(sweep_engine) / f"{classification.intake_id}.lock"
+            try:
+                with exclusive_process_lock(lock, purpose="adoption"):
+                    classification = classify_wrapper(wrapper)
+                    if classification.state == "A":
+                        _remove_wrapper(wrapper)
+                        continue
+            except ProcessLockHeld:
+                pass
+            except (OSError, ValueError) as exc:
+                LOG.warning("adoption wrapper cleanup stopped: %r: %s", str(wrapper), exc)
+                classification = WrapperClassification(
+                    "held", classification.intake_id, classification.source_ref, classification.info
+                )
+        remaining.append(wrapper)
+        if classification.state != "A" and (
+            classification.source_ref is None
+            or _contains(Path(classification.source_ref), source)
+            or _contains(source, Path(classification.source_ref))
+        ):
+            refused = True
+    if refused:
+        lines = _residue_listing(landing, scan=_WrapperScan(remaining, scan.errors))
         raise AdoptionRefused(
             "\n".join([*lines, "send this listing to the archive administrator"]),
             code="adoption_residue",
         )
+
+
+@dataclass(frozen=True)
+class WrapperRecovery:
+    """An idempotent administrator action with diagnostics for every refusal."""
+
+    status: str
+    line: str
+    listing: list[str]
+    code: str | None = None
+
+
+def _recovery_refused(
+    landing: Path, line: str, *, code: str = "adoption_residue"
+) -> WrapperRecovery:
+    """Return the established listing even when a recovery prerequisite fails."""
+    try:
+        listing = _residue_listing(landing)
+    except (OSError, ValueError) as exc:
+        listing = [f"{str(landing)!r}: listing error: {exc}"]
+    return WrapperRecovery("refused", line, listing, code)
+
+
+def _put_back_wrapper(
+    name: str,
+    *,
+    landing_root: Path,
+    share_root: Path,
+    restored_root: Path,
+    previews_root: Path,
+    engine: Engine,
+) -> WrapperRecovery:
+    """Recover one wrapper while its caller holds its adoption lock.
+
+    Protected roots are compared lexically, including those of unmounted classes.
+    Only the existing parent and the payload are inspected; no parent is created.
+    """
+    wrapper = landing_root / name
+    try:
+        try:
+            found = _lstat(wrapper)
+        except FileNotFoundError:
+            return WrapperRecovery("nothing", "No adoption wrapper remains", [])
+        identity = found.st_dev, found.st_ino
+        classification = classify_wrapper(wrapper)
+        if classification.state == "A":
+            _remove_wrapper(wrapper, expected_identity=identity)
+            return WrapperRecovery("removed", "Empty adoption wrapper removed", [])
+        if classification.state != "B" or classification.source_ref is None:
+            return _recovery_refused(landing_root, "Send this listing to the archive administrator")
+        raw = classification.source_ref
+        source = Path(raw)
+        if (
+            not source.is_absolute()
+            or raw != os.path.normpath(raw)
+            or raw.rsplit(os.sep, 1)[-1] in {".", ".."}
+        ):
+            raise ValueError("Source-Ref is not an absolute normalized delivery path")
+        parent = source.parent
+        if not stat.S_ISDIR(_lstat(parent).st_mode) or os.path.realpath(parent) != str(parent):
+            raise ValueError("Source-Ref parent is not an existing real directory")
+        if _device(parent) != _device(landing_root):
+            raise ValueError("Source-Ref parent is not on the landing device")
+        share = Path(os.path.normpath(share_root))
+        if not _contains(share, source) or _path_key(share) == _path_key(source):
+            raise ValueError("Source-Ref is not strictly under the share root")
+        with Session(engine) as session:
+            teams = session.scalars(select(ArtifactClassPolicyRecord.handover_team_root)).all()
+        protected_paths = [landing_root, restored_root, previews_root]
+        protected_paths.extend(Path(team) for team in teams if team)
+        protected = tuple(Path(os.path.normpath(root)) for root in protected_paths)
+        if any(_contains(root, source) or _contains(source, root) for root in protected):
+            raise ValueError("Source-Ref overlaps a protected root")
+        rows = _inventory(wrapper / "data", source, open_probe=False)
+        size = sum(size for _, kind, size, _ in rows if kind == "file")
+        count = sum(kind == "file" for _, kind, _, _ in rows)
+        parts = classification.info.get("Payload-Oxum", "").split(".")
+        if len(parts) != 2 or not all(part.isascii() and part.isdecimal() for part in parts):
+            raise ValueError("Payload-Oxum is not a byte total and file count")
+        oxum = [int(part) for part in parts]
+        if oxum != [size, count]:
+            raise ValueError("Payload-Oxum does not match the delivery's bytes and file count")
+        handover_fs.rename_noreplace(wrapper / "data", source)
+        if not stat.S_ISDIR(_lstat(source).st_mode):
+            raise ValueError("put-back destination is not a real directory")
+        try:
+            _lstat(wrapper / "data")
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("put-back payload is still present in the wrapper")
+        _remove_wrapper(wrapper, expected_identity=identity)
+        return WrapperRecovery("put-back", f"Delivery put back at {source}", [])
+    except Exception as exc:
+        return _recovery_refused(landing_root, f"Put-back refused: {exc}")
+
+
+def put_back_wrapper(
+    name: str,
+    *,
+    landing_root: Path,
+    share_root: Path,
+    restored_root: Path,
+    previews_root: Path,
+    engine: Engine,
+) -> WrapperRecovery:
+    """Validate the name, acquire its persistent lock, then perform one recovery action."""
+    identifier = _wrapper_id(name)
+    if identifier is None:
+        return _recovery_refused(landing_root, "Invalid adoption wrapper name")
+    try:
+        landing_root = _real_directory(landing_root)
+        share_root = _real_directory(share_root)
+        lock = adoption_lock_directory(engine) / f"{identifier}.lock"
+        with exclusive_process_lock(lock, purpose="adoption"):
+            return _put_back_wrapper(
+                name,
+                landing_root=landing_root,
+                share_root=share_root,
+                restored_root=restored_root,
+                previews_root=previews_root,
+                engine=engine,
+            )
+    except ProcessLockHeld:
+        return _recovery_refused(
+            landing_root, "this receive is still running", code="adoption_running"
+        )
+    except Exception as exc:
+        return _recovery_refused(landing_root, f"Put-back refused: {exc}")
 
 
 def _registered_form(label: str) -> str:
@@ -598,8 +971,8 @@ def inspect_folder(
         for p in (share_root, landing_root, team_root, restored_root, previews_root)
     )
     share_root, landing_root, team_root, restored_root, previews_root = roots
-    _residue(landing_root, running_intake_id=running_intake_id)
     source = _real_directory(folder, code="not_a_folder")
+    _residue(landing_root, source, running_intake_id=running_intake_id)
     _check_roots(source, roots)
     identifier = format_intake_id(
         operator, now, dt.UTC, INTAKE_ID_ALPHABET[0] * INTAKE_ID_SUFFIX_LENGTH
@@ -710,8 +1083,8 @@ def _adopt_intake(
         for p in (share_root, landing_root, team_root, restored_root, previews_root)
     )
     share_root, landing_root, team_root, restored_root, previews_root = roots
-    _residue(landing_root)
     source = _real_directory(folder, code="not_a_folder")
+    _residue(landing_root, source, sweep_engine=engine)
     _check_roots(source, roots)
     try:
         zone = site_zone()
@@ -780,6 +1153,11 @@ def _adopt_intake(
     called_move = False
     exposed = False
     warnings: list[str] = []
+    created: dict[str, bytes] = {}
+    partial_create: str | None = None
+    source_stopped: str | None = None
+    exposure_stopped: str | None = None
+    restore_before_exposure = False
 
     def sync(path: Path) -> None:
         try:
@@ -794,13 +1172,17 @@ def _adopt_intake(
 
     def create(name: str, text: str) -> None:
         """Check the wrapper identity before exclusively creating a description file."""
+        nonlocal partial_create
         path = wrapper / name
         if _identity(wrapper) != wrapper_identity:
             raise ValueError(f"wrapper identity changed before create: {wrapper}")
         with path.open("xb") as stream:
-            stream.write(text.encode("utf-8"))
+            created[name] = text.encode("utf-8")
+            partial_create = name
+            stream.write(created[name])
             stream.flush()
             os.fsync(stream.fileno())
+        partial_create = None
 
     def report(text: str) -> None:
         """Send progress to the CLI callback and the console's application log."""
@@ -834,6 +1216,8 @@ def _adopt_intake(
 
     def pre_exposure() -> None:
         """Keep the admitted payload and wrapper identities through exposure."""
+        nonlocal restore_before_exposure
+        restore_before_exposure = False
         try:
             if _identity(wrapper) != wrapper_identity or _identity(wrapper / "data") != identity:
                 raise ValueError("wrapper or payload identity changed before exposure")
@@ -925,6 +1309,11 @@ def _adopt_intake(
                     wait_interval()
 
         def stop(state: str, *, interrupted: bool = False) -> None:
+            nonlocal source_stopped, exposure_stopped
+            if source_move:
+                source_stopped = state
+            elif not interrupted:
+                exposure_stopped = state
             if source_move and state == "not moved":
                 message = f"the folder was not moved; it is still at {source}"
             elif (state == "not moved" and not source_move) or (
@@ -1035,69 +1424,108 @@ def _adopt_intake(
                 state = "unknown"
             stop(state, interrupted=True)
 
-    try:
-        wrapper.mkdir()
-        made_wrapper = True
-        found = _lstat(wrapper)
-        wrapper_identity = (found.st_dev, found.st_ino)
-        sync(landing_root)
-        create("bagit.txt", BAGIT_TEXT)
-        create("bag-info.txt", bag_info_text(metadata))
-        create(
-            "manifest-sha256.txt", bagit_manifest_text({r.relpath: r.sha256_hex for r in receipts})
-        )
-        create(
-            "tagmanifest-sha256.txt",
-            tagmanifest_text(wrapper, ["bagit.txt", "bag-info.txt", "manifest-sha256.txt"]),
-        )
-        create(
-            "intake.json",
-            json.dumps(
-                {
-                    "intake_id": identifier,
-                    "status": "complete",
-                    "bag_profile": BAG_PROFILE,
-                    "created_at": now.isoformat(),
-                },
-                sort_keys=True,
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(
+                exclusive_process_lock(
+                    adoption_lock_directory(engine) / f"{identifier}.lock", purpose="adoption"
+                )
             )
-            + "\n",
-        )
-        sync(wrapper)
-        pre_move()
-        called_move = True
-        rename_step(source, wrapper / "data", identity, source_move=True)
-        sync(wrapper)
-        if source.parent != wrapper:
-            sync(source.parent)
-        pre_exposure()
-        if wrapper_identity is None:
-            raise AdoptionFailed(
-                "adoption could not confirm where the folder is; wrapper identity not recorded"
+        except ProcessLockHeld as exc:
+            raise AdoptionRefused(
+                f"intake id already running: {identifier!r}", code="id_collision"
+            ) from exc
+        try:
+            wrapper.mkdir()
+            made_wrapper = True
+            found = _lstat(wrapper)
+            wrapper_identity = (found.st_dev, found.st_ino)
+            sync(landing_root)
+            create("bagit.txt", BAGIT_TEXT)
+            create("bag-info.txt", bag_info_text(metadata))
+            create(
+                "manifest-sha256.txt",
+                bagit_manifest_text({r.relpath: r.sha256_hex for r in receipts}),
             )
-        rename_step(wrapper, final, wrapper_identity, source_move=False)
-        exposed = True
-        sync(landing_root)
-    except Exception as exc:
-        if exposed:
-            warnings.append(f"exposed delivery directory sync failed: {exc}")
-        else:
-            lines = [str(exc)]
-            if made_wrapper:
-                try:
-                    _lstat(wrapper)
-                except FileNotFoundError:
-                    pass
-                except OSError as error:
-                    lines.append(f"left in place: {str(wrapper)!r} could not be checked: {error}")
-                else:
-                    lines.append(
-                        f"left in place: {str(wrapper)!r} (adoption removes nothing after a failure)"
+            create(
+                "tagmanifest-sha256.txt",
+                tagmanifest_text(wrapper, ["bagit.txt", "bag-info.txt", "manifest-sha256.txt"]),
+            )
+            create(
+                "intake.json",
+                json.dumps(
+                    {
+                        "intake_id": identifier,
+                        "status": "complete",
+                        "bag_profile": BAG_PROFILE,
+                        "created_at": now.isoformat(),
+                    },
+                    sort_keys=True,
+                )
+                + "\n",
+            )
+            sync(wrapper)
+            pre_move()
+            called_move = True
+            rename_step(source, wrapper / "data", identity, source_move=True)
+            restore_before_exposure = True
+            sync(wrapper)
+            if source.parent != wrapper:
+                sync(source.parent)
+            pre_exposure()
+            if wrapper_identity is None:
+                raise AdoptionFailed(
+                    "adoption could not confirm where the folder is; wrapper identity not recorded"
+                )
+            rename_step(wrapper, final, wrapper_identity, source_move=False)
+            exposed = True
+            sync(landing_root)
+        except Exception as exc:
+            if exposed:
+                warnings.append(f"exposed delivery directory sync failed: {exc}")
+            else:
+                lines = [str(exc)]
+                if restore_before_exposure or exposure_stopped == "not moved":
+                    recovery = _put_back_wrapper(
+                        wrapper.name,
+                        landing_root=landing_root,
+                        share_root=share_root,
+                        restored_root=restored_root,
+                        previews_root=previews_root,
+                        engine=engine,
                     )
-            lines.extend(_residue_listing(landing_root))
-            lines.append(_observe(locations))
-            raise AdoptionFailed("\n".join(lines)) from exc
-    return AdoptionResult(identifier, final, "; ".join(warnings) or None)
+                    lines.append(f"{recovery.status}: {recovery.line}")
+                if (
+                    made_wrapper
+                    and wrapper_identity is not None
+                    and (not called_move or source_stopped == "not moved")
+                ):
+                    try:
+                        _remove_wrapper(
+                            wrapper,
+                            expected_identity=wrapper_identity,
+                            owned=created,
+                            partial=partial_create,
+                        )
+                    except (OSError, ValueError) as error:
+                        lines.append(f"cleanup stopped: {error}")
+                if made_wrapper:
+                    try:
+                        _lstat(wrapper)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as error:
+                        lines.append(
+                            f"left in place: {str(wrapper)!r} could not be checked: {error}"
+                        )
+                    else:
+                        lines.append(
+                            f"left in place: {str(wrapper)!r} (recovery did not remove this wrapper)"
+                        )
+                lines.extend(_residue_listing(landing_root))
+                lines.append(_observe(locations))
+                raise AdoptionFailed("\n".join(lines)) from exc
+        return AdoptionResult(identifier, final, "; ".join(warnings) or None)
 
 
 def adopt_intake(
@@ -1116,7 +1544,7 @@ def adopt_intake(
     notice: Callable[[str], None] | None = None,
     minted: Callable[[str, dt.datetime], None] | None = None,
 ) -> AdoptionResult:
-    """Expose a folder with bounded rename waits, preserving everything after a failure."""
+    """Expose a folder with bounded rename waits and conservative wrapper recovery."""
     try:
         return _adopt_intake(
             folder,

@@ -125,9 +125,10 @@ def test_inspection_label_and_residue_order(adopt_site):
     assert caught.value.code == "metadata"
     shutil.rmtree(site.source)
     (site.landing / ".adopt-existing").mkdir()
+    ((site.landing / ".adopt-existing") / "foreign").write_bytes(b"held")
     with pytest.raises(adopt.AdoptionRefused) as caught:
         adopt.inspect_folder(site.source, label="Name", **site.kwargs())
-    assert caught.value.code == "adoption_residue"
+    assert caught.value.code == "not_a_folder"
 
 
 @pytest.mark.parametrize(
@@ -147,6 +148,7 @@ def test_uf_s_inspection_ignores_only_exact_running_residue(adopt_site, entry, r
     site = adopt_site
     expected = adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
     (site.landing / entry).mkdir()
+    ((site.landing / entry) / "foreign").write_bytes(b"held")
     before = _tree(site.share)
     with pytest.raises(adopt.AdoptionRefused) as original:
         adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
@@ -166,6 +168,7 @@ def test_uf_s_inspection_reads_running_id_during_scan(adopt_site, monkeypatch, t
     """Use both scan-start and entry-time IDs; a failed run's leftover refuses next check."""
     site = adopt_site
     (site.landing / ".adopt-X").mkdir()
+    ((site.landing / ".adopt-X") / "foreign").write_bytes(b"held")
     running = None if transition == "minted" else "X"
     scanned = False
     reads = []
@@ -207,6 +210,7 @@ def test_uf_s_inspection_reads_running_id_for_each_hidden_entry(adopt_site):
     site = adopt_site
     for name in (".adopt-A", ".adopt-B"):
         (site.landing / name).mkdir()
+        ((site.landing / name) / "foreign").write_bytes(b"held")
     values = iter([None, "A", None])
     reads = []
 
@@ -232,6 +236,7 @@ def test_fr2_inspection_after_receive_finishes_during_scan(adopt_site, monkeypat
     expected = adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
     wrapper = site.landing / f".adopt-{wrapper_id}"
     wrapper.mkdir()
+    (wrapper / "foreign").write_bytes(b"held")
     with pytest.raises(adopt.AdoptionRefused) as original:
         adopt.inspect_folder(site.source, label=site.source.name, **site.kwargs())
     running = "X"

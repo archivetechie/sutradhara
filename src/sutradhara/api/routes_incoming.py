@@ -34,6 +34,7 @@ from sutradhara.api.identity import parse_identity
 from sutradhara.catalog.models import ArtifactClassPolicyRecord
 from sutradhara.catalog.session import make_read_only_engine
 from sutradhara.jobs.config import derivation_cache_root
+from sutradhara.jobs.worker_lock import held_process_lock_identity
 
 router = APIRouter(prefix="/api/ui")
 LOG = logging.getLogger(__name__)
@@ -58,6 +59,7 @@ _REFUSALS = {
     "folder_changed": "Folder changed; check it again",
     "still_being_written": "Waiting for the folder to stay unchanged",
     "adoption_residue": "Receive needs the archive administrator",
+    "adoption_running": "this receive is still running",
     "adoption_failed": "Receive needs the archive administrator",
     "folder_missing": "Folder is no longer here",
     "not_a_folder": "This is not an ordinary folder",
@@ -787,6 +789,58 @@ def current_adoption(request: Request) -> dict[str, Any]:
     _viewer(request)
     state: _IncomingState = request.app.state.incoming
     return {"as_of": _iso(_now()), "adoption": state.adoption()}
+
+
+@router.get("/intake-adoptions/wrappers")
+def adoption_wrappers(request: Request) -> dict[str, Any]:
+    """List recovery candidates without acquiring locks or changing a wrapper."""
+    _viewer(request)
+    config = _configuration(request.app.state.engine)
+    with _read_engine(request.app.state.engine) as engine:
+        scan = adopt._scan_wrappers(config.landing)
+        wrappers = []
+        listing = list(scan.errors)
+        for path in scan.paths:
+            classification = adopt.classify_wrapper(path)
+            running = (
+                classification.intake_id is not None
+                and held_process_lock_identity(
+                    adopt.adoption_lock_directory(engine) / f"{classification.intake_id}.lock"
+                )
+                is not None
+            )
+            lines = adopt._residue_listing(config.landing, scan=adopt._WrapperScan([path], []))
+            listing.extend(lines)
+            wrappers.append(
+                {
+                    "name": path.name,
+                    "intake_id": classification.intake_id,
+                    "source_ref": classification.source_ref,
+                    "state": "running"
+                    if running
+                    else {"A": "removable", "B": "put-back", "held": "held"}[classification.state],
+                    "listing": lines,
+                }
+            )
+    return {"wrappers": wrappers, "listing": listing}
+
+
+@router.post("/intake-adoptions/wrappers/{name}/put-back")
+def put_back_adoption_wrapper(name: str, request: Request) -> dict[str, Any]:
+    """An administrator can recover an idle wrapper using the console's configured roots."""
+    if not parse_identity(request.headers).has_capability("can_admin"):
+        _error(403, "forbidden", "You cannot administer adoption wrappers.")
+    config = _configuration(request.app.state.engine)
+    with _read_engine(request.app.state.engine) as engine:
+        result = adopt.put_back_wrapper(
+            name,
+            landing_root=config.landing,
+            share_root=config.share,
+            restored_root=config.restored,
+            previews_root=config.previews,
+            engine=engine,
+        )
+    return {"status": result.status, "line": result.line, "listing": result.listing}
 
 
 def _sample_level(

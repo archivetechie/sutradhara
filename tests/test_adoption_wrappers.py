@@ -1,0 +1,442 @@
+"""U4-8 recovery, ownership, and parallel adoption contracts on local folders."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import logging
+import os
+import threading
+from pathlib import Path
+
+import pytest
+
+from sutradhara import intake_adopt as adopt
+from sutradhara_receive.core import BAGIT_TEXT, bag_info_text
+from tests.test_intake_adopt import FILES, _tree
+from tests.test_intake_adopt import adopt_site as adopt_site
+from tests.test_intake_adopt import adopt_template as adopt_template
+
+
+def wrapper(site, identifier="waiting", *, moved=False):
+    """Plant the five adoption files, optionally moving the complete source into data."""
+    path = site.landing / f".adopt-{identifier}"
+    path.mkdir()
+    for name in FILES:
+        (path / name).write_text("", encoding="utf-8")
+    (path / "bagit.txt").write_text(BAGIT_TEXT, encoding="utf-8")
+    (path / "bag-info.txt").write_text(
+        bag_info_text(
+            {
+                "Intake-Id": identifier,
+                "Source-Ref": str(site.source),
+                "Payload-Oxum": f"{len(b'original bytes')}.1",
+                "Label": site.source.name,
+            }
+        ),
+        encoding="utf-8",
+    )
+    if moved:
+        site.source.rename(path / "data")
+    return path
+
+
+def other_folder(site):
+    """A different delivery with its own name and payload."""
+    other = site.share / "Other"
+    other.mkdir()
+    (other / "other.txt").write_bytes(b"other delivery")
+    return other
+
+
+def test_t1_overlapping_adoptions_leave_live_wrapper(adopt_site, monkeypatch):
+    """The second receive completes while the first is paused before its source rename."""
+    site = adopt_site
+    other = other_folder(site)
+    entered, release = threading.Event(), threading.Event()
+    real = adopt._rename
+    live = []
+    failures = []
+    results = []
+
+    def rename(source, destination):
+        if source == site.source:
+            live.append(destination.parent)
+            entered.set()
+            assert release.wait(20)
+        real(source, destination)
+
+    def first():
+        try:
+            results.append(adopt.adopt_intake(site.source, **site.kwargs()))
+        except BaseException as exc:
+            failures.append(exc)
+
+    monkeypatch.setattr(adopt, "_rename", rename)
+    thread = threading.Thread(target=first)
+    thread.start()
+    try:
+        assert entered.wait(10)
+        before = _tree(live[0])
+        second = adopt.adopt_intake(other, **site.kwargs())
+        assert (second.path / "data" / "other.txt").read_bytes() == b"other delivery"
+        assert _tree(live[0]) == before
+    finally:
+        release.set()
+        thread.join(20)
+    assert not thread.is_alive()
+    assert failures == []
+    assert len(results) == 1
+
+
+def test_t1_lock_paths_and_own_id_collision(adopt_site, monkeypatch):
+    from sutradhara.intake_adopt import adoption_lock_directory
+    from sutradhara.jobs.worker_lock import exclusive_process_lock
+
+    site = adopt_site
+    directory = adoption_lock_directory(site.ro)
+    assert directory == adoption_lock_directory(site.engine)
+    assert directory == site.db.with_name(site.db.name + ".adoption-locks")
+    identifier = "already-running"
+    monkeypatch.setattr(adopt, "_mint_intake_id", lambda *a: identifier)
+    before = _tree(site.share)
+    lock = directory / f"{identifier}.lock"
+    with (
+        exclusive_process_lock(lock, purpose="adoption"),
+        pytest.raises(adopt.AdoptionRefused) as refused,
+    ):
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert refused.value.code == "id_collision"
+    assert _tree(site.share) == before
+    assert lock.is_file(), "lock paths must never be unlinked"
+
+
+def test_t1_sweep_skips_locked_empty_wrapper(adopt_site):
+    from sutradhara.intake_adopt import adoption_lock_directory
+    from sutradhara.jobs.worker_lock import exclusive_process_lock
+
+    site = adopt_site
+    waiting = wrapper(site)
+    before = _tree(waiting)
+    lock = adoption_lock_directory(site.ro) / "waiting.lock"
+    with exclusive_process_lock(lock, purpose="adoption"):
+        adopt.adopt_intake(other_folder(site), **site.kwargs())
+        assert _tree(waiting) == before
+    assert lock.is_file()
+
+
+def test_t2_inventory_failure_logs_before_unlink(adopt_site, monkeypatch, caplog):
+    site = adopt_site
+    before = _tree(site.source)
+    inventory, unlink = adopt._inventory, os.unlink
+    calls = 0
+    removed = []
+    caplog.set_level(logging.WARNING, logger=adopt.__name__)
+
+    def drift(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        rows = inventory(*args, **kwargs)
+        return rows[:-1] if calls == 2 else rows
+
+    def checked_unlink(name, *, dir_fd=None):
+        assert "adoption wrapper cleanup" in caplog.text
+        assert "sha256=" in caplog.text
+        assert dir_fd is not None
+        removed.append(name)
+        return unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_inventory", drift)
+        patch.setattr(os, "unlink", checked_unlink)
+        with pytest.raises(adopt.AdoptionFailed):
+            adopt.adopt_intake(site.source, **site.kwargs())
+    assert _tree(site.source) == before
+    assert list(site.landing.iterdir()) == []
+    assert set(removed) == set(FILES)
+    assert removed[-1] == "bag-info.txt"
+
+
+@pytest.mark.parametrize("name", ["bagit.txt", "bag-info.txt"])
+def test_t2_partial_metadata_write_removed(adopt_site, monkeypatch, name):
+    site = adopt_site
+    before = _tree(site.source)
+    opened = Path.open
+
+    class Writer:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+
+        def write(self, data):
+            self.stream.write(data[: len(data) // 2])
+            self.stream.flush()
+            raise OSError(errno.EIO, "half-written metadata")
+
+    def partial(path, mode="r", *args, **kwargs):
+        stream = opened(path, mode, *args, **kwargs)
+        return Writer(stream) if mode == "xb" and path.name == name else stream
+
+    monkeypatch.setattr(Path, "open", partial)
+    with pytest.raises(adopt.AdoptionFailed):
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert _tree(site.source) == before
+    assert list(site.landing.iterdir()) == []
+
+
+def test_t3_next_adoption_removes_a(adopt_site, caplog):
+    site = adopt_site
+    waiting = wrapper(site)
+    source = _tree(site.source)
+    manifest = b"foreign manifest bytes\n"
+    (waiting / "manifest-sha256.txt").write_bytes(manifest)
+    adopt.adopt_intake(other_folder(site), **site.kwargs())
+    assert not waiting.exists()
+    assert _tree(site.source) == source
+    assert "adoption wrapper cleanup" in caplog.text
+    assert hashlib.sha256(manifest).hexdigest() in caplog.text
+    assert "foreign manifest bytes" in caplog.text
+
+
+@pytest.mark.parametrize("extra", ["foreign", "info-link", "data"])
+def test_t3b_non_a_is_never_removed(adopt_site, extra):
+    site = adopt_site
+    waiting = wrapper(site)
+    if extra == "foreign":
+        (waiting / "sixth").write_bytes(b"foreign")
+    elif extra == "info-link":
+        info = waiting / "bag-info.txt"
+        target = site.base / "valid-bag-info.txt"
+        info.rename(target)
+        info.symlink_to(target)
+    else:
+        (waiting / "data").mkdir()
+    before = _tree(waiting)
+    refusal = None
+    try:
+        adopt.adopt_intake(other_folder(site), **site.kwargs())
+    except adopt.AdoptionRefused as exc:
+        refusal = exc
+    assert refusal is None or refusal.code == "adoption_residue"
+    assert _tree(waiting) == before
+
+
+def test_t4_b_refuses_only_its_named_delivery(adopt_site):
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    before = _tree(waiting)
+    other = other_folder(site)
+    assert adopt.inspect_folder(other, label=other.name, **site.kwargs()).file_count == 1
+    assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
+    assert _tree(waiting) == before
+    site.source.mkdir()
+    (site.source / "new").write_bytes(b"replacement")
+    for operation in (adopt.inspect_folder, adopt.adopt_intake):
+        with pytest.raises(adopt.AdoptionRefused) as refused:
+            operation(site.source, label=site.source.name, **site.kwargs())
+        assert refused.value.code == "adoption_residue"
+
+
+def test_t4_unreadable_info_refuses_other(adopt_site):
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    (waiting / "bag-info.txt").write_bytes(b"not bag info")
+    other = other_folder(site)
+    for operation in (adopt.inspect_folder, adopt.adopt_intake):
+        with pytest.raises(adopt.AdoptionRefused) as refused:
+            operation(other, label=other.name, **site.kwargs())
+        assert refused.value.code == "adoption_residue"
+
+
+def recovery_options(site):
+    """The configured roots shared by CLI, console, and automatic recovery."""
+    return {
+        key: value
+        for key, value in site.kwargs().items()
+        if key not in {"operator", "artifactclass"}
+    }
+
+
+def leave_unknown_wrapper(site, monkeypatch):
+    """Fail exposure and one observation; a fresh look can still read the complete B."""
+    rename, lstat = adopt._rename, adopt._lstat
+    unknown = []
+
+    def fail(source, destination):
+        if source.parent == site.landing:
+            unknown.append(source)
+            raise OSError(errno.EPERM, "exposure denied")
+        rename(source, destination)
+
+    def uncertain(path):
+        if unknown and path == unknown[0]:
+            unknown.clear()
+            raise PermissionError(errno.EACCES, "cannot confirm exposure")
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_rename", fail)
+        patch.setattr(adopt, "_lstat", uncertain)
+        with pytest.raises(adopt.AdoptionFailed):
+            adopt.adopt_intake(site.source, **site.kwargs())
+    (waiting,) = site.landing.iterdir()
+    assert waiting.name.startswith(".adopt-")
+    assert (waiting / "data").is_dir()
+    assert not site.source.exists()
+    return waiting
+
+
+def test_t5_confirmed_exposure_failure_puts_back(adopt_site, monkeypatch):
+    site = adopt_site
+    before = _tree(site.source)
+    rename = adopt._rename
+
+    def fail(source, destination):
+        if source.parent == site.landing:
+            raise OSError(errno.EPERM, "exposure denied")
+        rename(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_rename", fail)
+        with pytest.raises(adopt.AdoptionFailed) as failed:
+            adopt.adopt_intake(site.source, **site.kwargs())
+    assert _tree(site.source) == before
+    assert list(site.landing.iterdir()) == []
+    assert "put-back" in str(failed.value)
+    result = adopt.adopt_intake(site.source, **site.kwargs())
+    assert _tree(result.path / "data") == before
+
+
+def test_t6_unknown_exposure_waits_for_action(adopt_site, monkeypatch):
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = leave_unknown_wrapper(site, monkeypatch)
+    from sutradhara.intake_adopt import put_back_wrapper
+
+    assert put_back_wrapper(waiting.name, **recovery_options(site)).status == "put-back"
+    assert _tree(site.source) == before
+    assert not waiting.exists()
+    assert put_back_wrapper(waiting.name, **recovery_options(site)).status == "nothing"
+
+
+@pytest.mark.parametrize(
+    "obstacle", ["count", "bytes", "missing-parent", "occupied", "rename-race"]
+)
+def test_t6_put_back_refuses_without_moving(adopt_site, monkeypatch, obstacle):
+    from sutradhara.intake_adopt import put_back_wrapper
+
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    info_path = waiting / "bag-info.txt"
+    info = adopt.read_bag_info(info_path)
+    if obstacle in {"count", "bytes"}:
+        info["Payload-Oxum"] = "14.2" if obstacle == "count" else "15.1"
+    elif obstacle == "missing-parent":
+        info["Source-Ref"] = str(site.share / "missing-parent" / site.source.name)
+    elif obstacle == "occupied":
+        site.source.mkdir()
+        (site.source / "foreign").write_bytes(b"occupied")
+    else:
+        rename = adopt.handover_fs.rename_noreplace
+
+        def occupied(source, destination):
+            destination.mkdir()
+            (destination / "foreign").write_bytes(b"occupied")
+            rename(source, destination)
+
+        monkeypatch.setattr(adopt.handover_fs, "rename_noreplace", occupied)
+    info_path.write_text(bag_info_text(info), encoding="utf-8")
+    before = _tree(waiting)
+    result = put_back_wrapper(waiting.name, **recovery_options(site))
+    assert result.status == "refused"
+    assert result.listing
+    assert _tree(waiting) == before
+    if obstacle == "missing-parent":
+        assert not (site.share / "missing-parent").exists()
+    if obstacle in {"occupied", "rename-race"}:
+        assert (site.source / "foreign").read_bytes() == b"occupied"
+
+
+def test_t1_action_refuses_live_wrapper(adopt_site):
+    from sutradhara.intake_adopt import adoption_lock_directory, put_back_wrapper
+    from sutradhara.jobs.worker_lock import exclusive_process_lock
+
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    before = _tree(waiting)
+    with exclusive_process_lock(
+        adoption_lock_directory(site.ro) / "waiting.lock", purpose="adoption"
+    ):
+        result = put_back_wrapper(waiting.name, **recovery_options(site))
+    assert result.status == "refused"
+    assert result.code == "adoption_running"
+    assert result.line == "this receive is still running"
+    assert _tree(waiting) == before
+
+
+@pytest.mark.parametrize("oxum", ["014.01", "14.1"])
+def test_t6_put_back_compares_numeric_oxum(adopt_site, oxum):
+    from sutradhara.intake_adopt import put_back_wrapper
+
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    path = waiting / "bag-info.txt"
+    info = adopt.read_bag_info(path)
+    info["Payload-Oxum"] = oxum
+    path.write_text(bag_info_text(info), encoding="utf-8")
+    assert put_back_wrapper(waiting.name, **recovery_options(site)).status == "put-back"
+    assert _tree(site.source) == before
+    assert not waiting.exists()
+
+
+@pytest.mark.parametrize(
+    "name", ["../escape", ".adopt-", ".ADOPT-x", ".adopt-a/b", ".adopt-a\\b", ".adopt-a\0b"]
+)
+def test_t6_invalid_name_touches_no_lock(adopt_site, name):
+    from sutradhara.intake_adopt import adoption_lock_directory, put_back_wrapper
+
+    site = adopt_site
+    before = _tree(site.share)
+    result = put_back_wrapper(name, **recovery_options(site))
+    assert result.status == "refused"
+    assert _tree(site.share) == before
+    assert not adoption_lock_directory(site.ro).exists()
+
+
+def test_t4_running_id_is_read_at_each_examination(adopt_site, monkeypatch):
+    site = adopt_site
+    for name in (".adopt-A", ".adopt-B"):
+        entry = site.landing / name
+        entry.mkdir()
+        (entry / "foreign").write_bytes(b"held")
+    real = adopt._lstat
+    running = None
+    reads = []
+
+    def lstat(path):
+        nonlocal running
+        if path == site.landing / ".adopt-A":
+            running = "B"
+        assert path != site.landing / ".adopt-B", "the newly running wrapper is exempt"
+        return real(path)
+
+    def current_id():
+        reads.append(running)
+        return running
+
+    monkeypatch.setattr(adopt, "_lstat", lstat)
+    with pytest.raises(adopt.AdoptionRefused) as refused:
+        adopt.inspect_folder(
+            site.source, label=site.source.name, running_intake_id=current_id, **site.kwargs()
+        )
+    assert refused.value.code == "adoption_residue"
+    assert reads == [None, None, "B"]
+    assert ".adopt-A" in str(refused.value)
+    assert ".adopt-B" not in str(refused.value)

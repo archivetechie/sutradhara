@@ -95,6 +95,59 @@ def intake_adopt(
         click.echo(f"warning: {result.warning}", err=True)
 
 
+@intake_group.command("put-back")
+@click.argument("name")
+@click.option(
+    "--landing-root",
+    envvar="SUTRA_RECEIVE_LANDING_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--share-root",
+    envvar="SUTRA_SHARE_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--restored-root",
+    envvar="SUTRA_RESTORED_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+@click.option(
+    "--previews-root",
+    envvar="SUTRADHARA_CACHE_ROOT",
+    required=True,
+    type=click.Path(path_type=Path, file_okay=False),
+)
+def intake_put_back(
+    name: str, landing_root: Path, share_root: Path, restored_root: Path, previews_root: Path
+) -> None:
+    """Put an unexposed delivery back at its recorded share path, or remove an empty wrapper."""
+    from sutradhara.catalog.session import make_read_only_engine
+    from sutradhara.intake_adopt import put_back_wrapper
+
+    engine = make_read_only_engine()
+    try:
+        result = put_back_wrapper(
+            name,
+            landing_root=landing_root,
+            share_root=share_root,
+            restored_root=restored_root,
+            previews_root=previews_root,
+            engine=engine,
+        )
+    finally:
+        engine.dispose()
+    refused = result.status == "refused"
+    click.echo(f"{result.status}: {result.line}", err=refused)
+    for line in result.listing:
+        click.echo(line, err=True)
+    if refused:
+        sys.exit(2)
+
+
 @intake_group.command("inspect")
 @click.argument("path", type=click.Path(path_type=Path, exists=True, file_okay=False))
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON report.")

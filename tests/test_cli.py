@@ -51,6 +51,8 @@ from sutradhara.jobs.models import Job, JobStatus
 from sutradhara_receive import receive_source
 from tests.bundle_group_helpers import bundle_kwargs
 from tests.policy_helpers import seed_policy_rows
+from tests.test_intake_adopt import adopt_site as adopt_site
+from tests.test_intake_adopt import adopt_template as adopt_template
 
 FIXTURE = Path(__file__).parent / "fixtures" / "remanence_objects.json"
 
@@ -1120,3 +1122,53 @@ def _seed_registered_intake(
                 item_metadata={"source_path": str(source)},
             )
         )
+
+
+@pytest.mark.parametrize("kind", ["A", "B", "missing", "held"])
+def test_intake_put_back_status_and_exit(adopt_site, kind):
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    site = adopt_site
+    before = _tree(site.source)
+    name = ".adopt-waiting"
+    if kind != "missing":
+        waiting = wrapper(site, moved=kind == "B")
+        if kind == "held":
+            (waiting / "foreign").write_bytes(b"held")
+    args = ["intake", "put-back", name]
+    for flag, value in (
+        ("--landing-root", site.landing),
+        ("--share-root", site.share),
+        ("--restored-root", site.restored),
+        ("--previews-root", site.previews),
+    ):
+        args.extend([flag, str(value)])
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == (2 if kind == "held" else 0), result.output
+    status = {"A": "removed", "B": "put-back", "missing": "nothing", "held": "refused"}[kind]
+    assert result.output.startswith(status + ":")
+    assert _tree(site.source) == before
+    if kind == "held":
+        assert "foreign" in result.stderr
+        assert str(waiting) in result.stderr
+    else:
+        assert list(site.landing.iterdir()) == []
+
+
+def test_intake_put_back_root_environment(adopt_site, monkeypatch):
+    from tests.test_adoption_wrappers import wrapper
+
+    site = adopt_site
+    waiting = wrapper(site, moved=True)
+    for variable, value in (
+        ("SUTRA_RECEIVE_LANDING_ROOT", site.landing),
+        ("SUTRA_SHARE_ROOT", site.share),
+        ("SUTRA_RESTORED_ROOT", site.restored),
+        ("SUTRADHARA_CACHE_ROOT", site.previews),
+    ):
+        monkeypatch.setenv(variable, str(value))
+    result = CliRunner().invoke(cli, ["intake", "put-back", waiting.name])
+    assert result.exit_code == 0, result.output
+    assert site.source.is_dir()
+    assert not waiting.exists()

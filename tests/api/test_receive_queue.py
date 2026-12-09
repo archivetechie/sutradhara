@@ -428,6 +428,7 @@ def test_fr1_admission_during_receive(app, client, site, monkeypatch, extra):
             if extra is not None:
                 residue = site.landing / ".adopt-other"
                 residue.mkdir()
+                (residue / "foreign").write_bytes(b"held")
             response = submit(client, bodies[1])
             assert response.status_code == 202, response.text
             outcome = response.json()["items"][0]
@@ -441,6 +442,7 @@ def test_fr1_admission_during_receive(app, client, site, monkeypatch, extra):
                 assert outcome["line"] == "Receive needs the archive administrator"
         finally:
             if residue is not None:
+                (residue / "foreign").unlink()
                 residue.rmdir()
             release.set()
         count = 2 if extra is None else 1
@@ -453,6 +455,7 @@ def test_fr1_admission_without_receive_keeps_residue(app, client, site, monkeypa
     """The same hidden wrapper is an admission refusal when nothing is running."""
     body = item(client, site.source.name)
     (site.landing / ".adopt-X").mkdir()
+    ((site.landing / ".adopt-X") / "foreign").write_bytes(b"held")
     with dispatcher(app, monkeypatch):
         assert app.state.incoming.current is None
         response = submit(client, body)
@@ -475,6 +478,7 @@ def test_fr1_worker_refuses_residue_left_by_failed_receive(app, client, site, mo
         found = real_stat(path)
         if path.parent == site.landing and path.name.startswith(".adopt-") and not leftovers:
             leftovers.append(path)
+            (path / "foreign").write_bytes(b"held")
             raise OSError("injected failure after wrapper creation")
         return found
 

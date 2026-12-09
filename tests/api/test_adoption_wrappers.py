@@ -1,4 +1,4 @@
-"""U4-8 exposed-delivery recovery through the real Receive queue.
+"""U4-8 wrapper inspection, administrator recovery, and real Receive queue outcomes.
 
 HTTP execution belongs to the supervisor; the sandbox collects these tests.
 """
@@ -8,8 +8,11 @@ from __future__ import annotations
 import threading
 from contextlib import contextmanager
 
+import pytest
+
 from sutradhara import intake_adopt as adopt
 from sutradhara.api import receive_queue as queue
+from tests.api.conftest import auth_headers, post_headers
 from tests.api.test_incoming_routes import adopt_site as adopt_site
 from tests.api.test_incoming_routes import adopt_template as adopt_template
 from tests.api.test_incoming_routes import app as app
@@ -104,3 +107,100 @@ def test_t7_exposed_failure_reloads_start_and_clears_failed_before_writer(
     assert deliveries == [recovered.name]
     assert writes_after_recovery
     assert set(writes_after_recovery) == {recovered.name}
+
+
+WRAPPERS = "/api/ui/intake-adoptions/wrappers"
+
+
+@pytest.mark.parametrize("kind", ["A", "B", "held", "case"])
+def test_t7_listing_is_read_only(client, site, kind):
+    from sutradhara.intake_adopt import adoption_lock_directory
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    waiting = wrapper(site, moved=kind == "B")
+    if kind == "held":
+        (waiting / "foreign").write_bytes(b"held")
+    elif kind == "case":
+        waiting = waiting.rename(waiting.with_name(".ADOPT-waiting"))
+    before = _tree(site.share)
+    locks = adoption_lock_directory(site.ro)
+    assert not locks.exists()
+    response = client.get(WRAPPERS)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    (entry,) = result["wrappers"]
+    assert entry["name"] == waiting.name
+    assert entry["intake_id"] == (None if kind == "case" else "waiting")
+    assert entry["source_ref"] == str(site.source)
+    assert (
+        entry["state"] == {"A": "removable", "B": "put-back", "held": "held", "case": "held"}[kind]
+    )
+    assert entry["listing"] == result["listing"]
+    assert str(waiting) in "\n".join(entry["listing"])
+    assert _tree(site.share) == before
+    assert not locks.exists()
+
+
+def test_t7_listing_reads_held_lock_without_acquiring(client, site, monkeypatch):
+    from sutradhara.intake_adopt import adoption_lock_directory
+    from sutradhara.jobs.worker_lock import exclusive_process_lock
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    wrapper(site)
+    locks = adoption_lock_directory(site.ro)
+    with exclusive_process_lock(locks / "waiting.lock", purpose="adoption"):
+        before = _tree(locks)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("listing must not acquire a lock")
+
+        monkeypatch.setattr(adopt, "exclusive_process_lock", forbidden)
+        response = client.get(WRAPPERS)
+        assert response.status_code == 200, response.text
+        assert response.json()["wrappers"][0]["state"] == "running"
+        assert _tree(locks) == before
+    response = client.get(WRAPPERS)
+    assert response.json()["wrappers"][0]["state"] == "removable"
+    assert _tree(locks) == before
+
+
+@pytest.mark.parametrize("role", ["viewer", "operator"])
+def test_t7_put_back_requires_admin(client, site, role):
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    waiting = wrapper(site, moved=True)
+    before = _tree(waiting)
+    response = client.post(
+        WRAPPERS + f"/{waiting.name}/put-back", headers=post_headers(role), json={}
+    )
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "forbidden"
+    assert _tree(waiting) == before
+    assert not site.source.exists()
+
+
+def test_t7_admin_put_back_is_idempotent(client, site):
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    url = WRAPPERS + f"/{waiting.name}/put-back"
+    response = client.post(url, headers=post_headers("admin"), json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "put-back"
+    assert response.json()["listing"] == []
+    assert _tree(site.source) == before
+    assert not waiting.exists()
+    again = client.post(url, headers=post_headers("admin"), json={})
+    assert again.status_code == 200
+    assert again.json()["status"] == "nothing"
+
+
+def test_t7_wrapper_get_requires_viewer(client):
+    response = client.get(WRAPPERS, headers=auth_headers("unknown"))
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "forbidden"

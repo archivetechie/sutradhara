@@ -126,8 +126,8 @@ repeatable), `--json`. Exits 4 when any bag fails.
 Landing intakes cross the acceptance boundary here: `inspect` validates
 without writing, `register` admits an intake into the catalog, `accept`
 combines register with recording a prepare profile, and `watch` runs the
-registrar as a polling loop. `sutra prepare` records the derivation profile
-for an already-registered intake.
+registrar as a polling loop. `put-back` recovers an idle adoption wrapper.
+`sutra prepare` records the derivation profile for an already-registered intake.
 
 ### sutra intake adopt FOLDER
 
@@ -187,84 +187,56 @@ row. Empty directories have no member records; stability checks detect changes
 between the watcher's snapshots. Exit 2 means preflight refusal; exit 1 means
 operational failure before confirmed exposure, including any uncertain rename.
 
-After a failure adoption removes nothing. Whatever it made stays where it is: the hidden `.adopt-<id>`
-folder, the description files it wrote (complete or not) and, when the folder had already moved, the
-delivery's folder inside it as `data`. When the call that made the hidden folder returned successfully and
-adoption ends with its failure text while the folder is still there, the text names it on a `left in
-place:` line, lists the landing root's hidden entries as a later refusal would, reports the endpoints' and
-`data` directories' types, devices and inodes, absence or lookup errors, and says `send this text to the
-archive administrator`. A Ctrl-C outside the renames ends without that text; the hidden folder is left all
-the same. The console shows a fixed failure message and logs the full text. While a `.adopt-` entry
-remains, each later adoption in that landing root that reaches this check refuses: the command prints the
-listing below; the console shows its fixed refusal.
+Adoption holds an exclusive lock for its wrapper from creation through failure
+recovery. Different IDs can receive in parallel; an already-held lock for the
+newly minted ID refuses with `id_collision`. SQLite catalogues use
+`<database>.adoption-locks/<id>.lock` beside the database, shared by read-only and
+writable connections. Other database URLs use the process-lock state directory:
+`SUTRADHARA_STATE_DIR`, otherwise `$XDG_STATE_HOME/sutradhara` or
+`~/.local/state/sutradhara`. Lock files remain after release. Never unlink them:
+a second file at the same path would not share the existing lock.
 
-Every immediate `.adopt-*` residue, including case variants, refuses a new start.
-The listing includes each entry's type/size, its children's names/types/sizes,
-whether `data` is a real directory, and listing errors. For example:
+A failure before the source move, or a source move confirmed not to have happened,
+removes the wrapper only when its identity and every file's written bytes still
+belong to this adoption. A partly written description file can be removed too.
+A replaced wrapper, a foreign entry, or foreign bytes leave it in place. Before
+removal, one warning in the journal records the wrapper and each file's name,
+size, SHA-256, and text up to 64 KiB; larger files have size, hash and line count.
+Removal checks regular files without following links, unlinks `bag-info.txt`
+last, and uses a plain directory removal. It never recursively deletes a wrapper.
 
-```text
-'/configured/landing/.adopt-example': type=directory size=<observed size>
-  'manifest-sha256.txt': type=file size=7
-  real data directory: False
-send this listing to the archive administrator
-```
+At the next adoption's start, idle removable wrappers are cleaned under their own
+locks. A removable wrapper has only regular files from the five description
+names and no `data`: its readable `bag-info.txt` names its own ID and a source
+that is still a real directory, or it has no `bag-info.txt` and contains at most
+`bagit.txt`. Any present `bagit.txt` must have the exact BagIt header. This later
+classification does not verify manifest contents; the journal records them before
+removal. Inspection and console listings remove nothing. A live wrapper is never
+swept.
 
-A wrapper with a real `data` directory reports `real data directory: True`;
-a symlink named `data` reports its own type and does not count as real data.
-Foreign, partial, malformed and empty wrappers are all reported without inferring
-ownership. Send the listing to the archive administrator, who clears it as below. Nobody else
-moves or removes anything in the landing root.
+If the source move is confirmed and a subsequent directory sync fails before
+exposure, or exposure is confirmed not to have happened, adoption attempts to
+put the delivery back at `Source-Ref` using the checks in `put-back` below. The
+failure text includes that result. An unknown move state, a failed pre-exposure
+identity check, or an interrupt after the move leaves the wrapper for the
+administrator's action. Kills and power-loss recovery are outside these guarantees.
+When exposure has actually succeeded and a later check fails, the console queue
+uses the exposed delivery evidence to finish `done` and removes that ID from its
+failed list before publishing the completed row.
 
-#### Clearing a hidden adoption folder
+Residue refuses Receive only for the delivery its readable `bag-info.txt` names,
+including a source containing that path or lying within it. Other folders remain
+receivable. Removable wrappers refuse nothing. An entry with no readable named
+delivery, or a landing root that cannot be listed, refuses every new Receive in
+that landing root. Case variants and unsafe wrapper names remain held.
 
-Only the archive administrator clears a hidden entry, and only by moving it, under its own name, into a new hidden
-holding folder in the same landing root; never by deleting it. The listing says what was seen; it does not prove
-whose a folder is or how many copies of a delivery exist. These steps move nothing out of a hidden entry.
-
-1. **Pause adoption and receiving.** For that landing root, wait until no `sutra intake adopt` is running and no
-   Receive is in progress in the console (a running adoption has a hidden folder of its own). Stop every program
-   that sweeps or verifies it: `sutra serve` and `sutra serve-grpc` (their hourly sweep removes stale receives),
-   and `sutra receive sweep`, `sutra receive verify-pending` and the `sutra-receive` client's `sweep`,
-   `sweep-orphans` and `verify-pending`. Stop new launches first, timers included, then let any that is running
-   finish. Restart them after step 5.
-2. **Record what is there.** List the landing root and each entry whose name starts with `.adopt-`, in any case,
-   without following links: `ls -la '<landing root>'`, and `ls -la '<landing root>/<entry>'` for an entry that is a
-   real directory (`d`, not `l`). Note whether each entry holds a real directory named `data`, in any case, and the
-   `Source-Ref` line of a regular `bag-info.txt` if it has one. A real `data` directory may hold a delivery's only
-   copy; nothing in the listing proves whose it is. If a name holds a quote, a backslash or a line break, stop and get help rather than type it.
-3. **Make a holding folder in the landing root.** `mkdir '<landing root>/.held-<YYYY-MM-DD>'`. `mkdir` refuses a
-   name that already exists; if it does, add `-2`, `-3` and so on. The path `mkdir` made is `<holder>` below: write
-   it down, check with `ls -lad '<holder>'` that it is a real directory (`d`), use no other folder, and put nothing
-   else in it.
-4. **Move each hidden entry into it, keeping its name**, with the rename adoption itself uses, which never copies and
-   never replaces. You need the absolute path of the Python of the Sutradhara installation that runs your `sutra`
-   command (ask whoever installed it if you do not know it); `-I` below keeps that Python from loading code from the
-   folder you are in, and if the command reports that it cannot import `sutradhara`, stop. For each entry run
-
-   `'<that Python>' -I -c 'import sys; from sutradhara.handover_fs import rename_noreplace; rename_noreplace(sys.argv[1], sys.argv[2])' '<landing root>/<entry>' '<holder>/<entry>'`
-
-   Do not use `mv`: where a rename fails, `mv` copies and then deletes. Check with `ls -la` that the entry is in
-   `<holder>` and gone from the landing root. On any error, or if a listing is unclear, stop and find which of the two
-   folders holds the entry before anything else: a rename can complete even when it reports an error.
-5. **Confirm the delivery before receiving it again.** Whatever step 2 found, check by hand, without relying on the
-   listing (its line that the adoption did not move a folder says only what it saw), where the delivery is and that
-   it is intact, at a folder outside the landing root. Where step 2 found a real `data` directory, that content is
-   now in `<holder>`: decide where it belongs, and keep the held entry whole until you have. Where it found none,
-   where `Source-Ref` is missing, or where the listing showed an error, adoption may still have moved the folder:
-   find the delivery rather than assume it is at `Source-Ref`. Go on to step 6 only when you have found an intact
-   copy of the delivery in a folder adoption accepts (inside the share, outside the landing root and the other
-   protected roots; adoption refuses any other before it moves anything); if the only copy you know of is in a held
-   entry, stop here.
-6. **Adopt again.** `sutra intake adopt '<folder>' --operator <name> --artifactclass <class>` for the delivery's
-   folder, with the four roots from their options or configuration, or Receive in the console.
-
-Moving every `.adopt-` entry (any case) out of the top of a landing root that can be listed ends this refusal. A
-`.held-` folder does not cause it; the entries in it keep their `.adopt-` names, so registering or accepting one is
-refused; adoption's other checks still apply. Never use a holding folder, or anything in it, as a landing or watch
-root; never point a sweep, an inspection or a resume at it; and never make a link to it or into it. A held entry stays in its holding folder until the administrator has placed its
-content.
-
-Never use `rm` on a hidden adoption entry or on anything inside it.
+The refusal listing includes each entry's type and size, children's names, types
+and sizes, whether `data` is a real directory, and listing errors. A symlink named
+`data` does not count as real data. Retained wrappers and observed source, wrapper
+and exposed paths appear in the detailed failure text. The console logs that text
+and shows its fixed refusal line. Send a refused recovery's listing to the archive
+administrator; do not move unknown contents into a `.held-` folder or delete them
+by hand to bypass the checks.
 
 Directory sync follows wrapper creation, metadata completion and both rename
 parents (destination before source). Unsupported sync warns once. Before the first
@@ -292,9 +264,43 @@ the watcher reads the installed policy again at that boundary. Operating
 assumptions: one adoption at a time on datamover; nobody changes the source or
 its parent during the command; only system writers use receiving; no bind mount
 or second mount of the share lies inside the share root. The separate read-back
-mount is outside it on its own device. No additional concurrent-adopter detector
+mount is outside it on its own device. Per-wrapper locks allow different adoptions to overlap; no global adoption lock
 or policy freeze is built. Storage-path deployment verification and real tape
 read-back remain the supervisor's external harness work.
+
+### sutra intake put-back NAME
+
+Recover one idle wrapper by its exact `.adopt-<id>` name. This command uses the
+same four required root options and environment fallbacks as `intake adopt`:
+`--landing-root`, `--share-root`, `--restored-root`, and `--previews-root` (no
+additional defaults). It reads the configured catalogue without writing to it;
+no operator or artifact-class option is needed.
+
+The command refuses a live wrapper with `this receive is still running`. A missing
+wrapper returns `nothing`; a removable metadata-only wrapper returns `removed`.
+A put-back candidate contains exactly the five regular description files and a
+real `data` directory, with its own `Intake-Id` and a `Source-Ref`; both the source
+path and the exposed `<landing>/<id>` must be absent.
+
+Before moving `data`, recovery requires an absolute, normalized `Source-Ref`
+strictly under the share root. Its parent must already be a real directory,
+without symlink components, on the landing device. No parent is created. The
+path must not overlap landing, restored, previews, or any installed class's
+hand-over team root in either direction. Protected roots are compared lexically,
+without resolving another class's unmounted path. The delivery's file count and
+byte total must match `Payload-Oxum`.
+
+Recovery uses a no-replace rename to `Source-Ref`, confirms the returned directory
+and absence of `wrapper/data`, then journals and removes the metadata wrapper.
+A successful move returns `put-back`. A missing parent, occupied destination,
+wrong payload total, held classification, or rename error returns `refused` with
+the listing. Pressing again finds the remaining empty wrapper or nothing, so the
+action is safe to repeat. The command exits 0 for `put-back`, `removed`, or `nothing`,
+and 2 for `refused`, printing the refusal and listing on stderr.
+
+The console provides inspection for viewers at
+`GET /api/ui/intake-adoptions/wrappers` and the administrator action at
+`POST /api/ui/intake-adoptions/wrappers/{name}/put-back`.
 
 ### sutra intake inspect PATH
 
