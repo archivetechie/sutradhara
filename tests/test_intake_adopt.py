@@ -1354,7 +1354,7 @@ def test_a1_exposure_refused_then_succeeds(adopt_site, monkeypatch):
 
 
 def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
-    """A bounded exposure refusal leaves a complete hidden delivery for inspection."""
+    """A bounded exposure refusal puts the delivery back at its source and says only that."""
     site = adopt_site
     before = _tree(site.source)
     real = adopt._rename
@@ -1371,7 +1371,8 @@ def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) >= 2
     wrapper = calls[0][0]
-    assert "is inside" in result.output
+    assert "the folder is inside" not in result.output
+    assert f"put-back: Delivery put back at {site.source}" in result.output
     assert str(wrapper / "data") in result.output
     assert not wrapper.exists()
     assert _tree(site.source) == before
