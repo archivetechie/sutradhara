@@ -1293,7 +1293,8 @@ def test_adopt_one_hash_per_phase(adopt_site, monkeypatch):
         assert session.get(Intake, result.intake_id).fixity_origin == "landed_read"
 
 
-def test_adopt_inventory_drift_before_move(adopt_site, monkeypatch):
+def test_adopt_inventory_drift_before_move(adopt_site, monkeypatch, caplog):
+    """Pre-move drift removes only the owned wrapper and preserves the shared parent tree."""
     from sutradhara import intake_adopt as adopt
     from tests.test_intake_adopt import _catalog_rows, _tree
 
@@ -1316,9 +1317,21 @@ def test_adopt_inventory_drift_before_move(adopt_site, monkeypatch):
     assert changed
     assert site.source.is_dir()
     assert (site.source / "clip.mov").read_bytes() == b"original bytes"
-    assert (_tree(site.landing), _tree(site.source.parent)) == snapshot
-    (wrapper,) = site.landing.iterdir()
-    assert f"left in place: {str(wrapper)!r}" in str(caught.value)
+    assert snapshot is not None
+    (wrapper_name,) = {Path(name).parts[0] for name in snapshot[0] if name != "."}
+    assert wrapper_name.startswith(".adopt-")
+    wrapper = site.landing / wrapper_name
+    removed = str(wrapper.relative_to(site.source.parent))
+    expected_parent = {
+        name: entry
+        for name, entry in snapshot[1].items()
+        if name != removed and not name.startswith(f"{removed}/")
+    }
+    assert list(site.landing.iterdir()) == []
+    assert _tree(site.source.parent) == expected_parent
+    assert not list(site.landing.glob(".adopt-*"))
+    assert "left in place" not in str(caught.value)
+    assert f"adoption wrapper cleanup: {str(wrapper)!r};" in caplog.text
     assert _catalog_rows(site)["intake"] == []
 
 
