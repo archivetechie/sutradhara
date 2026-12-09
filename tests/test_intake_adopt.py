@@ -1253,10 +1253,14 @@ def test_a6_residue_describes_adoption_and_partial_listing(adopt_site, monkeypat
     upper_text = result.output.split(repr(str(upper)) + ":", 1)[1]
     assert "real data directory: True" in upper_text
     assert (
-        "the adoption did not move the folder adopted from empty source (start unknown)"
+        "the folder adopted from empty source (start unknown) is not inside it (no data folder)"
         in result.output
     )
-    assert "the adoption did not move an unnamed folder (bag-info.txt:" in result.output
+    assert any(
+        line.startswith("  an unnamed folder (bag-info.txt:")
+        and line.endswith(" is not inside it (no data folder)")
+        for line in result.output.splitlines()
+    )
     assert str(unnamed / "bag-info.txt") in result.output
     assert (
         "this hidden folder could not be fully listed, so whether it holds the folder adopted from partial source (start unknown) is not known"

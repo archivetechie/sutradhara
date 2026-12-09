@@ -204,3 +204,34 @@ def test_t7_wrapper_get_requires_viewer(client):
     response = client.get(WRAPPERS, headers=auth_headers("unknown"))
     assert response.status_code == 403
     assert response.json()["detail"]["error"] == "forbidden"
+
+
+def test_r3_route_cleanup_failure_reports_put_back(client, site, monkeypatch):
+    """The administrator sees a successful delivery move when wrapper cleanup fails."""
+    from tests.test_adoption_wrappers import wrapper
+    from tests.test_intake_adopt import _tree
+
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("cleanup denied")
+
+    url = WRAPPERS + f"/{waiting.name}/put-back"
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_remove_wrapper", fail_cleanup)
+        response = client.post(url, headers=post_headers("admin"), json={})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["status"] == "put-back"
+    assert result["line"] == (
+        f"Delivery put back at {site.source}. The holding folder {waiting.name} "
+        "could not be removed: cleanup denied"
+    )
+    assert str(waiting) in "\n".join(result["listing"])
+    assert _tree(site.source) == before
+    assert not (waiting / "data").exists()
+    again = client.post(url, headers=post_headers("admin"), json={})
+    assert again.status_code == 200, again.text
+    assert again.json()["status"] == "removed"
+    assert _tree(site.source) == before

@@ -10,10 +10,12 @@ import threading
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
 
 from sutradhara import intake_adopt as adopt
+from sutradhara.cli.main import cli
 from sutradhara_receive.core import BAGIT_TEXT, bag_info_text
-from tests.test_intake_adopt import FILES, _tree
+from tests.test_intake_adopt import FILES, _cli_args, _tree
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 
@@ -440,3 +442,234 @@ def test_t4_running_id_is_read_at_each_examination(adopt_site, monkeypatch):
     assert reads == [None, None, "B"]
     assert ".adopt-A" in str(refused.value)
     assert ".adopt-B" not in str(refused.value)
+
+
+@pytest.mark.parametrize("listing_error", [False, True])
+def test_r3_cleanup_failure_preserves_put_back(adopt_site, monkeypatch, listing_error):
+    """A returned rename remains successful even if cleanup or its listing fails."""
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("cleanup denied")
+
+    def fail_listing(*args, **kwargs):
+        raise RuntimeError("listing denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt, "_remove_wrapper", fail_cleanup)
+        if listing_error:
+            patch.setattr(adopt, "_residue_listing", fail_listing)
+        result = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert result.status == "put-back"
+    assert result.code is None
+    assert result.line == (
+        f"Delivery put back at {site.source}. The holding folder {waiting.name} "
+        "could not be removed: cleanup denied"
+    )
+    assert _tree(site.source) == before
+    assert not (waiting / "data").exists()
+    assert result.listing
+    if listing_error:
+        assert result.listing == [f"{str(site.landing)!r}: listing error: listing denied"]
+    else:
+        assert str(waiting) in "\n".join(result.listing)
+    again = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert again.status == "removed"
+    assert not waiting.exists()
+    assert _tree(site.source) == before
+
+
+@pytest.mark.parametrize(
+    "check", ["source-error", "source-not-directory", "data-error", "data-present"]
+)
+def test_r3_post_move_check_preserves_put_back(adopt_site, monkeypatch, check):
+    """Every post-move check is downstream of the successful delivery rename."""
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    rename, lstat = adopt.handover_fs.rename_noreplace, adopt._lstat
+    moved = False
+    errors = {
+        "source-error": "post-move check denied",
+        "source-not-directory": "put-back destination is not a real directory",
+        "data-error": "post-move check denied",
+        "data-present": "put-back payload is still present in the wrapper",
+    }
+
+    def move(source, destination):
+        nonlocal moved
+        rename(source, destination)
+        moved = True
+
+    def fail_check(path):
+        if moved:
+            if path == site.source:
+                if check == "source-error":
+                    raise OSError(errors[check])
+                if check == "source-not-directory":
+                    return lstat(waiting / "bagit.txt")
+            if path == waiting / "data":
+                if check == "data-error":
+                    raise OSError(errors[check])
+                if check == "data-present":
+                    return lstat(site.source)
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt.handover_fs, "rename_noreplace", move)
+        patch.setattr(adopt, "_lstat", fail_check)
+        result = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert moved
+    assert result.status == "put-back"
+    assert result.line == (
+        f"Delivery put back at {site.source}. The holding folder {waiting.name} "
+        f"could not be removed: {errors[check]}"
+    )
+    assert str(waiting) in "\n".join(result.listing)
+    assert _tree(site.source) == before
+    assert not (waiting / "data").exists()
+    assert adopt.put_back_wrapper(waiting.name, **recovery_options(site)).status == "removed"
+
+
+@pytest.mark.parametrize("observed", ["moved", "not-moved", "both", "neither", "unreadable"])
+def test_r3_rename_error_reports_observed_location(adopt_site, monkeypatch, observed):
+    """A rename error is interpreted by two lstat observations, without a second move."""
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+    rename, lstat = adopt.handover_fs.rename_noreplace, adopt._lstat
+    elsewhere = site.share / "elsewhere"
+    attempted = False
+
+    def fail_move(source, destination):
+        nonlocal attempted
+        assert source == waiting / "data"
+        assert destination == site.source
+        assert not attempted, "the failed rename must not be retried"
+        if observed in {"moved", "both"}:
+            rename(source, destination)
+        if observed == "both":
+            source.mkdir()
+            (source / "foreign").write_bytes(b"other directory")
+        if observed == "neither":
+            rename(source, elsewhere)
+        attempted = True
+        raise OSError("rename failed")
+
+    def observe(path):
+        if attempted and observed == "unreadable" and path == site.source:
+            raise PermissionError("source observation denied")
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(adopt.handover_fs, "rename_noreplace", fail_move)
+        patch.setattr(adopt, "_lstat", observe)
+        result = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert attempted
+    if observed == "moved":
+        assert result.status == "put-back"
+        assert result.line == (
+            f"Delivery put back at {site.source}. The move reported an error: rename failed"
+        )
+        assert _tree(site.source) == before
+        assert not (waiting / "data").exists()
+        assert adopt.put_back_wrapper(waiting.name, **recovery_options(site)).status == "removed"
+    else:
+        assert result.status == "refused"
+        assert result.line == (
+            "Put-back refused: rename failed"
+            if observed == "not-moved"
+            else "Put back could not confirm where the delivery is: rename failed"
+        )
+        actual = (
+            site.source
+            if observed == "both"
+            else elsewhere
+            if observed == "neither"
+            else waiting / "data"
+        )
+        assert _tree(actual) == before
+    assert str(waiting) in "\n".join(result.listing)
+
+
+def test_r3_cli_cleanup_failure_exits_zero(adopt_site, monkeypatch):
+    """The real CLI reports the completed move even while its holding folder remains."""
+    site = adopt_site
+    before = _tree(site.source)
+    waiting = wrapper(site, moved=True)
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("cleanup denied")
+
+    monkeypatch.setattr(adopt, "_remove_wrapper", fail_cleanup)
+    args = ["intake", "put-back", waiting.name]
+    for key, value in recovery_options(site).items():
+        if key != "engine":
+            args.extend(["--" + key.replace("_", "-"), str(value)])
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert result.stdout == (
+        f"put-back: Delivery put back at {site.source}. The holding folder {waiting.name} "
+        "could not be removed: cleanup denied\n"
+    )
+    assert str(waiting) in result.stderr
+    assert _tree(site.source) == before
+    assert not (waiting / "data").exists()
+
+
+@pytest.mark.parametrize("outcome", ["put-back", "cleanup-failure", "refused"])
+def test_r3_automatic_put_back_reports_current_location(adopt_site, monkeypatch, outcome):
+    """Receive replaces its obsolete pre-recovery message only after a put-back."""
+    site = adopt_site
+    before = _tree(site.source)
+    rename, put_back = adopt._rename, adopt.handover_fs.rename_noreplace
+
+    def fail_exposure(source, destination):
+        if source.parent == site.landing:
+            raise OSError(errno.EPERM, "exposure denied")
+        rename(source, destination)
+
+    def fail_put_back(source, destination):
+        if destination == site.source:
+            raise OSError("put-back denied")
+        put_back(source, destination)
+
+    def fail_cleanup(*args, **kwargs):
+        raise OSError("cleanup denied")
+
+    monkeypatch.setattr(adopt, "_rename", fail_exposure)
+    if outcome == "refused":
+        monkeypatch.setattr(adopt.handover_fs, "rename_noreplace", fail_put_back)
+    elif outcome == "cleanup-failure":
+        monkeypatch.setattr(adopt, "_remove_wrapper", fail_cleanup)
+    result = CliRunner().invoke(cli, _cli_args(site))
+    assert result.exit_code == 1, result.output
+    if outcome == "refused":
+        assert "the folder is inside" in result.output
+        assert "refused: Put-back refused: put-back denied" in result.output
+        (waiting,) = site.landing.iterdir()
+        assert _tree(waiting / "data") == before
+        assert not site.source.exists()
+    else:
+        assert "the folder is inside" not in result.output
+        assert f"put-back: Delivery put back at {site.source}" in result.output
+        assert _tree(site.source) == before
+        if outcome == "cleanup-failure":
+            assert "could not be removed: cleanup denied" in result.output
+        else:
+            assert list(site.landing.iterdir()) == []
+
+
+def test_r3_no_data_listing_reports_absence(adopt_site):
+    """A refusal describes the current holding folder, without claiming a past move."""
+    site = adopt_site
+    waiting = wrapper(site)
+    (waiting / "foreign").write_bytes(b"held")
+    result = adopt.put_back_wrapper(waiting.name, **recovery_options(site))
+    assert result.status == "refused"
+    assert (
+        f"  the folder adopted from {site.source} (start unknown) is not inside it (no data folder)"
+    ) in result.listing
+    assert all("the adoption did not move" not in line for line in result.listing)

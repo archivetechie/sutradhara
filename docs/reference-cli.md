@@ -292,11 +292,22 @@ byte total must match `Payload-Oxum`.
 
 Recovery uses a no-replace rename to `Source-Ref`, confirms the returned directory
 and absence of `wrapper/data`, then journals and removes the metadata wrapper.
-A successful move returns `put-back`. A missing parent, occupied destination,
-wrong payload total, held classification, or rename error returns `refused` with
-the listing. Pressing again finds the remaining empty wrapper or nothing, so the
-action is safe to repeat. The command exits 0 for `put-back`, `removed`, or `nothing`,
-and 2 for `refused`, printing the refusal and listing on stderr.
+A successful move returns `put-back`. If a later check or cleanup fails, the
+answer still returns `put-back`, says the delivery is back at its source and the
+holding folder could not be removed, and lists what remains. If the rename
+reports an error, recovery observes the source and `wrapper/data` without
+following links: source present and `data` absent returns `put-back` with the
+move's error; `data` present and source absent returns `refused`; any other
+observation returns `refused` saying it could not confirm where the delivery is.
+A missing parent, occupied destination, wrong payload total, or held
+classification also returns `refused` with the listing. Pressing again finds the
+remaining empty wrapper or nothing, so the action is safe to repeat. The command
+exits 0 for `put-back`, `removed`, or `nothing`, and 2 for `refused`, printing the
+refusal and listing on stderr.
+
+`sutra receive verify-pending` treats a waiting holding folder as a received
+delivery and writes `verify.json` and `receive.log` into it, after which put-back
+refuses it, so do not run it while an unfinished receive waits.
 
 The console provides inspection for viewers at
 `GET /api/ui/intake-adoptions/wrappers` and the administrator action at

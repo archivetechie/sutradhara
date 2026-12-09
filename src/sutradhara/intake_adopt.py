@@ -312,7 +312,7 @@ def _residue_listing(
                 elif real_data:
                     lines.append(f"  {folder} is inside this hidden folder, at {path}/data")
                 else:
-                    lines.append(f"  the adoption did not move {folder}")
+                    lines.append(f"  {folder} is not inside it (no data folder)")
         except OSError as exc:
             lines.append(f"{str(path)!r}: listing error: {exc}")
         lines.append(f"  real data directory: {real_data}")
@@ -560,6 +560,15 @@ def _recovery_refused(
     return WrapperRecovery("refused", line, listing, code)
 
 
+def _put_back_with_listing(landing: Path, line: str) -> WrapperRecovery:
+    """Keep a completed move successful even when listing the residue raises."""
+    try:
+        listing = _residue_listing(landing)
+    except Exception as exc:
+        listing = [f"{str(landing)!r}: listing error: {exc}"]
+    return WrapperRecovery("put-back", line, listing)
+
+
 def _put_back_wrapper(
     name: str,
     *,
@@ -619,7 +628,33 @@ def _put_back_wrapper(
         oxum = [int(part) for part in parts]
         if oxum != [size, count]:
             raise ValueError("Payload-Oxum does not match the delivery's bytes and file count")
+    except Exception as exc:
+        return _recovery_refused(landing_root, f"Put-back refused: {exc}")
+
+    try:
         handover_fs.rename_noreplace(wrapper / "data", source)
+    except Exception as exc:
+        presence: list[bool | None] = []
+        for path in (source, wrapper / "data"):
+            try:
+                _lstat(path)
+            except FileNotFoundError:
+                presence.append(False)
+            except Exception:
+                presence.append(None)
+            else:
+                presence.append(True)
+        if presence == [True, False]:
+            return _put_back_with_listing(
+                landing_root, f"Delivery put back at {source}. The move reported an error: {exc}"
+            )
+        if presence == [False, True]:
+            return _recovery_refused(landing_root, f"Put-back refused: {exc}")
+        return _recovery_refused(
+            landing_root, f"Put back could not confirm where the delivery is: {exc}"
+        )
+
+    try:
         if not stat.S_ISDIR(_lstat(source).st_mode):
             raise ValueError("put-back destination is not a real directory")
         try:
@@ -629,9 +664,12 @@ def _put_back_wrapper(
         else:
             raise ValueError("put-back payload is still present in the wrapper")
         _remove_wrapper(wrapper, expected_identity=identity)
-        return WrapperRecovery("put-back", f"Delivery put back at {source}", [])
     except Exception as exc:
-        return _recovery_refused(landing_root, f"Put-back refused: {exc}")
+        return _put_back_with_listing(
+            landing_root,
+            f"Delivery put back at {source}. The holding folder {name} could not be removed: {exc}",
+        )
+    return WrapperRecovery("put-back", f"Delivery put back at {source}", [])
 
 
 def put_back_wrapper(
@@ -1497,6 +1535,8 @@ def _adopt_intake(
                         previews_root=previews_root,
                         engine=engine,
                     )
+                    if recovery.status == "put-back":
+                        lines.clear()
                     lines.append(f"{recovery.status}: {recovery.line}")
                 if (
                     made_wrapper
