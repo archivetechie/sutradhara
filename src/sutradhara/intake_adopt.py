@@ -505,8 +505,11 @@ def _residue(
     remaining = []
     for wrapper in scan.examined_paths():
         classification = classify_wrapper(wrapper)
-        if sweep_engine is not None and classification.state == "A":
-            assert classification.intake_id is not None
+        if (
+            sweep_engine is not None
+            and classification.state == "A"
+            and classification.intake_id is not None
+        ):
             lock = adoption_lock_directory(sweep_engine) / f"{classification.intake_id}.lock"
             try:
                 with exclusive_process_lock(lock, purpose="adoption"):
