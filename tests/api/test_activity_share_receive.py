@@ -546,22 +546,23 @@ def test_t1d_exposed_failure_resolves_to_pass2(client, site, app, monkeypatch):
             assert len(live) == 1
         finally:
             release.set()
-    assert_failed(output[0])
-    initial = rows(client)
-    assert len(initial) == 1, "T1(d): initial failure missing"
-    assert initial[0]["status"] == "receive_failed"
-    assert initial[0]["intakeId"] == exposed[0].name
+    completed = queue_result(output[0])
+    assert completed["state"] == completed["code"] == "done"
+    assert completed["intake_id"] == exposed[0].name
+    assert completed["error"] is None
+    assert app.state.incoming.share_receive()["failed"] == []
+    assert rows(client) == []
     write_verification_progress(exposed[0], state="running", bytes_verified=4, bytes_total=14)
     second = rows(client)
     assert len(second) == 1
-    assert second[0]["intakeId"] == initial[0]["intakeId"]
+    assert second[0]["intakeId"] == exposed[0].name
     assert second[0]["checkPass"] == 2
     assert second[0]["status"] == "verifying"
     assert_start_observations(
         "T1d",
         {
             "live": live[0]["startedAt"],
-            "failed": initial[0]["startedAt"],
+            "queue": completed["started_at"],
             "sentinel": _sentinel_time(exposed[0]).isoformat(),
             "pass2": second[0]["startedAt"],
         },
