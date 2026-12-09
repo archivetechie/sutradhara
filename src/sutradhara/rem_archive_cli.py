@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sutradhara.keys import KEY_DOMAINS
 from sutradhara.resource_control import run_managed
@@ -174,13 +174,11 @@ def run_rem_archive_build(
     checksum_seconds = None
     if use_report_digest:
         report = _json_report(completed, failure_label=failure_label)
-        assert object_id is not None
-        assert caller_object_id is not None
         _validate_build_report(
             report,
             output_path=output_path,
-            object_id=object_id,
-            caller_object_id=caller_object_id,
+            object_id=cast(str, object_id),
+            caller_object_id=cast(str, caller_object_id),
             map_sha256=map_sha256,
             failure_label=failure_label,
         )
