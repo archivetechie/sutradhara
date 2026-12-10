@@ -32,8 +32,11 @@ import json
 import logging
 import stat
 import unicodedata
+from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import and_, exists, func, or_, select, true, update
@@ -48,12 +51,14 @@ from sutradhara.archive_fanout import (
 from sutradhara.artifactclass_policy import get_artifactclass_policy
 from sutradhara.catalog.models import (
     ArtifactClassPolicyRecord,
+    ArtifactClassPool,
     AssetDerivation,
     Bundle,
     BundleMember,
     ExclusionRecord,
     IngestItem,
     Intake,
+    Pool,
 )
 from sutradhara.catalog.types import IntakeStatus, RetentionState
 from sutradhara.occurrence import obligated_member_name
@@ -69,6 +74,115 @@ _LOGGER = logging.getLogger(__name__)
 _PREPARED_VISITS = "sutradhara.held_enqueue.prepared_visits"
 _PREPARED_SCAN = "sutradhara.held_enqueue.prepared_scan"
 _MISSING_NAMES = "sutradhara.enqueue.missing_names"
+_HELD_CHUNKS = "sutradhara.held_enqueue.chunks"
+# Engineering time bound leaves room for tags and commit below SQLite's 30 s busy timeout.
+_CHUNK_SECONDS = 5.0
+# Engineering count bound also limits a fast writer's uninterrupted member work.
+_CHUNK_MEMBERS = 1000
+
+
+@dataclass
+class _HeldChunks:
+    """Detached visit inputs and remaining work; installed only by the held driver."""
+
+    intake: Intake
+    delivery_values: tuple[str | None, str | None, str | None]
+    started: float
+    added: int = 0
+    configuration: list[list[tuple[Any, ...]]] | None = None
+    originals: dict[int, tuple[Any, ...]] = field(default_factory=dict)
+    pending: dict[int, tuple[str, EnqueueItem]] = field(default_factory=dict)
+
+
+class _ChunkChanged(Exception):
+    """A fresh catalogue read ended this visit without a refusal."""
+
+
+def _chunk_configuration(session: Session) -> list[list[tuple[Any, ...]]]:
+    """Read every configuration column without refreshing caller-held ORM objects."""
+    return [
+        [
+            deepcopy(tuple(row))
+            for row in session.execute(select(*table.c).order_by(*table.primary_key))
+        ]
+        for table in (
+            ArtifactClassPolicyRecord.__table__,
+            ArtifactClassPool.__table__,
+            Pool.__table__,
+        )
+    ]
+
+
+def _recheck_chunk(session: Session, chunks: _HeldChunks, intake: Intake | None) -> None:
+    """Re-prove delivery, configuration, originals, then occupants under the new lock."""
+    if (
+        intake is None
+        or intake.status != IntakeStatus.REGISTERED
+        or intake.retention_state != RetentionState.HELD
+        or intake.handover_team_root is None
+        or (intake.handover_team_root, intake.manifest_path, intake.manifest_digest)
+        != chunks.delivery_values
+    ):
+        raise _ChunkChanged("(a) delivery")
+    chunks.intake = intake
+    if _chunk_configuration(session) != chunks.configuration:
+        raise _ChunkChanged("(b) configuration")
+    originals = {
+        row[0]: tuple(row[1:])
+        for row in session.execute(
+            select(
+                IngestItem.id,
+                IngestItem.artifactclass,
+                IngestItem.logical_asset_hash,
+                IngestItem.size_bytes,
+                IngestItem.as_received_path,
+                IngestItem.item_metadata,
+            ).where(
+                IngestItem.intake_id == intake.intake_id,
+                ~exists().where(AssetDerivation.derived_item_id == IngestItem.id),
+            )
+        )
+    }
+    if originals.keys() != chunks.originals.keys() or any(
+        originals[item_id] != chunks.originals[item_id] for item_id in chunks.pending
+    ):
+        raise _ChunkChanged("(c) originals")
+    candidates = [
+        [
+            intake.intake_id,
+            artifactclass,
+            item.stored_archive_path,
+            item.logical_asset_hash.hex().upper(),
+            item_id,
+        ]
+        for item_id, (artifactclass, item) in chunks.pending.items()
+    ]
+    missing = set()
+    for _, artifactclass, name, occupant_id in _unoccupied_originals(session, candidates):
+        if occupant_id is not None:
+            raise MemberNamingError(f"conflicting original occupant for {name!r}")
+        missing.add((artifactclass, name))
+    chunks.pending = {
+        item_id: (artifactclass, item)
+        for item_id, (artifactclass, item) in chunks.pending.items()
+        if (artifactclass, item.stored_archive_path) in missing
+    }
+
+
+def _commit_chunk(session: Session, chunks: _HeldChunks) -> set[tuple[str, str]]:
+    """Publish tags with the prefix, reacquire, then return fresh one-use name proofs."""
+    from sutradhara.delivery_bag import _append_delivery_tags
+
+    identifier = chunks.intake.intake_id
+    _append_delivery_tags(session, chunks.intake)
+    session.commit()
+    chunks.started = monotonic()
+    intake = _refresh_delivery(session, identifier)
+    _recheck_chunk(session, chunks, intake)
+    chunks.added = 0
+    return {
+        (artifactclass, item.stored_archive_path) for artifactclass, item in chunks.pending.values()
+    }
 
 
 @dataclass
@@ -204,7 +318,8 @@ def _visit_scan(
             prepared.scan_used = True
             if isinstance(prepared.scan_result, Exception):
                 raise prepared.scan_result
-            assert prepared.scan_result is not None
+            if prepared.scan_result is None:  # pragma: no cover - invariant
+                raise RuntimeError("expected a prepared scan result")
             return prepared.scan_result
         prepared.locked_scan = True
         if not first:
@@ -346,8 +461,16 @@ def scan_enqueue_batch(
     enqueued: list[EnqueuedMember] = []
     # Only intake's locked _missing_originals can supply these one-use proofs.
     missing = session.info.pop(_MISSING_NAMES, set())
-    with _member_batch_scope(session, missing):
+    chunks: _HeldChunks | None = session.info.get(_HELD_CHUNKS)
+    with ExitStack() as scopes:
+        scopes.enter_context(_member_batch_scope(session, missing))
         for item in items:
+            if chunks is not None:
+                if item.ingest_item_id not in chunks.pending:
+                    continue
+                if chunks.configuration is None:
+                    chunks.configuration = _chunk_configuration(session)
+                chunks.pending.pop(item.ingest_item_id)
             if any(_prefix_covers(prefix, rule_paths[id(item)]) for prefix in skip_prefixes):
                 continue
             staged = stage_and_enqueue_artifact(
@@ -389,6 +512,14 @@ def scan_enqueue_batch(
                     bundle_id=staged.bundle_id,
                 )
             )
+            if chunks is not None:
+                chunks.added += 1
+                if chunks.pending and (
+                    chunks.added >= _CHUNK_MEMBERS or monotonic() - chunks.started >= _CHUNK_SECONDS
+                ):
+                    scopes.close()
+                    missing = _commit_chunk(session, chunks)
+                    scopes.enter_context(_member_batch_scope(session, missing))
     return BatchEnqueueResult(
         artifactclass=artifactclass,
         scan_root=root,
@@ -427,7 +558,8 @@ def enqueue_intake_batch(
         prepared.root_used = True
         if isinstance(prepared.root_result, Exception):
             raise prepared.root_result
-        assert prepared.root_result is not None
+        if prepared.root_result is None:  # pragma: no cover - invariant
+            raise RuntimeError("expected a prepared scan root")
         scan_root = prepared.root_result
     else:
         if prepared is not None and prepared.root_inputs is not None:
@@ -482,7 +614,33 @@ def enqueue_intake_batch(
         # All sources have been checked before the first scan, even when the
         # invalid original is in a later class or already has an occupant.
         items_by_class = _missing_originals(session, items_by_class)
+    chunks: _HeldChunks | None = session.info.get(_HELD_CHUNKS)
+    if chunks is not None:
+        chunks.originals = {
+            item.id: deepcopy(
+                (
+                    item.artifactclass,
+                    item.logical_asset_hash,
+                    item.size_bytes,
+                    item.as_received_path,
+                    item.item_metadata,
+                )
+            )
+            for item in originals
+        }
+        chunks.pending = {
+            item.ingest_item_id: (artifactclass, item)
+            for artifactclass, items in items_by_class.items()
+            for item in items
+            if item.ingest_item_id is not None
+        }
     for artifactclass in sorted(items_by_class):
+        if chunks is not None:
+            items_by_class[artifactclass] = [
+                item
+                for item in items_by_class[artifactclass]
+                if item.ingest_item_id in chunks.pending
+            ]
         if not items_by_class[artifactclass]:
             continue
         policy = get_artifactclass_policy(session, artifactclass)
@@ -756,7 +914,7 @@ def _held_delivery_selection(session: Session) -> list[str]:
 
 
 def enqueue_held_deliveries(session: Session) -> list[str]:
-    """Visit held obligated deliveries with missing/conflicting originals atomically."""
+    """Visit held obligated deliveries, publishing tagged prefixes in bounded chunks."""
     fallback_visits = 0
     try:
         selected = _held_delivery_selection(session)
@@ -766,6 +924,7 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
             prepared = _prepare_held_visit(session, identifier)
             session.info[_PREPARED_VISITS] = {identifier: prepared}
             try:
+                started = monotonic()
                 intake = _refresh_delivery(session, identifier)
                 if (
                     intake is None
@@ -776,9 +935,21 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
                     prepared.reasons.add("ineligible")
                     session.rollback()
                     continue
+                session.info[_HELD_CHUNKS] = _HeldChunks(
+                    intake=intake,
+                    delivery_values=(
+                        intake.handover_team_root,
+                        intake.manifest_path,
+                        intake.manifest_digest,
+                    ),
+                    started=started,
+                )
                 enqueue_intake_batch(session, intake_id=identifier)
                 session.commit()
                 visited.append(identifier)
+            except _ChunkChanged as exc:
+                session.rollback()
+                _LOGGER.info("held enqueue changed intake_id=%s check=%s", identifier, exc)
             except StagingHeld:
                 prepared.reasons.add("earlier StagingHeld")
                 session.commit()
@@ -797,6 +968,7 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
                 session.rollback()
                 raise
             finally:
+                session.info.pop(_HELD_CHUNKS, None)
                 session.info.pop(_PREPARED_VISITS, None)
                 unused_root = prepared.root_inputs is not None and not prepared.root_used
                 unused_scan = prepared.scan_inputs is not None and not prepared.scan_used

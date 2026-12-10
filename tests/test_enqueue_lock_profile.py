@@ -66,6 +66,8 @@ class _HoldProfile:
         self.query = None
         self.enabled = False
         self.scans = []
+        self.visits = {}
+        self.original_ids = defaultdict(set)
 
     def tick(self):
         now = perf_counter()
@@ -94,12 +96,19 @@ class _HoldProfile:
                 self.member_depth += 1
             try:
                 with self.phase(name):
-                    return fn(*args, **kwargs)
+                    result = fn(*args, **kwargs)
+                    if name == "member_residual" and self.current is not None:
+                        item_id = kwargs["source_metadata"]["ingest_item_id"]
+                        self.original_ids[self.current["intake_id"]].add(item_id)
+                        self.current["members"] += 1
+                    return result
             finally:
                 if name == "member_residual":
                     self.member_depth -= 1
                 if name == "scan":
                     self.scans.append({"locked": locked, "seconds": perf_counter() - started})
+                if name in {"tags", "recheck"} and self.current is not None:
+                    self.current[f"{name}_elapsed"] = perf_counter() - started
 
         return timed
 
@@ -133,6 +142,7 @@ class _HoldProfile:
                 "seconds": defaultdict(float),
                 "queries": Counter(),
                 "opens": [],
+                "members": 0,
             }
             self.last = self.current["started"]
         self.query = _query_kind(statement) if self.member_depth else None
@@ -158,6 +168,7 @@ class _HoldProfile:
             ("_missing_originals", "missing_originals"),
             ("_record_verdict_clusters", "verdict_clusters"),
             ("stage_and_enqueue_artifact", "member_residual"),
+            ("_recheck_chunk", "recheck"),
         ):
             monkeypatch.setattr(enqueue, name, self.wrap(getattr(enqueue, name), bucket))
         monkeypatch.setattr(
@@ -166,6 +177,13 @@ class _HoldProfile:
             self.wrap(delivery_bag._append_delivery_tags, "tags"),
         )
         actual_commit = session.commit
+        actual_prepare = enqueue._prepare_held_visit
+
+        def prepare(session, intake_id):
+            self.visits[intake_id] = perf_counter()
+            return actual_prepare(session, intake_id)
+
+        monkeypatch.setattr(enqueue, "_prepare_held_visit", prepare)
 
         def commit():
             with self.phase("commit"):
@@ -173,6 +191,9 @@ class _HoldProfile:
             if self.current is not None:
                 self.tick()
                 self.current["hold_seconds"] = perf_counter() - self.current.pop("started")
+                self.current["visit_elapsed"] = (
+                    perf_counter() - self.visits[self.current["intake_id"]]
+                )
                 self.records.append(self.current)
                 self.current = None
 
@@ -247,10 +268,31 @@ def _profile(tmp_path, monkeypatch, *, count, sizes, label):
             "longest": max(record["hold_seconds"] for record in profile.records),
             "scans": profile.scans,
         }
+        result["deliveries"] = []
+        for identifier in identifiers:
+            holds = [record for record in profile.records if record["intake_id"] == identifier]
+            result["deliveries"].append(
+                {
+                    "intake_id": identifier,
+                    "chunks": len(holds),
+                    "members": sum(record["members"] for record in holds),
+                    "longest": max(record["hold_seconds"] for record in holds),
+                    "total_seconds": holds[-1]["visit_elapsed"],
+                    "first_chunk_tags": holds[0]["tags_elapsed"] if len(holds) > 1 else None,
+                    "last_chunk_tags": holds[-2]["tags_elapsed"] if len(holds) > 1 else None,
+                    "closing_tags": holds[-1]["tags_elapsed"],
+                    "first_recheck": holds[1]["recheck_elapsed"] if len(holds) > 1 else None,
+                    "last_recheck": holds[-1]["recheck_elapsed"] if len(holds) > 1 else None,
+                }
+            )
         if count <= 3:
             result["snapshot"] = _snapshot(engine)
         print("ENQ_PROFILE " + json.dumps(result, sort_keys=True), flush=True)
-        assert len(profile.records) == len(sizes)
+        for identifier in identifiers:
+            holds = [record for record in profile.records if record["intake_id"] == identifier]
+            assert sum(record["members"] for record in holds) == count
+            assert len(profile.original_ids[identifier]) == count
+            assert all(record["members"] > 0 for record in holds)
         assert all(
             opened["kind"] != "payload" for record in profile.records for opened in record["opens"]
         )
