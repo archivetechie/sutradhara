@@ -97,3 +97,61 @@ def test_refusal_reasons_use_raw_keys_and_share_the_problem_cap():
 @pytest.mark.parametrize("code", ["refused", "name_taken", "still_being_written"])
 def test_no_problem_reasons_without_problems(code):
     assert incoming._refusal(code)["problem_reasons"] == []
+
+
+@pytest.mark.parametrize("fault", ["stat", "traversal"])
+def test_fr1_unreadable_inventory_does_not_claim_empty(client, app, site, monkeypatch, fault):
+    """No observed regular file is not proof of emptiness when enumeration failed."""
+    if fault == "stat":
+        _deny_stat(monkeypatch, site.source / "clip.mov")
+        paths = [".", "clip.mov"]
+        reasons = [None, "the archive could not read it"]
+    else:
+        scan = adopt.os.scandir
+
+        def denied(path):
+            if path == site.source:
+                raise PermissionError(errno.EACCES, "secret error", str(path))
+            return scan(path)
+
+        monkeypatch.setattr(adopt.os, "scandir", denied)
+        paths = ["."]
+        reasons = ["the archive could not read it"]
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["problems"] == paths
+        assert body["problem_reasons"] == reasons
+
+
+def test_fr1_receiving_folder_name_is_not_blamed_on_items(client, app, site, monkeypatch):
+    site.landing = site.landing.rename(site.landing.with_name(site.landing.name + "\n"))
+    monkeypatch.setenv("SUTRA_RECEIVE_LANDING_ROOT", str(site.landing))
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["problems"] == [".", "clip.mov", "empty"]
+        assert body["problem_reasons"] == [
+            "the archive's receiving folder has a name the archive cannot store; ask the archive administrator",
+            None,
+            None,
+        ]
+
+
+def test_fr1_top_level_data_file_is_an_item(client, app, site, monkeypatch):
+    (site.source / "data").write_bytes(b"video")
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["problems"] == ["data"]
+        assert body["problem_reasons"] == ["a top-level item may not be named data"]
+
+
+def test_fr1_package_suffix_names_the_shared_folder_rule(client, app, site, monkeypatch):
+    (site.source / "Edit.fcpbundle").mkdir()
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["problems"] == ["Edit.fcpbundle"]
+        assert body["problem_reasons"] == [
+            "its name marks it as an app or media library package, which the archive does not receive from a shared folder"
+        ]
+
+
+def test_fr1_nested_mount_public_clause():
+    """Formatter fallback: this unprivileged sandbox cannot create a test mount."""
+    assert adopt._public_problem_clause("nested different-device directory") == (
+        "it is another drive or volume mounted inside the folder"
+    )

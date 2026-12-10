@@ -100,15 +100,14 @@ _PUBLIC_PROBLEM_CLAUSES = {
     "unsupported symlink": "it is a link or alias, which the archive does not receive",
     "unsupported special": "it is a special file, which the archive does not receive",
     "source contains no regular file": "the folder holds no files",
-    "top-level data is reserved": "a top-level folder may not be named data",
+    "top-level data is reserved": "a top-level item may not be named data",
     "line boundary, control or non-UTF-8 path": "its name has a line break, a control character or a character the archive cannot store",
-    "eventual physical/archive path is not UTF-8/control-safe": "its name has a line break, a control character or a character the archive cannot store",
-    "eventual payload-root is not UTF-8/control-safe": "its name has a line break, a control character or a character the archive cannot store",
+    "eventual payload-root is not UTF-8/control-safe": "the archive's receiving folder has a name the archive cannot store; ask the archive administrator",
     "canonical name changes": "its name would change when stored",
     "canonical path collision": "its name clashes with another item's once stored",
-    "native package root": "it is already an archive package",
-    "native package directory": "it is already an archive package",
-    "nested different-device directory": "it is on a different disk",
+    "native package root": "its name marks it as an app or media library package, which the archive does not receive from a shared folder",
+    "native package directory": "its name marks it as an app or media library package, which the archive does not receive from a shared folder",
+    "nested different-device directory": "it is another drive or volume mounted inside the folder",
 }
 
 
@@ -946,9 +945,16 @@ def _inventory(
         ]
         lines.append(f"{max(0, len(other_names) - 50)} additional offending paths")
         problem_reasons: dict[str, str] = {}
+        inventory_unreadable = any(
+            reason.startswith(("traversal error: ", "stat error: "))
+            for reasons in errors.values()
+            for reason in reasons
+        )
         for name in sorted(set(errors) | shared_paths):
             clauses = [name_reasons[name]] if name in name_reasons else []
             for raw_reason in sorted(errors.get(name, ())):
+                if raw_reason == "source contains no regular file" and inventory_unreadable:
+                    continue
                 clause = _public_problem_clause(raw_reason)
                 if clause is not None and clause not in clauses:
                     clauses.append(clause)
