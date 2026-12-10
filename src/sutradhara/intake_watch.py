@@ -12,6 +12,7 @@ import errno
 import fcntl
 import hashlib
 import logging
+import os
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -360,11 +361,18 @@ def _run_scan(
                 error=str(exc),
             )
         ]
-    for departed in state.held_verdicts.keys() - set(candidates):
+    present = {
+        candidate.path if isinstance(candidate, WatchEvent) else candidate
+        for candidate in candidates
+    }
+    for departed in state.held_verdicts.keys() - present:
         del state.held_verdicts[departed]
     for candidate in candidates:
-        events.append(
-            _process_candidate(
+        if isinstance(candidate, WatchEvent):
+            events.append(candidate)
+            continue
+        try:
+            event = _process_candidate(
                 candidate,
                 session_factory=session_factory,
                 settle_seconds=settle_seconds,
@@ -377,7 +385,25 @@ def _run_scan(
                 cloud_pool_id=cloud_pool_id,
                 state=state,
             )
-        )
+        except Exception as exc:
+            if is_transient_share_error(exc):
+                event = WatchEvent(
+                    event="intake-validation-retry",
+                    path=candidate,
+                    status="retry",
+                    reason="share-transient",
+                    error=str(exc),
+                )
+            else:
+                _remember_error(candidate, state)
+                event = WatchEvent(
+                    event="intake-error",
+                    path=candidate,
+                    status="error",
+                    reason=type(exc).__name__,
+                    error=str(exc),
+                )
+        events.append(event)
     return events
 
 
@@ -743,18 +769,42 @@ def _write_verification_failed(progress: _VerificationProgressWriter) -> None:
     progress.write("failed", *progress.numbers())
 
 
-def _candidate_dirs(landing_root: Path) -> list[Path]:
+def _candidate_dirs(landing_root: Path) -> list[Path | WatchEvent]:
+    """Keep child discovery failures in path order without losing their membership."""
+
     if landing_root.name.casefold().startswith(".adopt-"):
         raise ValueError("adoption staging cannot be a watch root")
     if not landing_root.exists():
         raise FileNotFoundError(landing_root)
     if (landing_root / "intake.json").exists():
         return [landing_root]
-    return sorted(
-        path
-        for path in landing_root.iterdir()
-        if path.is_dir() and not path.name.startswith(".") and (path / "intake.json").exists()
-    )
+    candidates: list[Path | WatchEvent] = []
+    for path in sorted(landing_root.iterdir()):
+        try:
+            if path.is_dir() and not path.name.startswith(".") and (path / "intake.json").exists():
+                candidates.append(path)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                candidates.append(
+                    WatchEvent(
+                        event="intake-validation-retry",
+                        path=path,
+                        status="retry",
+                        reason="share-transient",
+                        error=str(exc),
+                    )
+                )
+            else:
+                candidates.append(
+                    WatchEvent(
+                        event="intake-error",
+                        path=path,
+                        status="error",
+                        reason=type(exc).__name__,
+                        error=str(exc),
+                    )
+                )
+    return candidates
 
 
 def _has_terminal_marker(path: Path) -> bool:
@@ -804,15 +854,27 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
         PACKAGE_INDEX_NAME,
     ):
         _append_path_snapshot(entries, candidate / name, name)
+    data_root = candidate / DATA_DIR_NAME
+    payload_paths: dict[Path, str | None] = {data_root: None}
     for name in (DATA_DIR_NAME, "payload"):
         payload_root = candidate / name
-        if payload_root.exists():
-            for path in sorted(payload_root.rglob("*")):
-                _append_path_snapshot(entries, path, path.relative_to(candidate).as_posix())
-    data_root = candidate / DATA_DIR_NAME
-    _append_path_snapshot(entries, data_root, DATA_DIR_NAME)
-    if not data_root.exists():
-        _append_absent(entries, DATA_DIR_NAME)
+        try:
+            exists = payload_root.exists()
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise
+            payload_paths[payload_root] = "unreadable"
+        else:
+            if exists:
+                payload_paths.update(_snapshot_payload_paths(payload_root))
+            elif name == DATA_DIR_NAME:
+                _append_absent(entries, DATA_DIR_NAME)
+    for path, problem in sorted(payload_paths.items()):
+        relpath = path.relative_to(candidate).as_posix()
+        if problem is not None:
+            entries.append((relpath, problem, 0, 0))
+        else:
+            _append_path_snapshot(entries, path, relpath)
     manifest_path = candidate / MANIFEST_NAME
     try:
         manifest = read_manifest_sha256(manifest_path)
@@ -829,9 +891,46 @@ def _stability_snapshot(candidate: Path) -> tuple[tuple[str, str, int, int], ...
             except Exception:
                 entries.append((f"{DATA_DIR_NAME}/{relpath}", "unsafe", 0, 0))
                 continue
-            if not payload_path.exists():
-                _append_absent(entries, f"{DATA_DIR_NAME}/{relpath}")
+            try:
+                exists = payload_path.exists()
+            except OSError as exc:
+                if is_transient_share_error(exc):
+                    raise
+                entries.append((f"{DATA_DIR_NAME}/{relpath}", "unreadable", 0, 0))
+            else:
+                if not exists:
+                    _append_absent(entries, f"{DATA_DIR_NAME}/{relpath}")
     return tuple(sorted(entries))
+
+
+def _snapshot_payload_paths(payload_root: Path) -> dict[Path, str | None]:
+    """Walk lexical payload paths without following directory links or hiding denials."""
+
+    paths: dict[Path, str | None] = {}
+    pending = [payload_root]
+    while pending:
+        current = pending.pop()
+        try:
+            with os.scandir(current) as scan:
+                children = list(scan)
+        except OSError as exc:
+            if is_transient_share_error(exc):
+                raise
+            paths[current] = "unlistable"
+            continue
+        for child in children:
+            path = Path(child.path)
+            paths[path] = None
+            try:
+                is_directory = child.is_dir(follow_symlinks=False)
+            except OSError as exc:
+                if is_transient_share_error(exc):
+                    raise
+                paths[path] = "unreadable"
+            else:
+                if is_directory:
+                    pending.append(path)
+    return paths
 
 
 def _append_path_snapshot(
@@ -843,15 +942,21 @@ def _append_path_snapshot(
         stat_result = path.lstat()
     except OSError:
         return
-    if path.is_dir():
-        kind = "dir"
-        size = 0
-    elif path.is_file():
-        kind = "file"
-        size = stat_result.st_size
-    else:
-        kind = "other"
-        size = stat_result.st_size
+    try:
+        if path.is_dir():
+            kind = "dir"
+            size = 0
+        elif path.is_file():
+            kind = "file"
+            size = stat_result.st_size
+        else:
+            kind = "other"
+            size = stat_result.st_size
+    except OSError as exc:
+        if is_transient_share_error(exc):
+            raise
+        entries.append((relpath, "unreadable", 0, 0))
+        return
     entries.append((relpath, kind, size, stat_result.st_mtime_ns))
 
 
