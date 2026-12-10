@@ -843,6 +843,8 @@ def _inventory(
     pending = [source]
     source_device = _device(source)
     regular_count = 0
+    traversal_complete = True
+    saw_non_directory = False
 
     def bad(path: str, reason: str) -> None:
         errors.setdefault(path, set()).add(reason)
@@ -861,8 +863,10 @@ def _inventory(
                     for entry in scan:
                         entries.append(entry)
                 except OSError as exc:
+                    traversal_complete = False
                     bad(relative_dir, f"traversal error: {exc}")
         except OSError as exc:
+            traversal_complete = False
             bad(relative_dir, f"traversal error: {exc}")
             continue
         for entry in sorted(entries, key=lambda entry: entry.name):
@@ -889,15 +893,19 @@ def _inventory(
             try:
                 found = _lstat(path)
             except OSError as exc:
+                traversal_complete = False
                 bad(relative, f"stat error: {exc}")
                 continue
             kind = _kind(found)
+            if kind != "directory":
+                saw_non_directory = True
             names[relative] = (components, display, kind != "directory")
             rows.append((relative, kind, found.st_size, found.st_mtime_ns))
             if kind == "directory":
                 if _is_package_boundary(relative):
                     bad(relative, "native package directory")
                 if _device(path) != source_device:
+                    traversal_complete = False
                     bad(relative, "nested different-device directory")
                 else:
                     pending.append(path)
@@ -945,15 +953,12 @@ def _inventory(
         ]
         lines.append(f"{max(0, len(other_names) - 50)} additional offending paths")
         problem_reasons: dict[str, str] = {}
-        inventory_unreadable = any(
-            reason.startswith(("traversal error: ", "stat error: "))
-            for reasons in errors.values()
-            for reason in reasons
-        )
         for name in sorted(set(errors) | shared_paths):
             clauses = [name_reasons[name]] if name in name_reasons else []
             for raw_reason in sorted(errors.get(name, ())):
-                if raw_reason == "source contains no regular file" and inventory_unreadable:
+                if raw_reason == "source contains no regular file" and (
+                    not traversal_complete or saw_non_directory
+                ):
                     continue
                 clause = _public_problem_clause(raw_reason)
                 if clause is not None and clause not in clauses:

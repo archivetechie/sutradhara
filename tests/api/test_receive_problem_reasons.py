@@ -1,6 +1,7 @@
 """U4-S7: public per-item reasons survive incoming views and the real queue press."""
 
 import errno
+import os
 
 import pytest
 
@@ -155,3 +156,45 @@ def test_fr1_nested_mount_public_clause():
     assert adopt._public_problem_clause("nested different-device directory") == (
         "it is another drive or volume mounted inside the folder"
     )
+
+
+@pytest.mark.parametrize(
+    ("kind", "item", "reason"),
+    [
+        ("volume", "Disk", "it is another drive or volume mounted inside the folder"),
+        ("fifo", "pipe", "it is a special file, which the archive does not receive"),
+        ("symlink", "link", "it is a link or alias, which the archive does not receive"),
+    ],
+)
+def test_fr2_nonempty_or_skipped_source_has_no_empty_clause(
+    client, app, site, monkeypatch, kind, item, reason
+):
+    """Skipped contents and non-file entries must not be presented as an empty folder."""
+    (site.source / "clip.mov").unlink()
+    (site.source / "empty").rmdir()
+    path = site.source / item
+    if kind == "volume":
+        path.mkdir()
+        (path / "clip.mov").write_bytes(b"video")
+        real_device = adopt._device
+        monkeypatch.setattr(adopt, "_device", lambda p: -1 if p == path else real_device(p))
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.symlink_to("missing.mov")
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["code"] == "folder_contents"
+        assert body["problems"] == [".", item]
+        assert body["problem_count"] == 2
+        assert body["problem_reasons"] == [None, reason]
+
+
+def test_fr2_truly_empty_source_retains_empty_clause(client, app, site, monkeypatch):
+    """A complete traversal of an empty source keeps the existing public explanation."""
+    (site.source / "clip.mov").unlink()
+    (site.source / "empty").rmdir()
+    for body in _answers(client, app, site, monkeypatch):
+        assert body["code"] == "empty"
+        assert body["problems"] == ["."]
+        assert body["problem_count"] == 1
+        assert body["problem_reasons"] == ["the folder holds no files"]
