@@ -312,7 +312,7 @@ def test_abort_uses_current_state_after_stale_owned_snapshot(
     answer = _call(
         lambda: service._abort_intake(request.intake_id, context, refusal_detail=refusal_detail)
     )
-    if state == "aborted":
+    if state in {"aborted", "committing"}:
         assert answer.status == "aborted"
         assert service.progress_registry.snapshot(request.intake_id) is None
     else:
@@ -325,10 +325,152 @@ def test_abort_uses_current_state_after_stale_owned_snapshot(
             }[state],
         )
         assert service.progress_registry.snapshot(request.intake_id) == progress
-    assert _files(root) == before
+    if state == "committing":
+        assert not root.exists()
+    else:
+        assert _files(root) == before
     row = _row(service, request.intake_id)
-    assert (row.state if row else "missing") == state
-    assert _intent(service, request.intake_id) == "started"
-    assert _refusals(service, request.intake_id) == (
-        ["name_not_receivable"] if state == "aborted" and refusal_detail is not None else []
+    assert (row.state if row else "missing") == ("aborted" if state == "committing" else state)
+    assert _intent(service, request.intake_id) == (
+        "aborted" if state == "committing" else "started"
     )
+    assert _refusals(service, request.intake_id) == (
+        ["name_not_receivable"]
+        if state in {"aborted", "committing"} and refusal_detail is not None
+        else []
+    )
+
+
+@contextmanager
+def _fr1_commit_thread(receive, *releases):
+    """Surface each commit result and always release its bounded test barriers."""
+    service, context, request = receive
+    outcome = []
+
+    def commit():
+        try:
+            outcome.append(service.CommitIntake(request, context))
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=commit, daemon=True)
+    thread.start()
+    try:
+        yield thread, outcome
+    finally:
+        for release in releases:
+            release.set()
+        thread.join(60)
+        assert not thread.is_alive(), "FR1 commit did not finish after release"
+        assert len(outcome) == 1
+        print(f"FR1 commit thread outcome: {outcome[0]!r}")
+
+
+def _fr1_hold(entered, release):
+    entered.set()
+    assert release.wait(60), "FR1 commit hold timed out"
+
+
+def test_t6_requested_abort_is_honoured_after_commit_exception(receive, monkeypatch):
+    """The same assembly error escapes, but the pending abort releases the receive."""
+    service, _context, request = receive
+    entered, release = threading.Event(), threading.Event()
+    failure = OSError("FR1 assembly failure")
+
+    def fail_assembly(*_args, **_kwargs):
+        _fr1_hold(entered, release)
+        raise failure
+
+    monkeypatch.setattr(assembly, "assemble_committed_bag", fail_assembly)
+    with _fr1_commit_thread(receive, release) as (_thread, outcome):
+        assert entered.wait(60), f"assembly hold not reached: {outcome!r}"
+        _abort_while_held(receive)
+    assert outcome[0] is failure
+    print(f"after exception: state={_row(service, request.intake_id).state}")
+    _assert_aborted(receive)
+    assert _refusals(service, request.intake_id) == []
+
+
+def test_t7_requested_abort_is_honoured_after_missing_receipt(receive, monkeypatch):
+    """A refused abort followed by missing-file rollback must not request more uploads."""
+    service, _context, request = receive
+    ledger = service.config.landing_root / request.intake_id / "receive-receipts.jsonl"
+    lines = ledger.read_text().splitlines()
+    assert len(lines) == 2
+    ledger.write_text(lines[1] + "\n")
+    entered, release = threading.Event(), threading.Event()
+    rollback = service._rollback_to_streaming
+
+    def held_rollback(intake_id):
+        _fr1_hold(entered, release)
+        return rollback(intake_id)
+
+    monkeypatch.setattr(service, "_rollback_to_streaming", held_rollback)
+    with _fr1_commit_thread(receive, release) as (_thread, outcome):
+        assert entered.wait(60), f"rollback hold not reached: {outcome!r}"
+        _abort_while_held(receive)
+    print(f"after missing receipt: state={_row(service, request.intake_id).state}")
+    _assert_refused(outcome[0], "intake is aborted")
+    _assert_aborted(receive)
+    assert _refusals(service, request.intake_id) == []
+
+
+def test_t8_stranded_committing_receive_can_be_aborted(receive):
+    """A committing row without a running handler is recoverable by explicit abort."""
+    service, context, request = receive
+    with session_scope(service.config.engine) as session:
+        assert store.compare_and_set_state(
+            session, request.intake_id, expect="streaming", update="committing"
+        )
+    answer = _call(
+        lambda: service.AbortIntake(
+            intake_pb2.AbortIntakeRequest(intake_id=request.intake_id), context
+        )
+    )
+    print(f"stranded abort: answer={answer!r}, state={_row(service, request.intake_id).state}")
+    assert not isinstance(answer, BaseException), repr(answer)
+    assert answer.status == "aborted"
+    _assert_aborted(receive)
+    assert _refusals(service, request.intake_id) == []
+
+
+def test_t9_finishing_old_attempt_keeps_winning_retry_registered(receive, monkeypatch):
+    """Attempt A's final cleanup must not unregister B after B wins the next move."""
+    service, _context, request = receive
+    a_assembly, a_release = threading.Event(), threading.Event()
+    a_rolled_back, a_finish = threading.Event(), threading.Event()
+    b_assembly, b_release = threading.Event(), threading.Event()
+    real_assembly = assembly.assemble_committed_bag
+    real_rollback = service._rollback_to_streaming
+    assembly_calls = []
+    failure = OSError("FR1 attempt A failure")
+
+    def held_assembly(*args, **kwargs):
+        assembly_calls.append(threading.current_thread())
+        if len(assembly_calls) == 1:
+            _fr1_hold(a_assembly, a_release)
+            raise failure
+        _fr1_hold(b_assembly, b_release)
+        return real_assembly(*args, **kwargs)
+
+    def held_rollback(intake_id):
+        matched = real_rollback(intake_id)
+        _fr1_hold(a_rolled_back, a_finish)
+        return matched
+
+    monkeypatch.setattr(assembly, "assemble_committed_bag", held_assembly)
+    monkeypatch.setattr(service, "_rollback_to_streaming", held_rollback)
+    with _fr1_commit_thread(receive, a_release, a_finish) as (a_thread, a_outcome):
+        assert a_assembly.wait(60), f"A assembly hold not reached: {a_outcome!r}"
+        a_release.set()
+        assert a_rolled_back.wait(60), f"A rollback hold not reached: {a_outcome!r}"
+        assert _row(service, request.intake_id).state == "streaming"
+        with _fr1_commit_thread(receive, b_release) as (_b_thread, b_outcome):
+            assert b_assembly.wait(60), f"B assembly hold not reached: {b_outcome!r}"
+            assert _row(service, request.intake_id).state == "committing"
+            a_finish.set()
+            a_thread.join(60)
+            assert not a_thread.is_alive(), "A did not finish while B was held"
+            assert a_outcome == [failure]
+            _abort_while_held(receive)
+        _assert_whole_commit(receive, b_outcome[0])
