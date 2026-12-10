@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import shutil
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,10 +61,29 @@ def _deny_on_server(site, request, folder, *, discovery=False):
     """Prove this case's actual denial mode and always restore the export permissions."""
     exported = site.export / folder.relative_to(site.root)
     mode = stat.S_IMODE(exported.stat().st_mode)
+    pending = {folder / "intake.json"} if discovery else set(folder.iterdir())
     # Register before denial so assertion failures cannot strand an unreadable tree.
     request.addfinalizer(lambda: exported.chmod(mode))
     exported.chmod(0)
     try:
+        # Receive may have cached child attributes before the server-side denial.
+        # Expire those observations before checking the actual denial precondition.
+        deadline = time.monotonic() + 10
+        while pending:
+            for child in tuple(pending):
+                try:
+                    child.stat()
+                except PermissionError:
+                    pending.remove(child)
+            if not pending:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                pytest.fail(
+                    "child stat must raise PermissionError on the mount within 10 seconds: "
+                    + ", ".join(str(child) for child in sorted(pending))
+                )
+            time.sleep(min(0.25, remaining))
         if discovery:
             try:
                 (folder / "intake.json").exists()
