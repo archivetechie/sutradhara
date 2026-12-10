@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from sutradhara.api.console import (
     iso_utc,
     raise_console_error,
+    require_restore,
     require_view,
     sanitize_text,
 )
@@ -246,10 +247,7 @@ def _require_view(identity: Identity) -> Identity:
 
 
 def _require_restore(identity: Identity) -> Identity:
-    _require_view(identity)
-    if not identity.has_capability("can_restore"):
-        _raise(403, "forbidden", "your group doesn't permit this")
-    return identity
+    return require_restore(identity)
 
 
 def _parse_items(raw: Any, *, delivery_mode: str = "server_local") -> list[RestoreItemSpec]:

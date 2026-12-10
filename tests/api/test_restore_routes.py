@@ -108,6 +108,43 @@ def test_restore_post_requires_can_restore(
     assert can_restore.json()["request_id"]
 
 
+def test_restore_post_refuses_desk_without_writing_request(
+    api_engine: Engine,
+    tmp_path: Path,
+) -> None:
+    """The desk role cannot admit a restore even for an otherwise valid cart."""
+    root = tmp_path / "restore-root"
+    root.mkdir()
+    digest = hashlib.sha256(b"allowed").hexdigest()
+    _seed_asset(api_engine, bytes.fromhex(digest), privacy="none")
+    app = make_api_app(api_engine)
+    app.state.restore_config = RestoreConfig(
+        destinations={
+            "media-server": RestoreDestination(
+                id="media-server",
+                root=root,
+                label="Media server restore",
+                writable=True,
+            )
+        }
+    )
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/ui/restores",
+        headers=post_headers("operator"),
+        json={
+            "destination_id": "media-server",
+            "items": [{"content_sha256": digest, "artifactclass": "s-masters"}],
+        },
+    )
+
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"]["error"] == "forbidden"
+    with session_scope(api_engine) as session:
+        assert list(session.scalars(select(RestoreRequest))) == []
+
+
 def test_agent_restore_admission_binds_receiver_and_does_not_submit_local_job(
     api_engine: Engine,
     tmp_path: Path,
