@@ -1385,9 +1385,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     (refused_source / "back\\slash.bin").write_bytes(b"back")
     refused_landing = tmp_path / "refused-landing"
     with pytest.raises(ReceiveError) as caught:
-        receive_source(
-            refused_source, landing=refused_landing, source_kind="card", operator="op"
-        )
+        receive_source(refused_source, landing=refused_landing, source_kind="card", operator="op")
     assert str(caught.value) == (
         r'cannot receive "back\\slash.bin": the name "back\\slash.bin" '
         r'contains "\", which Windows does not allow in a name'
