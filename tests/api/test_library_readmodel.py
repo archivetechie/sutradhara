@@ -246,7 +246,7 @@ def test_library_tapes_grouping_opacity_admin_shaping_and_offsite_match(
     assert admin.status_code == 200
     viewer_body = viewer.json()
     admin_body = admin.json()
-    assert set(viewer_body) == {"total", "truncated", "tapes"}
+    assert set(viewer_body) == {"total", "truncated", "tapes", "counts"}
     assert viewer_body["total"] == 2
     assert viewer_body["truncated"] is False
     assert all(set(row) == TAPE_KEYS for row in viewer_body["tapes"])
