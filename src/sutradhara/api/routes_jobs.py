@@ -45,6 +45,9 @@ def get_jobs(
     kind_filter = _optional_nonempty(kind)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
+        # pysqlite SELECTs need an explicit transaction to share a read snapshot.
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN")
         total = func.count().over().label("total")
         query = select(Job, total).order_by(Job.created_at.desc(), Job.id.desc()).limit(page_limit)
         if state_filter is not None:

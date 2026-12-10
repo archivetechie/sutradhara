@@ -13,7 +13,9 @@ from collections import Counter
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, event
+from sqlalchemy.orm import Session
 
+from sutradhara.api import routes_jobs
 from sutradhara.catalog.models import OffsiteConfirmation
 from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import BackendKind, CopyHealth
@@ -186,3 +188,53 @@ def test_empty_job_status_counts(api_engine: Engine) -> None:
     body = response.json()
     assert body["total"] == 0
     assert body["status_counts"] == {status.value: 0 for status in JobStatus}
+
+
+def test_job_counts_share_page_snapshot_during_concurrent_insert(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A writer between the page and count reads cannot change that answer's snapshot."""
+    with api_engine.connect() as connection:
+        assert connection.exec_driver_sql("PRAGMA journal_mode").scalar_one() == "wal"
+    with session_scope(api_engine) as session:
+        _add_job(session, kind="verify", status=JobStatus.PENDING)
+    client = TestClient(make_api_app(api_engine))
+    original_counts = routes_jobs._job_status_counts
+    committed_ids: list[int] = []
+
+    def counts_after_commit(
+        session: Session, *, state_filter: str | None, kind_filter: str | None
+    ) -> dict[str, int]:
+        with session_scope(api_engine) as writer:
+            # Both sessions hold connections at once; this must be another SQLite reader/writer.
+            assert (
+                writer.connection().connection.driver_connection
+                is not session.connection().connection.driver_connection
+            )
+            job = _add_job(writer, kind="verify", status=JobStatus.RUNNING)
+        committed_ids.append(job.id)
+        return original_counts(session, state_filter=state_filter, kind_filter=kind_filter)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routes_jobs, "_job_status_counts", counts_after_commit)
+        response = client.get("/api/ui/jobs?kind=verify&limit=200", headers=auth_headers("viewer"))
+
+    assert response.status_code == 200
+    assert len(committed_ids) == 1
+    body = response.json()
+    assert body["truncated"] is False
+    assert sum(body["status_counts"].values()) == body["total"]
+    assert body["total"] == len(body["jobs"]) == 1
+    assert body["status_counts"]["running"] == sum(
+        row["status"] == "running" for row in body["jobs"]
+    )
+    assert [row["status"] for row in body["jobs"]] == ["pending"]
+
+    # The committed write is visible after the first answer's snapshot ends.
+    following = client.get("/api/ui/jobs?kind=verify&limit=200", headers=auth_headers("viewer"))
+    assert following.status_code == 200
+    next_body = following.json()
+    assert next_body["total"] == len(next_body["jobs"]) == 2
+    assert sum(next_body["status_counts"].values()) == 2
+    assert next_body["status_counts"]["running"] == 1
+    assert committed_ids[0] in {row["id"] for row in next_body["jobs"]}
