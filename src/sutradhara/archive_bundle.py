@@ -16,6 +16,8 @@ import hashlib
 import os
 import re
 import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -56,6 +58,39 @@ from sutradhara_receive.member_name import escape_path_name, escape_path_text
 # A share server limits open files per client (16,384 by Samba's default);
 # 8,000 leaves room for other files open on the same share.
 BUNDLE_MEMBER_LIMIT = 8_000
+_MEMBER_BATCH = "sutradhara.enqueue.member_batch"
+
+
+@dataclass
+class _MemberBatch:
+    """Checks reusable only during one locked scan_enqueue_batch member loop."""
+
+    missing: set[tuple[str, str]]
+    checked_groups: set[tuple[str, str]] = field(default_factory=set)
+
+
+@contextlib.contextmanager
+def _member_batch_scope(session: Session, missing: set[tuple[str, str]]) -> Iterator[None]:
+    """Discard policy checks and unused name proofs on every exit, including errors."""
+    previous = session.info.get(_MEMBER_BATCH)
+    session.info[_MEMBER_BATCH] = _MemberBatch(missing=set(missing))
+    try:
+        yield
+    finally:
+        if previous is None:
+            session.info.pop(_MEMBER_BATCH, None)
+        else:
+            session.info[_MEMBER_BATCH] = previous
+
+
+def _consume_missing_name(session: Session, artifactclass: str, member_path: str) -> bool:
+    """Spend the locked proof before insertion; a savepoint retry cannot restore it."""
+    batch: _MemberBatch | None = session.info.get(_MEMBER_BATCH)
+    key = (artifactclass, member_path)
+    if batch is None or key not in batch.missing:
+        return False
+    batch.missing.remove(key)
+    return True
 
 
 class ArchiveBundleError(Exception):
@@ -544,23 +579,30 @@ def _append(
         and policy.handover_team_root is not None
         and policy.handover_name_rule is not None
     )
-    member_policies = session.execute(
-        select(
-            ArtifactClassPolicyRecord.handover_team_root,
-            ArtifactClassPolicyRecord.handover_name_rule,
-        )
-        .select_from(BundleMember)
-        .join(Bundle, Bundle.id == BundleMember.bundle_id)
-        .outerjoin(
-            ArtifactClassPolicyRecord,
-            ArtifactClassPolicyRecord.artifactclass == BundleMember.artifactclass,
-        )
-        .where(Bundle.bundle_group == bundle.bundle_group, Bundle.status == "open")
-        .distinct()
-    ).all()
-    configured = {root is not None and rule is not None for root, rule in member_policies}
-    if configured and (paired != all(configured) or len(configured) != 1):
-        raise BundleStateError("hand-over bundle group contains a class without the policy pair")
+    batch: _MemberBatch | None = session.info.get(_MEMBER_BATCH)
+    policy_key = (bundle.bundle_group, artifactclass)
+    if batch is None or policy_key not in batch.checked_groups:
+        member_policies = session.execute(
+            select(
+                ArtifactClassPolicyRecord.handover_team_root,
+                ArtifactClassPolicyRecord.handover_name_rule,
+            )
+            .select_from(BundleMember)
+            .join(Bundle, Bundle.id == BundleMember.bundle_id)
+            .outerjoin(
+                ArtifactClassPolicyRecord,
+                ArtifactClassPolicyRecord.artifactclass == BundleMember.artifactclass,
+            )
+            .where(Bundle.bundle_group == bundle.bundle_group, Bundle.status == "open")
+            .distinct()
+        ).all()
+        configured = {root is not None and rule is not None for root, rule in member_policies}
+        if configured and (paired != all(configured) or len(configured) != 1):
+            raise BundleStateError(
+                "hand-over bundle group contains a class without the policy pair"
+            )
+        if batch is not None:
+            batch.checked_groups.add(policy_key)
     member, created = add_bundle_member(
         session,
         bundle=bundle,
@@ -966,18 +1008,20 @@ def add_bundle_member(
             is not None
         )
         if obligated:
-            occupants = list(
-                session.scalars(
-                    select(BundleMember)
-                    .join(Bundle, Bundle.id == BundleMember.bundle_id)
-                    .where(
-                        Bundle.status != "void",
-                        BundleMember.artifactclass == artifactclass,
-                        BundleMember.member_path == member_path,
+            occupants = []
+            if not _consume_missing_name(session, artifactclass, member_path):
+                occupants = list(
+                    session.scalars(
+                        select(BundleMember)
+                        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+                        .where(
+                            Bundle.status != "void",
+                            BundleMember.artifactclass == artifactclass,
+                            BundleMember.member_path == member_path,
+                        )
+                        .execution_options(populate_existing=True)
                     )
-                    .execution_options(populate_existing=True)
                 )
-            )
             for occupant in occupants:
                 recorded_id = (occupant.source_metadata or {}).get("ingest_item_id")
                 if (
