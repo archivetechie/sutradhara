@@ -29,16 +29,20 @@ Verdicts recorded here:
 from __future__ import annotations
 
 import json
+import logging
 import stat
 import unicodedata
-from dataclasses import dataclass
+from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from sqlalchemy import and_, exists, func, or_, select, true, update
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_bundle import MemberNamingError, record_exclusion
+from sutradhara.archive_bundle import MemberNamingError, _member_batch_scope, record_exclusion
 from sutradhara.archive_fanout import (
     ConformanceScan,
     _normalized_rem_scan_report,
@@ -47,12 +51,14 @@ from sutradhara.archive_fanout import (
 from sutradhara.artifactclass_policy import get_artifactclass_policy
 from sutradhara.catalog.models import (
     ArtifactClassPolicyRecord,
+    ArtifactClassPool,
     AssetDerivation,
     Bundle,
     BundleMember,
     ExclusionRecord,
     IngestItem,
     Intake,
+    Pool,
 )
 from sutradhara.catalog.types import IntakeStatus, RetentionState
 from sutradhara.occurrence import obligated_member_name
@@ -64,6 +70,274 @@ from sutradhara_receive.member_name import escape_member_name, unescape_member_n
 BLOB_FUNNEL = "cloud-blob"
 _EXCLUDE_REASON = "exclude-rule"
 _BLOB_REASON = "blob-rule"
+_LOGGER = logging.getLogger(__name__)
+_PREPARED_VISITS = "sutradhara.held_enqueue.prepared_visits"
+_PREPARED_SCAN = "sutradhara.held_enqueue.prepared_scan"
+_MISSING_NAMES = "sutradhara.enqueue.missing_names"
+_HELD_CHUNKS = "sutradhara.held_enqueue.chunks"
+# Engineering time bound leaves room for tags and commit below SQLite's 30 s busy timeout.
+_CHUNK_SECONDS = 5.0
+# Engineering count bound also limits a fast writer's uninterrupted member work.
+_CHUNK_MEMBERS = 1000
+
+
+@dataclass
+class _HeldChunks:
+    """Detached visit inputs and remaining work; installed only by the held driver."""
+
+    intake: Intake
+    delivery_values: tuple[str | None, str | None, str | None]
+    started: float
+    added: int = 0
+    configuration: list[list[tuple[Any, ...]]] | None = None
+    originals: dict[int, tuple[Any, ...]] = field(default_factory=dict)
+    pending: dict[int, tuple[str, EnqueueItem]] = field(default_factory=dict)
+
+
+class _ChunkChanged(Exception):
+    """A fresh catalogue read ended this visit without a refusal."""
+
+
+def _chunk_configuration(session: Session) -> list[list[tuple[Any, ...]]]:
+    """Read every configuration column without refreshing caller-held ORM objects."""
+    return [
+        [
+            deepcopy(tuple(row))
+            for row in session.execute(select(*table.c).order_by(*table.primary_key))
+        ]
+        for table in (
+            ArtifactClassPolicyRecord.__table__,
+            ArtifactClassPool.__table__,
+            Pool.__table__,
+        )
+    ]
+
+
+def _recheck_chunk(session: Session, chunks: _HeldChunks, intake: Intake | None) -> None:
+    """Re-prove delivery, configuration, originals, then occupants under the new lock."""
+    if (
+        intake is None
+        or intake.status != IntakeStatus.REGISTERED
+        or intake.retention_state != RetentionState.HELD
+        or intake.handover_team_root is None
+        or (intake.handover_team_root, intake.manifest_path, intake.manifest_digest)
+        != chunks.delivery_values
+    ):
+        raise _ChunkChanged("(a) delivery")
+    chunks.intake = intake
+    if _chunk_configuration(session) != chunks.configuration:
+        raise _ChunkChanged("(b) configuration")
+    originals = {
+        row[0]: tuple(row[1:])
+        for row in session.execute(
+            select(
+                IngestItem.id,
+                IngestItem.artifactclass,
+                IngestItem.logical_asset_hash,
+                IngestItem.size_bytes,
+                IngestItem.as_received_path,
+                IngestItem.item_metadata,
+            ).where(
+                IngestItem.intake_id == intake.intake_id,
+                ~exists().where(AssetDerivation.derived_item_id == IngestItem.id),
+            )
+        )
+    }
+    if originals.keys() != chunks.originals.keys() or any(
+        originals[item_id] != chunks.originals[item_id] for item_id in chunks.pending
+    ):
+        raise _ChunkChanged("(c) originals")
+    candidates = [
+        [
+            intake.intake_id,
+            artifactclass,
+            item.stored_archive_path,
+            item.logical_asset_hash.hex().upper(),
+            item_id,
+        ]
+        for item_id, (artifactclass, item) in chunks.pending.items()
+    ]
+    missing = set()
+    for _, artifactclass, name, occupant_id in _unoccupied_originals(session, candidates):
+        if occupant_id is not None:
+            raise MemberNamingError(f"conflicting original occupant for {name!r}")
+        missing.add((artifactclass, name))
+    chunks.pending = {
+        item_id: (artifactclass, item)
+        for item_id, (artifactclass, item) in chunks.pending.items()
+        if (artifactclass, item.stored_archive_path) in missing
+    }
+
+
+def _commit_chunk(session: Session, chunks: _HeldChunks) -> set[tuple[str, str]]:
+    """Publish tags with the prefix, reacquire, then return fresh one-use name proofs."""
+    from sutradhara.delivery_bag import _append_delivery_tags
+
+    identifier = chunks.intake.intake_id
+    _append_delivery_tags(session, chunks.intake)
+    session.commit()
+    chunks.started = monotonic()
+    intake = _refresh_delivery(session, identifier)
+    _recheck_chunk(session, chunks, intake)
+    chunks.added = 0
+    return {
+        (artifactclass, item.stored_archive_path) for artifactclass, item in chunks.pending.values()
+    }
+
+
+@dataclass
+class _PreparedVisit:
+    """One speculative visit; results are consumed only at their original operation."""
+
+    root_inputs: tuple[str | None, bool] | None = None
+    root_result: Path | Exception | None = None
+    scan_inputs: tuple[str, Path, str | None, str | Path | None] | None = None
+    scan_result: dict[str, Any] | Exception | None = None
+    root_used: bool = False
+    scan_used: bool = False
+    scan_started: bool = False
+    locked_scan: bool = False
+    reasons: set[str] = field(default_factory=set)
+
+
+def _resolve_scan_root(intake_id: str, manifest_path: str | None, obligated: bool) -> Path:
+    """Resolve and check the root, retaining the original errors and their order."""
+    if not manifest_path:
+        raise ArchiveEnqueueError(
+            f"intake {intake_id!r} has no manifest_path; cannot derive the scan root"
+        )
+    raw_scan_root = Path(manifest_path).parent / "data"
+    try:
+        scan_root = raw_scan_root.resolve(strict=obligated)
+        directory = stat.S_ISDIR(scan_root.stat().st_mode) if obligated else scan_root.is_dir()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        # Preserve the full legacy display path, including resolved aliases,
+        # for missing/non-directory roots. Other I/O faults must stop the pass.
+        scan_root = _missing_root_display(raw_scan_root) if obligated else raw_scan_root.resolve()
+        raise ArchiveEnqueueError(
+            f"intake {intake_id!r} scan root is missing: {scan_root}"
+        ) from exc
+    if not directory:
+        raise ArchiveEnqueueError(f"intake {intake_id!r} scan root is missing: {scan_root}")
+    return scan_root
+
+
+def _prepare_held_visit(session: Session, intake_id: str) -> _PreparedVisit:
+    """Read columns only, then speculate on root resolution and the first class scan.
+
+    The held loop exhausts its selection and has fresh-session production
+    callers. Direct intake/batch callers may own read cursors and never enter
+    here. Never flush, commit or roll back caller work to permit preparation.
+    """
+    prepared = _PreparedVisit()
+    if session.new or session.dirty or session.deleted:
+        prepared.reasons.add("preparation skipped: pending session work")
+        return prepared
+    driver = session.connection().connection.driver_connection
+    if driver is None or driver.in_transaction:
+        prepared.reasons.add("preparation skipped: driver transaction")
+        return prepared
+    try:
+        row = session.execute(
+            select(Intake.manifest_path, Intake.handover_team_root).where(
+                Intake.intake_id == intake_id
+            )
+        ).one_or_none()
+    except Exception as exc:
+        prepared.reasons.add(f"preparation read miss: intake ({type(exc).__name__})")
+        return prepared
+    if row is None:
+        prepared.reasons.add("preparation read miss: intake")
+        return prepared
+    manifest_path, team_root = row
+    obligated = team_root is not None
+    prepared.root_inputs = (manifest_path, obligated)
+    try:
+        root = _resolve_scan_root(intake_id, manifest_path, obligated)
+    except Exception as exc:
+        prepared.root_result = exc
+        return prepared
+    prepared.root_result = root
+    try:
+        classes = session.scalars(
+            select(IngestItem.artifactclass)
+            .where(
+                IngestItem.intake_id == intake_id,
+                ~exists().where(AssetDerivation.derived_item_id == IngestItem.id)
+                if obligated
+                else true(),
+            )
+            .distinct()
+            .order_by(IngestItem.artifactclass)
+        ).all()
+    except Exception as exc:
+        prepared.reasons.add(f"preparation read miss: originals classes ({type(exc).__name__})")
+        return prepared
+    if not classes:
+        prepared.reasons.add("preparation read miss: originals classes")
+        return prepared
+    artifactclass = classes[0]
+    try:
+        policy = session.execute(
+            select(ArtifactClassPolicyRecord.ruleset).where(
+                ArtifactClassPolicyRecord.artifactclass == artifactclass
+            )
+        ).one_or_none()
+    except Exception as exc:
+        prepared.reasons.add(f"preparation read miss: ruleset ({type(exc).__name__})")
+        return prepared
+    if policy is None:
+        prepared.reasons.add("preparation read miss: ruleset")
+        return prepared
+    ruleset = policy[0]
+    # enqueue_held_deliveries has no rem_bin argument; its call uses the default.
+    prepared.scan_inputs = (artifactclass, root, ruleset, None)
+    try:
+        prepared.scan_result = run_rem_archive_scan(
+            inputs=[root], ruleset=ruleset or None, rem_bin=None, failure_label="rem archive scan"
+        )
+    except Exception as exc:
+        prepared.scan_result = exc
+    return prepared
+
+
+def _visit_scan(
+    session: Session,
+    artifactclass: str,
+    root: Path,
+    ruleset: str | None,
+    rem_bin: str | Path | None,
+) -> dict[str, Any]:
+    """Consume only the visit's first scan when all recorded inputs still match."""
+    prepared: _PreparedVisit | None = session.info.get(_PREPARED_SCAN)
+    if prepared is not None:
+        inputs = (artifactclass, root, ruleset, rem_bin)
+        first = not prepared.scan_started
+        prepared.scan_started = True
+        if first and inputs == prepared.scan_inputs:
+            prepared.scan_used = True
+            if isinstance(prepared.scan_result, Exception):
+                raise prepared.scan_result
+            if prepared.scan_result is None:  # pragma: no cover - invariant
+                raise RuntimeError("expected a prepared scan result")
+            return prepared.scan_result
+        prepared.locked_scan = True
+        if not first:
+            prepared.reasons.add(f"later class scan under lock: {artifactclass}")
+        elif prepared.scan_inputs is not None:
+            for name, old, current in zip(
+                ("class", "scan_root", "ruleset", "rem_bin"),
+                prepared.scan_inputs,
+                inputs,
+                strict=True,
+            ):
+                if old != current:
+                    prepared.reasons.add(f"{name} differed")
+        else:
+            prepared.reasons.add("scan under lock: no prepared scan")
+    return run_rem_archive_scan(
+        inputs=[root], ruleset=ruleset or None, rem_bin=rem_bin, failure_label="rem archive scan"
+    )
 
 
 class ArchiveEnqueueError(Exception):
@@ -151,12 +425,7 @@ def scan_enqueue_batch(
         raise ArchiveEnqueueError(f"scan root is not a directory: {root}")
     if not items:
         raise ArchiveEnqueueError(f"enqueue batch for {artifactclass!r} under {root} has no items")
-    report = run_rem_archive_scan(
-        inputs=[root],
-        ruleset=policy.ruleset or None,
-        rem_bin=rem_bin,
-        failure_label="rem archive scan",
-    )
+    report = _visit_scan(session, artifactclass, root, policy.ruleset, rem_bin)
     scan = _scan_from_json(_normalized_rem_scan_report(report))
     if policy.expect == "compliant" and scan.has_deviations:
         # Refuse before anything lands. Holding the group accumulator would
@@ -190,44 +459,67 @@ def scan_enqueue_batch(
     skip_prefixes = excluded_prefixes + blob_prefixes
 
     enqueued: list[EnqueuedMember] = []
-    for item in items:
-        if any(_prefix_covers(prefix, rule_paths[id(item)]) for prefix in skip_prefixes):
-            continue
-        staged = stage_and_enqueue_artifact(
-            session,
-            artifactclass=artifactclass,
-            policy=policy,
-            source_path=item.source_path,
-            staging_root=staging_root,
-            # The stored name, which is the scan-relative path unless the
-            # caller explicitly overrode it. Rule matching uses rule_paths;
-            # the canonical metadata below retains the registered spelling.
-            member_path=item.stored_archive_path,
-            registered_sha256=item.logical_asset_hash if item.ingest_item_id is not None else None,
-            registered_size_bytes=item.size_bytes if item.ingest_item_id is not None else None,
-            source_metadata=(
-                {
-                    "as_received_path": item.as_received_path,
-                    "received_member_path": item.member_path,
-                    "ingest_item_id": item.ingest_item_id,
-                }
+    # Only intake's locked _missing_originals can supply these one-use proofs.
+    missing = session.info.pop(_MISSING_NAMES, set())
+    chunks: _HeldChunks | None = session.info.get(_HELD_CHUNKS)
+    with ExitStack() as scopes:
+        scopes.enter_context(_member_batch_scope(session, missing))
+        for item in items:
+            if chunks is not None:
+                if item.ingest_item_id not in chunks.pending:
+                    continue
+                if chunks.configuration is None:
+                    chunks.configuration = _chunk_configuration(session)
+                chunks.pending.pop(item.ingest_item_id)
+            if any(_prefix_covers(prefix, rule_paths[id(item)]) for prefix in skip_prefixes):
+                continue
+            staged = stage_and_enqueue_artifact(
+                session,
+                artifactclass=artifactclass,
+                policy=policy,
+                source_path=item.source_path,
+                staging_root=staging_root,
+                # The stored name, which is the scan-relative path unless the
+                # caller explicitly overrode it. Rule matching uses rule_paths;
+                # the canonical metadata below retains the registered spelling.
+                member_path=item.stored_archive_path,
+                registered_sha256=item.logical_asset_hash
                 if item.ingest_item_id is not None
-                else None
-            ),
-        )
-        if staged.logical_sha256 != item.logical_asset_hash:
-            raise ArchiveEnqueueError(
-                f"source {item.source_path} hashes to {staged.logical_sha256.hex()}, "
-                f"expected {item.logical_asset_hash.hex()}"
+                else None,
+                registered_size_bytes=item.size_bytes if item.ingest_item_id is not None else None,
+                source_metadata=(
+                    {
+                        "as_received_path": item.as_received_path,
+                        "received_member_path": item.member_path,
+                        "ingest_item_id": item.ingest_item_id,
+                    }
+                    if item.ingest_item_id is not None
+                    else None
+                ),
             )
-        if staged.bundle_id is None:  # pragma: no cover - enqueue always routes
-            raise ArchiveEnqueueError(f"staging did not report a bundle for {item.member_path!r}")
-        enqueued.append(
-            EnqueuedMember(
-                member_path=staged.stored_member_path,
-                bundle_id=staged.bundle_id,
+            if staged.logical_sha256 != item.logical_asset_hash:
+                raise ArchiveEnqueueError(
+                    f"source {item.source_path} hashes to {staged.logical_sha256.hex()}, "
+                    f"expected {item.logical_asset_hash.hex()}"
+                )
+            if staged.bundle_id is None:  # pragma: no cover - enqueue always routes
+                raise ArchiveEnqueueError(
+                    f"staging did not report a bundle for {item.member_path!r}"
+                )
+            enqueued.append(
+                EnqueuedMember(
+                    member_path=staged.stored_member_path,
+                    bundle_id=staged.bundle_id,
+                )
             )
-        )
+            if chunks is not None:
+                chunks.added += 1
+                if chunks.pending and (
+                    chunks.added >= _CHUNK_MEMBERS or monotonic() - chunks.started >= _CHUNK_SECONDS
+                ):
+                    scopes.close()
+                    missing = _commit_chunk(session, chunks)
+                    scopes.enter_context(_member_batch_scope(session, missing))
     return BatchEnqueueResult(
         artifactclass=artifactclass,
         scan_root=root,
@@ -250,6 +542,7 @@ def enqueue_intake_batch(
     Intake.manifest_path.parent/"data")`` — the same root shape the
     submission path derives (``archive_submission._source_root``).
     """
+    prepared: _PreparedVisit | None = session.info.get(_PREPARED_VISITS, {}).pop(intake_id, None)
     intake = _refresh_delivery(session, intake_id)
     if intake is None:
         raise ArchiveEnqueueError(f"no intake {intake_id!r}")
@@ -260,23 +553,22 @@ def enqueue_intake_batch(
     obligated = intake.handover_team_root is not None
     if obligated:
         _validate_delivery_id(intake_id)
-    if not intake.manifest_path:
-        raise ArchiveEnqueueError(
-            f"intake {intake_id!r} has no manifest_path; cannot derive the scan root"
-        )
-    raw_scan_root = Path(intake.manifest_path).parent / "data"
-    try:
-        scan_root = raw_scan_root.resolve(strict=obligated)
-        directory = stat.S_ISDIR(scan_root.stat().st_mode) if obligated else scan_root.is_dir()
-    except (FileNotFoundError, NotADirectoryError) as exc:
-        # Preserve the full legacy display path, including resolved aliases,
-        # for missing/non-directory roots. Other I/O faults must stop the pass.
-        scan_root = _missing_root_display(raw_scan_root) if obligated else raw_scan_root.resolve()
-        raise ArchiveEnqueueError(
-            f"intake {intake_id!r} scan root is missing: {scan_root}"
-        ) from exc
-    if not directory:
-        raise ArchiveEnqueueError(f"intake {intake_id!r} scan root is missing: {scan_root}")
+    root_inputs = (intake.manifest_path, obligated)
+    if prepared is not None and prepared.root_inputs == root_inputs:
+        prepared.root_used = True
+        if isinstance(prepared.root_result, Exception):
+            raise prepared.root_result
+        if prepared.root_result is None:  # pragma: no cover - invariant
+            raise RuntimeError("expected a prepared scan root")
+        scan_root = prepared.root_result
+    else:
+        if prepared is not None and prepared.root_inputs is not None:
+            for name, old, current in zip(
+                ("manifest_path", "obligated"), prepared.root_inputs, root_inputs, strict=True
+            ):
+                if old != current:
+                    prepared.reasons.add(f"{name} differed")
+        scan_root = _resolve_scan_root(intake_id, intake.manifest_path, obligated)
     resolved_staging = (
         Path(staging_root) if staging_root is not None else scan_root.parent / ".sutradhara-stage"
     )
@@ -322,21 +614,65 @@ def enqueue_intake_batch(
         # All sources have been checked before the first scan, even when the
         # invalid original is in a later class or already has an occupant.
         items_by_class = _missing_originals(session, items_by_class)
+    chunks: _HeldChunks | None = session.info.get(_HELD_CHUNKS)
+    if chunks is not None:
+        chunks.originals = {
+            item.id: deepcopy(
+                (
+                    item.artifactclass,
+                    item.logical_asset_hash,
+                    item.size_bytes,
+                    item.as_received_path,
+                    item.item_metadata,
+                )
+            )
+            for item in originals
+        }
+        chunks.pending = {
+            item.ingest_item_id: (artifactclass, item)
+            for artifactclass, items in items_by_class.items()
+            for item in items
+            if item.ingest_item_id is not None
+        }
     for artifactclass in sorted(items_by_class):
+        if chunks is not None:
+            items_by_class[artifactclass] = [
+                item
+                for item in items_by_class[artifactclass]
+                if item.ingest_item_id in chunks.pending
+            ]
         if not items_by_class[artifactclass]:
             continue
         policy = get_artifactclass_policy(session, artifactclass)
-        results.append(
-            scan_enqueue_batch(
-                session,
-                artifactclass=artifactclass,
-                policy=policy,
-                scan_root=scan_root,
-                items=items_by_class[artifactclass],
-                staging_root=resolved_staging,
-                rem_bin=rem_bin,
+        previous_missing = session.info.get(_MISSING_NAMES)
+        if obligated:
+            session.info[_MISSING_NAMES] = {
+                (artifactclass, item.stored_archive_path) for item in items_by_class[artifactclass]
+            }
+        previous = session.info.get(_PREPARED_SCAN)
+        if prepared is not None:
+            session.info[_PREPARED_SCAN] = prepared
+        try:
+            results.append(
+                scan_enqueue_batch(
+                    session,
+                    artifactclass=artifactclass,
+                    policy=policy,
+                    scan_root=scan_root,
+                    items=items_by_class[artifactclass],
+                    staging_root=resolved_staging,
+                    rem_bin=rem_bin,
+                )
             )
-        )
+        finally:
+            if previous_missing is None:
+                session.info.pop(_MISSING_NAMES, None)
+            else:
+                session.info[_MISSING_NAMES] = previous_missing
+            if previous is None:
+                session.info.pop(_PREPARED_SCAN, None)
+            else:
+                session.info[_PREPARED_SCAN] = previous
     if obligated:
         # Every open bundle holding one of the delivery's originals also holds
         # its BagIt tag files. Imported here: delivery_bag imports this module.
@@ -578,41 +914,82 @@ def _held_delivery_selection(session: Session) -> list[str]:
 
 
 def enqueue_held_deliveries(session: Session) -> list[str]:
-    """Visit held obligated deliveries with missing/conflicting originals atomically."""
-    selected = _held_delivery_selection(session)
-    visited: list[str] = []
-    refused: list[str] = []
-    for identifier in selected:
-        try:
-            intake = _refresh_delivery(session, identifier)
-            if (
-                intake is None
-                or intake.status != IntakeStatus.REGISTERED
-                or intake.retention_state != RetentionState.HELD
-                or intake.handover_team_root is None
-            ):
+    """Visit held obligated deliveries, publishing tagged prefixes in bounded chunks."""
+    fallback_visits = 0
+    try:
+        selected = _held_delivery_selection(session)
+        visited: list[str] = []
+        refused: list[str] = []
+        for identifier in selected:
+            prepared = _prepare_held_visit(session, identifier)
+            session.info[_PREPARED_VISITS] = {identifier: prepared}
+            try:
+                started = monotonic()
+                intake = _refresh_delivery(session, identifier)
+                if (
+                    intake is None
+                    or intake.status != IntakeStatus.REGISTERED
+                    or intake.retention_state != RetentionState.HELD
+                    or intake.handover_team_root is None
+                ):
+                    prepared.reasons.add("ineligible")
+                    session.rollback()
+                    continue
+                session.info[_HELD_CHUNKS] = _HeldChunks(
+                    intake=intake,
+                    delivery_values=(
+                        intake.handover_team_root,
+                        intake.manifest_path,
+                        intake.manifest_digest,
+                    ),
+                    started=started,
+                )
+                enqueue_intake_batch(session, intake_id=identifier)
+                session.commit()
+                visited.append(identifier)
+            except _ChunkChanged as exc:
                 session.rollback()
-                continue
-            enqueue_intake_batch(session, intake_id=identifier)
-            session.commit()
-            visited.append(identifier)
-        except StagingHeld:
-            session.commit()
-            raise
-        except (ArchiveEnqueueError, MemberNamingError) as exc:
-            session.rollback()
-            reason = (
-                json.dumps(exc.summary, sort_keys=True)
-                if isinstance(exc, BatchScanHeld)
-                else str(exc)
-            )
-            refused.append(f"{identifier!r}: {reason}")
-        except Exception:
-            session.rollback()
-            raise
-    if refused:
-        raise ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
-    return visited
+                _LOGGER.info("held enqueue changed intake_id=%s check=%s", identifier, exc)
+            except StagingHeld:
+                prepared.reasons.add("earlier StagingHeld")
+                session.commit()
+                raise
+            except (ArchiveEnqueueError, MemberNamingError) as exc:
+                prepared.reasons.add(f"exception: {type(exc).__name__}")
+                session.rollback()
+                reason = (
+                    json.dumps(exc.summary, sort_keys=True)
+                    if isinstance(exc, BatchScanHeld)
+                    else str(exc)
+                )
+                refused.append(f"{identifier!r}: {reason}")
+            except Exception as exc:
+                prepared.reasons.add(f"exception: {type(exc).__name__}")
+                session.rollback()
+                raise
+            finally:
+                session.info.pop(_HELD_CHUNKS, None)
+                session.info.pop(_PREPARED_VISITS, None)
+                unused_root = prepared.root_inputs is not None and not prepared.root_used
+                unused_scan = prepared.scan_inputs is not None and not prepared.scan_used
+                if unused_root:
+                    prepared.reasons.add("prepared root unconsumed")
+                if unused_scan:
+                    prepared.reasons.add(
+                        "prepared scan unconsumed (class complete or visit ended earlier)"
+                    )
+                if prepared.locked_scan or unused_root or unused_scan:
+                    fallback_visits += 1
+                    _LOGGER.info(
+                        "held enqueue fallback intake_id=%s reasons=%s",
+                        identifier,
+                        "; ".join(sorted(prepared.reasons)),
+                    )
+        if refused:
+            raise ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
+        return visited
+    finally:
+        _LOGGER.info("held enqueue summary fallback_visits=%d", fallback_visits)
 
 
 def _exclusion_clusters(scan: ConformanceScan) -> list[tuple[str, str, int, int, tuple[str, ...]]]:

@@ -633,7 +633,7 @@ def _c2_direct_row_tags(root, entries):
 
 
 def test_cap_8000_splits_a_large_delivery_across_batches(tmp_path, monkeypatch):
-    """The window's held-delivery enqueue rolls at 8,000 data members.
+    """The held pass rolls at 8,000 total members, including early chunk tags.
 
     Each resulting batch also keeps the delivery's complete BagIt tag set,
     including the batch whose archive_id marks it closed to further data.
@@ -669,19 +669,24 @@ def test_cap_8000_splits_a_large_delivery_across_batches(tmp_path, monkeypatch):
                 if obligated_member_name(identifier, "00000.bin") in names
             )
             last_name = obligated_member_name(identifier, "08000.bin")
-            second = next(
-                bundle_id for bundle_id, names in by_bundle.items() if last_name in names
-            )
-            assert data_counts[first] == 8_000
-            assert data_counts[second] == 1
+            second = next(bundle_id for bundle_id, names in by_bundle.items() if last_name in names)
+            assert data_counts[first] == 7_996
+            assert data_counts[second] == 5
             assert max(data_counts.values()) <= 8_000
+            totals = dict(session.execute(select(Bundle.id, Bundle.member_count)).all())
+            assert totals[first] == archive_bundle.BUNDLE_MEMBER_LIMIT
+            assert totals[second] == 9
             marks = dict(session.execute(select(Bundle.id, Bundle.archive_id)).all())
             assert marks[first] is not None
             assert marks[second] is None
             tags = _c2_tag_names(identifier)
             assert set(by_bundle) == {first, second}
-            assert by_bundle[first] == (data_names - {last_name}) | tags
-            assert by_bundle[second] == {last_name} | tags
+            last_names = {
+                obligated_member_name(identifier, f"{index:05d}.bin")
+                for index in range(7_996, 8_001)
+            }
+            assert by_bundle[first] == (data_names - last_names) | tags
+            assert by_bundle[second] == last_names | tags
             assert archive_bundle.BUNDLE_MEMBER_LIMIT == archive_sweeper.BUNDLE_MEMBER_LIMIT == 8000
     finally:
         eng.dispose()
@@ -1380,9 +1385,7 @@ def test_c2_delivery_names_resume_cli(tmp_path, monkeypatch):
     (refused_source / "back\\slash.bin").write_bytes(b"back")
     refused_landing = tmp_path / "refused-landing"
     with pytest.raises(ReceiveError) as caught:
-        receive_source(
-            refused_source, landing=refused_landing, source_kind="card", operator="op"
-        )
+        receive_source(refused_source, landing=refused_landing, source_kind="card", operator="op")
     assert str(caught.value) == (
         r'cannot receive "back\\slash.bin": the name "back\\slash.bin" '
         r'contains "\", which Windows does not allow in a name'
