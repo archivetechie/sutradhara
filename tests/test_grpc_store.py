@@ -7,7 +7,8 @@ import logging
 from collections.abc import Iterator
 
 import pytest
-from sqlalchemy import Engine, inspect, select
+from sqlalchemy import Engine, event, inspect, select
+from sqlalchemy.sql.dml import Update
 
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.grpc import store
@@ -90,6 +91,69 @@ def test_grpc_store_round_trip_state_digest_and_owner(engine: Engine) -> None:
         assert row.device_id == "mac-1"
         assert row.state == "committed"
         assert row.manifest_digest == "b" * 64
+
+
+def _u4_intake(session, state):
+    """Seed a row with observable metadata for the U4-18 transition guards."""
+    row = store.insert_intake(
+        session,
+        intake_id="u4-18",
+        operator="ada",
+        device_id="mac-1",
+        idempotency_key="u4-18",
+        source_plan_digest="a" * 64,
+        artifactclass="video-master",
+        source_kind="card",
+        source_ref=None,
+        label=None,
+        landing_root="/landing",
+    )
+    row.state = state
+    row.manifest_digest = "a" * 64
+    return row
+
+
+@pytest.mark.parametrize("operation", ["cas", "digest"])
+def test_u4_state_move_is_one_conditional_update(engine, operation):
+    """Observe executed SQL: read-then-assign cannot satisfy this state-predicate check."""
+    expected = "streaming" if operation == "cas" else "committing"
+    with session_scope(engine) as session:
+        _u4_intake(session, expected)
+    statements = []
+
+    def capture(_conn, clause, _multiparams, _params, _options):
+        statements.append(clause)
+
+    event.listen(engine, "before_execute", capture)
+    try:
+        with session_scope(engine) as session:
+            if operation == "cas":
+                assert store.compare_and_set_state(
+                    session, "u4-18", expect=expected, update="aborted"
+                )
+            else:
+                store.set_committed_digest(session, "u4-18", "b" * 64)
+    finally:
+        event.remove(engine, "before_execute", capture)
+    assert len(statements) == 1
+    assert isinstance(statements[0], Update)
+    predicate = str(statements[0].whereclause.compile(compile_kwargs={"literal_binds": True}))
+    assert "grpc_intake.intake_id = 'u4-18'" in predicate
+    assert f"grpc_intake.state = '{expected}'" in predicate
+
+
+@pytest.mark.parametrize("state", ["streaming", "aborted", "committed", "missing"])
+def test_u4_committed_digest_refuses_without_writing(engine, state):
+    """Even if the caller catches the guard and commits, the row remains byte-for-byte unchanged."""
+    if state != "missing":
+        with session_scope(engine) as session:
+            _u4_intake(session, state)
+    with session_scope(engine) as session:
+        before = session.execute(select(store.GrpcIntake.__table__)).all()
+        with pytest.raises(store.IntakeNotCommittingError):
+            store.set_committed_digest(session, "u4-18", "b" * 64)
+    with session_scope(engine) as session:
+        assert session.execute(select(store.GrpcIntake.__table__)).all() == before
 
 
 def test_device_enrollment_token_revoke_and_schema(engine: Engine) -> None:

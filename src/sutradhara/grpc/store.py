@@ -28,6 +28,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy import update as sql_update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -231,6 +232,10 @@ class DeviceRotationProofError(PermissionError):
     """Raised when a re-enrollment would replace an active cert without proof."""
 
 
+class IntakeNotCommittingError(RuntimeError):
+    """Raised when the final commit no longer owns a committing intake row."""
+
+
 def insert_intake(
     session: Session,
     *,
@@ -361,12 +366,12 @@ def compare_and_set_state(
 ) -> bool:
     """Transition state only if the current durable value matches ``expect``."""
 
-    row = session.get(GrpcIntake, intake_id)
-    if row is None or row.state != expect:
-        return False
-    row.state = update
-    row.updated_at = _utcnow()
-    return True
+    result = session.execute(
+        sql_update(GrpcIntake)
+        .where(GrpcIntake.intake_id == intake_id, GrpcIntake.state == expect)
+        .values(state=update, updated_at=_utcnow())
+    )
+    return cast(CursorResult[Any], result).rowcount == 1
 
 
 def rollback_committing(session: Session, intake_id: str) -> bool:
@@ -416,14 +421,15 @@ def set_commit_session(session: Session, intake_id: str, commit_session: str) ->
 
 
 def set_committed_digest(session: Session, intake_id: str, manifest_digest: str) -> None:
-    """Mark an intake committed and persist the commit digest."""
+    """Persist the digest only while this commit still owns a committing intake."""
 
-    row = session.get(GrpcIntake, intake_id)
-    if row is None:
-        raise KeyError(intake_id)
-    row.state = "committed"
-    row.manifest_digest = manifest_digest
-    row.updated_at = _utcnow()
+    result = session.execute(
+        update(GrpcIntake)
+        .where(GrpcIntake.intake_id == intake_id, GrpcIntake.state == "committing")
+        .values(state="committed", manifest_digest=manifest_digest, updated_at=_utcnow())
+    )
+    if cast(CursorResult[Any], result).rowcount != 1:
+        raise IntakeNotCommittingError(intake_id)
 
 
 def issue_enroll_token(

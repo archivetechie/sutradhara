@@ -248,6 +248,9 @@ def test_status_and_devices_mark_committed_card_receive_release_safe(
             device_id="mac-1",
             card_id="card-1",
         )
+        assert grpc_store.compare_and_set_state(
+            session, "intake-committed", expect="streaming", update="committing"
+        )
         grpc_store.set_committed_digest(session, "intake-committed", "b" * 64)
     _write_receipts(tmp_path, "intake-committed", [5, 7])
     write_verification_progress(
@@ -1325,6 +1328,9 @@ def test_c1_live_payloads_keep_disk_until_handover(
             label="Card 1",
             landing_root=str(tmp_path),
         )
+        assert grpc_store.compare_and_set_state(
+            session, "c1-keep", expect="streaming", update="committing"
+        )
         grpc_store.set_committed_digest(session, "c1-keep", "b" * 64)
         if seeded is not None:
             obligated, retention_state, skipped_count, _ = seeded
@@ -1501,6 +1507,9 @@ def test_rbvw_live_folder_receive_keeps_source(
             label="Card 1",
             landing_root=str(tmp_path),
         )
+        assert grpc_store.compare_and_set_state(
+            session, "rbvw-folder", expect="streaming", update="committing"
+        )
         grpc_store.set_committed_digest(session, "rbvw-folder", "b" * 64)
         if seeded is not None:
             obligated, retention_state, skipped_count, _ = seeded
@@ -1651,6 +1660,9 @@ def _rbv2_seed_live_delivery(
             source_ref=delivery.source_ref,
             label="Card 1",
             landing_root=str(tmp_path),
+        )
+        assert grpc_store.compare_and_set_state(
+            session, _RBV2_LIVE_INTAKE, expect="streaming", update="committing"
         )
         grpc_store.set_committed_digest(session, _RBV2_LIVE_INTAKE, "b" * 64)
         if delivery.counts is not None:

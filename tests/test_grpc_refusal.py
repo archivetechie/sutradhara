@@ -315,7 +315,7 @@ def test_fr1_abort_fallback_database_failure_propagates(c1_receive, monkeypatch)
         calls.append(True)
         raise failure
 
-    monkeypatch.setattr(store, "set_state", fail_state)
+    monkeypatch.setattr(store, "compare_and_set_state", fail_state)
     with pytest.raises(OperationalError) as caught:
         _c1_upload(service, context, request, relpath="Day 2 /clip.mov")
     assert caught.value is failure

@@ -1653,6 +1653,9 @@ def _rbv2_seed_read_delivery(
                 label="Source 1",
                 landing_root=str(tmp_path),
             )
+            assert grpc_store.compare_and_set_state(
+                session, _RBV2_READ_INTAKE, expect="streaming", update="committing"
+            )
             grpc_store.set_committed_digest(session, _RBV2_READ_INTAKE, "b" * 64)
             if delivery.counts is not None:
                 committed_file_count, readback_file_count = delivery.counts

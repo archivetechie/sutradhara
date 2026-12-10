@@ -325,15 +325,18 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 if relpath in receipts and receipts[relpath][2] == receipts[relpath][0]
             )
             factory = make_session_factory(self.config.engine)
-            with factory.begin() as session:
-                grpc_store.set_readback_counts(
-                    session,
-                    row.intake_id,
-                    committed_file_count=len(committed_relpaths),
-                    readback_file_count=readback_file_count,
-                )
-                grpc_store.set_commit_session(session, row.intake_id, self.server_session)
-                grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+            try:
+                with factory.begin() as session:
+                    grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+                    grpc_store.set_readback_counts(
+                        session,
+                        row.intake_id,
+                        committed_file_count=len(committed_relpaths),
+                        readback_file_count=readback_file_count,
+                    )
+                    grpc_store.set_commit_session(session, row.intake_id, self.server_session)
+            except grpc_store.IntakeNotCommittingError:
+                _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not committing")
         except BaseException:
             if not rollback_attempted:
                 rollback_attempted = True
@@ -363,42 +366,59 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
     def _abort_intake(
         self, intake_id: str, context: Any, *, refusal_detail: str | None = None
     ) -> Any:
-        """Remove the folder, then atomically record abort, intent, and any name refusal."""
+        """Remove only a folder whose streaming-to-aborted move this call committed."""
         row = self._owned_row(intake_id, context)
         if row.state == "committed":
             _abort(
                 context, grpc.StatusCode.FAILED_PRECONDITION, "committed intake cannot be aborted"
             )
-        if row.state != "aborted":
+        if refusal_detail is None:
+            moved = self._write_abort(row, context)
+        else:
+            try:
+                moved = self._write_abort(row, context, refusal_detail=refusal_detail)
+            except SQLAlchemyError:
+                LOG.warning(
+                    "receive refusal ledger write failed: intake_id=%s code=name_not_receivable",
+                    row.intake_id,
+                )
+                moved = self._write_abort(row, context)
+        if moved:
             intake_dir = _intake_dir(row)
             if intake_dir.exists():
                 shutil.rmtree(intake_dir)
-        if row.state != "aborted" or refusal_detail is not None:
-            if refusal_detail is None:
-                self._write_abort(row)
-            else:
-                try:
-                    self._write_abort(row, refusal_detail=refusal_detail)
-                except SQLAlchemyError:
-                    LOG.warning(
-                        "receive refusal ledger write failed: intake_id=%s code=name_not_receivable",
-                        row.intake_id,
-                    )
-                    self._write_abort(row)
         self.progress_registry.discard(row.intake_id)
         return intake_pb2.AbortIntakeResponse(intake_id=row.intake_id, status="aborted")
 
     def _write_abort(
-        self, row: grpc_store.GrpcIntake, *, refusal_detail: str | None = None
-    ) -> None:
-        """Commit the base abort, optionally with its name-refusal ledger row."""
+        self, row: grpc_store.GrpcIntake, context: Any, *, refusal_detail: str | None = None
+    ) -> bool:
+        """Commit the conditional abort and report whether this call owns folder removal."""
         factory = make_session_factory(self.config.engine)
         with factory.begin() as session:
-            if row.state != "aborted":
-                grpc_store.set_state(session, row.intake_id, "aborted")
+            moved = grpc_store.compare_and_set_state(
+                session, row.intake_id, expect="streaming", update="aborted"
+            )
+            if moved:
                 api_store.transition_device_intent_terminal(
                     session, intake_id=row.intake_id, terminal_state="aborted"
                 )
+            else:
+                state = session.scalar(
+                    select(grpc_store.GrpcIntake.state).where(
+                        grpc_store.GrpcIntake.intake_id == row.intake_id
+                    )
+                )
+                if state == "committing":
+                    _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "commit in progress")
+                if state == "committed":
+                    _abort(
+                        context,
+                        grpc.StatusCode.FAILED_PRECONDITION,
+                        "committed intake cannot be aborted",
+                    )
+                if state != "aborted":
+                    _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
             if refusal_detail is not None:
                 session.add(
                     grpc_store.GrpcIntakeRefusal(
@@ -407,6 +427,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                         detail=refusal_detail,
                     )
                 )
+        return moved  # Report ownership only after the transaction commits.
 
     def _record_commit_refusal(self, intake_id: str, detail: str) -> None:
         """Attempt the ledger transaction without replacing the commit's RPC refusal."""
