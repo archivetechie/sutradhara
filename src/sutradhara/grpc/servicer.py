@@ -27,6 +27,7 @@ from typing import Any
 
 import grpc
 from sqlalchemy import Engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from sutradhara._proto import intake_pb2, intake_pb2_grpc
@@ -257,15 +258,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             relpath = canonicalize_manifest_path(str(item.relpath))
             if relpath in seen_relpaths:
                 detail = f"duplicate relpath: {relpath}"
-                factory = make_session_factory(self.config.engine)
-                with factory.begin() as session:
-                    session.add(
-                        grpc_store.GrpcIntakeRefusal(
-                            intake_id=row.intake_id,
-                            code="commit_refused",
-                            detail=detail,
-                        )
-                    )
+                self._record_commit_refusal(row.intake_id, detail)
                 _abort(context, grpc.StatusCode.INVALID_ARGUMENT, detail)
             seen_relpaths.add(relpath)
         runtime = self._runtime_for(row.intake_id)
@@ -317,15 +310,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     package_indexes=request.package_indexes,
                 )
             except ReceiveError as exc:
-                factory = make_session_factory(self.config.engine)
-                with factory.begin() as session:
-                    session.add(
-                        grpc_store.GrpcIntakeRefusal(
-                            intake_id=row.intake_id,
-                            code="commit_refused",
-                            detail=str(exc),
-                        )
-                    )
+                self._record_commit_refusal(row.intake_id, str(exc))
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
 
             # Measured once, here: the files of this commit, and how many of them have a
@@ -389,25 +374,54 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             if intake_dir.exists():
                 shutil.rmtree(intake_dir)
         if row.state != "aborted" or refusal_detail is not None:
-            factory = make_session_factory(self.config.engine)
-            with factory.begin() as session:
-                if row.state != "aborted":
-                    grpc_store.set_state(session, row.intake_id, "aborted")
-                    api_store.transition_device_intent_terminal(
-                        session,
-                        intake_id=row.intake_id,
-                        terminal_state="aborted",
+            if refusal_detail is None:
+                self._write_abort(row)
+            else:
+                try:
+                    self._write_abort(row, refusal_detail=refusal_detail)
+                except SQLAlchemyError:
+                    LOG.warning(
+                        "receive refusal ledger write failed: intake_id=%s code=name_not_receivable",
+                        row.intake_id,
                     )
-                if refusal_detail is not None:
-                    session.add(
-                        grpc_store.GrpcIntakeRefusal(
-                            intake_id=row.intake_id,
-                            code="name_not_receivable",
-                            detail=refusal_detail,
-                        )
-                    )
+                    self._write_abort(row)
         self.progress_registry.discard(row.intake_id)
         return intake_pb2.AbortIntakeResponse(intake_id=row.intake_id, status="aborted")
+
+    def _write_abort(
+        self, row: grpc_store.GrpcIntake, *, refusal_detail: str | None = None
+    ) -> None:
+        """Commit the base abort, optionally with its name-refusal ledger row."""
+        factory = make_session_factory(self.config.engine)
+        with factory.begin() as session:
+            if row.state != "aborted":
+                grpc_store.set_state(session, row.intake_id, "aborted")
+                api_store.transition_device_intent_terminal(
+                    session, intake_id=row.intake_id, terminal_state="aborted"
+                )
+            if refusal_detail is not None:
+                session.add(
+                    grpc_store.GrpcIntakeRefusal(
+                        intake_id=row.intake_id,
+                        code="name_not_receivable",
+                        detail=refusal_detail,
+                    )
+                )
+
+    def _record_commit_refusal(self, intake_id: str, detail: str) -> None:
+        """Attempt the ledger transaction without replacing the commit's RPC refusal."""
+        factory = make_session_factory(self.config.engine)
+        try:
+            with factory.begin() as session:
+                session.add(
+                    grpc_store.GrpcIntakeRefusal(
+                        intake_id=intake_id, code="commit_refused", detail=detail
+                    )
+                )
+        except SQLAlchemyError:
+            LOG.warning(
+                "receive refusal ledger write failed: intake_id=%s code=commit_refused", intake_id
+            )
 
     def _receive_file(
         self,
