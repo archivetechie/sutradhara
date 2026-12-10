@@ -21,12 +21,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import grpc
 from sqlalchemy import Engine, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from sutradhara._proto import intake_pb2, intake_pb2_grpc
@@ -90,6 +92,15 @@ class _RuntimeState:
     in_flight: int = 0
 
 
+@dataclass(eq=False)
+class _CommitAttempt:
+    """One call's ownership token and pending abort, independent of later retries."""
+
+    row: grpc_store.GrpcIntake
+    abort_requested: bool = False
+    abort_completed: bool = False
+
+
 class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
     """gRPC servicer for streaming intake."""
 
@@ -99,6 +110,14 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         self.progress_registry = config.progress_registry or ReceiveProgressRegistry()
         self._runtime: dict[str, _RuntimeState] = {}
         self._runtime_lock = threading.Lock()
+        # Production runs one servicer; commits in another instance are not visible here.
+        self._commits: dict[str, _CommitAttempt] = {}
+        self._commits_lock = threading.Lock()
+        # Bind rollback to its caller without changing the existing one-argument hook.
+        # Only _commits, registered after the SQL move, establishes a live commit.
+        self._current_commit: ContextVar[_CommitAttempt | None] = ContextVar(
+            "intake_commit_attempt", default=None
+        )
 
     def StartIntake(self, request: Any, context: Any) -> Any:
         identity = self._identity(context)
@@ -213,7 +232,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     [(tuple(unescape_member_name(part) for part in display), display, True)]
                 )
             except ReceiveError as exc:
-                self.AbortIntake(intake_pb2.AbortIntakeRequest(intake_id=row.intake_id), context)
+                self._abort_intake(row.intake_id, context, refusal_detail=str(exc))
                 _abort(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             runtime.in_flight += 1
         try:
@@ -240,6 +259,20 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
 
     def CommitIntake(self, request: Any, context: Any) -> Any:
         row = self._owned_row(request.intake_id, context)
+        attempt = _CommitAttempt(row)
+        binding = self._current_commit.set(attempt)
+        try:
+            return self._commit_intake(request, context, row, attempt)
+        finally:
+            with self._commits_lock:
+                if self._commits.get(row.intake_id) is attempt:
+                    del self._commits[row.intake_id]
+            self._current_commit.reset(binding)
+
+    def _commit_intake(
+        self, request: Any, context: Any, row: grpc_store.GrpcIntake, attempt: _CommitAttempt
+    ) -> Any:
+        """Run the commit with final cleanup owned by this call's identity token."""
         if row.state == "committed":
             if row.manifest_digest != request.manifest_digest:
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "manifest digest conflict")
@@ -256,7 +289,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         for item in request.files:
             relpath = canonicalize_manifest_path(str(item.relpath))
             if relpath in seen_relpaths:
-                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, f"duplicate relpath: {relpath}")
+                detail = f"duplicate relpath: {relpath}"
+                self._record_commit_refusal(row.intake_id, detail)
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, detail)
             seen_relpaths.add(relpath)
         runtime = self._runtime_for(row.intake_id)
         with runtime.lock:
@@ -271,6 +306,9 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     update="committing",
                 ):
                     _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
+                # Lock order: runtime lock, SQLite write transaction, then registry lock.
+                with self._commits_lock:
+                    self._commits[row.intake_id] = attempt
 
         rollback_attempted = False
         try:
@@ -290,6 +328,8 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 if not matched:
                     LOG.error("receive rollback matched no row: intake_id=%s", row.intake_id)
                     _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
+                if attempt.abort_completed:
+                    _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is aborted")
                 return intake_pb2.CommitIntakeResponse(
                     intake_id=row.intake_id,
                     status="streaming",
@@ -307,6 +347,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     package_indexes=request.package_indexes,
                 )
             except ReceiveError as exc:
+                self._record_commit_refusal(row.intake_id, str(exc))
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
 
             # Measured once, here: the files of this commit, and how many of them have a
@@ -321,15 +362,18 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                 if relpath in receipts and receipts[relpath][2] == receipts[relpath][0]
             )
             factory = make_session_factory(self.config.engine)
-            with factory.begin() as session:
-                grpc_store.set_readback_counts(
-                    session,
-                    row.intake_id,
-                    committed_file_count=len(committed_relpaths),
-                    readback_file_count=readback_file_count,
-                )
-                grpc_store.set_commit_session(session, row.intake_id, self.server_session)
-                grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+            try:
+                with factory.begin() as session:
+                    grpc_store.set_committed_digest(session, row.intake_id, request.manifest_digest)
+                    grpc_store.set_readback_counts(
+                        session,
+                        row.intake_id,
+                        committed_file_count=len(committed_relpaths),
+                        readback_file_count=readback_file_count,
+                    )
+                    grpc_store.set_commit_session(session, row.intake_id, self.server_session)
+            except grpc_store.IntakeNotCommittingError:
+                _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not committing")
         except BaseException:
             if not rollback_attempted:
                 rollback_attempted = True
@@ -354,25 +398,107 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         )
 
     def AbortIntake(self, request: Any, context: Any) -> Any:
-        row = self._owned_row(request.intake_id, context)
+        return self._abort_intake(request.intake_id, context)
+
+    def _abort_intake(
+        self, intake_id: str, context: Any, *, refusal_detail: str | None = None
+    ) -> Any:
+        """Remove only a folder whose abort move this call committed."""
+        row = self._owned_row(intake_id, context)
         if row.state == "committed":
             _abort(
                 context, grpc.StatusCode.FAILED_PRECONDITION, "committed intake cannot be aborted"
             )
-        if row.state != "aborted":
+        if refusal_detail is None:
+            moved = self._write_abort(row, context)
+        else:
+            try:
+                moved = self._write_abort(row, context, refusal_detail=refusal_detail)
+            except SQLAlchemyError:
+                LOG.warning(
+                    "receive refusal ledger write failed: intake_id=%s code=name_not_receivable",
+                    row.intake_id,
+                )
+                moved = self._write_abort(row, context)
+        if moved:
             intake_dir = _intake_dir(row)
             if intake_dir.exists():
                 shutil.rmtree(intake_dir)
-            factory = make_session_factory(self.config.engine)
-            with factory.begin() as session:
-                grpc_store.set_state(session, row.intake_id, "aborted")
-                api_store.transition_device_intent_terminal(
-                    session,
-                    intake_id=row.intake_id,
-                    terminal_state="aborted",
-                )
         self.progress_registry.discard(row.intake_id)
         return intake_pb2.AbortIntakeResponse(intake_id=row.intake_id, status="aborted")
+
+    def _write_abort(
+        self, row: grpc_store.GrpcIntake, context: Any, *, refusal_detail: str | None = None
+    ) -> bool:
+        """Commit the conditional abort and report whether this call owns folder removal."""
+        factory = make_session_factory(self.config.engine)
+        with factory.begin() as session:
+            moved = grpc_store.compare_and_set_state(
+                session, row.intake_id, expect="streaming", update="aborted"
+            )
+            if not moved:
+                state = session.scalar(
+                    select(grpc_store.GrpcIntake.state).where(
+                        grpc_store.GrpcIntake.intake_id == row.intake_id
+                    )
+                )
+                if state == "committing":
+                    with self._commits_lock:
+                        attempt = self._commits.get(row.intake_id)
+                        if attempt is not None:
+                            attempt.abort_requested = True
+                    if attempt is not None:
+                        _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "commit in progress")
+                    moved = grpc_store.compare_and_set_state(
+                        session, row.intake_id, expect="committing", update="aborted"
+                    )
+                    if not moved:
+                        state = session.scalar(
+                            select(grpc_store.GrpcIntake.state).where(
+                                grpc_store.GrpcIntake.intake_id == row.intake_id
+                            )
+                        )
+                if not moved:
+                    if state == "committing":
+                        _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "commit in progress")
+                    if state == "committed":
+                        _abort(
+                            context,
+                            grpc.StatusCode.FAILED_PRECONDITION,
+                            "committed intake cannot be aborted",
+                        )
+                    if state != "aborted":
+                        _abort(
+                            context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming"
+                        )
+            if moved:
+                api_store.transition_device_intent_terminal(
+                    session, intake_id=row.intake_id, terminal_state="aborted"
+                )
+            if refusal_detail is not None:
+                session.add(
+                    grpc_store.GrpcIntakeRefusal(
+                        intake_id=row.intake_id,
+                        code="name_not_receivable",
+                        detail=refusal_detail,
+                    )
+                )
+        return moved  # Report ownership only after the transaction commits.
+
+    def _record_commit_refusal(self, intake_id: str, detail: str) -> None:
+        """Attempt the ledger transaction without replacing the commit's RPC refusal."""
+        factory = make_session_factory(self.config.engine)
+        try:
+            with factory.begin() as session:
+                session.add(
+                    grpc_store.GrpcIntakeRefusal(
+                        intake_id=intake_id, code="commit_refused", detail=detail
+                    )
+                )
+        except SQLAlchemyError:
+            LOG.warning(
+                "receive refusal ledger write failed: intake_id=%s code=commit_refused", intake_id
+            )
 
     def _receive_file(
         self,
@@ -648,10 +774,31 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             return self._runtime.setdefault(intake_id, _RuntimeState())
 
     def _rollback_to_streaming(self, intake_id: str) -> bool:
+        """Release the commit and honour its pending abort in the same write transaction."""
+        attempt = self._current_commit.get()
+        aborted = False
         factory = make_session_factory(self.config.engine)
         with factory.begin() as session:
             matched = grpc_store.rollback_committing(session, intake_id)
-        return matched  # noqa: RET504 -- report success only after transaction exit.
+            if matched and attempt is not None and attempt.row.intake_id == intake_id:
+                with self._commits_lock:
+                    requested = attempt.abort_requested
+                    attempt.abort_requested = False
+                if requested:
+                    aborted = grpc_store.compare_and_set_state(
+                        session, intake_id, expect="streaming", update="aborted"
+                    )
+                    if aborted:
+                        api_store.transition_device_intent_terminal(
+                            session, intake_id=intake_id, terminal_state="aborted"
+                        )
+        if aborted and attempt is not None:
+            attempt.abort_completed = True
+            intake_dir = _intake_dir(attempt.row)
+            if intake_dir.exists():
+                shutil.rmtree(intake_dir)
+            self.progress_registry.discard(intake_id)
+        return matched  # Report success only after transaction exit.
 
     def _live_status(self, row: grpc_store.GrpcIntake) -> str:
         return intake_status(row).status

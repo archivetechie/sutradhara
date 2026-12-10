@@ -276,6 +276,9 @@ def test_terminal_history_receipts_are_memoized_for_device_polls(
             device_id="mac-old",
             card_id="card-1",
         )
+        assert grpc_store.compare_and_set_state(
+            session, "historical-grpc", expect="streaming", update="committing"
+        )
         grpc_store.set_committed_digest(session, "historical-grpc", "b" * 64)
     ledger = tmp_path / "historical-grpc" / "receive-receipts.jsonl"
     ledger.parent.mkdir()
@@ -323,6 +326,9 @@ def test_terminal_receipt_summary_retries_failed_read_and_stays_bounded(
             source_ref=None,
             label=None,
             landing_root=str(tmp_path),
+        )
+        assert grpc_store.compare_and_set_state(
+            session, row.intake_id, expect="streaming", update="committing"
         )
         grpc_store.set_committed_digest(session, row.intake_id, "b" * 64)
         session.flush()
