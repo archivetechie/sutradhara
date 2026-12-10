@@ -834,6 +834,7 @@ class RemArchiveBuilder:
             result = run_rem_archive_build(
                 object_id=str(object_id),
                 caller_object_id=output_path.name,
+                use_report_digest=True,
                 inputs=None,
                 ruleset=None,
                 map_path=map_path,
@@ -857,7 +858,7 @@ class RemArchiveBuilder:
             raise ArchiveFanoutError(
                 "rem archive build recipient epochs differ from registry selection"
             )
-        return BuildArtifact(
+        artifact = BuildArtifact(
             artifact_path=output_path,
             stored_digest=result.stored_digest,
             members=tuple(_members_from_manifest(manifest, members)),
@@ -867,6 +868,17 @@ class RemArchiveBuilder:
             recipient_epochs=recipient_epochs,
             object_id=None if object_id is None else object_id.bytes,
         )
+        emit_structured_event(
+            "bundle_build_timing",
+            bundle_id=bundle.id,
+            representation=representation.value,
+            target_dir=work_dir.name,
+            digest_source="reread" if representation is Representation.REM_ENCRYPT_V1 else "report",
+            build_seconds=result.build_seconds,
+            checksum_seconds=result.checksum_seconds,
+            stored_size_bytes=output_path.stat().st_size,
+        )
+        return artifact
 
     @contextmanager
     def extract_member_from_path(

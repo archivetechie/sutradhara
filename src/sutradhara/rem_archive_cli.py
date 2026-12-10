@@ -16,10 +16,12 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from sutradhara.keys import KEY_DOMAINS
 from sutradhara.resource_control import run_managed
@@ -34,6 +36,8 @@ class RemArchiveBuildResult:
     stored_digest: bytes
     stdout_report: dict[str, Any]
     manifest_path: Path | None
+    build_seconds: float | None = None
+    checksum_seconds: float | None = None
 
 
 def resolve_rem_bin(rem_bin: str | Path | None = None) -> str:
@@ -79,6 +83,7 @@ def run_rem_archive_build(
     failure_label: str = "rem archive build",
     resource_role: str = "medium",
     cpu_lease: int | None = None,
+    use_report_digest: bool = False,
 ) -> RemArchiveBuildResult:
     """Run `rem archive build` with the current archive CLI contract."""
 
@@ -100,6 +105,12 @@ def run_rem_archive_build(
         raise ValueError("encrypted rem archive build requires 2 to 8 recipients")
     if len({path.resolve(strict=False) for path in recipient_paths}) != len(recipient_paths):
         raise ValueError("rem archive build recipients must be distinct")
+    if use_report_digest:
+        if recipient_paths:
+            raise ValueError("report digest requires a plaintext rem archive build")
+        if object_id is None or caller_object_id is None:
+            raise ValueError("report digest requires object_id and caller_object_id")
+        uuid.UUID(object_id)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if manifest_path is not None:
@@ -134,6 +145,7 @@ def run_rem_archive_build(
     if map_path is None:
         cmd.extend(["--inputs", *[str(path) for path in input_paths]])
 
+    build_started = time.monotonic()
     completed = run_managed(
         cmd,
         role=resource_role,
@@ -142,6 +154,7 @@ def run_rem_archive_build(
         text=True,
         check=False,
     )
+    build_seconds = time.monotonic() - build_started
     if completed.returncode != 0:
         transient = is_transient_share_error(completed.stderr)
         error = RuntimeError(
@@ -158,12 +171,88 @@ def run_rem_archive_build(
         raise error
     if not output_path.exists():
         raise RuntimeError(f"{failure_label} did not produce expected output: {output_path}")
+    checksum_seconds = None
+    if use_report_digest:
+        report = _json_report(completed, failure_label=failure_label)
+        _validate_build_report(
+            report,
+            output_path=output_path,
+            object_id=cast(str, object_id),
+            caller_object_id=cast(str, caller_object_id),
+            map_sha256=map_sha256,
+            failure_label=failure_label,
+        )
+        stored_digest = bytes.fromhex(report["stored_digest"])
+    else:
+        checksum_started = time.monotonic()
+        stored_digest = sha256_file(output_path)
+        checksum_seconds = time.monotonic() - checksum_started
+        report = _json_report(completed, failure_label=failure_label)
     return RemArchiveBuildResult(
         artifact_path=output_path,
-        stored_digest=sha256_file(output_path),
-        stdout_report=_json_report(completed, failure_label=failure_label),
+        stored_digest=stored_digest,
+        stdout_report=report,
         manifest_path=manifest_path,
+        build_seconds=build_seconds,
+        checksum_seconds=checksum_seconds,
     )
+
+
+def _validate_build_report(
+    report: dict[str, Any],
+    *,
+    output_path: Path,
+    object_id: str,
+    caller_object_id: str,
+    map_sha256: str | None,
+    failure_label: str,
+) -> None:
+    """Validate plaintext build identity and size before trusting its digest.
+
+    Escape report values so a refusal cannot nominate a member via the flush's
+    line-oriented diagnostic parser. The output itself is only statted here.
+    """
+
+    def refused(key: str, value: Any) -> RuntimeError:
+        reason = f"{key}={repr(value)[:120]}"
+        return RuntimeError(f"{failure_label} report refused: {reason}")
+
+    digest = report.get("stored_digest")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise refused("stored_digest", digest)
+    size = report.get("stored_size_bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size != output_path.stat().st_size:
+        raise refused("stored_size_bytes", size)
+    if report.get("representation") != "plaintext":
+        raise refused("representation", report.get("representation"))
+    if report.get("encryption") != "none":
+        raise refused("encryption", report.get("encryption"))
+    reported_id = report.get("object_id")
+    if not isinstance(reported_id, str):
+        raise refused("object_id", reported_id)
+    try:
+        matches_id = uuid.UUID(reported_id) == uuid.UUID(object_id)
+    except ValueError:
+        raise refused("object_id", reported_id) from None
+    if not matches_id:
+        raise refused("object_id", reported_id)
+    if report.get("caller_object_id") != caller_object_id:
+        raise refused("caller_object_id", report.get("caller_object_id"))
+    out = report.get("out")
+    if not isinstance(out, str) or Path(out) != output_path:
+        raise refused("out", out)
+    if map_sha256 is not None and report.get("map_sha256") != map_sha256:
+        raise refused("map_sha256", report.get("map_sha256"))
+    files = report.get("files")
+    if not isinstance(files, list) or not files:
+        raise refused("files", files)
+    for entry in files:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or not entry["path"]
+        ):
+            raise refused("files", entry)
 
 
 def visible_escapes(text: str) -> str:

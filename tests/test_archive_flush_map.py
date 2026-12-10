@@ -433,6 +433,9 @@ def test_c2_share_failure_worker(tmp_path, monkeypatch, fault, request):
         report = _fake_rem_object_build(
             {
                 "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "object_id": cmd[cmd.index("--object-id") + 1],
+                "caller_object_id": cmd[cmd.index("--caller-object-id") + 1],
+                "map_sha256": cmd[cmd.index("--map-sha256") + 1],
                 "output_path": Path(cmd[cmd.index("--out") + 1]),
                 "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
             }
@@ -1302,7 +1305,18 @@ def _fake_rem_object_build(
     return RemArchiveBuildResult(
         artifact_path=output_path,
         stored_digest=hashlib.sha256(bytes(payload)).digest(),
-        stdout_report={"files": files, "chunk_size": REM_OBJECT_CHUNK_SIZE},
+        stdout_report={
+            "files": files,
+            "chunk_size": REM_OBJECT_CHUNK_SIZE,
+            "stored_digest": hashlib.sha256(bytes(payload)).hexdigest(),
+            "stored_size_bytes": len(payload),
+            "representation": "plaintext",
+            "encryption": "none",
+            "object_id": kwargs.get("object_id"),
+            "caller_object_id": kwargs.get("caller_object_id"),
+            "out": str(output_path),
+            "map_sha256": kwargs.get("map_sha256"),
+        },
         manifest_path=None if manifest_path is None else Path(manifest_path),
     )
 
@@ -1406,6 +1420,9 @@ def test_map_route_argv_carries_map_source_root_slash_and_no_inputs_or_rules(
         result = _fake_rem_object_build(
             {
                 "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "object_id": cmd[cmd.index("--object-id") + 1],
+                "caller_object_id": cmd[cmd.index("--caller-object-id") + 1],
+                "map_sha256": cmd[cmd.index("--map-sha256") + 1],
                 "output_path": out,
                 "manifest_path": manifest_out,
             }
@@ -1772,6 +1789,9 @@ def test_rem_shaped_stderr_through_the_cli_wrapper_quarantines_the_named_member(
         result = _fake_rem_object_build(
             {
                 "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "object_id": cmd[cmd.index("--object-id") + 1],
+                "caller_object_id": cmd[cmd.index("--caller-object-id") + 1],
+                "map_sha256": cmd[cmd.index("--map-sha256") + 1],
                 "output_path": Path(cmd[cmd.index("--out") + 1]),
                 "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
             }
@@ -2413,6 +2433,9 @@ def test_fr1_wrapper_raw_member_attribution(engine, tmp_path, monkeypatch, ambig
         report = _fake_rem_object_build(
             {
                 "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "object_id": cmd[cmd.index("--object-id") + 1],
+                "caller_object_id": cmd[cmd.index("--caller-object-id") + 1],
+                "map_sha256": cmd[cmd.index("--map-sha256") + 1],
                 "output_path": Path(cmd[cmd.index("--out") + 1]),
                 "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
             }
@@ -2518,6 +2541,9 @@ def test_fr2_wrapper_diagnostic_line_grammar(engine, tmp_path, monkeypatch, diag
         report = _fake_rem_object_build(
             {
                 "map_path": Path(cmd[cmd.index("--map") + 1]),
+                "object_id": cmd[cmd.index("--object-id") + 1],
+                "caller_object_id": cmd[cmd.index("--caller-object-id") + 1],
+                "map_sha256": cmd[cmd.index("--map-sha256") + 1],
                 "output_path": Path(cmd[cmd.index("--out") + 1]),
                 "manifest_path": Path(cmd[cmd.index("--manifest-out") + 1]),
             }
