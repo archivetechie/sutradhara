@@ -23,6 +23,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     select,
     update,
@@ -76,6 +77,25 @@ class GrpcIntake(Base):
     committed_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     readback_file_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     commit_session: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class GrpcIntakeRefusal(Base):
+    """Append-only record of a refusal prepared for return to a station."""
+
+    __tablename__ = "grpc_intake_refusal"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    intake_id: Mapped[str] = mapped_column(
+        String(128),
+        ForeignKey("grpc_intake.intake_id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    refused_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=lambda: _utcnow()
+    )
+    code: Mapped[str] = mapped_column(String(64), nullable=False)
+    detail: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class GrpcLogicalDevice(Base):

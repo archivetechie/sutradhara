@@ -77,7 +77,10 @@ def read_activity(
         key=lambda item: (item[1], item[0].intake_id),
         reverse=True,
     )
-    modeled_rows = [_activity_row(row) for row, _started in ordered_window]
+    refusals = _latest_refusals(engine, [row.intake_id for row, _started in ordered_window])
+    modeled_rows = [
+        _activity_row(row, refusals.get(row.intake_id)) for row, _started in ordered_window
+    ]
     share_rows, memory_order = _share_activity_rows(engine, share_receive, landing_root)
     intakes = _merge_activity_rows(modeled_rows, share_rows, memory_order)
     grpc_by_id = {row.intake_id: row for row, _started in ordered_window}
@@ -126,7 +129,51 @@ def _grpc_intake_rows(engine: Engine) -> list[grpc_store.GrpcIntake]:
     return rows
 
 
-def _activity_row(row: grpc_store.GrpcIntake) -> dict[str, object]:
+def _latest_refusals(
+    engine: Engine, intake_ids: list[str]
+) -> dict[str, grpc_store.GrpcIntakeRefusal]:
+    """Read the window's refusals in one query, retaining the latest per receive."""
+    if not intake_ids:
+        return {}
+    model = grpc_store.GrpcIntakeRefusal
+    factory = make_session_factory(engine)
+    latest: dict[str, grpc_store.GrpcIntakeRefusal] = {}
+    with factory() as session:
+        for refusal in session.scalars(
+            select(model)
+            .where(model.intake_id.in_(intake_ids))
+            .order_by(model.refused_at.desc(), model.id.desc())
+        ):
+            latest.setdefault(refusal.intake_id, refusal)
+    return latest
+
+
+def _refusal_attention(code: str, detail: str) -> dict[str, str] | None:
+    """Format the last recorded refusal without publishing free commit diagnostics."""
+    if code == "name_not_receivable":
+        item = detail.split("\n", 1)[0]
+        if item.startswith('cannot receive "'):
+            item = item.removeprefix("cannot receive ")
+        reason = (
+            f"The archive cannot receive a name in this delivery: {item}"
+            if item
+            else "The archive cannot receive a name in this delivery."
+        )
+        next_action = (
+            "Rename it on the source disk, then receive the delivery again. "
+            "If the name looks right, ask the archive administrator."
+        )
+    elif code == "commit_refused":
+        reason = "The archive refused this delivery when it was complete."
+        next_action = "Keep the source disk and ask the archive administrator."
+    else:
+        return None
+    return {"code": "receive_refused", "reason": reason, "next_action": next_action}
+
+
+def _activity_row(
+    row: grpc_store.GrpcIntake, refusal: grpc_store.GrpcIntakeRefusal | None = None
+) -> dict[str, object]:
     status, errors = _status_for(row)
     receipt_bytes = _receipt_bytes(row)
     started_at = _aware(row.created_at)
@@ -144,7 +191,9 @@ def _activity_row(row: grpc_store.GrpcIntake) -> dict[str, object]:
         "bytesReceived": receipt_bytes,
         "errors": errors,
         "checkPass": None,
-        "attention": None,
+        "attention": _refusal_attention(refusal.code, refusal.detail)
+        if status == "aborted" and refusal is not None
+        else None,
     }
 
 

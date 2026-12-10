@@ -213,7 +213,7 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     [(tuple(unescape_member_name(part) for part in display), display, True)]
                 )
             except ReceiveError as exc:
-                self.AbortIntake(intake_pb2.AbortIntakeRequest(intake_id=row.intake_id), context)
+                self._abort_intake(row.intake_id, context, refusal_detail=str(exc))
                 _abort(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
             runtime.in_flight += 1
         try:
@@ -256,7 +256,17 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         for item in request.files:
             relpath = canonicalize_manifest_path(str(item.relpath))
             if relpath in seen_relpaths:
-                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, f"duplicate relpath: {relpath}")
+                detail = f"duplicate relpath: {relpath}"
+                factory = make_session_factory(self.config.engine)
+                with factory.begin() as session:
+                    session.add(
+                        grpc_store.GrpcIntakeRefusal(
+                            intake_id=row.intake_id,
+                            code="commit_refused",
+                            detail=detail,
+                        )
+                    )
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, detail)
             seen_relpaths.add(relpath)
         runtime = self._runtime_for(row.intake_id)
         with runtime.lock:
@@ -307,6 +317,15 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
                     package_indexes=request.package_indexes,
                 )
             except ReceiveError as exc:
+                factory = make_session_factory(self.config.engine)
+                with factory.begin() as session:
+                    session.add(
+                        grpc_store.GrpcIntakeRefusal(
+                            intake_id=row.intake_id,
+                            code="commit_refused",
+                            detail=str(exc),
+                        )
+                    )
                 _abort(context, grpc.StatusCode.FAILED_PRECONDITION, str(exc))
 
             # Measured once, here: the files of this commit, and how many of them have a
@@ -354,7 +373,13 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         )
 
     def AbortIntake(self, request: Any, context: Any) -> Any:
-        row = self._owned_row(request.intake_id, context)
+        return self._abort_intake(request.intake_id, context)
+
+    def _abort_intake(
+        self, intake_id: str, context: Any, *, refusal_detail: str | None = None
+    ) -> Any:
+        """Remove the folder, then atomically record abort, intent, and any name refusal."""
+        row = self._owned_row(intake_id, context)
         if row.state == "committed":
             _abort(
                 context, grpc.StatusCode.FAILED_PRECONDITION, "committed intake cannot be aborted"
@@ -363,14 +388,24 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
             intake_dir = _intake_dir(row)
             if intake_dir.exists():
                 shutil.rmtree(intake_dir)
+        if row.state != "aborted" or refusal_detail is not None:
             factory = make_session_factory(self.config.engine)
             with factory.begin() as session:
-                grpc_store.set_state(session, row.intake_id, "aborted")
-                api_store.transition_device_intent_terminal(
-                    session,
-                    intake_id=row.intake_id,
-                    terminal_state="aborted",
-                )
+                if row.state != "aborted":
+                    grpc_store.set_state(session, row.intake_id, "aborted")
+                    api_store.transition_device_intent_terminal(
+                        session,
+                        intake_id=row.intake_id,
+                        terminal_state="aborted",
+                    )
+                if refusal_detail is not None:
+                    session.add(
+                        grpc_store.GrpcIntakeRefusal(
+                            intake_id=row.intake_id,
+                            code="name_not_receivable",
+                            detail=refusal_detail,
+                        )
+                    )
         self.progress_registry.discard(row.intake_id)
         return intake_pb2.AbortIntakeResponse(intake_id=row.intake_id, status="aborted")
 
