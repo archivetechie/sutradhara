@@ -1264,6 +1264,14 @@ def hash_payload_tree(
     )
 
 
+class _ListingErrors(list[str]):
+    """Keep listing diagnostics with the directories whose inventory is unknown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.unlistable: set[PurePosixPath] = set()
+
+
 def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator[Path]:
     """Retain readable paths and record directories validation could not list."""
 
@@ -1272,7 +1280,8 @@ def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator
     while pending:
         current = pending.pop()
         try:
-            scan = os.scandir(current)
+            with os.scandir(current) as scan:
+                entries = list(scan)
         except OSError as exc:
             if is_transient_share_error(exc):
                 raise ShareTransientError(str(exc)) from exc
@@ -1280,14 +1289,13 @@ def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator
                 f"cannot list {DATA_DIR_NAME}/{current.relative_to(root).as_posix()}: "
                 f"{exc.strerror or str(exc)}"
             )
+            if isinstance(listing_errors, _ListingErrors):
+                listing_errors.unlistable.add(
+                    PurePosixPath(canonicalize_filesystem_path(current, root))
+                    if current != root
+                    else PurePosixPath(".")
+                )
             continue
-        with scan:
-            try:
-                entries = list(scan)
-            except OSError as exc:
-                if is_transient_share_error(exc):
-                    raise ShareTransientError(str(exc)) from exc
-                raise
         directories: list[Path] = []
         for entry in entries:
             path = Path(entry.path)
@@ -1719,7 +1727,7 @@ def _validate_bag(
     root = Path(bag_root)
     data_root = root / DATA_DIR_NAME
     errors: list[str] = []
-    listing_errors: list[str] = []
+    listing_errors = _ListingErrors()
     metadata: dict[str, str] = {}
     manifest: dict[str, str] = {}
     actual_records: tuple[FileReceipt, ...] = ()
@@ -1771,7 +1779,12 @@ def _validate_bag(
 
     actual = {record.relpath: record.sha256_hex for record in actual_records}
     mismatch = manifest_mismatch(actual, manifest)
-    missing = list(mismatch.get("missing", []))
+    # A failed listing leaves descendants unknown, rather than demonstrably absent.
+    missing = [
+        path
+        for path in mismatch.get("missing", [])
+        if listing_errors.unlistable.isdisjoint(PurePosixPath(path).parents)
+    ]
     extra = list(mismatch.get("extra", []))
     mismatched = list(mismatch.get("mismatched", []))
     if metadata:
