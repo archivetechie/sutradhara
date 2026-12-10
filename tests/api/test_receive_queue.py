@@ -123,7 +123,11 @@ def test_receive_press_names_unreadable_items(app, client, site, monkeypatch, fo
         return real_open(path, *args, **kwargs)
 
     monkeypatch.setattr(adopt.os, "open", deny_open)
-    expected = incoming._refusal("folder_contents", problems=paths)
+    expected = incoming._refusal(
+        "folder_contents",
+        problems=paths,
+        problem_reasons={path: "the archive could not open it for reading" for path in paths},
+    )
     found = client.get("/api/ui/incoming-folders/" + folder_id).json()["folder"]
     assert found["refusal"] == expected
     with dispatcher(app, monkeypatch, paused=True):
@@ -138,6 +142,7 @@ def test_receive_press_names_unreadable_items(app, client, site, monkeypatch, fo
             "line": "Some items cannot be received",
             "problems": expected["problems"],
             "problem_count": expected["problem_count"],
+            "problem_reasons": ["the archive could not open it for reading"] * min(50, len(paths)),
         }
         assert outcome["problems"] == sorted(paths)[:50]
         assert outcome["problem_count"] == len(paths)
@@ -340,6 +345,7 @@ def test_batch_commits_waiting_snapshots_and_moves_in_order(app, client, site, m
             "line": "Empty folder",
             "problems": ["."],
             "problem_count": 1,
+            "problem_reasons": ["the folder holds no files"],
         }
         accepted = [outcomes[i]["item"] for i in (0, 2)]
         assert [row["position"] for row in accepted] == [1, 2]

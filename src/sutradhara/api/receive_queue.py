@@ -120,6 +120,7 @@ def _outcome(
     item: dict[str, Any] | None = None,
     *,
     problems: tuple[str, ...] = (),
+    problem_reasons: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Include folder-view problem details only for content and empty refusals."""
     result = {
@@ -130,8 +131,12 @@ def _outcome(
         "line": _line(code),
     }
     if item is None and code in {"folder_contents", "empty"}:
-        refusal = incoming._refusal(code, problems=problems)
-        result.update(problems=refusal["problems"], problem_count=refusal["problem_count"])
+        refusal = incoming._refusal(code, problems=problems, problem_reasons=problem_reasons)
+        result.update(
+            problems=refusal["problems"],
+            problem_count=refusal["problem_count"],
+            problem_reasons=refusal["problem_reasons"],
+        )
     return result
 
 
@@ -155,7 +160,9 @@ def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> d
     dispatcher = _dispatcher(app)
     engine: Engine = app.state.engine
     config = incoming._configuration(engine)
-    prepared: list[tuple[incoming._ReceiveItem, str, str | None, tuple[str, ...]]] = []
+    prepared: list[
+        tuple[incoming._ReceiveItem, str, str | None, tuple[str, ...], dict[str, str]]
+    ] = []
     try:
         with Session(engine) as session:
             active = set(
@@ -170,6 +177,7 @@ def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> d
         name = body.name
         code = None
         problems: tuple[str, ...] = ()
+        problem_reasons: dict[str, str] = {}
         segments = incoming._parse_id(body.folder_id)
         if body.folder_id in active:
             code = "already_queued"
@@ -197,11 +205,12 @@ def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> d
                     code = result.code or "refused"
                     if code in {"folder_contents", "empty"}:
                         problems = result.problems
+                        problem_reasons = result.problem_reasons
                 elif result.inspection.revision != body.revision:
                     code = "folder_changed"
                 elif not result.ready:
                     code = "still_being_written"
-        prepared.append((body, name, code, problems))
+        prepared.append((body, name, code, problems, problem_reasons))
         if code is None:
             active.add(body.folder_id)
     try:
@@ -210,7 +219,7 @@ def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> d
             with _writer(engine) as session:
                 position = session.scalar(select(func.max(ReceiveQueueItem.position))) or 0
                 outcomes = []
-                for body, name, code, problems in prepared:
+                for body, name, code, problems, problem_reasons in prepared:
                     if _active(session, body.folder_id):
                         code = "already_queued"
                     elif code == "already_queued":
@@ -230,7 +239,14 @@ def _admit(app: FastAPI, operator: str, items: list[incoming._ReceiveItem]) -> d
                             _line(code),
                             suffix,
                         )
-                        outcomes.append(_outcome(body.folder_id, code, problems=problems))
+                        outcomes.append(
+                            _outcome(
+                                body.folder_id,
+                                code,
+                                problems=problems,
+                                problem_reasons=problem_reasons,
+                            )
+                        )
                         continue
                     position += 1
                     now = incoming._now()

@@ -463,6 +463,7 @@ def test_settle_change_disappearance_recreation_and_residue(client, site, monkey
         "next_action": "",
         "problems": [],
         "problem_count": 0,
+        "problem_reasons": [],
     }
     now += dt.timedelta(seconds=299)
     assert folder(client, site)["state"] == "still_being_written"
@@ -937,7 +938,7 @@ def queue_result(response):
     return response.extensions.get("queue_item", response.json())
 
 
-def short_refusal(code, folder_id="Finished Folder", *, problems=()):
+def short_refusal(code, folder_id="Finished Folder", *, problems=(), problem_reasons=()):
     result = {
         "folder_id": folder_id,
         "disposition": "refused",
@@ -946,7 +947,11 @@ def short_refusal(code, folder_id="Finished Folder", *, problems=()):
         "line": incoming._refusal(code)["reason"],
     }
     if code in {"folder_contents", "empty"}:
-        result.update(problems=list(problems), problem_count=len(problems))
+        result.update(
+            problems=list(problems),
+            problem_count=len(problems),
+            problem_reasons=list(problem_reasons),
+        )
     return result
 
 
@@ -1291,7 +1296,12 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
         assert_failed(response, code)
     else:
         assert queue_result(response) == short_refusal(
-            code, body["folder_id"], problems=("pipe",) if case == "contents" else ()
+            code,
+            body["folder_id"],
+            problems=("pipe",) if case == "contents" else (),
+            problem_reasons=("it is a special file, which the archive does not receive",)
+            if case == "contents"
+            else (),
         )
     assert len(calls) == calls_expected
     assert str(site.base) not in response.text
@@ -2302,7 +2312,10 @@ def test_unopenable_file_listing_ready_detail_and_receive_refuse(client, site, a
     before = _tree(site.share)
     response = post(client, nested_body("Batch/Disk1", listed["revision"]))
     assert queue_result(response) == short_refusal(
-        "folder_contents", "Batch/Disk1", problems=("day1/a",)
+        "folder_contents",
+        "Batch/Disk1",
+        problems=("day1/a",),
+        problem_reasons=("the archive could not open it for reading",),
     )
     assert calls == []
     assert _tree(site.share) == before
