@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from sutradhara.api.console import (
     iso_utc,
@@ -44,6 +45,9 @@ def get_jobs(
     kind_filter = _optional_nonempty(kind)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
+        # pysqlite SELECTs need an explicit transaction to share a read snapshot.
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN")
         total = func.count().over().label("total")
         query = select(Job, total).order_by(Job.created_at.desc(), Job.id.desc()).limit(page_limit)
         if state_filter is not None:
@@ -53,11 +57,30 @@ def get_jobs(
         rows = list(session.execute(query))
         jobs = [_job_payload(row[0], include_attempt_count=True) for row in rows]
         total_count = int(rows[0][1]) if rows else 0
+        status_counts = _job_status_counts(
+            session, state_filter=state_filter, kind_filter=kind_filter
+        )
     return {
         "total": total_count,
         "truncated": total_count > len(jobs),
         "jobs": jobs,
+        "status_counts": status_counts,
     }
+
+
+def _job_status_counts(
+    session: Session, *, state_filter: str | None, kind_filter: str | None
+) -> dict[str, int]:
+    """Count all matching jobs in one grouped scalar query, including zero states."""
+    query = select(Job.status, func.count()).group_by(Job.status)
+    if state_filter is not None:
+        query = query.where(Job.status == state_filter)
+    if kind_filter is not None:
+        query = query.where(Job.kind == kind_filter)
+    counts = {status.value: 0 for status in JobStatus}
+    for status, count in session.execute(query):
+        counts[_status_value(status)] = int(count)
+    return counts
 
 
 @router.get("/api/ui/jobs/{job_id}")

@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -183,6 +184,7 @@ def get_library_tapes(request: Request, limit: str | None = None) -> dict[str, o
             group.media_id,
         ),
     )
+    counts = _tape_counts(sorted_groups, confirmed_media_ids=confirmed_media_ids)
     page = sorted_groups[:page_limit]
     return {
         "total": len(sorted_groups),
@@ -191,6 +193,26 @@ def get_library_tapes(request: Request, limit: str | None = None) -> dict[str, o
             _tape_payload(group, is_admin=is_admin, confirmed_media_ids=confirmed_media_ids)
             for group in page
         ],
+        "counts": counts,
+    }
+
+
+def _tape_counts(groups: list[_TapeGroup], *, confirmed_media_ids: set[str]) -> dict[str, object]:
+    """Count the full tape-group catalogue using the payload's health/offsite rules."""
+    by_pool: Counter[str | None] = Counter()
+    by_health: Counter[str] = Counter()
+    offsite = 0
+    for group in groups:
+        by_pool[group.pool_id] += 1
+        by_health[_health_rollup(group.health_by_copy)] += 1
+        offsite += _is_offsite_confirmed(group.media_id, confirmed_media_ids)
+    return {
+        "by_pool": [
+            {"pool_id": pool_id, "count": by_pool[pool_id]}
+            for pool_id in sorted(by_pool, key=lambda pool_id: (pool_id is None, pool_id or ""))
+        ],
+        "by_health": dict(by_health),
+        "offsite": offsite,
     }
 
 
