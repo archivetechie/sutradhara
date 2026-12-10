@@ -626,7 +626,7 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
         assert not site.source.exists()
     else:
         if call == 1:
-            assert _failure_trees(site) == snapshot
+            _assert_removed_metadata_snapshot(site, snapshot)
         assert "send this text to the archive administrator" in result.output
         assert "device=" in result.output
         assert "inode=" in result.output
@@ -634,13 +634,13 @@ def test_adopt_rename_uncertainty(adopt_site, monkeypatch, call, error, moved):
             assert repr(str(source)) in result.output
             assert repr(str(destination)) in result.output
         if call == 1:
-            assert {p.name for p in wrapper.iterdir()} == set(FILES)
-            assert f"left in place: {str(wrapper)!r}" in result.output
+            assert not wrapper.exists()
+            assert "left in place" not in result.output
             assert _tree(site.source) == before
         else:
-            assert wrapper.is_dir(), "a failed exposure must preserve the package"
-            assert {*FILES, "data"} == {p.name for p in wrapper.iterdir()}
-            assert _tree(wrapper / "data") == before
+            assert not wrapper.exists()
+            assert _tree(site.source) == before
+            assert "put-back" in result.output
     assert _catalog_rows(site)["intake"] == []
 
 
@@ -681,6 +681,7 @@ def test_adopt_post_rename_identity_mismatch(adopt_site, monkeypatch, call):
 @pytest.mark.parametrize("error", [errno.EINVAL, errno.ENOTSUP, errno.EIO])
 def test_adopt_directory_sync_boundaries(adopt_site, monkeypatch, boundary, error):
     site = adopt_site
+    before = _tree(site.source)
     calls = []
     real = adopt._sync_directory
     snapshot = None
@@ -701,14 +702,13 @@ def test_adopt_directory_sync_boundaries(adopt_site, monkeypatch, boundary, erro
     if fatal:
         if boundary < 2:
             assert site.source.is_dir()
-            assert _failure_trees(site) == snapshot
-            (wrapper,) = site.landing.iterdir()
-            assert {p.name for p in wrapper.iterdir()} == (set() if boundary == 0 else set(FILES))
-            assert f"left in place: {str(wrapper)!r}" in result.output
+            _assert_removed_metadata_snapshot(site, snapshot)
+            assert list(site.landing.iterdir()) == []
+            assert "left in place" not in result.output
         else:
-            package = next(site.landing.iterdir())
-            assert package.name.startswith(".adopt-")
-            assert (package / "data/clip.mov").is_file()
+            assert list(site.landing.iterdir()) == []
+            assert _tree(site.source) == before
+            assert "put-back" in result.output
         assert "send this text to the archive administrator" in result.output
     else:
         package = next(site.landing.iterdir())
@@ -761,6 +761,8 @@ def test_adopt_residue_is_inspection_only(adopt_site, state):
         residue.write_bytes(b"not a directory")
     else:
         residue.mkdir()
+        if state == "empty":
+            (residue / "foreign").write_bytes(b"held")
         if state not in ("empty", "foreign"):
             for name in FILES if state in ("complete", "with-data") else FILES[:2]:
                 (residue / name).write_bytes(b"fixture")
@@ -817,7 +819,7 @@ def test_adopt_residue_reports_listing_errors(adopt_site, monkeypatch, fault):
     assert site.source.is_dir()
 
 
-def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, monkeypatch):
+def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, monkeypatch, caplog):
     site = adopt_site
     real = adopt._sync_directory
     conflict = None
@@ -856,8 +858,9 @@ def test_adopt_exclusive_create_cleanup_owns_only_successful_names(adopt_site, m
     assert (wrapper / "bag-info.txt").read_bytes() == core.bag_info_text(expected).encode("utf-8")
     assert f"left in place: {str(wrapper)!r}" in str(caught.value)
     assert site.source.is_dir()
-    text = _assert_refused(site)
-    assert "'manifest-sha256.txt': type=file size=7" in text
+    assert adopt.adopt_intake(site.source, **site.kwargs()).path.is_dir()
+    assert "adoption wrapper cleanup" in caplog.text
+    assert "foreign" in caplog.text
 
 
 class _Paused(BaseException):
@@ -1091,8 +1094,28 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
     events = _watch(site)
     assert [event.event for event in events] == (["intake-registered"] if exposed else [])
     if not exposed and package is not None:
-        text = _assert_refused(site)
-        assert "send this listing to the archive administrator" in text
+        incomplete = point in {
+            f"{phase}:{name}"
+            for phase in ("create", "write", "partial")
+            for name in ("bagit.txt", "bag-info.txt")
+        }
+        if point == "partial:bag-info.txt":
+            held = _tree(package)
+            info = core.read_bag_info(package / "bag-info.txt")
+            assert info["Source-Ref"] != str(site.source)
+            monkeypatch.setattr(adopt, "_mint_intake_id", lambda *args: pinned_id + "-retry")
+            received = adopt.adopt_intake(site.source, **site.kwargs())
+            assert _tree(received.path / "data") == before
+            assert _tree(package) == held
+        elif moved or incomplete:
+            with pytest.raises(adopt.AdoptionRefused) as refused:
+                adopt.adopt_intake(site.source, **site.kwargs())
+            assert refused.value.code == ("not_a_folder" if moved else "adoption_residue")
+            assert package.exists()
+        else:
+            received = adopt.adopt_intake(site.source, **site.kwargs())
+            assert _tree(received.path / "data") == before
+            assert not package.exists()
 
 
 def test_adopt_hidden_visibility_before_exposure(adopt_site, monkeypatch):
@@ -1113,7 +1136,9 @@ def test_adopt_hidden_visibility_before_exposure(adopt_site, monkeypatch):
 
 @pytest.mark.parametrize("name", FILES)
 @pytest.mark.parametrize("phase", ["partial-write", "file-sync"])
-def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatch, name, phase):
+def test_adopt_ordinary_file_failure_cleans_only_metadata(
+    adopt_site, monkeypatch, caplog, name, phase
+):
     site = adopt_site
     before = _tree(site.source)
     real_open, real_sync = Path.open, os.fsync
@@ -1162,16 +1187,17 @@ def test_adopt_ordinary_file_failure_cleans_only_metadata(adopt_site, monkeypatc
     ) as caught:
         adopt.adopt_intake(site.source, **site.kwargs())
     assert _tree(site.source) == before
-    assert _failure_trees(site) == snapshot
-    (wrapper,) = site.landing.iterdir()
-    assert {p.name for p in wrapper.iterdir()} == set(FILES[: FILES.index(name) + 1])
-    assert f"left in place: {str(wrapper)!r}" in str(caught.value)
+    _assert_removed_metadata_snapshot(site, snapshot)
+    assert list(site.landing.iterdir()) == []
+    assert "left in place" not in str(caught.value)
+    assert "adoption wrapper cleanup" in caplog.text
     assert _catalog_rows(site)["intake"] == []
 
 
 def test_a6_residue_describes_adoption_and_partial_listing(adopt_site, monkeypatch):
     """Residue names its payload and start, retaining children seen before a listing error."""
     site = adopt_site
+    monkeypatch.setenv("SUTRA_SHARE_KIND", "cifs")
     real_move = adopt._rename
 
     def refuse_exposure(source, destination):
@@ -1191,6 +1217,8 @@ def test_a6_residue_describes_adoption_and_partial_listing(adopt_site, monkeypat
     ]
     for entry in (upper, empty, unnamed, partial):
         entry.mkdir()
+    (unnamed / "foreign").write_bytes(b"held")
+    site.source.mkdir()
     (upper / "DATA").mkdir()
     (upper / "bag-info.txt").write_text("Source-Ref: upper source\nBagging-Date: 2026-12-02\n")
     (empty / "bag-info.txt").write_text("Source-Ref: empty source\n")
@@ -1225,10 +1253,14 @@ def test_a6_residue_describes_adoption_and_partial_listing(adopt_site, monkeypat
     upper_text = result.output.split(repr(str(upper)) + ":", 1)[1]
     assert "real data directory: True" in upper_text
     assert (
-        "the adoption did not move the folder adopted from empty source (start unknown)"
+        "the folder adopted from empty source (start unknown) is not inside it (no data folder)"
         in result.output
     )
-    assert "the adoption did not move an unnamed folder (bag-info.txt:" in result.output
+    assert any(
+        line.startswith("  an unnamed folder (bag-info.txt:")
+        and line.endswith(" is not inside it (no data folder)")
+        for line in result.output.splitlines()
+    )
     assert str(unnamed / "bag-info.txt") in result.output
     assert (
         "this hidden folder could not be fully listed, so whether it holds the folder adopted from partial source (start unknown) is not known"
@@ -1322,7 +1354,7 @@ def test_a1_exposure_refused_then_succeeds(adopt_site, monkeypatch):
 
 
 def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
-    """A bounded exposure refusal leaves a complete hidden delivery for inspection."""
+    """A bounded exposure refusal puts the delivery back at its source and says only that."""
     site = adopt_site
     before = _tree(site.source)
     real = adopt._rename
@@ -1339,11 +1371,12 @@ def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) >= 2
     wrapper = calls[0][0]
-    assert "is inside" in result.output
+    assert "the folder is inside" not in result.output
+    assert f"put-back: Delivery put back at {site.source}" in result.output
     assert str(wrapper / "data") in result.output
-    assert {p.name for p in wrapper.iterdir()} == {*FILES, "data"}
-    assert _tree(wrapper / "data") == before
-    assert not site.source.exists()
+    assert not wrapper.exists()
+    assert _tree(site.source) == before
+    assert "put-back" in result.output
     assert _catalog_rows(site)["intake"] == []
 
 
@@ -1352,7 +1385,7 @@ def test_a2_exposure_refused_past_bound(adopt_site, monkeypatch):
     "error", [errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EEXIST, "ValueError"]
 )
 def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
-    """A definite failure never retries and removes nothing."""
+    """A definite failure never retries; confirmed non-moves recover the wrapper."""
     site = adopt_site
     before = _tree(site.source)
     real = adopt._rename
@@ -1374,15 +1407,17 @@ def test_a3_definite_refusals(adopt_site, monkeypatch, stage, error):
     assert result.exit_code == 1
     assert len(calls) == 1
     if stage == "source":
-        assert _failure_trees(site) == snapshot
+        _assert_removed_metadata_snapshot(site, snapshot)
         wrapper = calls[0][1].parent
-        assert f"left in place: {str(wrapper)!r}" in result.output
+        assert not wrapper.exists()
+        assert "left in place" not in result.output
         assert _tree(site.source) == before
         assert "was not moved; it is still at" in result.output
     else:
         wrapper = calls[0][0]
-        assert {p.name for p in wrapper.iterdir()} == {*FILES, "data"}
-        assert _tree(wrapper / "data") == before
+        assert not wrapper.exists()
+        assert _tree(site.source) == before
+        assert "put-back" in result.output
 
 
 @pytest.mark.parametrize(
@@ -1450,7 +1485,7 @@ def test_a5_error_after_real_rename(adopt_site, monkeypatch, stage):
 
 
 def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
-    """A source that never moved remains intact, and so does the metadata."""
+    """A source that never moved remains intact; its owned metadata is removed."""
     site = adopt_site
     before = _tree(site.source)
     calls = []
@@ -1467,10 +1502,10 @@ def test_a9_source_refused_past_bound(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) >= 2
     assert all(source == site.source for source, _ in calls)
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     assert "was not moved; it is still at" in result.output
     wrapper = calls[0][1].parent
-    assert f"left in place: {str(wrapper)!r}" in result.output
+    assert not wrapper.exists()
     assert _tree(site.source) == before
 
 
@@ -1500,7 +1535,7 @@ def test_a10_cifs_without_server_inodes(adopt_site, monkeypatch):
 
 
 def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
-    """Ctrl-C on a retry observes once and removes nothing."""
+    """Ctrl-C on a source retry observes once; a confirmed non-move permits metadata cleanup."""
     site = adopt_site
     calls = []
     snapshot = None
@@ -1518,10 +1553,10 @@ def test_a11a_interrupt_source_retry(adopt_site, monkeypatch):
     assert result.exit_code == 1
     assert len(calls) == 2
     assert all(source == site.source for source, _ in calls)
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     assert "was not moved; it is still at" in result.output
     wrapper = calls[0][1].parent
-    assert f"left in place: {str(wrapper)!r}" in result.output
+    assert not wrapper.exists()
 
 
 def test_a11b_interrupt_after_exposure(adopt_site, monkeypatch):
@@ -1574,9 +1609,9 @@ def test_a11c_interrupt_wait(adopt_site, monkeypatch):
     assert len(sleeps) == 1
     assert result.exit_code == 1
     assert len(calls) == 1
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     wrapper = calls[0][1].parent
-    assert f"left in place: {str(wrapper)!r}" in result.output
+    assert not wrapper.exists()
     assert "was not moved; it is still at" in result.output
 
 
@@ -1611,9 +1646,9 @@ def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
     assert result.exit_code == (0 if outcome == "exposure-moved" else 1), result.output
     if outcome == "source-not-moved":
         assert len(calls) == 1
-        assert _failure_trees(site) == snapshot
+        _assert_removed_metadata_snapshot(site, snapshot)
         wrapper = calls[0][1].parent
-        assert f"left in place: {str(wrapper)!r}" in result.output
+        assert not wrapper.exists()
         assert _tree(site.source) == before
         assert "was not moved; it is still at" in result.output
     elif outcome == "exposure-moved":
@@ -1630,6 +1665,26 @@ def test_a14_enoent_is_uncertain(adopt_site, monkeypatch, outcome):
 def _failure_trees(site):
     """Record both failure endpoints, including every regular file's bytes."""
     return _tree(site.landing), _tree(site.source.parent)
+
+
+def _assert_removed_metadata_snapshot(site, snapshot):
+    """Preserve every snapshot entry except the one removed metadata wrapper subtree."""
+    names = {name.split("/", 1)[0] for name in snapshot[0] if name.startswith(".adopt-")}
+    assert len(names) == 1
+    name = names.pop()
+    wrapper = site.landing / name
+    expected = []
+    for root, tree in zip((site.landing, site.source.parent), snapshot, strict=True):
+        relative = wrapper.relative_to(root).as_posix()
+        expected.append(
+            {
+                key: value
+                for key, value in tree.items()
+                if key != relative and not key.startswith(relative + "/")
+            }
+        )
+    assert _failure_trees(site) == tuple(expected)
+    assert not wrapper.exists()
 
 
 def _second_adoption_folder(site):
@@ -1656,7 +1711,7 @@ def _assert_adoption_mark(site, other, wrapper, text):
 
 
 def test_w2_raised_pre_attempt_recheck(adopt_site, monkeypatch):
-    """A raised first recheck preserves all five files and blocks a later delivery."""
+    """A raised first recheck removes owned metadata and permits a later delivery."""
     site = adopt_site
     other = _second_adoption_folder(site)
     before = _tree(site.source)
@@ -1675,12 +1730,11 @@ def test_w2_raised_pre_attempt_recheck(adopt_site, monkeypatch):
     monkeypatch.setattr(adopt, "_inventory", inventory)
     result = CliRunner().invoke(cli, _cli_args(site))
     assert snapshot is not None
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     assert result.exit_code == 1
-    (wrapper,) = site.landing.iterdir()
-    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert list(site.landing.iterdir()) == []
     assert _tree(site.source) == before
-    _assert_adoption_mark(site, other, wrapper, result.output)
+    assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
 
 
 def test_w3_interrupt_retry_recheck(adopt_site, monkeypatch):
@@ -1710,18 +1764,25 @@ def test_w3_interrupt_retry_recheck(adopt_site, monkeypatch):
     monkeypatch.setattr(adopt, "_inventory", inventory)
     result = CliRunner().invoke(cli, _cli_args(site))
     assert snapshot is not None
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     assert result.exit_code == 1
     assert inventory_calls == 3
     assert len(calls) == 1
     wrapper = calls[0][1].parent
-    assert {path.name for path in wrapper.iterdir()} == set(FILES)
+    assert not wrapper.exists()
     assert _tree(site.source) == before
-    _assert_adoption_mark(site, other, wrapper, result.output)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            adopt,
+            "_rename",
+            lambda source, destination: adopt.handover_fs.rename_noreplace(source, destination),
+        )
+        assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
+    assert not wrapper.exists()
 
 
 def test_w4_wrapper_substituted_before_identity(adopt_site, monkeypatch):
-    """A replacement recorded as the wrapper survives a later partial creation."""
+    """Cleanup follows the recorded identity and owned bytes, even after pre-record substitution."""
     site = adopt_site
     other = _second_adoption_folder(site)
     real_mkdir, real_open = Path.mkdir, Path.open
@@ -1749,11 +1810,14 @@ def test_w4_wrapper_substituted_before_identity(adopt_site, monkeypatch):
     monkeypatch.setattr(Path, "open", opened)
     result = CliRunner().invoke(cli, _cli_args(site))
     assert snapshot is not None
-    assert _failure_trees(site) == snapshot
+    _assert_removed_metadata_snapshot(site, snapshot)
     assert _tree(aside) == aside_snapshot
     assert result.exit_code == 1
-    assert {path.name for path in wrapper.iterdir()} == set(FILES[:2])
-    _assert_adoption_mark(site, other, wrapper, result.output)
+    assert not wrapper.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", real_open)
+        patch.setattr(Path, "mkdir", real_mkdir)
+        assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
 
 
 def test_w5_same_inode_rewrite(adopt_site, monkeypatch):
@@ -1787,7 +1851,10 @@ def test_w5_same_inode_rewrite(adopt_site, monkeypatch):
     wrapper = calls[1]
     assert {path.name for path in wrapper.iterdir()} == set(FILES)
     assert (wrapper / "bagit.txt").read_bytes() == foreign
-    _assert_adoption_mark(site, other, wrapper, result.output)
+    with pytest.raises(adopt.AdoptionRefused) as refused:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    assert refused.value.code == "adoption_residue"
+    assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
 
 
 @pytest.mark.parametrize("change", ["error", "source-moved", "source-replaced"])
@@ -1888,8 +1955,11 @@ def test_f2_first_source_identity_and_payload_are_preserved(adopt_site, monkeypa
     assert (
         len(calls) == {"source-between-reads": 0, "before-exposure": 1, "after-exposure": 2}[change]
     )
-    (package,) = site.landing.iterdir()
-    assert {path.name for path in package.iterdir()} == set(FILES)
+    if change == "source-between-reads":
+        assert list(site.landing.iterdir()) == []
+    else:
+        (package,) = site.landing.iterdir()
+        assert {path.name for path in package.iterdir()} == set(FILES)
     assert _tree(aside) == before
     if change == "source-between-reads":
         assert (site.source / "foreign.txt").read_bytes() == b"replacement source"
@@ -1996,9 +2066,9 @@ def test_f5_wait_never_starts_past_deadline(adopt_site, monkeypatch, delay):
         assert len(sleeps) == 1
         assert len(calls) == 1
     assert _tree(site.source) == before
-    assert _failure_trees(site) == snapshot
     wrapper = calls[0][1].parent
-    assert f"left in place: {str(wrapper)!r}" in result.output
+    _assert_removed_metadata_snapshot(site, snapshot)
+    assert not wrapper.exists()
     assert "was not moved; it is still at" in result.output
     assert _catalog_rows(site)["intake"] == []
 
@@ -2081,7 +2151,7 @@ def test_w1_stale_observation_across_notice(adopt_site, monkeypatch):
     text = str(caught.value)
     assert "adoption could not confirm where the folder is" in text
     assert "the folder was not moved" not in text
-    _assert_adoption_mark(site, other, wrapper, text)
+    assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()
 
 
 def test_w7_move_during_last_notice(adopt_site, monkeypatch):
@@ -2130,4 +2200,4 @@ def test_w7_move_during_last_notice(adopt_site, monkeypatch):
     text = str(caught.value)
     assert text.splitlines()[0].startswith("adoption could not confirm where the folder is")
     assert "the folder was not moved" not in text
-    _assert_adoption_mark(site, other, wrapper, text)
+    assert adopt.adopt_intake(other, **site.kwargs()).path.is_dir()

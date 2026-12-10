@@ -153,6 +153,7 @@ def test_list_ready_and_hidden_children(client, site):
 
 def test_residue_hides_landing_even_when_lstat_fails(client, site, monkeypatch):
     (site.landing / ".adopt-incomplete").mkdir()
+    ((site.landing / ".adopt-incomplete") / "foreign").write_bytes(b"held")
     real = incoming._lstat
 
     def fail_landing(path):
@@ -216,6 +217,7 @@ def test_uf_s_inspection_during_receive(client, site, app, monkeypatch, extra, p
                 name = ".adopt-other" if extra == "other" else f".ADOPT-{identifier}"
                 residue = site.landing / name
                 residue.mkdir()
+                (residue / "foreign").write_bytes(b"held")
             response = client.get(detail(other["folder_id"]), params={"purpose": purpose})
             assert response.status_code == 200, response.text
             row = response.json()["folder"]
@@ -230,6 +232,7 @@ def test_uf_s_inspection_during_receive(client, site, app, monkeypatch, extra, p
                 assert row["status_line"] == "Receive needs the archive administrator"
         finally:
             if residue is not None:
+                (residue / "foreign").unlink()
                 residue.rmdir()
             release.set()
     assert queue_result(holder[0])["state"] == "done"
@@ -241,6 +244,7 @@ def test_uf_s_inspection_during_receive(client, site, app, monkeypatch, extra, p
 def test_uf_s_inspection_without_running_id_keeps_residue(client, site, app, unminted, purpose):
     """An idle slot or an unminted receive cannot excuse a hidden leftover."""
     (site.landing / ".adopt-X").mkdir()
+    ((site.landing / ".adopt-X") / "foreign").write_bytes(b"held")
     state = app.state.incoming
     with state.state_lock:
         assert state.current is None
@@ -471,8 +475,10 @@ def test_settle_change_disappearance_recreation_and_residue(client, site, monkey
     assert folder(client, site)["state"] == "ready"
     residue = site.landing / ".adopt-old"
     residue.mkdir()
+    (residue / "foreign").write_bytes(b"held")
     now += dt.timedelta(seconds=100)
     assert_refused(folder(client, site), "adoption_residue")
+    (residue / "foreign").unlink()
     residue.rmdir()
     assert folder(client, site)["state"] == "ready"
     moved = site.source.rename(site.share / "temporarily-gone")
@@ -1193,6 +1199,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
     if case in {"protected", "invalid_name_protected"}:
         body["folder_id"] = site.landing.name
         (site.landing / ".adopt-residue").mkdir()
+        ((site.landing / ".adopt-residue") / "foreign").write_bytes(b"held")
     if case in {"name", "invalid_name_protected"}:
         body["name"] = "CON"
     if case == "metadata":
@@ -1219,6 +1226,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
         monkeypatch.setattr(adopt, "_device", lambda p: -1 if p == site.source else real_device(p))
     if case == "residue":
         (site.landing / ".adopt-residue").mkdir()
+        ((site.landing / ".adopt-residue") / "foreign").write_bytes(b"held")
     if case == "collision":
         identifier = "20260101-ada-" + "a" * 32
         monkeypatch.setattr(adopt, "_mint_intake_id", lambda *a: identifier)
@@ -1295,7 +1303,7 @@ def test_post_codes(client, site, app, monkeypatch, case, code, calls_expected):
     assert_free(app)
 
 
-def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypatch, caplog):
+def test_post_failed_second_rename_puts_delivery_back(client, site, app, monkeypatch, caplog):
     body = receive_body(client, site)
     real = adopt._rename
     calls = []
@@ -1309,10 +1317,11 @@ def test_post_failed_second_rename_preserves_wrapper(client, site, app, monkeypa
     monkeypatch.setattr(adopt, "_rename", rename)
     response = post(client, body)
     assert_failed(response)
-    (wrapper,) = site.landing.iterdir()
-    assert wrapper.name.startswith(".adopt-")
-    assert (wrapper / "data" / "clip.mov").read_bytes() == b"original bytes"
-    assert not site.source.exists()
+    wrapper = calls[0][1].parent
+    assert list(site.landing.iterdir()) == []
+    assert not wrapper.exists()
+    assert (site.source / "clip.mov").read_bytes() == b"original bytes"
+    assert "adoption wrapper cleanup" in caplog.text
     assert str(wrapper) in caplog.text
     assert str(site.base) not in response.text
     assert records(site) == []
@@ -2327,7 +2336,7 @@ def test_a12_post_retries_exposure_without_power_loss_warning(client, site, app,
 
 
 def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, caplog):
-    """Receive preserves partial metadata and logs its location with a fixed response."""
+    """Receive journals and removes owned partial metadata, with a fixed failure response."""
     body = receive_body(client, site)
     real_open = Path.open
     wrapper = None
@@ -2342,10 +2351,10 @@ def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, capl
     monkeypatch.setattr(Path, "open", opened)
     response = post(client, body)
     assert wrapper is not None
-    assert wrapper.is_dir()
-    assert {path.name for path in wrapper.iterdir()} == {"bagit.txt", "bag-info.txt"}
-    assert (wrapper / "bagit.txt").is_file()
-    assert (wrapper / "bag-info.txt").is_file()
+    assert not wrapper.exists()
+    assert list(site.landing.iterdir()) == []
+    assert "adoption wrapper cleanup" in caplog.text
+    assert str(wrapper) in caplog.text
     assert response.status_code == 202
     assert_failed(response)
     assert str(site.base) not in response.text
@@ -2355,7 +2364,7 @@ def test_w6_post_failure_logs_hidden_folder(client, site, app, monkeypatch, capl
     assert record.exc_info is not None
     error = record.exc_info[1]
     assert isinstance(error, adopt.AdoptionFailed)
-    assert f"left in place: {str(wrapper)!r}" in str(error)
+    assert "left in place" not in str(error)
     assert intakes(site) == []
     assert records(site) == []
     assert_free(app)
@@ -2586,11 +2595,13 @@ def test_fr1_watcher_inspects_after_receive_starts(watch_site, app, monkeypatch,
             assert state.current is None
             state.current = {"intake_id": "X"}
         wrapper.mkdir()
+        (wrapper / "foreign").write_bytes(b"held")
         try:
             result = original(config, child, *args, **kwargs)
             results.append(result)
             return result
         finally:
+            (wrapper / "foreign").unlink()
             wrapper.rmdir()
             with state.state_lock:
                 state.current = None
@@ -3768,6 +3779,7 @@ def test_r128_visible_refusal_timestamp(client, site, monkeypatch, fault):
         (root / "Disk1" / "bad?").write_bytes(b"bad")
     elif fault == "residue":
         (site.landing / ".adopt-incomplete").mkdir()
+        ((site.landing / ".adopt-incomplete") / "foreign").write_bytes(b"held")
     elif fault in {"child_stat", "parent_stat"}:
         original = incoming._lstat
         target = root / "Disk1" if fault == "child_stat" else root

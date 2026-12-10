@@ -12,6 +12,7 @@ import json
 import logging
 import stat
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal, cast
@@ -577,6 +578,26 @@ class ReceiveDispatcher:
                 LOG.exception("Receive execution failed")
                 result = incoming._post_refusal("adoption_failed")
             try:
+                identifier = None
+                if result.get("status") != "adopted" and result.get("code") == "adoption_failed":
+                    # The claimed snapshot predates _observe_start's own transaction.
+                    # Inspect exposure without a writer reservation, just as recover does.
+                    with Session(self.engine) as session:
+                        reloaded = session.get(ReceiveQueueItem, row.id)
+                        if reloaded is None:
+                            raise RuntimeError("claimed queue item disappeared")
+                        identifier = _delivery(self.engine, reloaded)
+                    if identifier is not None:
+                        state: incoming._IncomingState = self.app.state.incoming
+                        with state.state_lock:
+                            state.failed = deque(
+                                (
+                                    entry
+                                    for entry in state.failed
+                                    if entry["intake_id"] != identifier
+                                ),
+                                maxlen=20,
+                            )
                 with self._write_guard():
                     if self.error is not None:
                         return
@@ -587,6 +608,8 @@ class ReceiveDispatcher:
                         if result.get("status") == "adopted":
                             code = "adopted_warning" if result.get("warning") else "done"
                             self._finish(current, "done", code, result["intake_id"])
+                        elif identifier is not None:
+                            self._finish(current, "done", "done", identifier)
                         else:
                             self._finish(current, "failed", result.get("code", "refused"), None)
             except Exception:
