@@ -19,7 +19,7 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Generic, Literal, TypeVar
 
@@ -590,7 +590,9 @@ def retention_status(
     grace_days: int = DEFAULT_STAGING_GRACE_DAYS,
 ) -> IntakeGateStatus:
     """Report gate truth; witness failures become hold reasons, never errors."""
-    return _assess_intake(session, intake, grace_days=grace_days).status
+    row = _get_intake(session, intake)
+    status = _assess_intake(session, row, grace_days=grace_days).status
+    return replace(status, purge_status=_standing_staging_hold(session, row, status.purge_status))
 
 
 def purge_status(
@@ -610,7 +612,38 @@ def purge_status(
         return PurgeStatus("not-applicable", now)
     if row.handover_team_root is not None:
         return PurgeStatus("not-applicable", now)
-    return _assess_intake(session, row, grace_days=grace_days).status.purge_status
+    status = _assess_intake(session, row, grace_days=grace_days).status.purge_status
+    return _standing_staging_hold(session, row, status)
+
+
+def _standing_staging_hold(session: Session, row: Intake, status: PurgeStatus) -> PurgeStatus:
+    """Show the latest sweep's path or inventory hold in public status reads only.
+
+    Batch candidate selection must retain the live projection so a later sweep
+    can retry the delivery and clear a hold whose cause has been removed.
+    """
+    if status.status != "eligible" or row.released_at is None:
+        return status
+    event = session.scalar(
+        select(RetentionEvent)
+        .where(
+            RetentionEvent.action == "staging_purge_held",
+            RetentionEvent.intake_id == row.intake_id,
+            RetentionEvent.operation_id == f"purge:{row.intake_id}",
+        )
+        .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
+        .limit(1)
+    )
+    if event is None or _as_utc(event.at) < _as_utc(row.released_at):
+        return status
+    reasons = (event.detail or {}).get("reasons")
+    if isinstance(reasons, list):
+        for reason in reasons:
+            if isinstance(reason, str) and reason.startswith(
+                ("staging-unlisted:", "staging-path:")
+            ):
+                return replace(status, status=f"blocked:{reason}")
+    return status
 
 
 def run_retention(
@@ -890,6 +923,95 @@ def _commit_move(
         return move.finish(session, row)
 
 
+def _staging_unlisted_hold(session: Session, row: Intake) -> str | None:
+    """Refuse a purge unless every payload entry belongs to the received catalogue.
+
+    Inspect names and lstat types only; derivations live in the job cache. Missing
+    metadata or unreadable directories cannot establish a complete inventory.
+    """
+    from sutradhara_receive.core import DATA_DIR_NAME
+
+    roots: set[Path] = set()
+    listed: set[Path] = set()
+    unreadable: set[str] = set()
+    collisions: set[str] = set()
+    for item in _intake_items(session, row):
+        metadata = item.item_metadata or {}
+        if "generated_by" in metadata:
+            if "payload_root" in metadata:
+                collisions.add(item.as_received_path)
+            continue
+        source = metadata.get("source_path")
+        payload = metadata.get("payload_root")
+        if not isinstance(source, str) or not source or not isinstance(payload, str) or not payload:
+            unreadable.add(item.as_received_path)
+            continue
+        roots.add(Path(payload).absolute())
+        listed.add(Path(source).absolute())
+        index = metadata.get("package_index_path")
+        if index is not None:
+            if isinstance(index, str) and index:
+                listed.add(Path(index).absolute())
+            else:
+                unreadable.add(item.as_received_path)
+    if collisions:
+        return f"staging-unlisted:derivation-collision:{min(collisions)}"
+    if unreadable:
+        return f"staging-unlisted:unreadable:{min(unreadable)}"
+
+    if not roots:
+        staging_root = _staging_root_for_intake(row)
+        if staging_root is None:
+            return "staging-unlisted:unreadable:data"
+        data_root = staging_root / DATA_DIR_NAME
+        try:
+            if not stat.S_ISDIR(data_root.lstat().st_mode):
+                return "staging-unlisted:unreadable:data"
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "staging-unlisted:unreadable:data"
+        try:
+            with os.scandir(data_root) as scan:
+                if next(scan, None) is not None:
+                    return "staging-unlisted:no-received-root"
+        except OSError:
+            return "staging-unlisted:unreadable:data"
+
+    unlisted: dict[Path, str] = {}
+    for root in sorted(roots):
+        try:
+            _assert_no_symlink_components(root)
+        except (OSError, ValueError, RetentionError):
+            unreadable.add(str(root))
+            continue
+        pending = [root]
+        while pending:
+            directory = pending.pop()
+            try:
+                with os.scandir(directory) as scan:
+                    paths = sorted(Path(entry.path) for entry in scan)
+            except OSError:
+                unreadable.add(directory.relative_to(root).as_posix())
+                continue
+            for path in paths:
+                relpath = path.relative_to(root).as_posix()
+                try:
+                    mode = path.lstat().st_mode
+                except OSError:
+                    unreadable.add(relpath)
+                    continue
+                if stat.S_ISDIR(mode):
+                    pending.append(path)
+                elif not stat.S_ISREG(mode) or path not in listed:
+                    unlisted.setdefault(path, relpath)
+    if unreadable:
+        return f"staging-unlisted:unreadable:{min(unreadable)}"
+    if unlisted:
+        return f"staging-unlisted:{len(unlisted)}:{min(unlisted.values())}"
+    return None
+
+
 class _PurgeMove(_Move[StagingSweepResult]):
     """The purge move: tombstone the staging root, then garbage-collect it."""
 
@@ -911,6 +1033,10 @@ class _PurgeMove(_Move[StagingSweepResult]):
         except RetentionError as exc:
             holds.append(f"staging-path:{exc}")
             self._paths = None
+        if self._paths is not None and self._paths[0].exists():
+            hold = _staging_unlisted_hold(session, row)
+            if hold is not None:
+                holds.append(hold)
 
     def held(self, session: Session, row: Intake, reasons: list[str]) -> StagingSweepResult:
         _record_purge_hold(session, row, actor=self.actor, reasons=reasons)
@@ -935,6 +1061,10 @@ class _PurgeMove(_Move[StagingSweepResult]):
         # Unguarded as it always was: a RetentionError here leaves the caller
         # to roll the transaction back.
         self._paths = _preflight_staging_paths(row)
+        if self._paths[0].exists():
+            hold = _staging_unlisted_hold(session, row)
+            if hold is not None:
+                return [hold]
         return []
 
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[StagingSweepResult]:
