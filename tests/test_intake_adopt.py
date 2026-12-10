@@ -923,6 +923,33 @@ _CRASH_POINTS += [f"sync:{n}" for n in range(5)]
 _CRASH_POINTS += [
     f"{phase}:{name}" for name in FILES for phase in ("create", "write", "partial", "fsync")
 ]
+# A half-written bag-info.txt is cut at fixed places, never at half its length: its
+# length follows the temporary path in Source-Ref, so a half cut lands in a different
+# line from one run to the next, and each line gives the retry a different outcome.
+_BAG_INFO_CUTS = ("partial-key", "partial-parent", "partial-named")
+_CRASH_POINTS += [f"{phase}:bag-info.txt" for phase in _BAG_INFO_CUTS]
+
+
+def _partial_bytes(point, data):
+    """The bytes a partial-write crash point leaves on disk for one file's data."""
+    phase, name = point.split(":")
+    if name != "bag-info.txt":
+        return data[: max(1, len(data) // 2)]
+    source = data.index(b"\nSource-Ref: ") + len(b"\nSource-Ref: ")
+    end = data.index(b"\n", source)
+    if phase == "partial":
+        # Inside the value's last name: a path that neither holds nor is the source.
+        return data[: end - 3]
+    if phase == "partial-parent":
+        # At a separator: an existing folder (the source's parent), so the wrapper is
+        # still adoption's own residue of metadata only, which the retry removes.
+        return data[: data.rindex(b"/", source, end)]
+    if phase == "partial-key":
+        # Inside the next line's label: the file no longer parses.
+        return data[: end + 1 + 3]
+    assert phase == "partial-named"
+    # After the whole Source-Ref line: the id and the source are both complete.
+    return data[: end + 1]
 
 
 @pytest.mark.parametrize("point", _CRASH_POINTS)
@@ -997,8 +1024,8 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
             return getattr(self.stream, name)
 
         def write(self, data):
-            if point == "partial:" + self.name:
-                os.write(self.stream.fileno(), data[: max(1, len(data) // 2)])
+            if point.split(":")[0].startswith("partial") and point.endswith(":" + self.name):
+                os.write(self.stream.fileno(), _partial_bytes(point, data))
                 hit(point)
             result = self.stream.write(data)
             hit("write:" + self.name)
@@ -1072,7 +1099,13 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
         names = {path.name for path in package.iterdir()}
         if point in ("mkdir", "sync:0"):
             assert names == set()
-        elif ":" in point and point.split(":")[0] in ("create", "write", "partial", "fsync"):
+        elif ":" in point and point.split(":")[0] in (
+            "create",
+            "write",
+            "partial",
+            "fsync",
+            *_BAG_INFO_CUTS,
+        ):
             phase, name = point.split(":")
             assert names == set(FILES[: FILES.index(name) + 1])
             if phase in ("create", "write"):
@@ -1088,15 +1121,17 @@ def test_adopt_process_crash_preserves_exact_payload(adopt_site, monkeypatch, pi
             expected = expected_files[name].encode()
             if point in ("create:" + name, "write:" + name):
                 expected = b""
-            elif point == "partial:" + name:
-                expected = expected[: max(1, len(expected) // 2)]
+            elif point.split(":")[0].startswith("partial") and point.endswith(":" + name):
+                expected = _partial_bytes(point, expected)
             assert (package / name).read_bytes() == expected
     events = _watch(site)
     assert [event.event for event in events] == (["intake-registered"] if exposed else [])
     if not exposed and package is not None:
         incomplete = point in {
             f"{phase}:{name}"
-            for phase in ("create", "write", "partial")
+            # partial-parent and partial-named leave provable residue, which the retry
+            # removes (the last branch below).
+            for phase in ("create", "write", "partial", "partial-key")
             for name in ("bagit.txt", "bag-info.txt")
         }
         if point == "partial:bag-info.txt":
