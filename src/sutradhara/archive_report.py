@@ -144,8 +144,11 @@ def _reverse_lines(log: BinaryIO) -> Iterator[bytes]:
         yield b"".join(reversed(fragments))
 
 
-def latest_window_line(log_path: Path) -> _WindowLine | None:
-    """Return the last valid report record, skipping an incomplete append."""
+def latest_window_line(
+    log_path: Path, *, diagnostics: dict[str, str] | None = None
+) -> _WindowLine | None:
+    """Return the last valid record. Diagnostics describe the newest nonblank one."""
+    status = "not_reported"
     try:
         with log_path.open("rb") as log:
             for raw in _reverse_lines(log):
@@ -155,11 +158,17 @@ def latest_window_line(log_path: Path) -> _WindowLine | None:
                     line = _parse_record(raw.decode("utf-8", errors="replace"))
                 except (OverflowError, RecursionError):
                     # Only the tail reader can fall back to an earlier window.
-                    continue
+                    line = None
+                if status == "not_reported":
+                    status = "valid" if line is not None else "torn"
                 if line is not None:
                     return line
-    except OSError:
+    except OSError as exc:
+        status = "missing" if isinstance(exc, FileNotFoundError) else "unreadable"
         LOG.debug("Window log unavailable", exc_info=True)
+    finally:
+        if diagnostics is not None:
+            diagnostics["status"] = status
     return None
 
 

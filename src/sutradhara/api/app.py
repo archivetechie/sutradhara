@@ -31,6 +31,7 @@ from sutradhara.api.routes_receive import router as receive_router
 from sutradhara.api.routes_restore import router as restore_router
 from sutradhara.api.routes_session import router as session_router
 from sutradhara.api.routes_site import router as site_router
+from sutradhara.api.routes_tape import router as tape_router
 from sutradhara.catalog.session import create_all, make_engine
 from sutradhara.hdcache.restore_retry import retry_policy_from_env
 
@@ -119,6 +120,7 @@ def create_app(
 
     app.include_router(session_router)
     app.include_router(site_router)
+    app.include_router(tape_router)
     app.include_router(receive_router)
     app.include_router(devices_router)
     app.include_router(activity_router)
@@ -188,6 +190,7 @@ def _uses_nested_ui_envelope(path: str) -> bool:
         or path.startswith("/api/ui/jobs")
         or path == "/api/ui/resources"
         or path == "/api/ui/site"
+        or path == "/api/ui/tape"
         or path.startswith("/api/ui/intakes")
         or path.startswith("/api/ui/previews")
         or path.startswith("/api/ui/archive")

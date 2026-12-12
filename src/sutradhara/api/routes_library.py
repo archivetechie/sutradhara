@@ -619,12 +619,20 @@ def _remanence_clients(request: Request) -> _RemanenceClients:
     endpoint = _remanence_endpoint(request)
     if endpoint is None:
         return _RemanenceClients(library=None, catalog=None)
+    return _clients_for_endpoint(endpoint)
+
+
+def _clients_for_endpoint(endpoint: str) -> _RemanenceClients:
     channel = grpc.insecure_channel(_grpc_target(endpoint), options=_grpc_channel_options(endpoint))
-    return _RemanenceClients(
-        library=layer5_pb2_grpc.LibraryServiceStub(channel),  # type: ignore[no-untyped-call]
-        catalog=layer5_pb2_grpc.CatalogStub(channel),  # type: ignore[no-untyped-call]
-        channel=channel,
-    )
+    try:
+        return _RemanenceClients(
+            library=layer5_pb2_grpc.LibraryServiceStub(channel),  # type: ignore[no-untyped-call]
+            catalog=layer5_pb2_grpc.CatalogStub(channel),  # type: ignore[no-untyped-call]
+            channel=channel,
+        )
+    except Exception:
+        channel.close()
+        raise
 
 
 def _remanence_endpoint(request: Request) -> str | None:
