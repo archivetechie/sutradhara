@@ -219,6 +219,15 @@ class _SettleStore:
             )
 
 
+def _settle_first_seen(
+    store: _SettleStore, root: Path, folder_id: str, revision: str
+) -> dt.datetime | None:
+    """Return when the selected revision was first seen, if it is still current."""
+    with store.lock:
+        entry = store.entries.get((root, folder_id))
+        return entry.first_seen if entry is not None and entry.revision == revision else None
+
+
 class _IncomingState:
     """One app's receive coordination and independently locked settle observations."""
 

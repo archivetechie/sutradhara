@@ -9,6 +9,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from queue import Queue
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,7 @@ from sutradhara.api import routes_incoming as incoming
 from sutradhara.api.app import create_app
 from sutradhara.catalog.receive_queue import ReceiveQueueItem
 from tests.api.conftest import auth_headers, post_headers
+from tests.api.test_incoming_routes import pin_clock
 from tests.api.test_incoming_routes import site as site
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
@@ -835,6 +837,180 @@ def test_protected_folder_refuses_without_mutation(app, client, site, monkeypatc
         assert outcome["code"] == "protected_area"
         assert list(site.landing.iterdir()) == []
         assert site.source.exists()
+
+
+def _submit_before_restart(app, client, monkeypatch, sources, advance):
+    def detail(source):
+        return client.get("/api/ui/incoming-folders/" + source.name).json()["folder"]
+
+    for source in sources:
+        assert detail(source)["state"] == "still_being_written"
+    advance(301)
+    bodies = []
+    for source in sources:
+        ready = detail(source)
+        assert ready["state"] == "ready"
+        bodies.append({"folder_id": source.name, "revision": ready["revision"], "name": ""})
+
+    with monkeypatch.context() as patch, dispatcher(app, patch, paused=True) as (worker, _):
+        try:
+            response = submit(client, *bodies)
+            assert response.status_code == 202, response.text
+            outcomes = response.json()["items"]
+            assert [outcome["folder_id"] for outcome in outcomes] == [s.name for s in sources]
+            assert all(outcome["disposition"] == "queued" for outcome in outcomes)
+            accepted = [outcome["item"] for outcome in outcomes]
+            assert all(row["id"] and row["state"] == "waiting" for row in accepted)
+        finally:
+            # dispatcher releases its pause before calling stop.
+            patch.setattr(worker, "stop_requested", lambda: True)
+    assert client.get(QUEUE).json()["waiting"] == accepted
+    return accepted, bodies
+
+
+def _retry_after_restart(app, client, site, monkeypatch, sources, *, edit=None):
+    advance = pin_clock(monkeypatch)
+    monkeypatch.delenv("SUTRA_INCOMING_SETTLE_SECONDS")
+    config = incoming._configuration(site.engine)
+    assert config.settle_seconds == 300
+    accepted, bodies = _submit_before_restart(app, client, monkeypatch, sources, advance)
+    ids = [row["id"] for row in accepted]
+    payloads = {source: (source / "clip.mov").read_bytes() for source in sources}
+    advance(1)  # Distinguish the retry's updated_at from admission's created_at.
+    restart_time = incoming._now()
+    restarted = create_app(site.engine, ensure_schema=False)
+    store = restarted.state.incoming.settle
+    waits = Queue()
+    executions, adoptions = [], []
+
+    def next_wait():
+        timeout = waits.get(timeout=10)
+        if isinstance(timeout, BaseException):
+            raise timeout
+        return timeout
+
+    def forward(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except BaseException as exc:
+            # Surface thread failures even when the dispatcher handles the exception.
+            waits.put(exc)
+            raise
+
+    with (
+        monkeypatch.context() as patch,
+        TestClient(restarted, headers=auth_headers("viewer")) as fresh,
+        dispatcher(restarted, patch, paused=True) as (worker, release),
+    ):
+        real_wait = worker.condition.wait
+        real_execute = worker._execute
+        real_adopt = adopt.adopt_intake
+
+        def wait(timeout=None):
+            waits.put(timeout)
+            return forward(real_wait)  # Only the test clock or stop wakes this wait.
+
+        def execute(row):
+            executions.append(row.id)
+            return forward(real_execute, row)
+
+        def receive(source, **kwargs):
+            adoptions.append(source)
+            return forward(real_adopt, source, **kwargs)
+
+        patch.setattr(worker.condition, "wait", wait)
+        patch.setattr(worker, "_execute", execute)
+        patch.setattr(adopt, "adopt_intake", receive)
+        release.set()
+        timeout = next_wait()
+        first = fresh.get(QUEUE).json()
+        assert [row["id"] for row in first["waiting"]] == ids
+        assert executions == ids
+        assert first["current"] is None
+        assert first["recent"] == []
+        assert first["queue_error"] is None
+        assert adoptions == []
+        with Session(site.engine) as session:
+            for row, original, body, source in zip(
+                first["waiting"], accepted, bodies, sources, strict=True
+            ):
+                assert row == {**original, "updated_at": incoming._iso(restart_time)}
+                assert row["state"] == row["code"] == "waiting"
+                assert row["line"] == "Waiting"
+                assert row["error"] is row["intake_id"] is None
+                assert row["started_at"] is row["finished_at"] is None
+                saved = session.get(ReceiveQueueItem, row["id"])
+                assert saved.revision == body["revision"]
+                assert saved.source_ref == str(source)
+                assert saved.artifactclass == config.artifactclass
+                assert (source / "clip.mov").read_bytes() == payloads[source]
+                with store.lock:
+                    entry = store.entries.get((config.incoming, body["folder_id"]))
+                    first_seen = (
+                        entry.first_seen if entry and entry.revision == body["revision"] else None
+                    )
+                assert first_seen == restart_time
+        assert timeout == 300
+
+        with worker.condition:
+            advance(150)
+            if edit is not None:
+                (site.source / "clip.mov").write_bytes(edit)
+                payloads[site.source] = edit
+            advance(149)
+            worker.condition.notify_all()
+        assert next_wait() == 1
+        early = fresh.get(QUEUE).json()
+        assert early == {**first, "as_of": incoming._iso(incoming._now())}
+        assert executions == ids
+        assert adoptions == []
+        for source in sources:
+            assert (source / "clip.mov").read_bytes() == payloads[source]
+
+        with worker.condition:
+            advance(2)
+            worker.condition.notify_all()
+        assert next_wait() is None
+        final = fresh.get(QUEUE).json()
+        assert executions == ids + ids
+        assert final["waiting"] == []
+        assert final["current"] is None
+        assert final["queue_error"] is None
+        assert sorted(row["id"] for row in final["recent"]) == sorted(ids)
+        return accepted, adoptions, final["recent"]
+
+
+def test_restart_rechecks_waiting_folders_in_order(app, client, site, monkeypatch):
+    sources = [site.source, make_folder(site, "Second", b"second payload")]
+    accepted, adoptions, recent = _retry_after_restart(app, client, site, monkeypatch, sources)
+    assert adoptions == sources
+    by_id = {row["id"]: row for row in recent}
+    for original, source, payload in zip(
+        accepted, sources, (b"original bytes", b"second payload"), strict=True
+    ):
+        row = by_id[original["id"]]
+        assert row["folder_id"] == source.name
+        assert row["state"] == row["code"] == "done"
+        assert row["line"] == "Received"
+        assert row["intake_id"]
+        assert row["error"] is None
+        assert not source.exists()
+        assert (site.landing / row["intake_id"] / "data" / "clip.mov").read_bytes() == payload
+
+
+def test_restart_refuses_changed_waiting_folder(app, client, site, monkeypatch):
+    changed = b"changed payload with a different size"
+    accepted, adoptions, recent = _retry_after_restart(
+        app, client, site, monkeypatch, [site.source], edit=changed
+    )
+    assert adoptions == []
+    (row,) = recent
+    assert row["id"] == accepted[0]["id"]
+    assert row["state"] == "failed"
+    assert row["code"] == "folder_changed"
+    assert row["intake_id"] is None
+    assert (site.source / "clip.mov").read_bytes() == changed
+    assert list(site.landing.iterdir()) == []
 
 
 def test_restart_requires_this_attempts_delivery_and_preserves_waiting(

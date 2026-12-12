@@ -353,6 +353,8 @@ def _change(request: Request, identifier: str, direction: str | None) -> dict[st
                         row.position, other.position = other.position, row.position
                         row.updated_at = other.updated_at = now
                 result = _snapshot(row)
+            if direction is None:
+                dispatcher._deferred.pop(identifier, None)
             dispatcher.condition.notify_all()
         return {"item": result}
     except HTTPException:
@@ -422,6 +424,8 @@ class ReceiveDispatcher:
         self.app = app
         self.engine: Engine = app.state.engine
         self.condition = threading.Condition()
+        # Protected by the condition. A deadline only schedules another full inspection.
+        self._deferred: dict[str, tuple[dt.datetime, int]] = {}
         self.stopping = False
         self.available = False
         self.error: str | None = None
@@ -504,16 +508,45 @@ class ReceiveDispatcher:
         if self.thread is not None:
             self.thread.join()
 
+    def _defer(self, identifier: str, first_seen: dt.datetime | None, seconds: int) -> None:
+        now = incoming._now()
+        start = first_seen or now
+        if seconds == 0 or (now - start).total_seconds() >= seconds:
+            # A concurrent observation or elapsed deadline must not cause a tight loop.
+            start, seconds = now, 1
+        self._deferred[identifier] = (start, seconds)
+
+    def _retry_timeout(self) -> float | None:
+        """Recheck after closing the writer. Zero means rescan without waiting."""
+        if not self._deferred:
+            return None
+        now = incoming._now()
+        timeout = threading.TIMEOUT_MAX
+        for start, seconds in self._deferred.values():
+            elapsed = (now - start).total_seconds()
+            if elapsed >= seconds:
+                return 0.0
+            # The configured integer may be too large even to convert to float.
+            if seconds <= elapsed + threading.TIMEOUT_MAX:
+                timeout = min(timeout, seconds - elapsed)
+        return timeout
+
     def _claim(self) -> ReceiveQueueItem | None:
         with _writer(self.engine) as session:
             if self.stopping or self.stop_requested():
                 return None
-            row = session.scalar(
+            now = incoming._now()
+            for identifier, (start, seconds) in list(self._deferred.items()):
+                if (now - start).total_seconds() >= seconds:
+                    del self._deferred[identifier]
+            # With N deferred IDs the first eligible row must be among the first N + 1.
+            candidates = session.scalars(
                 select(ReceiveQueueItem)
                 .where(ReceiveQueueItem.state == "waiting")
                 .order_by(ReceiveQueueItem.position, ReceiveQueueItem.id)
-                .limit(1)
+                .limit(len(self._deferred) + 1)
             )
+            row = next((item for item in candidates if item.id not in self._deferred), None)
             if row is not None:
                 row.state, row.code, row.line = "running", "running", _line("running")
                 row.updated_at = incoming._now()
@@ -534,18 +567,20 @@ class ReceiveDispatcher:
             # Observation failure stops subsequent claims, not the active mover.
             pass
 
-    def _execute(self, row: ReceiveQueueItem) -> dict[str, Any]:
+    def _execute(
+        self, row: ReceiveQueueItem
+    ) -> tuple[dict[str, Any], tuple[dt.datetime | None, int] | None]:
         try:
             config = incoming._configuration(self.engine)
         except HTTPException:
-            return incoming._post_refusal("configuration")
+            return incoming._post_refusal("configuration"), None
         segments = incoming._parse_id(row.folder_id)
         if (
             segments is None
             or str(config.incoming.joinpath(*segments)) != row.source_ref
             or config.artifactclass != row.artifactclass
         ):
-            return incoming._post_refusal("configuration")
+            return incoming._post_refusal("configuration"), None
         state: incoming._IncomingState = self.app.state.incoming
         token = object()
         with state.state_lock:
@@ -561,7 +596,7 @@ class ReceiveDispatcher:
                 "operator": row.operator,
                 "artifactclass": row.artifactclass,
             }
-        return incoming._receive_worker(
+        result = incoming._receive_worker(
             self.engine,
             state,
             token,
@@ -572,6 +607,12 @@ class ReceiveDispatcher:
             row.name,
             lambda started: self._observe_start(row.id, started),
         )
+        if result.get("status") == "refused" and result.get("code") == "still_being_written":
+            first_seen = incoming._settle_first_seen(
+                state.settle, config.incoming, row.folder_id, row.revision
+            )
+            return result, (first_seen, config.settle_seconds)
+        return result, None
 
     def _run(self) -> None:
         while True:
@@ -584,12 +625,15 @@ class ReceiveDispatcher:
                     if row is None:
                         if self.stopping or self.stop_requested():
                             return
-                        self.condition.wait()
+                        timeout = self._retry_timeout()
+                        if timeout != 0:
+                            self.condition.wait(timeout)
                         continue
             except Exception:
                 return
+            hint = None
             try:
-                result = self._execute(row)
+                result, hint = self._execute(row)
             except Exception:
                 LOG.exception("Receive execution failed")
                 result = incoming._post_refusal("adoption_failed")
@@ -626,8 +670,16 @@ class ReceiveDispatcher:
                             self._finish(current, "done", code, result["intake_id"])
                         elif identifier is not None:
                             self._finish(current, "done", "done", identifier)
+                        elif hint is not None:
+                            current.state = current.code = "waiting"
+                            current.line = _line("waiting")
+                            current.updated_at = incoming._now()
+                            current.error = current.intake_id = None
+                            current.started_at = current.finished_at = None
                         else:
                             self._finish(current, "failed", result.get("code", "refused"), None)
+                    if hint is not None:
+                        self._defer(row.id, *hint)
             except Exception:
                 return
 
