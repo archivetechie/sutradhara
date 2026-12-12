@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Request
-from sqlalchemy import func, select
+from fastapi import APIRouter, Query, Request
+from sqlalchemy import ColumnElement, case, func, or_, select
 from sqlalchemy.orm import Session
 
 from sutradhara.api.console import (
@@ -21,7 +21,8 @@ from sutradhara.api.identity import parse_identity
 from sutradhara.catalog.session import session_scope
 from sutradhara.jobs.config import WorkerConfig
 from sutradhara.jobs.leases import normalize_required_resources
-from sutradhara.jobs.models import Job, JobAttempt, JobStatus
+from sutradhara.jobs.models import Job, JobAttempt, JobStatus, ReconciliationCondition
+from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED
 
 router = APIRouter()
 
@@ -31,17 +32,32 @@ JOB_STATUS_VALUES = frozenset(status.value for status in JobStatus)
 PATHISH_PARAM_TOKENS = ("path", "dir", "root", "mount", "locator")
 
 
+# A condition belongs to a target. Every job on that target counts independently.
+_JOB_BLOCKED = (
+    select(1)
+    .where(
+        ReconciliationCondition.condition == CONDITION_BLOCKED,
+        Job.recon_domain != "",
+        Job.recon_target_key != "",
+        ReconciliationCondition.domain == Job.recon_domain,
+        ReconciliationCondition.target_key == Job.recon_target_key,
+    )
+    .correlate(Job)
+    .exists()
+)
+
+
 @router.get("/api/ui/jobs")
 def get_jobs(
     request: Request,
-    state: str | None = None,
+    state: Annotated[list[str] | None, Query()] = None,
     kind: str | None = None,
     limit: str | None = None,
 ) -> dict[str, object]:
-    """Return job rows newest-first with a capped total/truncated envelope."""
+    """Return the newest matching jobs and both status maps for the entire kind."""
 
     require_view(parse_identity(request.headers))
-    state_filter = _optional_state(state)
+    state_filter = _state_filter(state)
     kind_filter = _optional_nonempty(kind)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
@@ -51,36 +67,37 @@ def get_jobs(
         total = func.count().over().label("total")
         query = select(Job, total).order_by(Job.created_at.desc(), Job.id.desc()).limit(page_limit)
         if state_filter is not None:
-            query = query.where(Job.status == state_filter)
+            query = query.where(state_filter)
         if kind_filter is not None:
             query = query.where(Job.kind == kind_filter)
         rows = list(session.execute(query))
         jobs = [_job_payload(row[0], include_attempt_count=True) for row in rows]
         total_count = int(rows[0][1]) if rows else 0
-        status_counts = _job_status_counts(
-            session, state_filter=state_filter, kind_filter=kind_filter
-        )
+        status_counts, blocked_status_counts = _job_status_counts(session, kind_filter=kind_filter)
     return {
         "total": total_count,
         "truncated": total_count > len(jobs),
         "jobs": jobs,
         "status_counts": status_counts,
+        "blocked_status_counts": blocked_status_counts,
     }
 
 
 def _job_status_counts(
-    session: Session, *, state_filter: str | None, kind_filter: str | None
-) -> dict[str, int]:
-    """Count all matching jobs in one grouped scalar query, including zero states."""
-    query = select(Job.status, func.count()).group_by(Job.status)
-    if state_filter is not None:
-        query = query.where(Job.status == state_filter)
+    session: Session, *, kind_filter: str | None
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Count all jobs and the blocked subset by status, independent of page filters."""
+    blocked_count = func.sum(case((_JOB_BLOCKED, 1), else_=0))
+    query = select(Job.status, func.count(), blocked_count).group_by(Job.status)
     if kind_filter is not None:
         query = query.where(Job.kind == kind_filter)
     counts = {status.value: 0 for status in JobStatus}
-    for status, count in session.execute(query):
-        counts[_status_value(status)] = int(count)
-    return counts
+    blocked_counts = counts.copy()
+    for status, count, blocked in session.execute(query):
+        key = _status_value(status)
+        counts[key] = int(count)
+        blocked_counts[key] = int(blocked)
+    return counts, blocked_counts
 
 
 @router.get("/api/ui/jobs/{job_id}")
@@ -140,13 +157,23 @@ def _worker_config(request: Request) -> WorkerConfig:
     return WorkerConfig.defaults()
 
 
-def _optional_state(raw: str | None) -> str | None:
-    value = _optional_nonempty(raw)
-    if value is None:
+def _state_filter(raw: list[str] | None) -> ColumnElement[bool] | None:
+    if not raw:
         return None
-    if value not in JOB_STATUS_VALUES:
-        raise_console_error(400, "bad_request", f"unknown job state {value!r}")
-    return value
+    statuses = set()
+    include_blocked = False
+    for item in raw:
+        value = item.strip()
+        if value == CONDITION_BLOCKED:
+            include_blocked = True
+        elif value in JOB_STATUS_VALUES:
+            statuses.add(value)
+        else:
+            raise_console_error(400, "bad_request", f"unknown job state {value!r}")
+    if not statuses:
+        return _JOB_BLOCKED
+    matches_status = Job.status.in_(statuses)
+    return or_(matches_status, _JOB_BLOCKED) if include_blocked else matches_status
 
 
 def _optional_nonempty(raw: str | None) -> str | None:

@@ -72,7 +72,7 @@ def test_jobs_list_contract_fields_and_six_state_passthrough(api_engine: Engine)
 
     assert response.status_code == 200
     body = response.json()
-    assert set(body) == {"total", "truncated", "jobs", "status_counts"}
+    assert set(body) == {"total", "truncated", "jobs", "status_counts", "blocked_status_counts"}
     assert body["total"] == 6
     assert body["truncated"] is False
     assert [row["status"] for row in body["jobs"]] == [
