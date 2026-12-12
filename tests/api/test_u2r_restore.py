@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -878,7 +879,7 @@ def _conflict(code, text):
 
 _FOREIGN = _conflict(
     "catalogue_changed",
-    "The catalogue's identity has changed since these files were selected. Search again and select the files.",
+    "This request carries a catalogue identity that does not match the current catalogue. Search again and select the files.",
 )
 _OLD = _conflict(
     "basket_before_update",
@@ -1385,7 +1386,8 @@ def _admin(url, command="rotate-catalogue-id", *, confirm=True):
     return CliRunner().invoke(cli, args, env={"SUTRADHARA_DB_URL": url}, catch_exceptions=False)
 
 
-def test_rotation_uses_connected_file(stopped_db):
+def test_maintenance_refuses_noncanonical_path_before_open(stopped_db, monkeypatch):
+    monkeypatch.chdir(stopped_db.parent)
     other = stopped_db.parent / "other"
     (other / "sub").mkdir(parents=True)
     link = stopped_db.parent / "link"
@@ -1394,7 +1396,6 @@ def test_rotation_uses_connected_file(stopped_db):
     shutil.copyfile(stopped_db, decoy)
     via_link = link / ".." / stopped_db.name
     assert via_link.samefile(decoy)
-    url = f"sqlite:///{via_link}"
     with _opened(via_link) as (client, engine):
         with engine.connect() as connection:
             main = connection.exec_driver_sql("PRAGMA database_list").one()
@@ -1402,30 +1403,35 @@ def test_rotation_uses_connected_file(stopped_db):
         original = _page_of(client)["catalogue_id"]
     assert original == _decoded_id(stopped_db)
     before = _settled(stopped_db)
-    result = _admin(url)
-    assert result.exit_code == 0, result.output
-    rotated = _decoded_id(stopped_db)
-    assert rotated != original
-    assert result.stdout == f"Catalogue identity rotated old={original} new={rotated}\n"
-    assert _mark(decoy) is None
-    assert _settled(stopped_db) == before
-    with worker_lock(f"sqlite:///{stopped_db}"):
-        for command in ("rotate-catalogue-id", "reset"):
-            assert _admin(url, command).exit_code != 0
-            assert _decoded_id(stopped_db) == rotated
-    assert _settled(stopped_db) == before
-    assert _mark(decoy) is None
+    alias = stopped_db.with_name("alias.db")
+    alias.symlink_to(stopped_db)
+    for path in (via_link, alias, f"{stopped_db.parent}/./{stopped_db.name}", "relative.db"):
+        for command in ("reset", "rotate-catalogue-id"):
+            with patch("sutradhara.cli.admin.make_engine", wraps=make_engine) as opened:
+                refused = _admin(f"sqlite:///{path}", command)
+            opened.assert_not_called()
+            assert refused.exit_code != 0
+            assert "Error:" in refused.output
+            assert _decoded_id(stopped_db) == original
+            assert _settled(stopped_db) == before
+            assert _mark(decoy) is None
 
 
-def test_reset_uses_connected_file_despite_memory_option(stopped_db):
+def test_reset_refuses_query_but_startup_uses_connected_file(stopped_db):
     url = f"sqlite:///{stopped_db}?mode=memory"
     original = _decoded_id(stopped_db)
-    result = _admin(url, "reset")
+    with patch("sutradhara.cli.admin.make_engine", wraps=make_engine) as opened:
+        refused = _admin(url, "reset")
+    assert refused.exit_code != 0
+    opened.assert_not_called()
+    assert _decoded_id(stopped_db) == original
+    canonical = f"sqlite+pysqlite:///{stopped_db}"
+    result = _admin(canonical, "reset")
     assert result.exit_code == 0, result.output
     rotated = _decoded_id(stopped_db)
     assert rotated != original
     with worker_lock(f"sqlite:///{stopped_db}"):
-        assert _admin(url, "reset").exit_code != 0
+        assert _admin(canonical, "reset").exit_code != 0
         assert _decoded_id(stopped_db) == rotated
     engine = make_engine(url)
     try:
@@ -1446,6 +1452,79 @@ def test_reset_uses_connected_file_despite_memory_option(stopped_db):
         refused = _admin(memory, "reset")
         assert refused.exit_code != 0
         assert "A memory or temporary database has no catalogue file." in refused.output
+
+
+def test_reset_probes_before_opening_missing_catalogue(tmp_path):
+    missing = tmp_path / "missing.db"
+    url = f"sqlite:///{missing}"
+    journal = process_lockfile_for(url, namespace="retention-journal-export")
+    for holder in (worker_lock(url), exclusive_process_lock(journal, purpose="journal exporter")):
+        with holder, patch("sutradhara.cli.admin.make_engine", wraps=make_engine) as opened:
+            refused = _admin(url, "reset")
+            assert refused.exit_code != 0
+            assert not missing.exists()
+            opened.assert_not_called()
+            engine = make_engine(url)
+            try:
+                with pytest.raises(ValueError, match="stop catalogue services"):
+                    reset_all(engine)
+                assert not missing.exists()
+            finally:
+                engine.dispose()
+
+
+def test_maintenance_refuses_unsupported_driver_through_click(stopped_db):
+    url = f"sqlite+aiosqlite:///{stopped_db}"
+    original = _mark(stopped_db)
+    for command in ("rotate-catalogue-id", "reset"):
+        with patch("sutradhara.cli.admin.make_engine", wraps=make_engine) as opened:
+            result = CliRunner().invoke(
+                cli, ["admin", command, "--i-mean-it"], env={"SUTRADHARA_DB_URL": url}
+            )
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.exit_code != 0
+        assert "Error:" in result.output
+        assert "Traceback" not in result.output
+        opened.assert_not_called()
+        assert _mark(stopped_db) == original
+
+
+def test_maintenance_refuses_different_main_before_writes(stopped_db):
+    other = stopped_db.with_name("different.db")
+    with closing(sqlite3.connect(other)) as database:
+        database.execute("CREATE TABLE untouched (n INTEGER)")
+    before = _settled(other)
+    original = _mark(stopped_db)
+    connect = sqlite3.dbapi2.connect
+
+    def redirect(filename, **kwargs):
+        assert filename == str(stopped_db)
+        return connect(other, **kwargs)
+
+    for command in ("reset", "rotate-catalogue-id"):
+        with patch("sqlite3.dbapi2.connect", side_effect=redirect) as redirected:
+            refused = _admin(f"sqlite:///{stopped_db}", command)
+        redirected.assert_called_once()
+        assert refused.exit_code != 0
+        assert _mark(stopped_db) == original
+        assert _mark(other) is None
+        assert _settled(other) == before
+
+
+def test_prepared_engine_reconnect_in_another_thread_does_not_mint(stopped_db):
+    with _opened(stopped_db, ensure_schema=False) as (client, engine):
+        assert _page_of(client)["catalogue_id"] == _decoded_id(stopped_db)
+        engine.dispose()
+        stopped_db.rename(stopped_db.with_suffix(".offline"))
+
+        def reconnect():
+            with client.app.state.engine.connect() as connection:
+                return connection.exec_driver_sql("PRAGMA database_list").one().file
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(reconnect).result() == str(stopped_db)
+        assert stopped_db.is_file()
+        assert _mark(stopped_db) is None
 
 
 def test_jobs_reconnect_does_not_mint(stopped_db):

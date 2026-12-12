@@ -8,13 +8,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import click
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from sutradhara.catalog.session import (
+    InvalidCatalogueTarget,
     NoCatalogueFile,
     database_url,
     make_engine,
+    require_catalogue_stopped,
     reset_all,
     rotate_connected_catalogue,
 )
@@ -120,13 +121,14 @@ def admin_reset(i_mean_it: bool, echo: bool) -> None:
 
     url = database_url()
     try:
+        require_catalogue_stopped(url)
         click.echo(f"Resetting catalog schema at {url}")
         engine = make_engine(url, echo=echo)
         try:
             reset_all(engine)
         finally:
             engine.dispose()
-    except NoCatalogueFile as exc:
+    except (InvalidCatalogueTarget, NoCatalogueFile) as exc:
         raise click.ClickException(str(exc)) from exc
     except (OSError, ValueError, SQLAlchemyError) as exc:
         raise click.ClickException(
@@ -143,21 +145,16 @@ def admin_rotate_catalogue_id(i_mean_it: bool) -> None:
         raise click.UsageError("admin rotate-catalogue-id requires --i-mean-it")
     url = database_url()
     try:
-        parsed = make_url(url)
-        if (
-            parsed.get_backend_name() != "sqlite"
-            or parsed.host is not None
-            or parsed.username is not None
-            or parsed.port is not None
-            or (parsed.query and parsed.query != {"mode": "memory"})
-            or (parsed.database or "").startswith(("file:", "//"))
-        ):
+        path = require_catalogue_stopped(url)
+        if not Path(path).is_file():
             raise click.ClickException("An existing local SQLite catalogue file is required.")
         engine = make_engine(url)
         try:
             old, new = rotate_connected_catalogue(engine)
         finally:
             engine.dispose()
+    except (InvalidCatalogueTarget, NoCatalogueFile) as exc:
+        raise click.ClickException(str(exc)) from exc
     except (OSError, ValueError, SQLAlchemyError) as exc:
         raise click.ClickException(
             "Cannot rotate the catalogue identity. Stop services and check storage, permissions and user extended attributes."

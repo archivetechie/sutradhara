@@ -38,6 +38,10 @@ def database_url() -> str:
     return os.environ.get("SUTRADHARA_DB_URL", DEFAULT_DB_URL)
 
 
+class InvalidCatalogueTarget(ValueError):
+    """The configured catalogue cannot be used for offline maintenance."""
+
+
 class NoCatalogueFile(ValueError):
     """SQLite opened a memory or temporary database."""
 
@@ -125,11 +129,10 @@ def install_find_catalogue_creation(engine: Engine) -> None:
     def _create(dialect: Any, record: Any, args: list[Any], kwargs: dict[str, Any]) -> Any:
         filename = args[0]
         operation = _OPERATION.get()
-        # Refuse a missing driver target before SQLite can create it. Only
-        # database_list determines what gets probed and rotated.
+        # Refuse a missing driver target before SQLite can create it.
         if operation == "rotate" and not os.path.isfile(filename):
             raise ValueError("An existing local SQLite catalogue file is required.")
-        if operation is not None:
+        if operation is not None or engine.get_execution_options().get("find_catalogue_prepared"):
             return None
         if kwargs.get("uri") and filename.startswith("file:"):
             filename = unquote(urlsplit(filename).path)
@@ -182,6 +185,10 @@ def prepare_find_catalogue(engine: Engine) -> str:
         return f"Cannot read or store the catalogue identity. {failure}"
     except ValueError:
         return f"Invalid catalogue identity. {failure}"
+    finally:
+        # The HTTP and gRPC servers share this engine, including after pool disposal.
+        # Startup ends automatic minting even if preparation failed.
+        engine.update_execution_options(find_catalogue_prepared=True)
 
 
 def find_catalogue_id(connection: Connection) -> str:
@@ -191,22 +198,45 @@ def find_catalogue_id(connection: Connection) -> str:
     return _checked_id(_main_path(connection.exec_driver_sql("PRAGMA database_list")))
 
 
-def _require_catalogue_stopped(path: str) -> None:
-    """Probe the two known holders on SQLite's actual main file without acquiring."""
-    url = str(URL.create("sqlite", database=path))
+def require_catalogue_stopped(url: str) -> str:
+    """Validate a single local maintenance target and probe both holders before opening."""
+    parsed = make_url(url)
+    path = parsed.database
+    if (
+        parsed.drivername not in {"sqlite", "sqlite+pysqlite"}
+        or parsed.host is not None
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise InvalidCatalogueTarget("Use the sqlite or sqlite+pysqlite driver with a local file.")
+    if not path or not os.path.isabs(path):
+        raise InvalidCatalogueTarget(
+            "Use an absolute SQLite file path. A memory or temporary database has no catalogue file."
+        )
+    if "?" in url or path != os.path.realpath(path):
+        raise InvalidCatalogueTarget(
+            "Use the canonical SQLite file path without symlinks, dot components or query options."
+        )
     for namespace in ("worker", "retention-journal-export"):
         lockfile = worker_lock.process_lockfile_for(url, namespace=namespace)
         if worker_lock.held_process_lock_identity(lockfile) is not None:
             raise ValueError("stop catalogue services before maintenance")
+    return path
+
+
+def _check_main(rows: Any, expected: str | None) -> None:
+    if _main_path(rows) != expected:
+        raise InvalidCatalogueTarget(
+            "SQLite opened a different file from the configured catalogue."
+        )
 
 
 def rotate_connected_catalogue(engine: Engine, *, reset: bool = False) -> tuple[str, str]:
-    """Probe and rotate the same file, including when reusing a pooled connection."""
-    if engine.dialect.name != "sqlite" or _read_only(engine.url):
-        raise ValueError("maintenance requires a writable SQLite catalogue")
+    """Guard direct resets too, and check the target even on a pooled connection."""
+    path = require_catalogue_stopped(str(engine.url))
     with catalogue_operation("reset" if reset else "rotate"), engine.connect() as connection:
-        path = _main_path(connection.exec_driver_sql("PRAGMA database_list"))
-        _require_catalogue_stopped(path)
+        _check_main(connection.exec_driver_sql("PRAGMA database_list"), path)
         return rotate_find_catalogue(path)
 
 
@@ -285,7 +315,7 @@ def _install_sqlite_pragmas(engine: Engine, *, busy_timeout: float = 30) -> None
             return
         if _OPERATION.get() == "reset":
             # On a new connection check before the first potentially writing pragma.
-            _require_catalogue_stopped(_main_path(dbapi_connection.execute("PRAGMA database_list")))
+            _check_main(dbapi_connection.execute("PRAGMA database_list"), engine.url.database)
         cursor = dbapi_connection.cursor()
         cursor.execute(f"PRAGMA busy_timeout = {int(busy_timeout * 1000)}")
         cursor.execute("PRAGMA foreign_keys = ON")

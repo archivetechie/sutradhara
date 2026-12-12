@@ -319,7 +319,7 @@ def _foreign_catalogue() -> None:
     raise_console_error(
         409,
         "catalogue_changed",
-        "The catalogue's identity has changed since these files were selected. Search again and select the files.",
+        "This request carries a catalogue identity that does not match the current catalogue. Search again and select the files.",
     )
 
 
