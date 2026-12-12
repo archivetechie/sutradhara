@@ -84,7 +84,7 @@ from sutradhara.evidence_recorder import (
     record_unmeasured_promotion,
 )
 from sutradhara.hdcache.fill import enqueue_post_flush_hdcache_fills
-from sutradhara.job_progress import bind_copy_progress, mark_readback_started
+from sutradhara.job_progress import bind_copy_progress, mark_readback_started, progress_pool_ids
 from sutradhara.jobs.attempts import default_worker_id
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
@@ -1713,7 +1713,7 @@ def _fan_out_targets(
     point = commit_point_for(session)
     bundle_id = bundle.id
     source_roots = _original_source_checks(session, member_rows, members)
-    pool_ids = [target.pool_id for _, target in targets]
+    pool_ids = progress_pool_ids(bundle)
     fresh_targets = []
     resolved_copy_ids = []
     write_failures: list[PoolWriteFailure] = []

@@ -31,6 +31,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast
@@ -448,12 +449,26 @@ def _live_drive(drive: layer5_pb2.Drive, *, live: bool) -> LiveDrive:
     )
 
 
+@lru_cache(maxsize=1)
+def _progress_timeout(setting: str) -> float:
+    """Warn once for an invalid setting, even when the console samples repeatedly."""
+    try:
+        timeout = float(setting)
+    except ValueError:
+        pass
+    else:
+        if 0 < timeout <= 1:
+            return timeout
+    logging.getLogger(__name__).warning(
+        "SUTRA_PROGRESS_TIMEOUT_SECONDS must be in (0, 1] seconds. Using one second."
+    )
+    return 1.0
+
+
 def live_drive_status(client: _LibraryClient) -> LiveDriveStatus | None:
     """Sample once. SUTRA_PROGRESS_TIMEOUT_SECONDS defaults to one second and can shorten it."""
     try:
-        timeout = float(os.environ.get("SUTRA_PROGRESS_TIMEOUT_SECONDS", "1"))
-        if not 0 < timeout <= 1:
-            raise ValueError("progress timeout must be in (0, 1] seconds")
+        timeout = _progress_timeout(os.environ.get("SUTRA_PROGRESS_TIMEOUT_SECONDS", "1"))
         response = client.GetLiveStatus(layer5_pb2.GetLiveStatusRequest(), timeout=timeout)
         return LiveDriveStatus(
             sampled_at=response.snapshot_at_utc or None,

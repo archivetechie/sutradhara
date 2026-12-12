@@ -68,7 +68,7 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.catalog.types import CopyHealth
 from sutradhara.durability import BundleTarget, bundle_replication_status, durable_placements
-from sutradhara.job_progress import bind_copy_progress
+from sutradhara.job_progress import bind_copy_progress, progress_pool_ids
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.components import touch_asset, touch_copy_tape
 from sutradhara.jobs.reconcilers import bundle_copy
@@ -302,7 +302,7 @@ def _repair_after_preflight(
     resolved_pool_ids: set[str] = set()
     with bundle_work_dir(f"sutradhara-bundle-repair-{bundle_id}-") as raw:
         temp_root = Path(raw)
-        target_pools_ordered = [target.pool_id for _, target in targets]
+        target_pools_ordered = progress_pool_ids(bundle)
         pool_ids = list(
             ctx.session.scalars(
                 select(BundleCopyWriteAttempt.pool_id)

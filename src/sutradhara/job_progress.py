@@ -33,7 +33,8 @@ from sutradhara.backend.remanence import (
     _LibraryClient,
     live_drive_status,
 )
-from sutradhara.catalog.models import Backend
+from sutradhara.bundle_group import basis_pool_ids
+from sutradhara.catalog.models import Backend, Bundle
 from sutradhara.catalog.types import BackendKind
 from sutradhara.work_dirs import DIRECTORY_FLAGS, marker_matches, work_root
 
@@ -103,7 +104,7 @@ def live_drive_status_for(app: Any, session: Session) -> LiveDriveStatus | None:
 class BuildProgress:
     """Raw artifact sizes, including framing. Only the display clamps the bar."""
 
-    prepared_bytes: int
+    prepared_bytes: int | None
     estimated_bytes: int
     phase: Literal["building", "finishing"]
 
@@ -139,21 +140,30 @@ def _live(fd: int) -> bool:
     return False
 
 
-def _prefixes(bundle_id: str) -> tuple[str, str]:
-    if not bundle_id or "/" in bundle_id or bundle_id in {".", ".."}:
-        raise ValueError("invalid bundle ID")
-    return f"sutradhara-bundle-{bundle_id}-", f"sutradhara-bundle-repair-{bundle_id}-"
+def _work_name_pattern(bundle_id: str | None) -> re.Pattern[str]:
+    # A write sample may have only the path returned by discovery.
+    if bundle_id is None:
+        identifier = r"[^/]+"
+    else:
+        if not bundle_id or "/" in bundle_id or bundle_id in {".", ".."}:
+            raise ValueError("invalid bundle ID")
+        identifier = re.escape(bundle_id)
+    suffix = r"[a-z0-9_]{8}"
+    # Restore uses its own fixed prefix with no bundle ID.
+    return re.compile(rf"sutradhara-bundle-(?!restore-{suffix}\Z)(?:repair-)?{identifier}-{suffix}")
 
 
 def find_live_work_dir(bundle_id: str) -> Path | None:
     """Locate a single worker-locked flush or repair root. Never serialize this path."""
     try:
-        prefixes = _prefixes(bundle_id)
+        if not bundle_id:
+            return None
+        pattern = _work_name_pattern(bundle_id)
         root = work_root()
         found = None
         with _directory(root) as parent:
             for name in os.listdir(parent):
-                if not name.startswith(prefixes):
+                if not pattern.fullmatch(name):
                     continue
                 try:
                     with _directory(name, parent) as fd:
@@ -170,10 +180,10 @@ def find_live_work_dir(bundle_id: str) -> Path | None:
 
 
 @contextmanager
-def _live_root(path: Path) -> Iterator[int]:
+def _live_root(path: Path, bundle_id: str | None = None) -> Iterator[int]:
     # Recheck liveness when sampling. The worker may have finished since discovery.
     root = work_root()
-    if path.parent != root or not path.name.startswith("sutradhara-bundle-"):
+    if path.parent != root or not _work_name_pattern(bundle_id).fullmatch(path.name):
         raise ValueError("invalid bundle work directory")
     with _directory(root) as parent, _directory(path.name, parent) as fd:
         if not _live(fd):
@@ -187,17 +197,17 @@ def sample_build_progress(
     """Sample the latest flush attempt or repair build until the first write starts.
 
     Pass the bundle's input bytes and expected build target count, including targets
-    whose directories have yet to appear.
+    whose directories have yet to appear. Prepared bytes stay unknown until a
+    regular artifact is observed, even if the build has created target directories.
     """
     try:
-        flush, repair = _prefixes(bundle_id)
-        if total_bytes < 0 or target_count <= 0 or not work_dir.name.startswith((flush, repair)):
+        if total_bytes < 0 or target_count <= 0:
             return None
         artifact = rf"{re.escape(bundle_id)}-(?:.+\.rem-object|d2tar-raw\.tar)"
         names = re.compile(rf"(?:{artifact}|\.{artifact}\.tmp\.[0-9]+)")
-        sizes = []
-        with _live_root(work_dir) as root:
-            if work_dir.name.startswith(repair):
+        sizes: list[int | None] = []
+        with _live_root(work_dir, bundle_id) as root:
+            if work_dir.name.startswith(f"sutradhara-bundle-repair-{bundle_id}-"):
                 attempt = "build"
             else:
                 attempts = [n for n in os.listdir(root) if re.fullmatch(r"attempt-[0-9]+", n)]
@@ -207,19 +217,22 @@ def sample_build_progress(
                     if not re.fullmatch(r"target-[0-9]{2,}-.+", target):
                         continue
                     with _directory(target, build) as directory:
-                        size = 0
+                        size: int | None = None
                         for name in os.listdir(directory):
                             if names.fullmatch(name):
                                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                                 if not stat.S_ISREG(info.st_mode):
                                     return None
-                                size += info.st_size
+                                size = (size or 0) + info.st_size
                         sizes.append(size)
-        if not sizes or len(sizes) > target_count:
+        if len(sizes) > target_count:
             return None
-        complete = len(sizes) == target_count and all(size >= total_bytes for size in sizes)
+        observed = [size for size in sizes if size is not None]
+        complete = len(observed) == target_count and all(size >= total_bytes for size in observed)
         return BuildProgress(
-            sum(sizes), total_bytes * target_count, "finishing" if complete else "building"
+            sum(observed) if observed else None,
+            total_bytes * target_count,
+            "finishing" if complete else "building",
         )
     except Exception:
         logger.debug("Cannot sample bundle build", exc_info=True)
@@ -237,6 +250,22 @@ class _CopyContext:
 _current: ContextVar[_CopyContext | None] = ContextVar("bundle_copy_progress", default=None)
 
 
+def progress_pool_ids(bundle: Bundle) -> list[str]:
+    """Number copies by the journey's frozen basis, independent of write eligibility."""
+    try:
+        return basis_pool_ids(bundle.group_basis)
+    except Exception:
+        logger.debug("Cannot read progress copy order", exc_info=True)
+        return []
+
+
+def _clear_sidecar(root: Path) -> None:
+    try:
+        (root / _SIDECAR).unlink(missing_ok=True)
+    except Exception:
+        logger.debug("Cannot clear copy progress", exc_info=True)
+
+
 @contextmanager
 def bind_copy_progress(
     work_dir_root: Path | None, pool_id: str, pool_ids: Sequence[str]
@@ -244,18 +273,19 @@ def bind_copy_progress(
     """Bind one media operation using the full target order, including skipped pools."""
     context = None
     if work_dir_root is not None:
+        _clear_sidecar(work_dir_root)
         try:
             index = pool_ids.index(pool_id) + 1 if pool_id in pool_ids else None
             context = _CopyContext(work_dir_root, pool_id, index, len(pool_ids))
-            # A failed sample or a lookup-only read must not inherit the previous copy.
-            (work_dir_root / _SIDECAR).unlink(missing_ok=True)
         except Exception:
-            logger.debug("Cannot reset copy progress", exc_info=True)
+            logger.debug("Cannot bind copy progress", exc_info=True)
     token = _current.set(context)
     try:
         yield
     finally:
         _current.reset(token)
+        if work_dir_root is not None:
+            _clear_sidecar(work_dir_root)
 
 
 def _publish(root: Path, payload: dict[str, Any]) -> None:
@@ -324,7 +354,12 @@ def mark_readback_started() -> None:
                 data = {}
         except (FileNotFoundError, ValueError):
             data = {}
-        data["readback_started_at"] = dt.datetime.now(dt.UTC).isoformat()
+        data.update(
+            pool_id=context.pool_id,
+            copy_index=context.copy_index,
+            copy_count=context.copy_count,
+            readback_started_at=dt.datetime.now(dt.UTC).isoformat(),
+        )
         _publish(root, data)
     except Exception:
         logger.debug("Cannot record copy read-back", exc_info=True)
@@ -332,7 +367,9 @@ def mark_readback_started() -> None:
 
 def _timestamp(value: str | None) -> str | None:
     if value is not None and (
-        value[10:11] != "T" or dt.datetime.fromisoformat(value).tzinfo is None
+        not isinstance(value, str)
+        or value[10:11] != "T"
+        or dt.datetime.fromisoformat(value).tzinfo is None
     ):
         raise ValueError("invalid progress timestamp")
     return value
@@ -352,17 +389,28 @@ def sample_write_progress(
         readback = _timestamp(data.get("readback_started_at"))
         if readback is not None and len(data) == 1:
             return WriteProgress(None, None, None, None, None, readback)
+        if not isinstance(data["pool_id"], str):
+            return None
+        index, count = data["copy_index"], data["copy_count"]
+        if type(count) is not int or count < 1:
+            return None
+        if index is not None and (type(index) is not int or not 1 <= index <= count):
+            return None
+        if readback is not None and data.keys() == {
+            "readback_started_at",
+            "pool_id",
+            "copy_index",
+            "copy_count",
+        }:
+            return WriteProgress(index, count, None, None, None, readback)
         # Do not join partial or malformed data to a live session.
         _timestamp(data["sampled_at"])
-        if not isinstance(data["pool_id"], str) or not isinstance(data["library_serial"], str):
+        if index is None or not isinstance(data["library_serial"], str):
             return None
         uuid = data["drive_uuid"]
         if uuid is not None and (
             not isinstance(uuid, str) or not re.fullmatch(r"(?:[a-f0-9]{2})*", uuid)
         ):
-            return None
-        index, count = data["copy_index"], data["copy_count"]
-        if type(index) is not int or type(count) is not int or not 1 <= index <= count:
             return None
         baseline, epoch = data["baseline_write_bytes"], data["counter_epoch"]
         if any(
@@ -384,9 +432,13 @@ def sample_write_progress(
                 and current is not None
                 and current >= baseline
             ):
-                written = current - baseline
-                rate = drive.feed_bytes_per_second
-                sampled = _timestamp(live_drives.sampled_at)
+                try:
+                    sampled = _timestamp(live_drives.sampled_at)
+                except (TypeError, ValueError):
+                    logger.debug("Invalid live drive timestamp", exc_info=True)
+                else:
+                    written = current - baseline
+                    rate = drive.feed_bytes_per_second
         return WriteProgress(index, count, written, rate, sampled, readback)
     except Exception:
         logger.debug("Cannot sample copy progress", exc_info=True)

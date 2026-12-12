@@ -505,6 +505,34 @@ def test_library_drives_unreachable_uses_nested_error_envelope(api_engine: Engin
     }
 
 
+def test_library_drives_incomplete_inventory_uses_503_envelope(api_engine: Engine) -> None:
+    class IncompleteInventory(_FakeLibraryClient):
+        def GetLibrary(self, request, timeout=None):
+            if request.library_uuid == b"b":
+                raise _UnavailableRpcError()
+            return super().GetLibrary(request, timeout)
+
+    library = IncompleteInventory(
+        {
+            uuid: layer5_pb2.LibraryState(library=layer5_pb2.Library(library_uuid=uuid))
+            for uuid in (b"a", b"b")
+        }
+    )
+    library.fail_status = True
+    app = make_api_app(api_engine)
+    app.state.remanence_library_client = library
+    response = TestClient(app).get("/api/ui/library/drives", headers=auth_headers("viewer"))
+
+    assert library.live_calls == library.list_calls == 1
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": {
+            "error": "unavailable",
+            "detail": "remanence library service unreachable",
+        }
+    }
+
+
 def test_library_read_models_require_can_view(api_engine: Engine) -> None:
     client = TestClient(make_api_app(api_engine))
 

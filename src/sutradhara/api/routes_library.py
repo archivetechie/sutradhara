@@ -11,7 +11,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import logging
 from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Any
@@ -240,14 +239,10 @@ def _inventory_libraries(client: Any) -> list[LiveLibrary]:
     response = client.ListLibraries(Empty(), timeout=REMOTE_TIMEOUT_SECONDS)
     libraries = []
     for listed in response.libraries:
-        try:
-            state = client.GetLibrary(
-                layer5_pb2.GetLibraryRequest(library_uuid=listed.library_uuid),
-                timeout=REMOTE_TIMEOUT_SECONDS,
-            )
-        except grpc.RpcError:
-            logging.getLogger(__name__).debug("Library inventory unavailable", exc_info=True)
-            state = layer5_pb2.LibraryState()
+        state = client.GetLibrary(
+            layer5_pb2.GetLibraryRequest(library_uuid=listed.library_uuid),
+            timeout=REMOTE_TIMEOUT_SECONDS,
+        )
         inventory = LiveLibrary.from_state(state, live=False)
         libraries.append(replace(inventory, library=_effective_library(state.library, listed)))
     return libraries
