@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Literal, ParamSpec, TypeVar
 
 from sutradhara.site_zone import site_zone
-from sutradhara_receive.transient import TRANSIENT_SHARE_ERRNOS, ShareTransientError
+from sutradhara_receive.transient import ShareTransientError
 
 # /usr/include/linux/magic.h
 CIFS_MAGICS = frozenset({0xFF534D42, 0xFE534D42})
@@ -192,32 +192,18 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
-def _transient_cause(error: BaseException) -> ShareTransientError | None:
-    """Preserve genuine share faults without testing paths or native messages as text."""
-    pending = [error]
-    seen: set[int] = set()
-    while pending:
-        exc = pending.pop()
-        if id(exc) in seen:
-            continue
-        seen.add(id(exc))
-        if isinstance(exc, ShareTransientError) or (
-            isinstance(exc, OSError) and exc.errno in TRANSIENT_SHARE_ERRNOS
-        ):
-            return ShareTransientError("transient directory read failure")
-        for link in (exc.__cause__, exc.__context__):
-            if link is not None:
-                pending.append(link)
-    return None
-
-
 def _read(call: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
-    """Keep filesystem names out of the share classifier, including both exception links."""
+    """Keep only the errno and a name-free marker for a transient chain."""
     try:
         return call(*args, **kwargs)
     except (OSError, ShareTransientError) as exc:
+        # Retention imports this module. Classify before discarding the native links.
+        from sutradhara.retention import _is_transient
+
         number = exc.errno if isinstance(exc, OSError) else None
-        cause = _transient_cause(exc)
+        cause = (
+            ShareTransientError("transient directory read failure") if _is_transient(exc) else None
+        )
     # Raising inside the handler would expose the original via __context__ even from None.
     raise OSError(number, "directory read failed") from cause
 
@@ -406,7 +392,8 @@ def folder_identity(
         try:
             fd = _read(os.open, path, _DIRECTORY_FLAGS)
         except OSError as exc:
-            if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+            # A transient marker from _read must reach the caller before a type verdict.
+            if exc.errno in {errno.ENOTDIR, errno.ELOOP} and exc.__cause__ is None:
                 return None
             raise
         looking_up = False

@@ -83,6 +83,7 @@ from sutradhara.replication import (
     target_pools,
 )
 from sutradhara.restore import _fsync_directory
+from sutradhara_receive.transient import is_transient_share_error as _transient_text
 
 DEFAULT_STAGING_GRACE_DAYS = 30
 DEFAULT_BATCH_LIMIT = 25
@@ -1208,7 +1209,7 @@ def handover_staging(
         # Every share call maps its own errors; this keeps a stray one from
         # leaving raw (the CLI reports only RetentionError and ValueError).
         session.rollback()
-        if share_probe.is_transient_share_error(exc):
+        if _is_transient(exc):
             return HandoverResult(intake_id, False, None, "share-transient")
         raise RetentionError(f"hand-over of {intake_id!r} met a file-system error: {exc}") from exc
     except BaseException:
@@ -1259,7 +1260,7 @@ def handover_staging_batch(
                 return HandoverBatchResult(limit, 0, False, True, intake_id, ())
             except OSError as exc:
                 session.rollback()
-                if share_probe.is_transient_share_error(exc):
+                if _is_transient(exc):
                     return HandoverBatchResult(limit, 0, False, True, intake_id, ())
                 raise RetentionError(
                     f"hand-over of {intake_id!r} met a file-system error: {exc}"
@@ -1782,9 +1783,33 @@ def _errno_name(exc: OSError) -> str:
     return errno.errorcode.get(exc.errno, f"E{exc.errno}")
 
 
+def _is_transient(exc: BaseException) -> bool:
+    """Only non-OS errors can report transient codes through text."""
+    pending = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, share_probe.ShareTransientError):
+            return True
+        if isinstance(current, OSError):
+            if current.errno in share_probe.TRANSIENT_SHARE_ERRNOS:
+                return True
+        # Pass only this link's text so the shared classifier cannot follow
+        # a link of its own into a filename-bearing OSError.
+        elif _transient_text(str(current)):
+            return True
+        for link in (current.__cause__, current.__context__):
+            if link is not None:
+                pending.append(link)
+    return False
+
+
 def _raise_if_transient(exc: BaseException) -> None:
-    """Classify before any verdict: the classifier walks the cause chain."""
-    if share_probe.is_transient_share_error(exc):
+    """Classify before any verdict."""
+    if _is_transient(exc):
         raise _ShareFault(str(exc)) from exc
 
 
@@ -2047,7 +2072,8 @@ def _observe(
     def lookup() -> _Observation:
         try:
             found = handover_fs.folder_identity(path, share.kind, mount.device, share_root_fd=fd)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            _raise_if_transient(exc)
             return None
         return found if found is not None else False
 
@@ -2715,7 +2741,7 @@ def relocate_flat_handovers(session: Session, *, actor: str, apply: bool = False
                 return _Relocations(True, intake_id, tuple(lines))
             except OSError as exc:
                 session.rollback()
-                if share_probe.is_transient_share_error(exc):
+                if _is_transient(exc):
                     return _Relocations(True, intake_id, tuple(lines))
                 raise RetentionError(
                     f"date folder of {intake_id!r} met a file-system error: {exc}"

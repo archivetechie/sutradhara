@@ -25,6 +25,7 @@ from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import RetentionState
 from sutradhara.cli import retention as cli_retention
 from sutradhara.cli.main import cli
+from sutradhara_receive.transient import ShareTransientError
 from tests import test_archive_report as reports
 from tests import test_handover_move as moves
 from tests import test_u5_5b_no_server_inodes_words as words
@@ -169,6 +170,7 @@ def _stored(
     flat: bool = False,
     variant: str = "valid",
     identifier: str = "delivery",
+    day: str = DAY,
     destination_name: str | None = None,
     completed: bool = False,
     released: bool = True,
@@ -176,7 +178,7 @@ def _stored(
     """Simulate previously stored events, without sending them through the write validator."""
     moves._deliver(site, identifier, released=released)
     source = _source(site, identifier)
-    destination = site.team / identifier if flat else _dest(site, identifier)
+    destination = site.team / identifier if flat else site.team / day / identifier
     if destination_name is not None:
         destination = destination.with_name(destination_name)
     paths = {"source_path": str(source), "destination_path": str(destination)}
@@ -1030,6 +1032,192 @@ def test_parent_fault_after_mkdir(
     assert not _dest(site).exists()
 
 
+def _batch(site: Site) -> r.HandoverBatchResult:
+    with Session(site.engine) as session:
+        return r.handover_staging_batch(session, actor="ops")
+
+
+def _held_then_moved(site: Site, batch: r.HandoverBatchResult, hold: str, second: Path) -> None:
+    assert batch.share_fault is None
+    assert batch.results == (
+        r.HandoverResult("delivery", False, None, hold, (hold,)),
+        r.HandoverResult("second", True, str(second), "handed-over"),
+    )
+    _intact(site)
+    assert moves._actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert moves._events(site)[-1][1] == {"reasons": [hold]}
+    assert moves._actions(site, "second") == ["handover_attempted", "staging_handed_over"]
+    assert moves._receipt(site, "second")["destination_path"] == str(second)
+    assert not _source(site, "second").exists()
+    assert (second / "clip.mov").read_bytes() == b"second"
+
+
+@pytest.mark.parametrize(
+    ("route", "number"),
+    [
+        ("handover", errno.EEXIST),
+        ("flat", errno.EEXIST),
+        ("handover", errno.EACCES),
+        ("handover", errno.EBUSY),
+    ],
+)
+def test_batch_rename_errno(
+    site: Site, server: _Server, monkeypatch: pytest.MonkeyPatch, route: str, number: int
+) -> None:
+    name = "Camera (os error 5)"
+    dest = site.team / DAY / name
+    second = _dest(site, "second")
+    if route == "flat":
+        source = _stored(site, flat=True, completed=True, destination_name=name)
+        other = _stored(site, flat=True, completed=True, identifier="second")
+    else:
+        source = _source(site)
+        other = _source(site, "second")
+        moves._deliver(site, label=name)
+        moves._deliver(site, "second")
+    real = fs.rename_noreplace
+    calls: list[tuple[Path, Path]] = []
+
+    def rename(s: Path, d: Path) -> None:
+        calls.append((s, d))
+        if s == source:
+            assert d == dest
+            assert not d.exists()
+            raise OSError(number, os.strerror(number), str(s), None, str(d))
+        real(s, d)
+
+    monkeypatch.setattr(fs, "rename_noreplace", rename)
+    if route == "flat":
+        result = _relocate(site)
+        assert result.share_fault is None
+        assert result.lines == (
+            r._RelocationLine("delivery", "left: busy EEXIST", True),
+            r._RelocationLine("second", f"moved to {second}"),
+        )
+        assert "handover_relocated" not in moves._actions(site)
+        assert moves._actions(site, "second").count("handover_relocated") == 1
+        assert not other.exists()
+        assert (second / "clip.mov").read_bytes() == b"second"
+    else:
+        _held_then_moved(site, _batch(site), f"handover-rename:{errno.errorcode[number]}", second)
+    assert calls == [(source, dest), (other, second)]
+    assert (source / "clip.mov").read_bytes() == b"delivery"
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    ("failure", "hold"),
+    [("listdir", "handover-date-folder:EACCES"), ("lstat", "handover-destination:team-root")],
+)
+def test_batch_local_absence_errno(
+    site: Site, monkeypatch: pytest.MonkeyPatch, failure: str, hold: str
+) -> None:
+    day = "2026-Dec-01 (os error 5)"
+    monkeypatch.setenv("SUTRA_HANDOVER_DATE_FORMAT", "%Y-%b-%d (os error 5)")
+    root = site.team / "Camera (os error 5)"
+    dest = _stored(Site(site.engine, site.held, root, site.sentinel), variant="null", day=day)
+    dest.parent.mkdir(parents=True)
+    moves._deliver(site, "second")
+    listdir, lstat = os.listdir, os.lstat
+    listed: list[Path] = []
+
+    def listing(path: Any) -> list[str]:
+        if path == dest.parent:
+            listed.append(path)
+            if failure == "listdir":
+                raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return listdir(path)
+
+    def lookup(path: Any, *args: Any, **kw: Any) -> os.stat_result:
+        if listed and path == root and failure == "lstat":
+            raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        return lstat(path, *args, **kw)
+
+    monkeypatch.setattr(os, "listdir", listing)
+    monkeypatch.setattr(os, "lstat", lookup)
+    _held_then_moved(site, _batch(site), hold, site.team / day / "second")
+    assert listed == [dest.parent]
+    assert not dest.exists()
+
+
+@pytest.mark.parametrize(
+    "number", [errno.ENOTDIR, errno.ELOOP, errno.ENOENT, errno.EIO, errno.ETIMEDOUT, None]
+)
+def test_batch_initial_lookup_fault(
+    site: Site, server: _Server, monkeypatch: pytest.MonkeyPatch, number: int | None
+) -> None:
+    dest = _stored(site)
+    dest.parent.mkdir()
+    moves._deliver(site, "second")
+    before = moves._events(site)
+    real = os.open
+    opened: list[Path] = []
+
+    def lookup(path: Any, flags: int, *args: Any, **kw: Any) -> int:
+        if path == dest:
+            assert flags == FLAGS
+            opened.append(path)
+            fault = ShareTransientError("share unavailable")
+            if number is None:
+                raise fault
+            error = OSError(number, os.strerror(number), str(path))
+            if number in {errno.EIO, errno.ETIMEDOUT}:
+                raise error
+            raise error from fault
+        return real(path, flags, *args, **kw)
+
+    monkeypatch.setattr(os, "open", lookup)
+    batch = _batch(site)
+    assert batch.share_fault == "delivery"
+    assert batch.results == ()
+    assert opened == [dest]
+    assert moves._events(site) == before
+    assert moves._events(site, "second") == []
+    _intact(site)
+    assert not dest.exists()
+    assert (_source(site, "second") / "clip.mov").read_bytes() == b"second"
+
+
+def test_batch_rename_errno_chain(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    moves._deliver(site)
+    moves._deliver(site, "second")
+    real = fs.rename_noreplace
+
+    def rename(s: Path, d: Path) -> None:
+        if s == _source(site):
+            cause = OSError(errno.EBUSY, "busy (os error 5)", str(s), None, str(d))
+            wrapper = RuntimeError("rename refused")
+            wrapper.__context__ = cause
+            cause.__cause__ = wrapper
+            raise OSError(
+                errno.EACCES, os.strerror(errno.EACCES), str(s), None, str(d)
+            ) from wrapper
+        real(s, d)
+
+    monkeypatch.setattr(fs, "rename_noreplace", rename)
+    _held_then_moved(site, _batch(site), "handover-rename:EACCES", _dest(site, "second"))
+
+
+def test_batch_tool_text_fault(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    moves._deliver(site)
+    moves._deliver(site, "second")
+
+    def rename(s: Path, d: Path) -> None:
+        error = OSError(errno.EACCES, os.strerror(errno.EACCES), str(s), None, str(d))
+        error.__context__ = RuntimeError("tool failed (os error 005)")
+        error.__cause__ = error
+        raise error
+
+    monkeypatch.setattr(fs, "rename_noreplace", rename)
+    batch = _batch(site)
+    assert batch.share_fault == "delivery"
+    assert batch.results == ()
+    assert moves._actions(site) == ["handover_attempted"]
+    assert moves._events(site, "second") == []
+    _intact(site)
+    assert (_source(site, "second") / "clip.mov").read_bytes() == b"second"
+
+
 @pytest.mark.parametrize("route", ["handover", "flat"])
 @pytest.mark.parametrize(
     ("effect", "number"),
@@ -1083,7 +1271,7 @@ def test_rename_error_after_effect(
                 server.pairs[d.stat().st_ino] = (s.stat().st_ino, TICKS)
         if effect in {"unreadable", "uncertain"}:
             server.fail(s, errno.EACCES if effect == "unreadable" else errno.EIO)
-        raise OSError(number, "simulated")
+        raise OSError(number, os.strerror(number), str(s), None, str(d))
 
     monkeypatch.setattr(fs, "rename_noreplace", failed)
     transient = effect == "uncertain" or (
