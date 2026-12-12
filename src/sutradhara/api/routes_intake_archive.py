@@ -25,7 +25,12 @@ from sutradhara.api.console import (
     sanitize_json,
     sanitize_text,
 )
-from sutradhara.api.delivery_journey import _Journey, _journey_payload, _journey_payloads
+from sutradhara.api.delivery_journey import (
+    _Journey,
+    _journey_payload,
+    _journey_payloads,
+    bind_tape_request,
+)
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_bundle import bundle_artifactclasses
 from sutradhara.archive_predicate import intake_archive_state_expr, intake_archived_expr
@@ -127,6 +132,7 @@ def get_intakes(
     days_filter = _optional_days(days)
     page_limit = _parse_limit(limit)
     with session_scope(request.app.state.engine) as session:
+        bind_tape_request(session, request)
         connection = session.connection()
         if connection.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN")
@@ -212,6 +218,7 @@ def get_intake(request: Request, intake_id: str) -> dict[str, object]:
     require_view(parse_identity(request.headers))
     checked_intake_dir: Path | None = None
     with session_scope(request.app.state.engine) as session:
+        bind_tape_request(session, request)
         connection = session.connection()
         if connection.dialect.name == "sqlite":
             connection.exec_driver_sql("BEGIN")

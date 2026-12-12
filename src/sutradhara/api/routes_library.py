@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,7 +20,7 @@ import grpc
 from fastapi import APIRouter, Request
 from google.protobuf.empty_pb2 import Empty
 from sqlalchemy import case, func, select
-from sqlalchemy.orm import contains_eager, lazyload
+from sqlalchemy.orm import Session, contains_eager, lazyload
 
 from sutradhara._proto import layer5_pb2, layer5_pb2_grpc
 from sutradhara.api.console import iso_utc, raise_console_error, require_view, sanitize_text
@@ -611,12 +612,13 @@ def _record_tapes_from_catalog(
         page_token = layer5_pb2.PageToken(value=response.next_page_token.value)
 
 
-def _remanence_clients(request: Request) -> _RemanenceClients:
+def _remanence_clients(request: Request, *, endpoint: str | None = None) -> _RemanenceClients:
     library = getattr(request.app.state, "remanence_library_client", None)
     catalog = getattr(request.app.state, "remanence_catalog_client", None)
     if library is not None or catalog is not None:
         return _RemanenceClients(library=library, catalog=catalog)
-    endpoint = _remanence_endpoint(request)
+    if endpoint is None:
+        endpoint = _remanence_endpoint(request)
     if endpoint is None:
         return _RemanenceClients(library=None, catalog=None)
     channel = grpc.insecure_channel(_grpc_target(endpoint), options=_grpc_channel_options(endpoint))
@@ -627,13 +629,15 @@ def _remanence_clients(request: Request) -> _RemanenceClients:
     )
 
 
-def _remanence_endpoint(request: Request) -> str | None:
+def _remanence_endpoint(request: Request, *, session: Session | None = None) -> str | None:
     configured = getattr(request.app.state, "remanence_endpoint", None)
     if isinstance(configured, str) and configured:
         return configured
-    with session_scope(request.app.state.engine) as session:
+    with (
+        nullcontext(session) if session is not None else session_scope(request.app.state.engine)
+    ) as reader:
         rows = list(
-            session.scalars(
+            reader.scalars(
                 select(Backend)
                 .options(lazyload("*"))
                 .where(Backend.kind == BackendKind.REM_TAPE)
