@@ -38,6 +38,7 @@ from sutradhara.catalog.models import (
     ReviewDecision,
     VerifyReceipt,
 )
+from sutradhara.delivery_bag import held_bag_files_for_intakes
 from sutradhara.durability import DurabilityMediaIdentityError, copy_media_identity
 from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.status import keep_until_handover, source_is_partial
@@ -75,6 +76,10 @@ _ATTENTION = {
     "held_for_review": (
         "A bundle member of this delivery is marked for review.",
         "Ask the archive administrator to review it.",
+    ),
+    "bag_file_held": (
+        "{count} bag {noun} of this delivery could not be written to tape: {names}.",
+        "Ask the archive administrator to write the delivery's bag files to tape again.",
     ),
     "handover_unresolved": (
         "The move of the team's copy into the team's folder could not be confirmed.",
@@ -165,14 +170,31 @@ class _PreviewFacts:
 
 
 def _attention(
-    code: str, holds: Sequence[str] = (), *, affirmative: bool = False, overlay: bool = False
+    code: str,
+    holds: Sequence[str] = (),
+    *,
+    affirmative: bool = False,
+    overlay: bool = False,
+    bag_files: Sequence[str] = (),
 ) -> dict[str, object]:
     reason, action = _ATTENTION[code]
     if code == "tape_check_failed" and affirmative:
         reason = "A tape copy of this delivery failed its read-back check."
     if code == "preview_blocked" and overlay:
         reason = "Previews for some files of this delivery could not be made."
-    return {"code": code, "reason": reason, "next_action": action, "holds": list(holds)}
+    attention: dict[str, object] = {
+        "code": code,
+        "reason": reason,
+        "next_action": action,
+        "holds": list(holds),
+    }
+    if code == "bag_file_held":
+        count = len(bag_files)
+        attention["reason"] = reason.format(
+            count=count, noun="file" if count == 1 else "files", names=", ".join(bag_files)
+        )
+        attention["bag_files"] = list(bag_files)
+    return attention
 
 
 def _cell_attention(cell: stages.Cell) -> dict[str, object]:
@@ -412,6 +434,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
             },
         ),
     )
+    bag_files = held_bag_files_for_intakes(session, ids)
     result = {}
     for intake in intakes:
         intake_id = intake.intake_id
@@ -426,6 +449,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
                     intake_id, stages.aggregate((), None, intake.registered_at)
                 ),
                 preview=previews.get(intake_id, _PreviewFacts()),
+                bag_files=bag_files.get(intake_id, ()),
                 reservation=reservations.get(intake_id),
                 now=now,
                 batched_at=min(
@@ -460,6 +484,7 @@ def _render_journey(
     initial: _StageView | None,
     aggregate: stages.Stage,
     preview: _PreviewFacts,
+    bag_files: Sequence[str],
     reservation: RetentionEvent | None,
     now: dt.datetime,
     batched_at: dt.datetime | None,
@@ -471,7 +496,15 @@ def _render_journey(
     source_partial: bool,
 ) -> dict[str, object]:
     """Project supported catalogue facts without any further reads."""
-    view = _render_stage(initial, aggregate, preview, reservation=reservation, hold=hold, now=now)
+    view = _render_stage(
+        initial,
+        aggregate,
+        preview,
+        reservation=reservation,
+        hold=hold,
+        now=now,
+        bag_files=bag_files,
+    )
 
     source_paths: list[str] | None = []
     if source_partial and delivery is not None:
@@ -619,8 +652,9 @@ def _render_stage(
     reservation: RetentionEvent | None,
     hold: RetentionEvent | None,
     now: dt.datetime,
+    bag_files: Sequence[str] = (),
 ) -> _StageView:
-    """Apply derivation holds before reservations, then independent preview attention."""
+    """Keep primary faults ahead of held bag files and independent preview attention."""
     view = initial
     wait = _wait_words(hold)
     if view is None:
@@ -686,6 +720,10 @@ def _render_stage(
                 "next_action": wait[1] if wait is not None else None,
                 "tape_safe": aggregate.tape_safe,
             },
+        )
+    if bag_files and view.stage is not None and view.attention is None:
+        view = _StageView(
+            "needs_attention", attention=_attention("bag_file_held", bag_files=bag_files)
         )
     if view.stage is not None and view.attention is None and preview.overlay is not None:
         view = replace(view, attention=_attention(preview.overlay, preview.holds, overlay=True))

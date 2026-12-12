@@ -17,14 +17,16 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import stat
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import exists, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import ColumnElement, exists, func, select
+from sqlalchemy.orm import Session, aliased
 
 from sutradhara.archive_bundle import (
     _DELIVERY_TAG_KEY,
@@ -368,6 +370,64 @@ def _live_copy_pools(session: Session) -> tuple[dict[str, set[str]], dict[str, s
     return written, healthy
 
 
+_TAG_PATH = f"$.{_DELIVERY_TAG_KEY}"
+
+
+def _has_delivery_tag(member: type[BundleMember]) -> ColumnElement[bool]:
+    return func.json_type(member.source_metadata, _TAG_PATH) == "object"
+
+
+def _tag_intake_id() -> ColumnElement[str]:
+    return func.json_extract(BundleMember.source_metadata, f"{_TAG_PATH}.intake_id")
+
+
+def held_bag_files_for_intakes(session: Session, intake_ids: Sequence[str]) -> dict[str, list[str]]:
+    """List held or aborted tag files still missing from tape, by delivery.
+
+    One healthy seal of the marked path clears the alert. Catch-up separately
+    plans a whole matching set for each pool.
+    """
+    if not intake_ids:
+        return {}
+
+    ids = func.json_each(json.dumps(list(intake_ids))).table_valued("value")
+    intake_id = _tag_intake_id()
+    file = func.json_extract(BundleMember.source_metadata, f"{_TAG_PATH}.file")
+    member = aliased(BundleMember)
+    bundle = aliased(Bundle)
+    covered = (
+        select(member.id)
+        .join(bundle, bundle.id == member.bundle_id)
+        .join(Copy, Copy.bundle_id == bundle.id)
+        .where(
+            member.member_path == BundleMember.member_path,
+            _has_delivery_tag(member),
+            bundle.status == "sealed",
+            Copy.health == CopyHealth.OK,
+            Copy.deleted_at.is_(None),
+        )
+        .correlate(BundleMember)
+        .exists()
+    )
+    query = (
+        select(intake_id, file)
+        .select_from(BundleMember)
+        .join(Bundle, Bundle.id == BundleMember.bundle_id)
+        .where(
+            Bundle.status.in_(("held", "aborted")),
+            _has_delivery_tag(BundleMember),
+            intake_id.in_(select(ids.c.value)),
+            ~covered,
+        )
+        .distinct()
+        .order_by(intake_id, file)
+    )
+    result: dict[str, list[str]] = {}
+    for identifier, name in session.execute(query):
+        result.setdefault(identifier, []).append(name)
+    return result
+
+
 def _tag_holders(session: Session) -> tuple[dict[str, dict[str, dict[str, bytes]]], set[str]]:
     """Delivery -> bundle id -> tag member name -> digest over holders, and the sealed holders' ids.
 
@@ -375,12 +435,11 @@ def _tag_holders(session: Session) -> tuple[dict[str, dict[str, dict[str, bytes]
     tape, the other two are on their way. A bundle of any other status (``void``,
     ``held``, ``aborted``) holds nothing that can cover.
     """
-    marker = f"$.{_DELIVERY_TAG_KEY}"
     holders: dict[str, dict[str, dict[str, bytes]]] = {}
     sealed: set[str] = set()
     for intake_id, bundle_id, status, name, digest in session.execute(
         select(
-            func.json_extract(BundleMember.source_metadata, f"{marker}.intake_id"),
+            _tag_intake_id(),
             BundleMember.bundle_id,
             Bundle.status,
             BundleMember.member_path,
@@ -389,7 +448,7 @@ def _tag_holders(session: Session) -> tuple[dict[str, dict[str, dict[str, bytes]
         .join(Bundle, Bundle.id == BundleMember.bundle_id)
         .where(
             Bundle.status.in_(("open", "flushing", "sealed")),
-            func.json_type(BundleMember.source_metadata, marker) == "object",
+            _has_delivery_tag(BundleMember),
         )
     ):
         holders.setdefault(intake_id, {}).setdefault(bundle_id, {})[name] = digest
