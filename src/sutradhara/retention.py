@@ -1735,8 +1735,8 @@ def handover_file_number_words(reasons: Sequence[str]) -> tuple[str, str] | None
     """Explain only the recorded refusal for missing server file numbers."""
     if any(reason in {"handover-share:no-server-inodes", "no-server-inodes"} for reason in reasons):
         return (
-            "The file server's file numbers are not available on the share mount, so the archive "
-            "cannot confirm it has the right folder and has not done this step.",
+            "The archive could not get the file server's file numbers from the share mount when it last "
+            "checked, so it could not confirm it had the right folder and did not do this step.",
             "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
             "its file numbers”.",
         )
