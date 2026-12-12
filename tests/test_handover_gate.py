@@ -668,8 +668,11 @@ _HANDOVER_PATHS = {"source_path": "/held/delivery/data", "destination_path": "/t
 @pytest.mark.parametrize(
     ("action", "detail"),
     [
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 0}),
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 2**63}),
+        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 0, "source_created": None}),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "source_inode": 2**63, "source_created": 2**64 - 2},
+        ),
         *[
             ("staging_handed_over", {**_HANDOVER_PATHS, "outcome": outcome})
             for outcome in ("moved", "recovered", "moved-by-team")
@@ -686,18 +689,39 @@ def test_handover_event_details_are_accepted(action: str, detail: dict[str, obje
     ("action", "detail", "message"),
     [
         ("handover_attempted", dict(_HANDOVER_PATHS), "missing=.*source_inode"),
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": 1, "at": 1}, "unknown=.*at"),
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": True}, "source_inode"),
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": -1}, "source_inode"),
-        ("handover_attempted", {**_HANDOVER_PATHS, "source_inode": "7"}, "source_inode"),
         (
             "handover_attempted",
-            {**_HANDOVER_PATHS, "source_path": "held/data", "source_inode": 1},
+            {**_HANDOVER_PATHS, "source_created": None, "source_inode": 1, "at": 1},
+            "unknown=.*at",
+        ),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "source_created": None, "source_inode": True},
+            "source_inode",
+        ),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "source_created": None, "source_inode": -1},
+            "source_inode",
+        ),
+        (
+            "handover_attempted",
+            {**_HANDOVER_PATHS, "source_created": None, "source_inode": "7"},
+            "source_inode",
+        ),
+        (
+            "handover_attempted",
+            {
+                **_HANDOVER_PATHS,
+                "source_path": "held/data",
+                "source_created": None,
+                "source_inode": 1,
+            },
             "source_path",
         ),
         (
             "handover_attempted",
-            {**_HANDOVER_PATHS, "destination_path": "", "source_inode": 1},
+            {**_HANDOVER_PATHS, "destination_path": "", "source_created": None, "source_inode": 1},
             "destination_path",
         ),
         (

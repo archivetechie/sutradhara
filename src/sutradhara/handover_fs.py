@@ -13,8 +13,11 @@ from __future__ import annotations
 import ctypes
 import datetime as dt
 import errno
+import fcntl
 import os
 import re
+import stat
+import struct
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +48,9 @@ _DATE_DIRECTIVES = {
 
 _MOUNTINFO = "/proc/self/mountinfo"
 _STATFS_BUFFER_BYTES = 512
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_CIFS_QUERY_INFO = 0xC018CF07
+_ALL_INFO_SIZE = 16384
 _WINDOWS_RESERVED_CHARACTERS = frozenset('<>:"|?*')
 _DOS_DEVICE_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
@@ -52,6 +58,18 @@ _DOS_DEVICE_NAMES = frozenset(
     | {f"LPT{number}" for number in range(1, 10)}
 )
 _MAX_COMPONENT_BYTES = 200
+
+
+@dataclass(frozen=True)
+class ShareMount:
+    magic: int
+    device: int
+
+
+@dataclass(frozen=True)
+class FolderIdentity:
+    inode: int
+    created: int | None
 
 
 @dataclass(frozen=True)
@@ -161,14 +179,195 @@ def _names_its_date(name: str) -> bool:
     return _render_date(tokens, day) == name
 
 
+def share_mount(path: Path | str) -> ShareMount:
+    """The filesystem and device, independent of mount options."""
+    name = os.fspath(path)
+    return ShareMount(_statfs_magic(name), os.stat(name).st_dev)
+
+
 def share_identity(path: Path | str) -> ShareIdentity:
     """Read the ``statfs`` type, the device and the mount's inode-number source."""
     name = os.fspath(path)
+    mount = share_mount(name)
     return ShareIdentity(
-        magic=_statfs_magic(name),
-        device=os.stat(name).st_dev,
+        magic=mount.magic,
+        device=mount.device,
         server_inodes="serverino" in _mount_options(name),
     )
+
+
+def _mount_id(fd: int) -> int:
+    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+        ids = [line for line in info if line.startswith(b"mnt_id:")]
+    match = re.fullmatch(rb"mnt_id:\s+([0-9]{1,20})\s*", ids[0]) if len(ids) == 1 else None
+    if match is None:
+        raise OSError(errno.EPROTO, "missing or ambiguous mount ID")
+    return int(match[1])
+
+
+def _fstatfs_magic(fd: int) -> int:
+    fstatfs = _libc().fstatfs
+    fstatfs.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    fstatfs.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(_STATFS_BUFFER_BYTES)
+    if fstatfs(fd, buffer) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return ctypes.c_long.from_buffer(buffer).value & 0xFFFFFFFF
+
+
+def _check_path(fd: int, expected: str) -> None:
+    if os.readlink(f"/proc/self/fd/{fd}") != expected:
+        raise OSError(errno.EPROTO, "directory path changed")
+
+
+def _check_cifs_fd(fd: int, device: int, mount_id: int) -> None:
+    if (
+        _fstatfs_magic(fd) not in CIFS_MAGICS
+        or os.fstat(fd).st_dev != device
+        or _mount_id(fd) != mount_id
+    ):
+        raise OSError(errno.EXDEV, "directory is outside the admitted mount")
+
+
+def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ...]:
+    """Use only the admitted mount's full-share mapping, even below a junction."""
+    try:
+        name.encode("utf-8")
+    except UnicodeError as exc:
+        raise OSError(errno.EPROTO, "unencodable directory name") from exc
+    if (
+        not name.startswith("/")
+        or "\0" in name
+        or "\\" in name
+        or any(part in {"", ".", ".."} for part in name[1:].split("/"))
+    ):
+        raise OSError(errno.EPROTO, "ambiguous directory name")
+    point: str | None = None
+    points: set[str] = set()
+    with open(_MOUNTINFO, encoding="utf-8", errors="surrogateescape") as mounts:
+        for line in mounts:
+            before, sep, after = line.rstrip("\n").partition(" - ")
+            fields = before.split(" ")
+            if not sep or len(fields) < 6:
+                continue
+            candidate = _unescape_mount_field(fields[4])
+            if fields[0] != str(mount_id):
+                points.add(candidate)
+                continue
+            if point is not None:
+                raise OSError(errno.EPROTO, "ambiguous mount ID")
+            point = candidate
+            if fields[2] != f"{os.major(device)}:{os.minor(device)}":
+                raise OSError(errno.EXDEV, "mount device changed")
+            server = after.split(" ", 2)
+            if (
+                len(server) != 3
+                or server[0] not in {"cifs", "smb3"}
+                or _unescape_mount_field(fields[3]) != "/"
+                or not re.fullmatch(r"//[^/]+/[^/]+", _unescape_mount_field(server[1]))
+            ):
+                raise OSError(errno.EPROTO, "cannot prove a full share")
+    if (
+        point is None
+        or point in points
+        or not point.startswith("/")
+        or not _is_under(name, point)
+        or name == point
+        or (point != "/" and point.endswith("/"))
+    ):
+        raise OSError(errno.EPROTO, "cannot map directory to the admitted share")
+    return tuple(name.removeprefix(point).lstrip("/").split("/"))
+
+
+def _query_folder(fd: int, name: str, expected: tuple[str, ...]) -> FolderIdentity:
+    """One FILE_ALL_INFORMATION reply supplies all type, identity and name facts."""
+    data = bytearray(24 + _ALL_INFO_SIZE)
+    struct.pack_into("=6I", data, 0, 1, 18, 0, 0, _ALL_INFO_SIZE, 0)
+    _check_path(fd, name)
+    try:
+        fcntl.ioctl(fd, _CIFS_QUERY_INFO, data, True)
+    finally:
+        _check_path(fd, name)
+    if len(data) < 24:
+        raise OSError(errno.EPROTO, "short query header")
+    length = struct.unpack_from("=I", data, 16)[0]
+    if not 100 <= length < _ALL_INFO_SIZE or 24 + length > len(data):
+        raise OSError(errno.EPROTO, "invalid query length")
+    body = memoryview(data)[24 : 24 + length]
+    attributes = struct.unpack_from("<I", body, 32)[0]
+    if attributes & 0x410 != 0x10 or body[60] or body[61] != 1:
+        raise OSError(errno.EPROTO, "invalid directory attributes")
+    inode = struct.unpack_from("<Q", body, 64)[0]
+    created = struct.unpack_from("<Q", body, 0)[0]
+    if inode in (0, 2**64 - 1) or created in (0, 2**64 - 1):
+        raise OSError(errno.EPROTO, "invalid folder identity")
+    size = struct.unpack_from("<I", body, 96)[0]
+    if size:
+        if size % 2 or size > length - 100:
+            raise OSError(errno.EPROTO, "invalid file name length")
+        try:
+            returned = bytes(body[100 : 100 + size]).decode("utf-16le")
+        except UnicodeError as exc:
+            raise OSError(errno.EPROTO, "invalid file name") from exc
+        if returned.casefold().split("\\") != ["", *(part.casefold() for part in expected)]:
+            raise OSError(errno.EPROTO, "query returned a different directory")
+    return FolderIdentity(inode, created)
+
+
+def folder_identity(
+    path: Path | str, kind: str, expected_device: int, *, share_root_fd: int | None = None
+) -> FolderIdentity | None:
+    """None means present but not a directory. Only a lookup miss raises FileNotFoundError."""
+    name = os.fspath(path)
+    if kind == "local":
+        found = os.lstat(path)
+        if not stat.S_ISDIR(found.st_mode):
+            return None
+        if found.st_dev != expected_device:
+            raise OSError(errno.EXDEV, "directory is on a different device")
+        return FolderIdentity(found.st_ino, None)
+    if kind != "cifs" or share_root_fd is None:
+        raise OSError(errno.EINVAL, "CIFS requires an open share root")
+    # A missing fdinfo, mount table or dentry link cannot establish absence.
+    looking_up = False
+    try:
+        mount_id = _mount_id(share_root_fd)
+        _check_cifs_fd(share_root_fd, expected_device, mount_id)
+        expected = _share_relative_name(name, expected_device, mount_id)
+        looking_up = True
+        try:
+            fd = os.open(path, _DIRECTORY_FLAGS)
+        except OSError as exc:
+            if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+                return None
+            raise
+        looking_up = False
+        try:
+            _check_cifs_fd(fd, expected_device, mount_id)
+            return _query_folder(fd, name, expected)
+        finally:
+            os.close(fd)
+    except FileNotFoundError as exc:
+        if looking_up:
+            raise
+        # OSError(ENOENT, ...) would construct another FileNotFoundError.
+        unreadable = OSError("directory identity unavailable")
+        unreadable.errno = exc.errno
+        raise unreadable from exc
+
+
+def _cifs_listing(path: Path, device: int, mount_id: int) -> list[str]:
+    """Read to EOF on a newly opened, verified parent."""
+    fd = os.open(path, _DIRECTORY_FLAGS)
+    try:
+        _check_cifs_fd(fd, device, mount_id)
+        _check_path(fd, os.fspath(path))
+        names = os.listdir(fd)
+        _check_path(fd, os.fspath(path))
+        return names
+    finally:
+        os.close(fd)
 
 
 def rename_noreplace(source: Path | str, destination: Path | str) -> None:

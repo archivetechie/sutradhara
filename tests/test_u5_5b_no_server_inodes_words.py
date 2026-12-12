@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select
 from sqlalchemy.orm import Session
 
+from sutradhara import handover_fs
 from sutradhara.catalog.models import Intake, RetentionEvent
 from sutradhara.catalog.session import make_engine, session_scope
 from sutradhara.catalog.types import RetentionState
@@ -23,15 +26,26 @@ from tests.test_handover_move import site as site
 from tests.test_occurrence_coverage import _intake
 
 H = "handover-share:no-server-inodes"
-F = "no-server-inodes"
-R = (
-    "When the archive held this step, it could not get the file server's file numbers from the "
-    "share mount, so it could not confirm it had the right folder."
+R = "The archive could not confirm the folder at the earlier check."
+A = "Ask the archive administrator to check the latest hand-over."
+DENIED = "handover-identity:EACCES"
+CURRENT = (
+    "The archive could not confirm the folder. Ask the archive administrator to check the share."
 )
-A = (
-    "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
-    "its file numbers”."
-)
+
+
+def _deny_read(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+    real = handover_fs.folder_identity
+
+    def denied(
+        path: Path, kind: str, expected_device: int, *, share_root_fd: int | None = None
+    ) -> handover_fs.FolderIdentity | None:
+        if path == target:
+            assert kind == "cifs"
+            raise PermissionError(errno.EACCES, "READ_CONTROL")
+        return real(path, kind, expected_device, share_root_fd=share_root_fd)
+
+    monkeypatch.setattr(handover_fs, "folder_identity", denied)
 
 
 @pytest.mark.parametrize("case", ["list", "detail"])
@@ -180,7 +194,7 @@ def test_run(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
     clip = site.held / "delivery" / "data" / "clip.mov"
     original = (clip.read_bytes(), clip.stat().st_ino)
     moves._cifs(monkeypatch)
-    moves._replace_identity(monkeypatch, server_inodes=False)
+    _deny_read(monkeypatch, clip.parent)
     outputs = []
     for _ in range(2):
         result = moves._run_cli(site, monkeypatch, "handover", "run")
@@ -190,31 +204,32 @@ def test_run(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
         assert (clip.read_bytes(), clip.stat().st_ino) == original
         assert not moves._team_tree(site)
         assert not (site.held / "delivery" / "handed-over.json").exists()
-        assert moves._events(site) == [("staging_purge_held", {"reasons": [H]})]
+        assert moves._events(site) == [("staging_purge_held", {"reasons": [DENIED]})]
     with Session(site.engine) as session:
         events = list(session.scalars(select(RetentionEvent)))
         assert len(events) == 1
         assert events[0].operation_id == "handover:delivery"
-    assert outputs == [[f"delivery: held: {H} {R} {A}"]] * 2
+    assert outputs == [[f"delivery: held: {DENIED} {CURRENT}"]] * 2
 
 
 @pytest.mark.parametrize("case", ["plan", "apply"])
 def test_date_folders(site: moves.Site, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
-    moves._handed_over_flat(site, monkeypatch)
     moves._cifs(monkeypatch)
-    moves._replace_identity(monkeypatch, server_inodes=False)
+    flat = moves._handed_over_flat(site, monkeypatch)
+    _deny_read(monkeypatch, flat)
     before = (moves._catalogue(site), moves._team_tree(site))
     result = moves._catch_up(site, monkeypatch, *(["--apply"] if case == "apply" else []))
     lines = result.output.splitlines()
     assert result.exit_code == 1, result.output
     assert (moves._catalogue(site), moves._team_tree(site)) == before
     assert moves._state(site) == RetentionState.HANDED_OVER
-    assert lines == [f"delivery: left: {F} {R} {A}", "left: 1"]
+    assert lines == [f"delivery: left: {DENIED} {CURRENT}", "left: 1"]
 
 
 def test_resolve(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    moves._unresolved(site, monkeypatch)
     moves._cifs(monkeypatch)
+    moves._unresolved(site, monkeypatch)
+    renames = moves._renames(monkeypatch)
     moves._replace_identity(monkeypatch, server_inodes=False)
     before = moves._events(site)
     result = moves._run_cli(
@@ -228,11 +243,13 @@ def test_resolve(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
         "--moved-by-team",
     )
     lines = result.output.splitlines()
-    assert result.exit_code == 1, result.output
-    assert moves._events(site) == before
-    assert moves._state(site) == RetentionState.HANDOVER_UNRESOLVED
-    assert not (site.held / "delivery" / "handed-over.json").exists()
-    assert lines == [f"Error: cannot resolve the hand-over of 'delivery': {H} {R} {A}"]
+    assert result.exit_code == 0, result.output
+    assert moves._events(site)[:-2] == before
+    assert moves._actions(site)[-2:] == ["handover_resolved", "staging_handed_over"]
+    assert moves._state(site) == RetentionState.HANDED_OVER
+    assert moves._receipt(site)["destination_path"] == before[0][1]["destination_path"]
+    assert renames == []
+    assert lines == ["delivery: resolved (moved-by-team)"]
 
 
 def test_control(world: reports._World) -> None:

@@ -458,13 +458,13 @@ def test_handover_lock_at_scale(
     sentinel.write_bytes(b"share")
     monkeypatch.setenv("SUTRA_SHARE_KIND", "local")
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
-    if handover_fs.share_identity(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
-        real_identity = handover_fs.share_identity
-        print("tmp_path is neither xfs nor ext4: share_identity reports ext4 for this test")
+    if handover_fs.share_mount(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
+        real_identity = handover_fs.share_mount
+        print("tmp_path is neither xfs nor ext4: share_mount reports ext4 for this test")
         monkeypatch.setattr(
             handover_fs,
-            "share_identity",
-            lambda path: handover_fs.ShareIdentity(0xEF53, real_identity(path).device, False),
+            "share_mount",
+            lambda path: handover_fs.ShareMount(0xEF53, real_identity(path).device),
         )
     under_lock_counts: list[int] = []
     rows_under_lock: list[list[str]] = []

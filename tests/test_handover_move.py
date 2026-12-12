@@ -1,7 +1,7 @@
 """The hand-over: the move of a verified delivery to the team's folder.
 
 Every test runs on the local file system with ``SUTRA_SHARE_KIND=local`` and
-replaces nothing unless it says so: the real ``share_identity``, the real
+replaces nothing unless it says so: the real ``share_mount``, the real
 ``rename_noreplace``, every real ``fsync`` and the real probe.
 """
 
@@ -83,8 +83,8 @@ def site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, catalog_template: Path
     monkeypatch.setenv("SUTRA_SHARE_SENTINELS", json.dumps([str(sentinel)]))
     monkeypatch.setenv("SUTRADHARA_RETENTION_LANDING_ROOTS", str(held))
     _default_date_settings(monkeypatch)
-    if handover_fs.share_identity(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
-        print("tmp_path is neither xfs nor ext4: share_identity reports ext4 for these tests")
+    if handover_fs.share_mount(tmp_path).magic not in handover_fs.LOCAL_MAGICS:
+        print("tmp_path is neither xfs nor ext4: share_mount reports ext4 for these tests")
         _replace_identity(monkeypatch, magic=0xEF53)
     _witnesses(monkeypatch)
     engine = _catalog(catalog_template, tmp_path)
@@ -105,23 +105,61 @@ def _replace_identity(
     server_inodes: bool | None = None,
     device: Callable[[Path, int], int] | None = None,
 ) -> None:
-    real = handover_fs.share_identity
+    real = handover_fs.share_mount
 
-    def identity(path: Path | str) -> handover_fs.ShareIdentity:
+    def mount(path: Path | str) -> handover_fs.ShareMount:
         found = real(path)
-        return handover_fs.ShareIdentity(
+        return handover_fs.ShareMount(
             found.magic if magic is None else magic,
             found.device if device is None else device(Path(path), found.device),
-            found.server_inodes if server_inodes is None else server_inodes,
         )
 
-    monkeypatch.setattr(handover_fs, "share_identity", identity)
+    monkeypatch.setattr(handover_fs, "share_mount", mount)
+    if server_inodes is not None:
+        monkeypatch.setattr(
+            handover_fs,
+            "_mount_options",
+            lambda path: frozenset({"serverino" if server_inodes else "noserverino"}),
+        )
 
 
 def _cifs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Kind ``cifs``: the variable unset and an identity that reports an SMB mount."""
+    """Simulate server numbers independent of the client inode and mount options."""
     monkeypatch.delenv("SUTRA_SHARE_KIND")
     _replace_identity(monkeypatch, magic=CIFS_MAGIC, server_inodes=True)
+    monkeypatch.setattr(handover_fs, "_fstatfs_magic", lambda fd: CIFS_MAGIC)
+
+    def server(
+        path: Path, kind: str, expected_device: int, *, share_root_fd: int | None = None
+    ) -> handover_fs.FolderIdentity | None:
+        assert kind == "cifs"
+        assert share_root_fd is not None
+        found = os.lstat(path)
+        if not stat.S_ISDIR(found.st_mode):
+            return None
+        assert found.st_dev == expected_device
+        return handover_fs.FolderIdentity(found.st_ino ^ (1 << 63), 2**63 + 42)
+
+    monkeypatch.setattr(handover_fs, "folder_identity", server)
+
+
+def _folder_pair(path: Path) -> handover_fs.FolderIdentity:
+    if handover_fs.storage_kind() == "local":
+        return handover_fs.FolderIdentity(path.stat().st_ino, None)
+    root = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        pair = handover_fs.folder_identity(path, "cifs", os.fstat(root).st_dev, share_root_fd=root)
+        assert pair is not None
+        assert pair.created is not None
+        return pair
+    finally:
+        os.close(root)
+
+
+def _pair_from_event(site: Site) -> handover_fs.FolderIdentity:
+    action, detail = _events(site)[0]
+    assert action == "handover_attempted"
+    return handover_fs.FolderIdentity(detail["source_inode"], detail["source_created"])
 
 
 def _pool(session: Session, pool_id: str) -> Pool:
@@ -325,11 +363,11 @@ def test_first_move(site: Site, monkeypatch: pytest.MonkeyPatch, kind: str) -> N
 def _check_first_move(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     _deliver(site, label="Wedding 12")
     staging_root = site.held / "delivery"
-    inode = (staging_root / "data").stat().st_ino
+    pair = _folder_pair(staging_root / "data")
     result = _run_cli(site, monkeypatch, "handover", "run")
     assert not (staging_root / "data").exists(), "S is gone"
     destination = site.team / DAY / "Wedding 12"
-    assert destination.stat().st_ino == inode
+    assert _folder_pair(destination) == pair
     assert (destination / "clip.mov").read_bytes() == b"delivery"
     assert sorted(os.listdir(staging_root)) == [
         "handed-over.json",
@@ -354,7 +392,7 @@ def _check_first_move(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     events = _events(site)
     assert [action for action, _ in events] == ["handover_attempted", "staging_handed_over"]
     paths = {"source_path": str(staging_root / "data"), "destination_path": str(destination)}
-    assert events[0][1] == {**paths, "source_inode": inode}
+    assert events[0][1] == {**paths, "source_inode": pair.inode, "source_created": pair.created}
     assert events[1][1] == {**paths, "outcome": "moved"}
     assert _handover(site).reason == "state=handed_over"
     assert _actions(site) == ["handover_attempted", "staging_handed_over"]
@@ -432,7 +470,7 @@ def _check_no_replace(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     _deliver(site)
     source = site.held / "delivery" / "data"
     foreign = site.team / DAY / "delivery"
-    inode = source.stat().st_ino
+    pair = _folder_pair(source)
     real = handover_fs.rename_noreplace
 
     def racing(old: Path, new: Path) -> None:
@@ -442,7 +480,8 @@ def _check_no_replace(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(handover_fs, "rename_noreplace", racing)
     result = _handover(site)
     assert source.is_dir(), "S intact"
-    assert source.stat().st_ino == inode
+    assert _folder_pair(source) == pair
+    assert _pair_from_event(site) == pair
     assert (source / "clip.mov").read_bytes() == b"delivery"
     assert foreign.is_dir()
     assert os.listdir(foreign) == []
@@ -495,14 +534,13 @@ _SHARE_REFUSALS: list[tuple[str, str, dict[str, Any], str]] = [
         "cifs without server inodes",
         "cifs",
         {"magic": CIFS_MAGIC, "server_inodes": False},
-        "no-server-inodes",
+        "moves",
     ),
     ("local with the sentinel elsewhere", "local", {"device": lambda _p, d: d + 1}, "sentinel"),
 ]
 _SHARE_HOLDS = {
     "wrong": "handover-share:wrong-filesystem",
     "different": "handover-share:different-filesystems",
-    "no-server-inodes": "handover-share:no-server-inodes",
     "sentinel": "handover-share:no-sentinel-on-this-share",
 }
 
@@ -518,12 +556,19 @@ def test_share_identity_refusals(
     identity: dict[str, Any],
     hold: str,
 ) -> None:
-    """H6: each kind's own refusals write no attempt and leave the source."""
+    """H6: the numbering option alone permits hand-over. Other refusals stand."""
     if kind == "cifs":
-        monkeypatch.delenv("SUTRA_SHARE_KIND")
+        _cifs(monkeypatch)
     _replace_identity(monkeypatch, **identity)
     _deliver(site)
     result = _handover(site)
+    if hold == "moves":
+        assert result.handed_over
+        assert _state(site) == RetentionState.HANDED_OVER
+        assert not (site.held / "delivery" / "data").exists()
+        assert (site.team / DAY / "delivery" / "clip.mov").read_bytes() == b"delivery"
+        assert _pair_from_event(site) == _folder_pair(site.team / DAY / "delivery")
+        return
     assert "handover_attempted" not in _actions(site), "writes no attempt"
     assert (site.held / "delivery" / "data" / "clip.mov").exists()
     assert not (site.team / DAY / "delivery").exists()
@@ -932,7 +977,7 @@ def cifs_site(
     configured = os.environ.get("SUTRA_C3A2_CIFS_ROOT")
     if not configured or not Path(configured).is_dir():
         pytest.skip("SUTRA_C3A2_CIFS_ROOT does not name a directory on a CIFS mount")
-    identity = handover_fs.share_identity(configured)
+    identity = handover_fs.share_mount(configured)
     if identity.magic not in handover_fs.CIFS_MAGICS:
         pytest.skip(f"SUTRA_C3A2_CIFS_ROOT is on a file system of type {identity.magic:#x}")
     root = Path(configured) / f"c3a2-{os.getpid()}-{tmp_path.name}"
@@ -952,12 +997,12 @@ def cifs_site(
 
 
 def test_first_move_on_a_cifs_mount(cifs_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    """H18: H1 on the real share, with the real ``share_identity``."""
+    """H18: H1 on the real share, with the real ``share_mount``."""
     _check_first_move(cifs_site, monkeypatch)
 
 
 def test_no_replace_on_a_cifs_mount(cifs_site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
-    """H18: H4 on the real share, with the real ``share_identity``."""
+    """H18: H4 on the real share, with the real ``share_mount``."""
     _check_no_replace(cifs_site, monkeypatch)
 
 
@@ -1146,51 +1191,41 @@ def test_a_move_that_becomes_unresolved_inside_the_lock(
     assert _actions(site) == ["handover_attempted", "handover_unresolved"]
 
 
-_NO_SERVER_INODES = ("handover-share:no-server-inodes",)
+_DRIFT = ("handover-identity:EXDEV",)
 
 
 def _flipping_mount(
     monkeypatch: pytest.MonkeyPatch, site: Site, *, failing: tuple[str, int] | None = None
 ) -> Callable[[], None]:
-    """Kind ``cifs`` on a mount that stops giving the server's inode numbers.
-
-    Returns ``arm``. A share check reads the identity of the held folder and then
-    of the team root. Once armed, the mount flips as that read of the team root
-    returns: the share check of that look or reservation still passes, and every
-    read after it reports ``server_inodes=False``, as a mount does until the share
-    is mounted again. With ``failing=(folder, errno)`` a read of that folder
-    (``"held"`` or ``"team"``) after the flip raises that error instead.
-    """
+    """Flip as Team's admission returns in the chosen lock. Optionally fail the reread."""
     _cifs(monkeypatch)
-    serving = handover_fs.share_identity
+    serving = handover_fs.share_mount
     armed: list[bool] = []
     flipped: list[bool] = []
 
-    def identity(path: Path | str) -> handover_fs.ShareIdentity:
+    def mount(path: Path | str) -> handover_fs.ShareMount:
         found = serving(path)
         if flipped:
             folder = "team" if Path(path) == site.team else "held"
             if failing is not None and failing[0] == folder:
                 raise OSError(failing[1], "simulated", str(path))
-            return handover_fs.ShareIdentity(found.magic, found.device, False)
-        if armed and Path(path) == site.team:
+        elif armed and Path(path) == site.team:
             flipped.append(True)
         return found
 
-    monkeypatch.setattr(handover_fs, "share_identity", identity)
+    monkeypatch.setattr(
+        handover_fs,
+        "_mount_options",
+        lambda path: frozenset({"noserverino" if flipped else "serverino"}),
+    )
+    monkeypatch.setattr(handover_fs, "share_mount", mount)
     return lambda: armed.append(True)
 
 
 def test_a_flip_under_the_locked_confirmation_records_no_unresolved_move(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """FR1 T1: a mismatch seen after the mount flipped proves nothing.
-
-    The look with no lock classifies ``unresolved`` while the mount still gives
-    the server's numbers. The flip is armed before the first lock of the pass, the
-    one ``confirm_unresolved`` takes, so it comes in that lock's own look: after
-    its share check has passed and before the re-read behind its two ``lstat``s.
-    """
+    """FR1 T1: the replacement remains a mismatch across the flip."""
     arm = _flipping_mount(monkeypatch, site)
     _deliver(site)
     _attempted(site, monkeypatch)
@@ -1199,11 +1234,10 @@ def test_a_flip_under_the_locked_confirmation_records_no_unresolved_move(
     inodes = (source.stat().st_ino, original.stat().st_ino)
     calls = _before_lock(monkeypatch, {1: arm})
     result = _handover(site)
-    assert "handover_unresolved" not in _actions(site), "no handover_unresolved"
-    assert _state(site) == RetentionState.RELEASED
-    assert result.reasons == _NO_SERVER_INODES
-    assert calls == [1], "the confirmation's lock, then the hold at the pre-pass"
-    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert result == HandoverResult("delivery", False, None, "unresolved")
+    assert _state(site) == RetentionState.HANDOVER_UNRESOLVED
+    assert calls == [1], "the confirmation's lock"
+    assert _actions(site) == ["handover_attempted", "handover_unresolved"]
     assert (source.stat().st_ino, original.stat().st_ino) == inodes, "both untouched"
     assert os.listdir(source) == ["other.mov"]
     assert (source / "other.mov").read_bytes() == b"another directory"
@@ -1215,39 +1249,31 @@ def test_a_flip_under_the_locked_confirmation_records_no_unresolved_move(
 def test_a_flip_in_the_lock_that_renames_renames_nothing(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """FR1 T2 (i): an apparent match seen after the mount flipped is no match.
-
-    The source has its recorded inode and the destination is absent: a retry. The
-    flip is armed before the second lock of the pass, the one that renames, so it
-    comes in ``validate``: after its share check has passed and before the re-read
-    behind the classification's two ``lstat``s.
-    """
+    """FR1 T2 (i): the recorded pair still matches at retry under lock two."""
     arm = _flipping_mount(monkeypatch, site)
     _deliver(site)
     inode = _attempted(site, monkeypatch)
     source = site.held / "delivery" / "data"
+    destination = site.team / DAY / "delivery"
     renames = _renames(monkeypatch)
     calls = _before_lock(monkeypatch, {2: arm})
     result = _handover(site)
-    assert renames == [], "nothing is renamed"
-    assert source.stat().st_ino == inode, "S in place"
+    assert renames == [(str(source), str(destination))]
+    assert not source.exists()
+    assert destination.stat().st_ino == inode
+    assert (destination / "clip.mov").read_bytes() == b"delivery"
     assert os.listdir(site.team) == [DAY]
-    assert os.listdir(site.team / DAY) == []
-    assert "staging_handed_over" not in _actions(site)
-    assert _state(site) == RetentionState.RELEASED
-    assert result.reasons == _NO_SERVER_INODES
+    assert os.listdir(site.team / DAY) == ["delivery"]
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert result.reason == "handed-over"
     assert calls == [1, 2]
-    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert _actions(site) == ["handover_attempted", "staging_handed_over"]
 
 
 def test_a_flip_in_the_lock_that_renames_completes_nothing(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """FR1 T2 (ii): a move made by hand is not completed on a flipped mount.
-
-    The source was renamed to the recorded destination: a completion. The flip is
-    placed as in (i), in ``validate`` under the second lock of the pass.
-    """
+    """FR1 T2 (ii): a matching destination is recovered under lock two."""
     arm = _flipping_mount(monkeypatch, site)
     _deliver(site)
     inode = _attempted(site, monkeypatch)
@@ -1256,39 +1282,36 @@ def test_a_flip_in_the_lock_that_renames_completes_nothing(
     renames = _renames(monkeypatch)
     calls = _before_lock(monkeypatch, {2: arm})
     result = _handover(site)
-    assert "staging_handed_over" not in _actions(site), "no staging_handed_over"
-    assert _state(site) == RetentionState.RELEASED
-    assert result.reasons == _NO_SERVER_INODES
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert result.reason == "recovered"
     assert calls == [1, 2]
-    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
+    assert _actions(site) == ["handover_attempted", "staging_handed_over"]
     assert renames == []
     assert destination.stat().st_ino == inode
     assert not source.exists()
-    assert not (site.held / "delivery" / "handed-over.json").exists()
+    assert _receipt(site)["destination_path"] == str(destination)
 
 
 def test_a_flip_inside_the_reservation_records_no_attempt(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """FR1 T3: a first move records no inode number read from a flipped mount.
-
-    The flip is armed before the first lock of the pass, the reservation's, so it
-    comes inside ``reserve``: after its own share check has passed and before the
-    re-read that precedes the ``handover_attempted`` event.
-    """
+    """FR1 T3: the first lock reserves the server pair even after a flip."""
     arm = _flipping_mount(monkeypatch, site)
     _deliver(site)
+    source = site.held / "delivery" / "data"
+    pair = _folder_pair(source)
     calls = _before_lock(monkeypatch, {1: arm})
     result = _handover(site)
-    assert _actions(site) == ["staging_purge_held"], "no handover_attempted"
-    assert (site.held / "delivery" / "data" / "clip.mov").exists(), "S in place"
-    assert os.listdir(site.team) == []
-    assert _state(site) == RetentionState.RELEASED
-    assert result.reasons == _NO_SERVER_INODES
-    assert calls == [1]
-    # The share check holds every later pass, and the change rule keeps it quiet.
-    assert _handover(site).reasons == _NO_SERVER_INODES
-    assert _actions(site) == ["staging_purge_held"]
+    assert _actions(site) == ["handover_attempted", "staging_handed_over"]
+    assert _pair_from_event(site) == pair
+    assert not source.exists()
+    assert os.listdir(site.team) == [DAY]
+    assert (site.team / DAY / "delivery" / "clip.mov").read_bytes() == b"delivery"
+    assert _state(site) == RetentionState.HANDED_OVER
+    assert result.handed_over
+    assert calls == [1, 2]
+    assert _handover(site).reason == "state=handed_over"
+    assert _actions(site) == ["handover_attempted", "staging_handed_over"]
 
 
 @pytest.mark.parametrize("folder", ["held", "team"])
@@ -1741,10 +1764,10 @@ def test_the_funnel_refuses_an_unflushed_change(site: Site) -> None:
 def _share_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
     """A fault a share call maps: the look's share check turns it into a share fault."""
 
-    def down(path: Path | str) -> handover_fs.ShareIdentity:
+    def down(path: Path | str) -> handover_fs.ShareMount:
         raise OSError(errno.ETIMEDOUT, "simulated")
 
-    monkeypatch.setattr(handover_fs, "share_identity", down)
+    monkeypatch.setattr(handover_fs, "share_mount", down)
 
 
 def _prepass_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2359,26 +2382,45 @@ def test_publishing_releases_the_temporary_name(
 
 
 def _flip_after_lookup(
-    monkeypatch: pytest.MonkeyPatch, lookup_name: str, target: Path
+    monkeypatch: pytest.MonkeyPatch, site: Site, target: Path
 ) -> Callable[[], None]:
-    """Arm at a deciding lock, then flip CIFS inode reporting after the target's lookup."""
+    """Only the trailing held reread sees a different mount ID, even after ENOENT."""
     _cifs(monkeypatch)
-    lookup = getattr(retention, lookup_name)
+    lookup = handover_fs.folder_identity
+    mount = handover_fs.share_mount
+    mount_id = handover_fs._mount_id
+    seen = False
+    trailing = False
+    held = site.held / "delivery"
 
-    def watched(path: Path, *args: str) -> tuple[os.stat_result | None, str | None]:
-        result = lookup(path, *args)
-        if path == target:
-            _replace_identity(monkeypatch, server_inodes=False)
-            monkeypatch.setattr(retention, lookup_name, lookup)
-        return result
+    def watched(path: Path, *args: Any, **kwargs: Any) -> handover_fs.FolderIdentity | None:
+        nonlocal seen
+        try:
+            return lookup(path, *args, **kwargs)
+        finally:
+            if path == target:
+                seen = True
 
-    return lambda: monkeypatch.setattr(retention, lookup_name, watched)
+    def reread(path: Path | str) -> handover_fs.ShareMount:
+        nonlocal trailing
+        trailing = seen and path == held
+        return mount(path)
+
+    def drift(fd: int) -> int:
+        return mount_id(fd) + int(trailing and os.readlink(f"/proc/self/fd/{fd}") == str(held))
+
+    def arm() -> None:
+        monkeypatch.setattr(handover_fs, "folder_identity", watched)
+        monkeypatch.setattr(handover_fs, "share_mount", reread)
+        monkeypatch.setattr(handover_fs, "_mount_id", drift)
+
+    return arm
 
 
 def test_retry_rereads_the_mount_after_the_destination_lookup(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    arm = _flip_after_lookup(monkeypatch, "_lstat_or_absent", site.team / DAY / "delivery")
+    arm = _flip_after_lookup(monkeypatch, site, site.team / DAY / "delivery")
     _deliver(site)
     inode = _attempted(site, monkeypatch)
     source = site.held / "delivery" / "data"
@@ -2389,7 +2431,8 @@ def test_retry_rereads_the_mount_after_the_destination_lookup(
     assert source.stat().st_ino == inode
     assert os.listdir(site.team) == [DAY]
     assert os.listdir(site.team / DAY) == []
-    assert result.reasons == _NO_SERVER_INODES
+    assert result.reasons == _DRIFT
+    assert _actions(site) == ["handover_attempted", "staging_purge_held"]
     assert _state(site) == RetentionState.RELEASED
     assert calls == [1, 2]
 
@@ -2398,14 +2441,16 @@ def test_reservation_rereads_the_mount_after_the_source_lookup(
     site: Site, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = site.held / "delivery" / "data"
-    arm = _flip_after_lookup(monkeypatch, "_lstat_source", source)
+    arm = _flip_after_lookup(monkeypatch, site, source)
     _deliver(site)
+    renames = _renames(monkeypatch)
     calls = _before_lock(monkeypatch, {1: arm})
     result = _handover(site)
     assert "handover_attempted" not in _actions(site), "no handover_attempted"
     assert (source / "clip.mov").exists()
     assert os.listdir(site.team) == []
-    assert result.reasons == _NO_SERVER_INODES
+    assert result.reasons == _DRIFT
+    assert renames == []
     assert _state(site) == RetentionState.RELEASED
     assert calls == [1]
 
@@ -2696,7 +2741,9 @@ def _record_elsewhere(site: Site, action: str, destination: Path) -> None:
         "destination_path": str(destination),
     }
     if action == "handover_attempted":
-        detail["source_inode"] = (site.held / "other" / "data").stat().st_ino
+        pair = _folder_pair(site.held / "other" / "data")
+        detail["source_inode"] = pair.inode
+        detail["source_created"] = pair.created
     else:
         detail["outcome"] = "moved"
     with Session(site.engine) as session:
@@ -2956,7 +3003,7 @@ def test_a_team_root_that_cannot_be_synced_after_the_mkdir(
 def _flat_attempt(site: Site, identifier: str = "delivery", name: str | None = None) -> int:
     """A hand-over attempt recorded before date folders: its destination is in the team root."""
     source = site.held / identifier / "data"
-    inode = source.stat().st_ino
+    pair = _folder_pair(source)
     with Session(site.engine) as session:
         retention._add_once_event(
             session,
@@ -2967,11 +3014,12 @@ def _flat_attempt(site: Site, identifier: str = "delivery", name: str | None = N
             detail={
                 "source_path": str(source),
                 "destination_path": str(site.team / (name or identifier)),
-                "source_inode": inode,
+                "source_inode": pair.inode,
+                "source_created": pair.created,
             },
         )
         session.commit()
-    return inode
+    return pair.inode
 
 
 @pytest.mark.parametrize("plan", ["retry", "recovered"])
@@ -3044,6 +3092,7 @@ def test_a_recorded_destination_deeper_than_a_date_folder_holds(
                 "source_path": str(site.held / "delivery" / "data"),
                 "destination_path": str(destination),
                 "source_inode": inode,
+                "source_created": None,
             },
         )
         session.commit()

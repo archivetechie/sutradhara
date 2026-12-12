@@ -114,7 +114,9 @@ _EVENT_DETAIL_KEYS: dict[str, frozenset[str]] = {
     "correction_recorded": frozenset({"kind", "reason"}),
     "offsite_confirmed": frozenset({"shipment_id", "confirmed_by"}),
     "skipped_entries_accepted": frozenset({"skipped_count", "reason"}),
-    "handover_attempted": frozenset({"source_path", "destination_path", "source_inode"}),
+    "handover_attempted": frozenset(
+        {"source_path", "destination_path", "source_inode", "source_created"}
+    ),
     "staging_handed_over": frozenset({"source_path", "destination_path", "outcome"}),
     "handover_unresolved": frozenset({"source_path", "destination_path"}),
     "handover_resolved": frozenset({"resolution", "reason"}),
@@ -1108,13 +1110,35 @@ class _ShareSetting:
     probe_timeout: float
 
 
+# Each root keeps the mount facts of this admission, in held, Team order.
+_Roots = dict[Path, tuple[_ShareSetting, handover_fs.ShareMount, int | None]]
+_FirstSource = tuple[Path, int, handover_fs.FolderIdentity]
+# None is proven absence. False is an occupied, non-directory name.
+_Observation = handover_fs.FolderIdentity | Literal[False] | None
+
+
 @dataclass(frozen=True)
 class _HandoverAttempt:
-    """The recorded attempt: the source, the destination and the source's inode."""
-
     source: Path
     destination: Path
     inode: int
+    created: int | None
+    _has_created: bool = True
+    _valid: bool = True
+
+    def refusal(self, share: _ShareSetting) -> str | None:
+        if not self._valid:
+            return "handover-identity:EINVAL"
+        if share.kind == "local":
+            return None if self.created is None else "handover-identity:EINVAL"
+        if not _server_number(self.inode):
+            return "handover-identity:EINVAL"
+        if not self._has_created or self.created is None:
+            return "no-recorded-creation-time"
+        return None
+
+    def matches(self, observation: _Observation) -> bool:
+        return observation == handover_fs.FolderIdentity(self.inode, self.created)
 
 
 _Inventory = tuple[tuple[str, str, int], ...]
@@ -1130,6 +1154,7 @@ class _PreparedReceipt:
     entries: frozenset[_CoveringEntry]
     rows: int
     inventory: _Inventory
+    payload: bytes
 
 
 _PLAN_RETRY = "retry"
@@ -1146,6 +1171,7 @@ def handover_staging(
     _witness_answers: WitnessAnswers | None = None,
     _share_probed: bool = False,
     _share: _ShareSetting | None = None,
+    _first_source: _FirstSource | None = None,
 ) -> HandoverResult:
     """Move one verified delivery's data to the team's folder, or say what holds it."""
     if not actor:
@@ -1163,6 +1189,7 @@ def handover_staging(
         ):
             return HandoverResult(intake_id, False, None, "share-unavailable")
         move = _HandoverMove(intake_id, actor=actor, share=share)
+        move.first_source = _first_source
     except BaseException:
         # A batch shares one session: no exception leaves with a transaction open.
         session.rollback()
@@ -1240,10 +1267,10 @@ def handover_staging_batch(
             looked.append((row, move, witnesses, holds))
 
         results: list[HandoverResult] = []
-        candidates: list[tuple[str, WitnessAnswers | None]] = []
+        candidates: list[tuple[str, WitnessAnswers | None, _FirstSource | None]] = []
         for row, move, answers, holds in looked:
             if move.would_act(holds):
-                candidates.append((row.intake_id, answers))
+                candidates.append((row.intake_id, answers, move.first_source))
             else:
                 results.append(move.held(session, row, holds))
         refused = len(candidates) > limit
@@ -1261,7 +1288,7 @@ def handover_staging_batch(
             session.commit()
         share_fault: str | None = None
         if not refused:
-            for intake_id, answers in candidates:
+            for intake_id, answers, first_source in candidates:
                 result = handover_staging(
                     session,
                     intake_id,
@@ -1269,6 +1296,7 @@ def handover_staging_batch(
                     _witness_answers=answers,
                     _share_probed=True,
                     _share=share,
+                    _first_source=first_source,
                 )
                 if result.reason == "share-transient":
                     # Never a verdict: the pass ends here and the next one recovers.
@@ -1295,6 +1323,8 @@ class _HandoverMove(_Move[HandoverResult]):
         self.share = share
         self.operation_id = f"handover:{intake_id}"
         self.staging_root: Path | None = None
+        self.roots: _Roots = {}
+        self.first_source: _FirstSource | None = None
         self.share_holds: list[str] = []
         self.attempt: _HandoverAttempt | None = None
         self.plan: str | None = None
@@ -1306,15 +1336,17 @@ class _HandoverMove(_Move[HandoverResult]):
 
     def look(self, session: Session, row: Intake) -> None:
         """Step 1's reads before the gate: the share, the attempt and what it means."""
-        self.staging_root, self.share_holds = _handover_share_holds(row, self.share)
+        self.staging_root, self.share_holds = _handover_share_holds(row, self.share, self.roots)
         self.attempt = _handover_attempt(session, self.intake_id)
         self.plan = self.plan_hold = None
         if self.attempt is not None and not self.share_holds:
-            self.share_holds = _attempt_mismatch_holds(row, self.staging_root, self.attempt)
-        if self.attempt is not None and not self.share_holds:
-            self.plan, self.plan_hold = _classify_handover(
-                self.attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+            self.share_holds, parent_present = _attempt_mismatch_holds(
+                row, self.staging_root, self.attempt, self.roots
             )
+            if not self.share_holds:
+                self.plan, self.plan_hold = _classify_handover(
+                    self.attempt, self.share, self._held_folder(), self.roots, parent_present
+                )
 
     def would_act(self, holds: list[str]) -> bool:
         """Whether a pass would move, retry, complete or record an unresolved move."""
@@ -1349,7 +1381,9 @@ class _HandoverMove(_Move[HandoverResult]):
         )
         row.retention_state = RetentionState.HANDOVER_UNRESOLVED
         session.commit()
-        return HandoverResult(self.intake_id, False, None, "unresolved")
+        refusal = attempt.refusal(self.share)
+        reasons = (refusal,) if refusal == "no-recorded-creation-time" else ()
+        return HandoverResult(self.intake_id, False, None, "unresolved", reasons)
 
     def _recorded_attempt(self) -> _HandoverAttempt:
         if self.attempt is None:
@@ -1361,16 +1395,30 @@ class _HandoverMove(_Move[HandoverResult]):
             raise RuntimeError("the hand-over reached its act without a validated held folder")
         return self.staging_root
 
+    def _source(self) -> tuple[handover_fs.FolderIdentity | None, str | None]:
+        root = self._held_folder()
+        path = root / "data"
+        found, hold = _observe(path, root, self.roots, "staging-path:")
+        if not found:
+            return None, hold or "handover-source:not-a-directory"
+        if self.share.kind == "cifs":
+            current = (path, self.roots[root][1].device, found)
+            if self.first_source is None:
+                self.first_source = current
+            elif self.first_source != current:
+                return None, "handover-source:changed"
+        return found, None
+
     def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
         own: list[str] = []
         if not self.share_holds:
             staging_root = self._held_folder()
             team_root = Path(str(row.handover_team_root))
             if self.attempt is None:
-                _, source_hold = _lstat_source(staging_root / "data")
+                _, source_hold = self._source()
                 if source_hold is not None:
                     own.append(source_hold)
-                _, destination_hold = _handover_destination(session, row, team_root)
+                _, destination_hold = _handover_destination(session, row, team_root, self.roots)
                 if destination_hold is not None:
                     own.append(destination_hold)
             elif self.plan_hold is not None:
@@ -1403,21 +1451,20 @@ class _HandoverMove(_Move[HandoverResult]):
             # After a crash the source may be gone: its recorded values stand.
             self.attempt = attempt
             return []
-        self.staging_root, share_holds = _handover_share_holds(row, self.share)
+        self.staging_root, share_holds = _handover_share_holds(row, self.share, self.roots)
         if share_holds:
             return share_holds
         source = self._held_folder() / "data"
-        found, source_hold = _lstat_source(source)
+        found, source_hold = self._source()
         if found is None:
             return [source_hold or "handover-source:not-a-directory"]
         team_root = Path(str(row.handover_team_root))
-        destination, destination_hold = _handover_destination(session, row, team_root)
+        destination, destination_hold = _handover_destination(session, row, team_root, self.roots)
+        drift = _reread_roots(self.roots)
+        if drift is not None:
+            return [drift]
         if destination is None:
             return [destination_hold or "handover-destination:taken"]
-        # The number recorded below is the server's only if the mount still gives them.
-        inode_hold = _server_inode_hold(self.share, self._held_folder(), team_root)
-        if inode_hold is not None:
-            return [inode_hold]
         _add_once_event(
             session,
             intake_id=self.intake_id,
@@ -1427,10 +1474,11 @@ class _HandoverMove(_Move[HandoverResult]):
             detail={
                 "source_path": str(source),
                 "destination_path": str(destination),
-                "source_inode": found.st_ino,
+                "source_inode": found.inode,
+                "source_created": found.created,
             },
         )
-        self.attempt = _HandoverAttempt(source, destination, found.st_ino)
+        self.attempt = _HandoverAttempt(source, destination, found.inode, found.created)
         return []
 
     def prepare_act(self, session: Session, row: Intake) -> list[str]:
@@ -1448,12 +1496,14 @@ class _HandoverMove(_Move[HandoverResult]):
         self, session: Session, row: Intake, evidence: _GateEvidence
     ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
         attempt = self._recorded_attempt()
-        self.staging_root, holds = _handover_share_holds(row, self.share)
-        holds = holds or _attempt_mismatch_holds(row, self.staging_root, attempt)
+        self.staging_root, holds = _handover_share_holds(row, self.share, self.roots)
+        if holds:
+            return holds
+        holds, parent_present = _attempt_mismatch_holds(row, self.staging_root, attempt, self.roots)
         if holds:
             return holds
         self.plan, plan_hold = _classify_handover(
-            attempt, self.share, self._held_folder(), Path(str(row.handover_team_root))
+            attempt, self.share, self._held_folder(), self.roots, parent_present
         )
         if plan_hold is not None:
             return [plan_hold]
@@ -1484,22 +1534,42 @@ class _HandoverMove(_Move[HandoverResult]):
         if date_folder is not None:
             # A retry makes the date folder; a recovered move only checks it again.
             date_hold = _ready_date_folder(
-                session, team_root, date_folder, make=self.plan == _PLAN_RETRY
+                session, team_root, date_folder, make=self.plan == _PLAN_RETRY, roots=self.roots
             )
             if date_hold is not None:
                 return [date_hold]
+            if self.plan == _PLAN_RETRY:
+                hold = _check_child(attempt.destination, team_root, self.roots)
+                if hold:
+                    return [hold]
         if self.plan == _PLAN_RETRY:
+            failure = None
             try:
                 handover_fs.rename_noreplace(attempt.source, attempt.destination)
             except OSError as exc:
-                if exc.errno == errno.EEXIST:
+                failure = exc
+            # Leave the handler before re-reading. Its errno must not be the
+            # exception context of a separate observation failure.
+            if failure is not None:
+                holds, parent_present = _attempt_mismatch_holds(
+                    row, staging_root, attempt, self.roots
+                )
+                if holds:
+                    return holds
+                self.plan, hold = _classify_handover(
+                    attempt, self.share, staging_root, self.roots, parent_present, after_error=True
+                )
+                if hold:
+                    return [hold]
+                if self.plan == _PLAN_TAKEN:
                     return ["handover-destination:taken"]
-                return [_share_hold(exc, "handover-rename")]
-            self.outcome = "moved"
-        else:
-            self.outcome = "recovered"
+                if self.plan == _PLAN_RETRY:
+                    return [_share_hold(failure, "handover-rename")]
+                if self.plan == _PLAN_UNRESOLVED:
+                    return _MoveFinished(self._record_unresolved(session, row))
+        self.outcome = "recovered" if self.plan == _PLAN_RECOVERED else "moved"
         failed = _publish_handover(
-            attempt.destination.parent, staging_root, self.receipt, self.temporaries
+            attempt.destination.parent, staging_root, self.receipt, self.temporaries, self.roots
         )
         if failed is None:
             return []
@@ -1608,6 +1678,7 @@ class _ResolveMove(_Move[HandoverResult]):
         self.attempt = attempt
         self.operation_id = f"handover:{intake_id}"
         self.staging_root: Path | None = None
+        self.roots: _Roots = {}
         self.receipt: _PreparedReceipt | None = None
         self.temporaries: list[Path] = []
         self.reprepared = False
@@ -1618,8 +1689,11 @@ class _ResolveMove(_Move[HandoverResult]):
         return self.staging_root
 
     def prepare(self, session: Session, row: Intake, holds: list[str]) -> None:
-        self.staging_root, share_holds = _handover_share_holds(row, self.share)
-        holds[:0] = share_holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
+        self.staging_root, share_holds = _handover_share_holds(row, self.share, self.roots)
+        holds[:0] = (
+            share_holds
+            or _attempt_mismatch_holds(row, self.staging_root, self.attempt, self.roots)[0]
+        )
 
     def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
         session.rollback()
@@ -1646,8 +1720,10 @@ class _ResolveMove(_Move[HandoverResult]):
     def validate(
         self, session: Session, row: Intake, evidence: _GateEvidence
     ) -> list[str] | _MoveFinished[HandoverResult] | _Reprepare:
-        self.staging_root, holds = _handover_share_holds(row, self.share)
-        holds = holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt)
+        self.staging_root, holds = _handover_share_holds(row, self.share, self.roots)
+        holds = (
+            holds or _attempt_mismatch_holds(row, self.staging_root, self.attempt, self.roots)[0]
+        )
         if holds:
             return holds
         if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
@@ -1658,7 +1734,9 @@ class _ResolveMove(_Move[HandoverResult]):
         return []
 
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
-        failed = _publish_handover(None, self._held_folder(), self.receipt, self.temporaries)
+        failed = _publish_handover(
+            None, self._held_folder(), self.receipt, self.temporaries, self.roots
+        )
         return [failed] if failed is not None else []
 
     def complete(self, session: Session, row: Intake) -> None:
@@ -1732,19 +1810,36 @@ HANDOVER_WAITS: dict[str, tuple[str, str]] = {
 
 
 def handover_file_number_words(reasons: Sequence[str]) -> tuple[str, str] | None:
-    """Explain only the recorded refusal for missing server file numbers."""
-    if any(reason in {"handover-share:no-server-inodes", "no-server-inodes"} for reason in reasons):
-        return (
-            "When the archive held this step, it could not get the file server's file numbers from the "
-            "share mount, so it could not confirm it had the right folder.",
-            "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
-            "its file numbers”.",
-        )
+    """Explain the first whole identity code, preserving the recorded reason order."""
+    for reason in reasons:
+        if reason in {"handover-share:no-server-inodes", "no-server-inodes"}:
+            return (
+                "The archive could not confirm the folder at the earlier check.",
+                "Ask the archive administrator to check the latest hand-over.",
+            )
+        prefix = "handover-identity:"
+        if not reason.startswith(prefix):
+            continue
+        suffix = reason[len(prefix) :]
+        if suffix == "UNKNOWN" or (
+            suffix.startswith("E")
+            and (
+                type(getattr(errno, suffix, None)) is int
+                or (suffix.isascii() and suffix[1:].isdecimal())
+            )
+        ):
+            return (
+                "The archive could not confirm the folder.",
+                "Ask the archive administrator to check the share.",
+            )
     return None
 
 
-def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | None, list[str]]:
+def _handover_share_holds(
+    row: Intake, share: _ShareSetting, roots: _Roots
+) -> tuple[Path | None, list[str]]:
     """G4's checks of the held folder and the team root, then G3's items 2-5."""
+    roots.clear()
     holds: list[str] = []
     staging_root = _staging_root_for_intake(row)
     if staging_root is None:
@@ -1771,11 +1866,11 @@ def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | Non
     if holds or staging_root is None:
         return staging_root, holds
     try:
-        held = handover_fs.share_identity(staging_root)
+        held = handover_fs.share_mount(staging_root)
     except OSError as exc:
         return staging_root, [_share_hold(exc, "staging-path")]
     try:
-        team = handover_fs.share_identity(team_root)
+        team = handover_fs.share_mount(team_root)
     except OSError as exc:
         _raise_if_transient(exc)
         return staging_root, ["handover-destination:team-root"]
@@ -1784,8 +1879,13 @@ def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | Non
         holds.append("handover-share:wrong-filesystem")
     if held.device != team.device:
         holds.append("handover-share:different-filesystems")
-    if share.kind == "cifs" and not (held.server_inodes and team.server_inodes):
-        holds.append("handover-share:no-server-inodes")
+    if not holds:
+        for path, mount in ((staging_root, held), (team_root, team)):
+            hold = _admit_root(roots, path, share, mount, team_root)
+            if hold:
+                return staging_root, [hold]
+        if roots[staging_root][2] != roots[team_root][2]:
+            holds.append("handover-identity:EXDEV")
     if held.device == team.device and not _sentinel_on_device(share.sentinels, held.device):
         holds.append("handover-share:no-sentinel-on-this-share")
     return staging_root, holds
@@ -1802,30 +1902,66 @@ def _sentinel_on_device(sentinels: tuple[str, ...], device: int) -> bool:
     return False
 
 
-def _server_inode_hold(share: _ShareSetting, staging_root: Path, team_root: Path) -> str | None:
-    """Read the mount's inode-number source again, after the look-ups it vouches for.
-
-    The Linux CIFS client can stop giving the server's inode numbers while a share
-    is mounted, and gives its own from then until the share is mounted again. The
-    flag only goes off: a mount that still has it after an ``lstat`` had it while
-    the ``lstat`` ran. So this is called after the last look-up and before the
-    number it returned is recorded or compared. A local file system's inode
-    numbers are its own.
-    """
-    if share.kind != "cifs":
-        return None
-    try:
-        held = handover_fs.share_identity(staging_root)
-    except OSError as exc:
-        return _share_hold(exc, "staging-path")
-    try:
-        team = handover_fs.share_identity(team_root)
-    except OSError as exc:
-        _raise_if_transient(exc)
+def _root_error(path: Path, team_root: Path, exc: OSError) -> str:
+    _raise_if_transient(exc)
+    if exc.errno == errno.EXDEV:
+        return "handover-identity:EXDEV"
+    if path == team_root:
         return "handover-destination:team-root"
-    if not (held.server_inodes and team.server_inodes):
-        return "handover-share:no-server-inodes"
+    return _share_hold(exc, "staging-path")
+
+
+def _root_fd(path: Path, mount: handover_fs.ShareMount) -> int:
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.fstat(fd).st_dev != mount.device or handover_fs._fstatfs_magic(fd) != mount.magic:
+            raise OSError(errno.EXDEV, "root filesystem changed")
+        handover_fs._check_path(fd, os.fspath(path))
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _admit_root(
+    roots: _Roots, path: Path, share: _ShareSetting, mount: handover_fs.ShareMount, team_root: Path
+) -> str | None:
+    mount_id = None
+    if share.kind == "cifs":
+        try:
+            fd = _root_fd(path, mount)
+            try:
+                mount_id = handover_fs._mount_id(fd)
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return _root_error(path, team_root, exc)
+    roots[path] = share, mount, mount_id
     return None
+
+
+def _reread_roots(roots: _Roots) -> str | None:
+    """Reopen by name in admission order. Even a coordinated remount is drift."""
+    team = next(reversed(roots))
+    for path, (share, mount, mount_id) in roots.items():
+        if share.kind == "local":
+            continue
+        try:
+            if handover_fs.share_mount(path) != mount:
+                return "handover-identity:EXDEV"
+            fd = _root_fd(path, mount)
+            try:
+                if handover_fs._mount_id(fd) != mount_id:
+                    return "handover-identity:EXDEV"
+            finally:
+                os.close(fd)
+        except OSError as exc:
+            return _root_error(path, team, exc)
+    return None
+
+
+def _server_number(value: object) -> bool:
+    return type(value) is int and 0 < value < 2**64 - 1
 
 
 def _handover_attempt(session: Session, intake_id: str) -> _HandoverAttempt | None:
@@ -1837,57 +1973,130 @@ def _handover_attempt(session: Session, intake_id: str) -> _HandoverAttempt | No
     ).one_or_none()
     if event is None or event.detail is None:
         return None
+    inode = event.detail.get("source_inode")
+    created = event.detail.get("source_created")
+    valid = type(inode) is int and inode >= 0 and (created is None or _server_number(created))
     return _HandoverAttempt(
         Path(str(event.detail["source_path"])),
         Path(str(event.detail["destination_path"])),
-        int(event.detail["source_inode"]),
+        inode if type(inode) is int else 0,
+        created if type(created) is int else None,
+        "source_created" in event.detail,
+        valid,
     )
 
 
 def _attempt_mismatch_holds(
-    row: Intake, staging_root: Path | None, attempt: _HandoverAttempt
-) -> list[str]:
-    """A recorded attempt must point at the folders the share checks just covered.
-
-    Its destination stands as recorded: directly in the team root, or one level
-    below it in a date folder that is absent or a real directory on the team
-    root's device. A recorded attempt never gets a new date.
-    """
+    row: Intake, staging_root: Path | None, attempt: _HandoverAttempt, roots: _Roots
+) -> tuple[list[str], bool]:
+    """Check the recorded geometry first. The second result says the parent exists."""
     holds: list[str] = []
     if staging_root is None or attempt.source != staging_root / "data":
         holds.append("staging-path:the recorded attempt names another source")
     team_root = Path(str(row.handover_team_root))
     parent = attempt.destination.parent
     if parent == team_root:
-        return holds
+        return holds, True
     if parent.parent != team_root:
         holds.append("handover-destination:team-root")
-        return holds
-    _, date_hold = _date_folder_on_share(team_root, parent)
+        return holds, False
+    found, date_hold = _date_folder_on_share(team_root, parent, roots)
     if date_hold is not None:
         holds.append(date_hold)
-    return holds
+    return holds, found is not None
 
 
-def _lstat_or_absent(path: Path, hold: str) -> tuple[os.stat_result | None, str | None]:
-    """``lstat`` that tells an absent name from an error; the error is ``hold``."""
+def _local_root_hold(root: Path, roots: _Roots) -> str | None:
+    team_root = next(reversed(roots))
     try:
-        return os.lstat(path), None
-    except FileNotFoundError:
-        return None, None
+        found = os.lstat(root)
     except OSError as exc:
         _raise_if_transient(exc)
-        return None, hold if not hold.endswith(":") else hold + _errno_name(exc)
+        return (
+            "handover-destination:team-root"
+            if root == team_root
+            else _share_hold(exc, "staging-path")
+        )
+    if not stat.S_ISDIR(found.st_mode) or found.st_dev != roots[root][1].device:
+        return "handover-destination:team-root" if root == team_root else "staging-path:EXDEV"
+    return None
 
 
-def _lstat_source(source: Path) -> tuple[os.stat_result | None, str | None]:
-    """The source of a first move: a directory by ``lstat``, never a link."""
-    found, hold = _lstat_or_absent(source, "staging-path:")
-    if hold is not None:
-        return None, hold
-    if found is None or not stat.S_ISDIR(found.st_mode):
-        return None, "handover-source:not-a-directory"
-    return found, None
+def _parent_listing(folder: Path, root: Path, roots: _Roots) -> list[str]:
+    _, mount, mount_id = roots[root]
+    if mount_id is None:
+        return os.listdir(folder)
+    return handover_fs._cifs_listing(folder, mount.device, mount_id)
+
+
+def _observe(
+    path: Path, root: Path, roots: _Roots, local_error: str
+) -> tuple[_Observation, str | None]:
+    """Distinguish a directory, another occupant, proven absence and a failed read."""
+    share, mount, mount_id = roots[root]
+    fd = None
+    if mount_id is not None:
+        try:
+            fd = _root_fd(root, mount)
+        except OSError as exc:
+            return None, _root_error(root, next(reversed(roots)), exc)
+
+    def lookup() -> _Observation:
+        try:
+            found = handover_fs.folder_identity(path, share.kind, mount.device, share_root_fd=fd)
+        except FileNotFoundError:
+            return None
+        return found if found is not None else False
+
+    try:
+        try:
+            if fd is not None and handover_fs._mount_id(fd) != mount_id:
+                return None, "handover-identity:EXDEV"
+            first = lookup()
+            if first is not None:
+                return first, None
+
+            # Both CIFS servers can cache a peer's name as absent. Ask for
+            # a new enumeration before trusting a second missing lookup.
+            try:
+                names = _parent_listing(path.parent, root, roots)
+            except OSError as exc:
+                if mount_id is not None:
+                    raise _ShareFault("cannot verify parent listing") from exc
+                _raise_if_transient(exc)
+                if path.parent != root:
+                    return None, _share_hold(exc, "handover-date-folder")
+                root_hold = _local_root_hold(root, roots)
+                if root_hold:
+                    return None, root_hold
+                if local_error == "handover-destination:team-root":
+                    return None, local_error
+                return None, local_error + _errno_name(exc)
+            if path.name in names:
+                raise _ShareFault("conflicting lookup and listing")
+            if any(name.casefold() == path.name.casefold() for name in names):
+                if mount_id is not None:
+                    raise _ShareFault("conflicting lookup and listing")
+                return False, None
+            if fd is not None:
+                handover_fs._check_path(fd, os.fspath(root))
+            else:
+                root_hold = _local_root_hold(root, roots)
+                if root_hold:
+                    return None, root_hold
+            if lookup() is not None:
+                raise _ShareFault("conflicting directory lookups")
+            return None, None
+        finally:
+            if fd is not None:
+                os.close(fd)
+    except OSError as exc:
+        _raise_if_transient(exc)
+        if share.kind == "cifs":
+            return None, _share_hold(exc, "handover-identity")
+        if exc.errno == errno.EXDEV and local_error == "handover-date-folder:":
+            return None, "handover-destination:date-folder"
+        return None, local_error + _errno_name(exc) if local_error.endswith(":") else local_error
 
 
 def _incoming_root() -> PurePosixPath | None:
@@ -1996,42 +2205,39 @@ def _handover_locations(
 
 
 def _date_folder_on_share(
-    team_root: Path, date_folder: Path
-) -> tuple[os.stat_result | None, str | None]:
-    """A date folder is absent, or a real directory by ``lstat`` on the team root's device."""
-    found, hold = _lstat_or_absent(date_folder, "handover-date-folder:")
-    if hold is not None or found is None:
-        return None, hold
-    root, hold = _lstat_or_absent(team_root, "handover-destination:team-root")
-    if root is None:
-        return None, hold or "handover-destination:team-root"
-    if not stat.S_ISDIR(found.st_mode) or found.st_dev != root.st_dev:
+    team_root: Path, date_folder: Path, roots: _Roots
+) -> tuple[handover_fs.FolderIdentity | None, str | None]:
+    found, hold = _observe(date_folder, team_root, roots, "handover-date-folder:")
+    if found is False:
         return None, "handover-destination:date-folder"
-    return found, None
+    if found is not None and roots[team_root][2] is None:
+        hold = _local_root_hold(team_root, roots)
+        if hold:
+            return None, hold
+    return found, hold
 
 
 def _date_folder_holds(
-    session: Session, team_root: Path, date_folder: Path
-) -> tuple[os.stat_result | None, str | None, frozenset[str]]:
-    """The date-folder checks: what is on the share, then what the catalogue records.
-
-    The path of a date folder is never a delivery's own folder: it is neither any
-    delivery's current location nor the destination of any recorded attempt.
-    """
-    found, hold = _date_folder_on_share(team_root, date_folder)
-    if hold is not None:
-        return None, hold, frozenset()
+    session: Session, team_root: Path, date_folder: Path, roots: _Roots
+) -> tuple[handover_fs.FolderIdentity | None, str | None, frozenset[str]]:
+    """An attempted destination or a delivery's location cannot be a date folder."""
     key = str(date_folder).casefold()
     attempted, located, reserved = _handover_locations(session)
     if key in attempted or key in located:
         return None, "handover-destination:date-folder", reserved
-    return found, None, reserved
+    found, hold = _date_folder_on_share(team_root, date_folder, roots)
+    return found, hold, reserved
 
 
 def _ready_date_folder(
-    session: Session, team_root: Path, date_folder: Path, *, make: bool
+    session: Session, team_root: Path, date_folder: Path, *, make: bool, roots: _Roots | None = None
 ) -> str | None:
     """Under the lock that renames: make the date folder durable, then check it afresh."""
+    if roots is None:
+        roots = {}
+        hold = _team_share_hold(team_root, _share_setting(), roots)
+        if hold:
+            return hold
     if make:
         try:
             os.mkdir(date_folder)
@@ -2043,35 +2249,54 @@ def _ready_date_folder(
             _fsync_directory(team_root)
         except OSError as exc:
             return _share_hold(exc, "handover-fsync")
-    _, hold, _ = _date_folder_holds(session, team_root, date_folder)
-    return hold
+    found, hold, _ = _date_folder_holds(session, team_root, date_folder, roots)
+    return hold or ("handover-destination:date-folder" if found is None else None)
 
 
 def _name_taken(
-    candidate: Path, listing: frozenset[str], reserved: frozenset[str]
+    candidate: Path,
+    listing: frozenset[str],
+    reserved: frozenset[str],
+    team_root: Path,
+    roots: _Roots,
+    *,
+    parent_present: bool = True,
 ) -> tuple[bool, str | None]:
-    """Check the disk and outstanding reservations before choosing a fresh name."""
-    found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
-    if hold is not None:
-        return True, hold
-    taken = (
-        found is not None
-        or candidate.name.casefold() in listing
-        or str(candidate).casefold() in reserved
-    )
-    return taken, None
+    """A positive listing or reservation vetoes the name before any lookup."""
+    if candidate.name.casefold() in listing or str(candidate).casefold() in reserved:
+        return True, None
+    if not parent_present:
+        # Team's listing and the two lookups proved the date parent absent.
+        # Check its child after mkdir, including when a peer won the mkdir.
+        return False, None
+    found, hold = _observe(candidate, team_root, roots, "handover-destination:team-root")
+    return found is not None, hold
 
 
-def _folded_listing(folder: Path) -> tuple[frozenset[str], str | None]:
-    """The names in a date folder, folded for comparison; an error is the folder's hold."""
+def _folded_listing(
+    folder: Path, team_root: Path, roots: _Roots
+) -> tuple[frozenset[str], str | None]:
+    _, _, mount_id = roots[team_root]
     try:
-        return frozenset(entry.casefold() for entry in os.listdir(folder)), None
+        names = _parent_listing(folder, team_root, roots)
+        return frozenset(entry.casefold() for entry in names), None
     except OSError as exc:
-        return frozenset(), _share_hold(exc, "handover-date-folder")
+        return frozenset(), _share_hold(
+            exc, "handover-date-folder" if mount_id is None else "handover-identity"
+        )
+
+
+def _check_child(destination: Path, team_root: Path, roots: _Roots) -> str | None:
+    """After mkdir the child has a real parent. Do not veto our own reservation."""
+    listing, hold = _folded_listing(destination.parent, team_root, roots)
+    if hold:
+        return hold
+    taken, hold = _name_taken(destination, listing, frozenset(), team_root, roots)
+    return hold or ("handover-destination:taken" if taken else None)
 
 
 def _handover_destination(
-    session: Session, row: Intake, team_root: Path
+    session: Session, row: Intake, team_root: Path, roots: _Roots
 ) -> tuple[Path | None, str | None]:
     """Choose the destination of a first move: the date folder, then a name in it.
 
@@ -2090,12 +2315,12 @@ def _handover_destination(
     if dated is None:
         return None, "handover-destination:no-receive-start"
     date_folder = team_root / dated
-    found, hold, reserved = _date_folder_holds(session, team_root, date_folder)
+    found, hold, reserved = _date_folder_holds(session, team_root, date_folder, roots)
     if hold is not None:
         return None, hold
     listing: frozenset[str] = frozenset()
     if found is not None:
-        listing, hold = _folded_listing(date_folder)
+        listing, hold = _folded_listing(date_folder, team_root, roots)
         if hold is not None:
             return None, hold
     candidates = [name]
@@ -2105,7 +2330,9 @@ def _handover_destination(
     if handover_fs.safe_component(second):
         candidates.append(second)
     for candidate in (date_folder / choice for choice in candidates):
-        taken, hold = _name_taken(candidate, listing, reserved)
+        taken, hold = _name_taken(
+            candidate, listing, reserved, team_root, roots, parent_present=found is not None
+        )
         if hold is not None:
             return None, hold
         if not taken:
@@ -2114,27 +2341,43 @@ def _handover_destination(
 
 
 def _classify_handover(
-    attempt: _HandoverAttempt, share: _ShareSetting, staging_root: Path, team_root: Path
+    attempt: _HandoverAttempt,
+    share: _ShareSetting,
+    staging_root: Path,
+    roots: _Roots,
+    parent_present: bool,
+    *,
+    after_error: bool = False,
 ) -> tuple[str | None, str | None]:
-    """G6's table from fresh ``lstat``s; existence alone never proves identity."""
-    source, hold = _lstat_or_absent(attempt.source, "staging-path:")
+    """Classify both original names, after geometry, using the same admitted roots."""
+    refusal = attempt.refusal(share)
+    if refusal == "no-recorded-creation-time":
+        return _PLAN_UNRESOLVED, None
+    if refusal is not None:
+        return None, refusal
+    source, hold = _observe(attempt.source, staging_root, roots, "staging-path:")
     if hold is not None:
         return None, hold
-    destination, hold = _lstat_or_absent(attempt.destination, "handover-destination:team-root")
+    destination: _Observation = None
+    if parent_present:
+        destination, hold = _observe(
+            attempt.destination,
+            next(reversed(roots)),
+            roots,
+            "handover-destination:team-root",
+        )
+        if hold is not None:
+            return None, hold
+    hold = _reread_roots(roots)
     if hold is not None:
         return None, hold
-    # The numbers compared below are the server's only if the mount still gives them.
-    hold = _server_inode_hold(share, staging_root, team_root)
-    if hold is not None:
-        return None, hold
-    if source is not None and stat.S_ISDIR(source.st_mode) and source.st_ino == attempt.inode:
-        return (_PLAN_RETRY if destination is None else _PLAN_TAKEN), None
-    if (
-        source is None
-        and destination is not None
-        and stat.S_ISDIR(destination.st_mode)
-        and destination.st_ino == attempt.inode
-    ):
+    if attempt.matches(source):
+        if destination is None:
+            return _PLAN_RETRY, None
+        if after_error and attempt.matches(destination):
+            return _PLAN_UNRESOLVED, None
+        return _PLAN_TAKEN, None
+    if source is None and attempt.matches(destination):
         return _PLAN_RECOVERED, None
     return _PLAN_UNRESOLVED, None
 
@@ -2302,6 +2545,7 @@ def _prepare_receipt(
     return (
         _PreparedReceipt(
             temporary=temporary,
+            payload=payload,
             final=staging_root / HANDOVER_RECEIPT_NAME,
             handed_over_at=handed_over_at,
             entries=frozenset(
@@ -2333,11 +2577,53 @@ def _receipt_is_bound(
     )
 
 
+def _receipt_matches(path: Path, payload: bytes) -> bool | None:
+    """True for our bytes, None for missing, False for every uncertain observation."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return False
+    try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read(len(payload) + 1) == payload
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+
+
+def _temporary_only(receipt: _PreparedReceipt, roots: _Roots) -> bool:
+    """A missing final is provisional. Conflicting or incomplete evidence keeps the temporary."""
+    temporary = _receipt_matches(receipt.temporary, receipt.payload)
+    final = _receipt_matches(receipt.final, receipt.payload)
+    if temporary is not True or final is not None:
+        return False
+    root = receipt.final.parent
+    try:
+        names = _parent_listing(root, root, roots)
+        if receipt.temporary.name not in names or any(
+            name.casefold() == receipt.final.name.casefold() for name in names
+        ):
+            return False
+        return (
+            _receipt_matches(receipt.final, receipt.payload) is None
+            and _reread_roots(roots) is None
+        )
+    except (OSError, _ShareFault):
+        return False
+
+
 def _publish_handover(
     team_root: Path | None,
     staging_root: Path,
     receipt: _PreparedReceipt | None,
     temporaries: list[Path],
+    roots: _Roots,
 ) -> str | None:
     """After a rename: both parents durable; then the receipt. A hold on failure.
 
@@ -2356,6 +2642,10 @@ def _publish_handover(
         step = "handover-fsync"
         _fsync_directory(staging_root)
     except OSError as exc:
+        # A failed replace can have moved the file. Only a proven temporary
+        # alone still belongs to this call for cleanup. Never remove final.
+        if step == "handover-receipt" and not _temporary_only(receipt, roots):
+            temporaries[:] = [path for path in temporaries if path != receipt.temporary]
         return _share_hold(exc, step)
     return None
 
@@ -2387,7 +2677,7 @@ def relocate_flat_handovers(session: Session, *, actor: str, apply: bool = False
 
     Run by the owner with the timers stopped. Without ``apply`` it only says what
     it would do and writes nothing. Folders move and keep their names; only a
-    directory with the inode the hand-over recorded is moved. It never deletes
+    directory with the identity the hand-over recorded is moved. It never deletes
     or replaces, tries each delivery once, and is safe to run again.
     """
     if not actor:
@@ -2469,7 +2759,7 @@ def _current_location(session: Session, intake_id: str) -> Path | None:
     return Path(found) if found is not None else None
 
 
-def _team_share_hold(team_root: Path, share: _ShareSetting) -> str | None:
+def _team_share_hold(team_root: Path, share: _ShareSetting, roots: _Roots) -> str | None:
     """The team root's half of the hand-over's share checks, for a move inside it."""
     try:
         team_ok = team_root.is_absolute()
@@ -2482,18 +2772,23 @@ def _team_share_hold(team_root: Path, share: _ShareSetting) -> str | None:
     if not team_ok:
         return "handover-destination:team-root"
     try:
-        team = handover_fs.share_identity(team_root)
+        team = handover_fs.share_mount(team_root)
     except OSError as exc:
         _raise_if_transient(exc)
         return "handover-destination:team-root"
     admitted = handover_fs.CIFS_MAGICS if share.kind == "cifs" else handover_fs.LOCAL_MAGICS
     if team.magic not in admitted:
         return "handover-share:wrong-filesystem"
-    if share.kind == "cifs" and not team.server_inodes:
-        return "no-server-inodes"
     if not _sentinel_on_device(share.sentinels, team.device):
         return "handover-share:no-sentinel-on-this-share"
-    return None
+    return _admit_root(roots, team_root, share, team, team_root)
+
+
+def _completed_flat(session: Session, row: Intake) -> bool:
+    if row.retention_state != RetentionState.HANDED_OVER:
+        return False
+    location = _current_location(session, row.intake_id)
+    return location is not None and location.parent == Path(str(row.handover_team_root))
 
 
 def _relocate_delivery(
@@ -2505,29 +2800,48 @@ def _relocate_delivery(
     apply: bool,
     planned: set[str],
 ) -> list[_RelocationLine]:
-    """The catch-up for one obligated delivery: its start, then its folder."""
+    """For completed flat rows, decide comparability before proposing a start."""
     lines: list[_RelocationLine] = []
     row = _require_intake(session, intake_id)
     started = row.receive_started_at
     if started is None:
-        started = _receive_start(session, intake_id, _held_sentinel(row))
-        if started is not None:
-            if apply:
-                _begin_immediate(session)
-                row = _require_intake(session, intake_id)
-                if row.receive_started_at is None:
+        flat = _completed_flat(session, row)
+        # Keep the ordinary start lookup outside the lock. A completed flat
+        # row must first prove comparability, under the repair lock on apply.
+        if not flat:
+            started = _receive_start(session, intake_id, _held_sentinel(row))
+        repair_lock = apply and (flat or started is not None)
+        if repair_lock:
+            _begin_immediate(session)
+            row = _require_intake(session, intake_id)
+            flat = _completed_flat(session, row)
+        if flat:
+            attempt = _handover_attempt(session, intake_id)
+            refusal = "other-inode" if attempt is None else attempt.refusal(share)
+            if refusal:
+                session.rollback()
+                return [_RelocationLine(intake_id, f"left: {refusal}", True)]
+        if row.receive_started_at is None:
+            if flat or (repair_lock and started is None):
+                started = _receive_start(session, intake_id, _held_sentinel(row))
+            if started is not None:
+                if apply:
                     row.receive_started_at = started
-                session.commit()
-                row = _require_intake(session, intake_id)
-            verb = "start filled" if apply else "would fill start"
-            lines.append(_RelocationLine(intake_id, f"{verb} {started.isoformat()}"))
+                verb = "start filled" if apply else "would fill start"
+                lines.append(_RelocationLine(intake_id, f"{verb} {started.isoformat()}"))
+        if repair_lock:
+            session.commit()
+            row = _require_intake(session, intake_id)
+            started = row.receive_started_at
     team_root = Path(str(row.handover_team_root))
     if row.retention_state == RetentionState.HANDED_OVER:
         try:
             if apply:
-                # Everything below is read again under the lock that moves.
+                # The move is still a separate transaction from any start repair.
                 _begin_immediate(session)
                 row = _require_intake(session, intake_id)
+                team_root = Path(str(row.handover_team_root))
+                started = row.receive_started_at
             location = _current_location(session, intake_id)
             if (
                 row.retention_state == RetentionState.HANDED_OVER
@@ -2547,7 +2861,6 @@ def _relocate_delivery(
                     )
                 )
         finally:
-            # A move that was recorded has committed; anything else leaves no write.
             session.rollback()
     elif row.retention_state in {
         RetentionState.HELD,
@@ -2582,6 +2895,12 @@ def _relocate_flat(
     def left(reason: str) -> _RelocationLine:
         return _RelocationLine(intake_id, f"left: {reason}", True)
 
+    attempt = _handover_attempt(session, intake_id)
+    if attempt is None:
+        return left("other-inode")
+    refusal = attempt.refusal(share)
+    if refusal:
+        return left(refusal)
     dated = _delivery_date_folder(row, started=started)
     if dated is None:
         return left("no-receive-start")
@@ -2589,44 +2908,40 @@ def _relocate_flat(
     destination = date_folder / location.name
     if str(date_folder).casefold() == str(location).casefold():
         return left("named-like-its-date-folder")
-    hold = _team_share_hold(team_root, share)
+    roots: _Roots = {}
+    hold = _team_share_hold(team_root, share, roots)
     if hold is not None:
         return left(hold)
-    attempt = _handover_attempt(session, intake_id)
-    found, hold = _lstat_or_absent(location, "handover-destination:team-root")
+    found, hold = _observe(location, team_root, roots, "handover-destination:team-root")
     if hold is not None:
         return left(hold)
     moved_already = found is None
-    folder_found, hold, reserved = _date_folder_holds(session, team_root, date_folder)
+    folder_found, hold, reserved = _date_folder_holds(session, team_root, date_folder, roots)
     if hold is not None:
         return left(hold)
-    if moved_already:
-        # A run that renamed and then stopped: the folder may be in its date folder.
-        if folder_found is not None:
-            found, hold = _lstat_or_absent(destination, "handover-destination:team-root")
-            if hold is not None:
-                return left(hold)
-        if found is None:
-            return left("absent")
-    # The number compared below is the server's only if the mount still gives them.
-    if share.kind == "cifs":
-        try:
-            if not handover_fs.share_identity(team_root).server_inodes:
-                return left("no-server-inodes")
-        except OSError as exc:
-            _raise_if_transient(exc)
-            return left("handover-destination:team-root")
-    if found is None or attempt is None:
-        return left("other-inode")
-    if not stat.S_ISDIR(found.st_mode) or found.st_ino != attempt.inode:
+    if moved_already and folder_found is not None:
+        found, hold = _observe(destination, team_root, roots, "handover-destination:team-root")
+        if hold is not None:
+            return left(hold)
+    hold = _reread_roots(roots)
+    if hold is not None:
+        return left(hold)
+    if not attempt.matches(found):
         return left("absent" if moved_already else "other-inode")
     if not moved_already:
         listing: frozenset[str] = frozenset()
         if folder_found is not None:
-            listing, hold = _folded_listing(date_folder)
+            listing, hold = _folded_listing(date_folder, team_root, roots)
             if hold is not None:
                 return left(hold)
-        taken, hold = _name_taken(destination, listing, reserved)
+        taken, hold = _name_taken(
+            destination,
+            listing,
+            reserved,
+            team_root,
+            roots,
+            parent_present=folder_found is not None,
+        )
         if hold is not None:
             return left(hold)
         if taken or str(destination).casefold() in planned:
@@ -2636,16 +2951,45 @@ def _relocate_flat(
         verb = "would record at" if moved_already else "would move to"
         return _RelocationLine(intake_id, f"{verb} {destination}")
     if not moved_already:
-        hold = _ready_date_folder(session, team_root, date_folder, make=True)
+        hold = _ready_date_folder(session, team_root, date_folder, make=True, roots=roots)
         if hold is not None:
             return left(hold)
+        hold = _check_child(destination, team_root, roots)
+        if hold:
+            return left("taken" if hold == "handover-destination:taken" else hold)
+        failure = None
         try:
             handover_fs.rename_noreplace(location, destination)
         except OSError as exc:
-            if exc.errno == errno.EEXIST:
+            failure = exc
+        if failure is not None:
+            flat, hold = _observe(location, team_root, roots, "handover-destination:team-root")
+            if hold:
+                return left(hold)
+            folder_found, hold, _ = _date_folder_holds(session, team_root, date_folder, roots)
+            if hold:
+                return left(hold)
+            child: _Observation = None
+            if folder_found is not None:
+                child, hold = _observe(
+                    destination, team_root, roots, "handover-destination:team-root"
+                )
+                if hold:
+                    return left(hold)
+            hold = _reread_roots(roots)
+            if hold:
+                return left(hold)
+            if flat is None:
+                if not attempt.matches(child):
+                    return left("absent")
+                moved_already = True
+            elif not attempt.matches(flat) or attempt.matches(child):
+                return left("other-inode")
+            elif child is not None:
                 return left("taken")
-            _raise_if_transient(exc)
-            return left(f"busy {_errno_name(exc)}")
+            else:
+                _raise_if_transient(failure)
+                return left(f"busy {_errno_name(failure)}")
     try:
         _fsync_directory(date_folder)
         _fsync_directory(team_root)
@@ -4257,8 +4601,15 @@ def _validate_event_detail(action: str, detail: dict[str, object]) -> None:
                 raise ValueError(f"{key} must be a non-empty absolute path")
     if action == "handover_attempted":
         inode = detail["source_inode"]
-        if isinstance(inode, bool) or not isinstance(inode, int) or inode < 0:
-            raise ValueError("source_inode must be a non-negative integer")
+        created = detail["source_created"]
+        if (
+            type(inode) is not int
+            or inode < 0
+            or (created is not None and not _server_number(inode))
+        ):
+            raise ValueError("source_inode must be a valid folder number")
+        if created is not None and not _server_number(created):
+            raise ValueError("source_created must be a valid creation time")
     if action == "staging_handed_over" and detail["outcome"] not in _HANDOVER_OUTCOMES:
         raise ValueError("staging_handed_over outcome must be moved, recovered or moved-by-team")
     if action == "handover_resolved":

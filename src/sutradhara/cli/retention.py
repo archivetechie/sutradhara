@@ -361,7 +361,8 @@ def handover_run_cmd(limit: int) -> None:
             verb = "recovered at" if result.reason == "recovered" else "handed over to"
             click.echo(f"{result.intake_id}: {verb} {result.destination_path}")
         elif result.reason == "unresolved":
-            click.echo(f"{result.intake_id}: unresolved")
+            extra = f": {result.reasons[0]}" if result.reasons else ""
+            click.echo(f"{result.intake_id}: unresolved{extra}")
         else:
             reasons = result.reasons or (result.reason,)
             words = handover_file_number_words(reasons)
