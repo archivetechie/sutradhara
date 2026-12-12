@@ -21,8 +21,11 @@ from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.registry import JobContext, JobResult, register_handler
 from sutradhara.share_restore import (
     STOPPED,
+    TAPE_READ_FAILED,
     PublishedCleanupError,
     ShareRestoreError,
+    ShareSaveUnconfirmed,
+    StagedCopyMismatch,
     check_eligibility,
     checked_destination,
     destination_roots,
@@ -113,6 +116,20 @@ def _read_file(
         raise error
 
 
+def _partial_failure(file: str, reason: str) -> str:
+    # Binding can fail before the frozen path reaches the destination check.
+    try:
+        relative_path(file)
+    except ShareRestoreError:
+        file = "<path>"
+    if reason == TAPE_READ_FAILED:
+        return (
+            f"The archive could not read {file} from tape. The files before it were restored. "
+            "Try again later; if it keeps happening, tell the archive administrator."
+        )
+    return f"Restore stopped at {file}. The files before it were restored. {reason}"
+
+
 @register_handler("restore-share")
 def restore_share(ctx: JobContext) -> JobResult:
     """Publish the ordered frozen items; the engine owns paired terminal states."""
@@ -153,6 +170,8 @@ def restore_share(ctx: JobContext) -> JobResult:
     engine = session.connection().engine
     stage_context = staging_run()
     stage = None
+    earlier = 0
+    file = "<path>"
     try:
         root, relative, windows = destination_roots()
         date = _today()
@@ -160,6 +179,9 @@ def restore_share(ctx: JobContext) -> JobResult:
             stage = stage_context.__enter__()
         folders: dict[str, Path] = {}
         for item in items:
+            # Publication can earn credit even when this iteration later fails.
+            earlier = request.files_done
+            file = item["path"]
             intake_id = item["intake_id"]
             if intake_id not in folders:
                 try:
@@ -176,8 +198,8 @@ def restore_share(ctx: JobContext) -> JobResult:
                         "windows": None if windows is None else windows + "\\" + folder.name,
                     },
                 ]
-            destination = folders[intake_id] / relative_path(item["path"])
-            request.current_file = item["path"]
+            destination = folders[intake_id] / relative_path(file)
+            request.current_file = file
             # This commits folder binding and current_file before tape is opened.
             cleanup_error = None
             with point.window():
@@ -202,7 +224,25 @@ def restore_share(ctx: JobContext) -> JobResult:
 
         if isinstance(exc, AttemptSuperseded) or is_sqlite_lock_error(exc):
             raise
-        request.error = eligibility_reason(exc)
+        if isinstance(exc, (StagedCopyMismatch, ShareSaveUnconfirmed)):
+            if isinstance(exc, ShareSaveUnconfirmed):
+                bound = next(
+                    entry["relative"]
+                    for entry in request.output_folders
+                    if entry["intake_id"] == intake_id
+                )
+                message = ShareSaveUnconfirmed.TEMPLATE.format(
+                    file=file, location=f"{bound}/{file}"
+                )
+            else:
+                message = StagedCopyMismatch.TEMPLATE.format(file=file)
+            if earlier:
+                message += " The files before it were restored."
+        else:
+            message = eligibility_reason(exc)
+            if earlier and not isinstance(exc, PublishedCleanupError):
+                message = _partial_failure(file, message)
+        request.error = message
         return JobResult(ok=False, detail=request.error)
     finally:
         if stage is not None:

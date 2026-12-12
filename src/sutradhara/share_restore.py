@@ -9,6 +9,7 @@ replaces an entry.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import tempfile
 from collections.abc import Callable, Iterator
@@ -71,12 +72,27 @@ class ShareRestoreError(ArchiveRestoreError):
     """A failure with a public message safe for the Find request read model."""
 
 
+class StagedCopyMismatch(ShareRestoreError):
+    """The bytes copied from staging no longer match the verified asset."""
+
+    TEMPLATE = (
+        "{file} did not match its archived copy and was not put on the share. "
+        "The archived copy is unaffected."
+    )
+
+
 class PublishedCleanupError(ShareRestoreError):
     """Publication succeeded; cleanup failed and must not erase the published fact."""
 
     def __init__(self, message: str, result: RestoreResult) -> None:
         super().__init__(message)
         self.result = result
+
+
+class ShareSaveUnconfirmed(PublishedCleanupError):
+    """The file is visible but its parent directory could not be synced."""
+
+    TEMPLATE = "The share did not confirm the save of {file}. Check the file at {location}."
 
 
 def restore_backends(session: Session, artifactclass: str) -> dict[int, StorageBackend]:
@@ -282,8 +298,12 @@ def staging_run() -> Iterator[Path]:
         raise ShareRestoreError(failure_message(exc)) from exc
 
 
-def _copy_staged(staged: Path, output: BinaryIO) -> None:
-    """Distinguish local staged-source reads from destination writes."""
+def _copy_staged(
+    staged: Path, output: BinaryIO, expected_sha256: bytes, expected_size_bytes: int
+) -> None:
+    """Verify what the destination accepts, keeping source failures distinct."""
+    digest = hashlib.sha256()
+    size = 0
     try:
         source = staged.open("rb")
     except OSError as exc:
@@ -296,7 +316,16 @@ def _copy_staged(staged: Path, output: BinaryIO) -> None:
                 raise ShareRestoreError(failure_message(exc)) from exc
             if not chunk:
                 break
-            output.write(chunk)
+            remaining = memoryview(chunk)
+            while remaining:
+                written = output.write(remaining)
+                if not written or written < 0:
+                    raise OSError(errno.EIO, "share write made no progress")
+                digest.update(remaining[:written])
+                size += written
+                remaining = remaining[written:]
+        if size != expected_size_bytes or digest.digest() != expected_sha256:
+            raise StagedCopyMismatch
     finally:
         try:
             source.close()
@@ -379,28 +408,41 @@ def restore_to_share(
         raise ShareRestoreError(failure_message(exc)) from exc
     temporary: Path | None = None
     published = False
+    synced = False
     try:
         checked_destination(final, root=bound_root)
         final.parent.mkdir(parents=True, exist_ok=True)
-        fd, raw = tempfile.mkstemp(prefix=f".{final.name}.", suffix=".tmp", dir=final.parent)
+        fd, raw = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=final.parent)
         temporary = Path(raw)
         with os.fdopen(fd, "wb") as output:
-            _copy_staged(staged, output)
+            _copy_staged(staged, output, result.asset_hash, result.size_bytes)
             output.flush()
             os.fsync(output.fileno())
         rename_noreplace(temporary, final)
         temporary = None
+        published = True
         directory = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             os.fsync(directory)
-            published = True
+            synced = True
         finally:
-            os.close(directory)
+            try:
+                os.close(directory)
+            except OSError:
+                # A failed sync takes precedence over a second error on close.
+                if synced:
+                    raise
+    except StagedCopyMismatch as exc:
+        raise StagedCopyMismatch(StagedCopyMismatch.TEMPLATE.format(file=final.name)) from exc
     except Exception as exc:
         if published:
-            raise PublishedCleanupError(
-                failure_message(exc), replace(result, output_path=final)
-            ) from exc
+            visible = replace(result, output_path=final)
+            if not synced:
+                raise ShareSaveUnconfirmed(
+                    ShareSaveUnconfirmed.TEMPLATE.format(file=final.name, location=str(final)),
+                    visible,
+                ) from exc
+            raise PublishedCleanupError(failure_message(exc), visible) from exc
         raise ShareRestoreError(failure_message(exc, destination=True)) from exc
     finally:
         if temporary is not None:
