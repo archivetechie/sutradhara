@@ -234,6 +234,100 @@ def test_d1_cli_text(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> None:
     assert list(share.staging_root().iterdir()) == []
 
 
+def _fail_temporary_unlink(monkeypatch: pytest.MonkeyPatch, code: int) -> list[Path]:
+    unlink = Path.unlink
+    attempts: list[Path] = []
+
+    def fail(path: Path, missing_ok: bool = False) -> None:
+        if path.match(".restore-*.tmp"):
+            attempts.append(path)
+            raise OSError(code, "temporary unlink failed")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail)
+    return attempts
+
+
+@pytest.mark.parametrize("fault", ["source-close", "output-close", "temporary-unlink"])
+def test_d1_mismatch_survives_cleanup(
+    archive: Archive, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    client, engine, _, _, root = archive
+    final = root / "explicit.mov"
+    copy = share._copy_staged
+    closes: list[str] = []
+    leftovers = (
+        _fail_temporary_unlink(monkeypatch, errno.EIO) if fault == "temporary-unlink" else []
+    )
+
+    def fail_close(stream: BinaryIO) -> None:
+        close = stream.close
+
+        def fail() -> None:
+            close()
+            closes.append(fault)
+            raise OSError(errno.EIO, fault)
+
+        monkeypatch.setattr(stream, "close", fail)
+
+    def inject(staged: Path, output: BinaryIO, digest: bytes, size: int) -> None:
+        assert staged.read_bytes() == DATA
+        staged.write_bytes(b"X" + DATA[1:])
+        if fault == "output-close":
+            fail_close(output)
+        with monkeypatch.context() as local:
+            if fault == "source-close":
+                source = staged.open("rb")
+                fail_close(source)
+                local.setattr(Path, "open", lambda path, mode: source)
+            copy(staged, output, digest, size)
+
+    monkeypatch.setattr(share, "_copy_staged", inject)
+    with pytest.raises(share.StagedCopyMismatch) as caught:
+        _restore_explicit(archive, final)
+    assert str(caught.value) == MISMATCH.format(file=final.name)
+    assert not final.exists()
+    assert len(closes) + len(leftovers) == 1
+
+    request_id = _admit(client, [{"kind": "delivery", "intake_id": "delivery"}])
+    JobWorker(engine).drain()
+    with session_scope(engine) as session:
+        record = session.get(ShareRestoreRequest, request_id)
+        assert record is not None
+        assert (record.state, record.error) == ("failed", MISMATCH.format(file=FIRST))
+        assert (record.files_done, record.bytes_done) == (0, 0)
+        assert list(
+            session.scalars(
+                select(ShareRestoreItem.published).where(ShareRestoreItem.request_id == request_id)
+            )
+        ) == [False, False, False]
+    assert len(closes) + len(leftovers) == 2
+    assert {p for p in root.rglob("*") if p.is_file()} == set(leftovers)
+    assert list(share.staging_root().iterdir()) == []
+
+
+def test_d1_destination_write_survives_unlink_enospc(
+    archive: Archive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    final = archive[-1] / "explicit.mov"
+    copy = share._copy_staged
+    failure = OSError(errno.EIO, "destination write failed")
+    leftovers = _fail_temporary_unlink(monkeypatch, errno.ENOSPC)
+
+    def inject(staged: Path, output: BinaryIO, digest: bytes, size: int) -> None:
+        monkeypatch.setattr(output, "write", Mock(side_effect=failure))
+        copy(staged, output, digest, size)
+
+    monkeypatch.setattr(share, "_copy_staged", inject)
+    with pytest.raises(share.ShareRestoreError) as caught:
+        _restore_explicit(archive, final)
+    assert str(caught.value) == share.DESTINATION_FAILED
+    assert caught.value.__cause__ is failure
+    assert len(leftovers) == 1
+    assert list(final.parent.iterdir()) == leftovers
+    assert not final.exists()
+
+
 def test_d1_later_item(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> None:
     request_id = _admit(archive[0], [{"kind": "delivery", "intake_id": "delivery"}])
     _change_copy(monkeypatch, 2)

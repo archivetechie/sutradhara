@@ -326,7 +326,11 @@ def _copy_staged(
                 remaining = remaining[written:]
         if size != expected_size_bytes or digest.digest() != expected_sha256:
             raise StagedCopyMismatch
-    finally:
+    except BaseException:
+        with suppress(OSError):
+            source.close()
+        raise
+    else:
         try:
             source.close()
         except OSError as exc:
@@ -414,10 +418,17 @@ def restore_to_share(
         final.parent.mkdir(parents=True, exist_ok=True)
         fd, raw = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=final.parent)
         temporary = Path(raw)
-        with os.fdopen(fd, "wb") as output:
+        output = os.fdopen(fd, "wb")
+        try:
             _copy_staged(staged, output, result.asset_hash, result.size_bytes)
             output.flush()
             os.fsync(output.fileno())
+        except BaseException:
+            with suppress(OSError):
+                output.close()
+            raise
+        else:
+            output.close()
         rename_noreplace(temporary, final)
         temporary = None
         published = True
@@ -446,7 +457,7 @@ def restore_to_share(
         raise ShareRestoreError(failure_message(exc, destination=True)) from exc
     finally:
         if temporary is not None:
-            with suppress(FileNotFoundError):
+            with suppress(OSError):
                 temporary.unlink()
     try:
         staged.unlink()
