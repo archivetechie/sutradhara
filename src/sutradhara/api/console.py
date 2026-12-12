@@ -16,8 +16,10 @@ from fastapi import HTTPException
 
 from sutradhara.api.identity import Identity
 
+_PATH_CHAR = r"[^\s'\"<>\]\[{}(),;]"
 ABSOLUTE_PATH_RE = re.compile(
-    r"(?<![\w.-])(?:[A-Za-z]:[\\/][^\s'\"<>\]\[{}(),;]*|/(?!/)[^\s'\"<>\]\[{}(),;]*)"
+    rf"(?<![\w.-])(?:[A-Za-z]:[\\/]{_PATH_CHAR}*|/(?!/){_PATH_CHAR}+)"
+    rf"(?:(?<!:)[ \t]+{_PATH_CHAR}*[\\/]{_PATH_CHAR}*)*"
 )
 
 

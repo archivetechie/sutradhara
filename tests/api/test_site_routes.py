@@ -101,6 +101,51 @@ def test_site_latest_window_is_safe_for_viewers(
     assert body["tape_loader_label"] == "the administrator"
 
 
+def _window_record(reason: str, detail: str) -> str:
+    return json.dumps(
+        {
+            "date": "2026-12-10",
+            "started_at": "2026-12-10T22:15:00Z",
+            "ended_at": "2026-12-11T02:11:00Z",
+            "stop_reason": reason,
+            "stop_detail": detail,
+        }
+    )
+
+
+def test_viewer_site_redacts_path_with_spaces(
+    api_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "window.jsonl"
+    monkeypatch.setenv("SUTRA_WINDOW_LOG_PATH", str(log))
+    log.write_text(_window_record("failed", "reading /mnt/Media Vault/private/cache/file.mov"))
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.get("/api/ui/site", headers=auth_headers("viewer"))
+    assert response.status_code == 200
+    for part in ("Vault", "private", "cache"):
+        assert part not in response.text
+    assert response.json()["tape_window"]["latest"]["stop_detail"] == "reading <path>"
+
+
+def test_viewer_site_keeps_latest_window_with_escaped_surrogate(
+    api_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "window.jsonl"
+    monkeypatch.setenv("SUTRA_WINDOW_LOG_PATH", str(log))
+    first = _window_record("deadline", "earlier")
+    last = _window_record("failed", "\ud800")
+    assert r"\ud800" in last
+    log.write_text(first + "\n" + last + "\n", encoding="utf-8")
+    client = TestClient(make_api_app(api_engine))
+
+    response = client.get("/api/ui/site", headers=auth_headers("viewer"))
+    assert response.status_code == 200
+    latest = response.json()["tape_window"]["latest"]
+    assert latest["stop_reason"] == "failed"
+    assert latest["stop_detail"] == "?"
+
+
 def test_preview_tools_checked_on_each_request_even_without_host_figures(
     api_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

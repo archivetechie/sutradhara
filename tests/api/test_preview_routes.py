@@ -1705,3 +1705,26 @@ def test_items_only_explain_blocked_preview_transcodes(
     assert previews["ready.mov"]["status"] == "ready"
     assert previews["ready.mov"]["reason"] is None
     assert previews["ready.mov"]["message"] is None
+
+
+def test_viewer_preview_redacts_path_with_spaces(api_engine: Engine, client: TestClient) -> None:
+    with Session(api_engine) as session:
+        intake = _intake(session, "delivery")
+        item = _add_item(session, intake, "clip.mov", 2_000_000)
+        session.add(
+            ReconciliationCondition(
+                domain="derivation",
+                target_key=make_target_key(item.id, "transcode"),
+                observed_state="missing",
+                condition="blocked",
+                reason="stderr-pattern:damage",
+                message="damage reading /mnt/Media Vault/private/cache/file.mov",
+            )
+        )
+        session.commit()
+
+    response = client.get("/api/ui/intakes/delivery/items", headers=VIEW)
+    assert response.status_code == 200
+    for part in ("Vault", "private", "cache"):
+        assert part not in response.text
+    assert response.json()["items"][0]["preview"]["message"] == "damage reading <path>"

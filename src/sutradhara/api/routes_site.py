@@ -18,6 +18,13 @@ from sutradhara.site_zone import site_zone
 router = APIRouter()
 
 
+def _stop_text(value: str | None) -> str | None:
+    """JSON escapes can introduce lone surrogates even in a valid UTF-8 log."""
+    if value is None:
+        return None
+    return sanitize_text(value).encode("utf-8", errors="replace").decode("utf-8")
+
+
 @router.get("/api/ui/site")
 def get_site(request: Request) -> dict[str, object]:
     """Show the site's schedule and the last window-wide stop."""
@@ -36,10 +43,8 @@ def get_site(request: Request) -> dict[str, object]:
             "started_at": iso_utc(line.started_at),
             "ended_at": iso_utc(line.ended_at),
             "until": iso_utc(line.until) if line.until is not None else None,
-            "stop_reason": sanitize_text(line.stop_reason),
-            "stop_detail": sanitize_text(line.stop_detail)
-            if line.stop_detail is not None
-            else None,
+            "stop_reason": _stop_text(line.stop_reason),
+            "stop_detail": _stop_text(line.stop_detail),
         }
     return {
         "tape_window": {"opens_at": window_opens(), "timezone": timezone, "latest": latest},

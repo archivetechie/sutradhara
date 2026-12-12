@@ -151,7 +151,11 @@ def latest_window_line(log_path: Path) -> _WindowLine | None:
             for raw in _reverse_lines(log):
                 if not raw.strip():
                     continue
-                line = _parse_record(raw.decode("utf-8", errors="replace"))
+                try:
+                    line = _parse_record(raw.decode("utf-8", errors="replace"))
+                except (OverflowError, RecursionError):
+                    # Only the tail reader can fall back to an earlier window.
+                    continue
                 if line is not None:
                     return line
     except OSError:
@@ -849,7 +853,7 @@ def _previews_registered() -> bool:
 def _parse_record(text: str) -> _WindowLine | None:
     try:
         return _parse_line(json.loads(text))
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         return None
 
 
