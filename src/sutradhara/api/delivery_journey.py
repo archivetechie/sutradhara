@@ -1,8 +1,8 @@
-"""Catalogue-only delivery journey for the console's intake read models.
+"""Delivery journeys for the console's intake read models.
 
-Times describe current recorded evidence, not state-transition guesses. This
-projection never reads a share or calls a backend; both routes supply a single
-catalogue snapshot. Activity handles the earlier, pre-registration journey.
+Both routes project one catalogue snapshot. An all-kind Remanence listing
+supplements recorded losses without changing coverage or historical clocks.
+Activity handles the earlier, pre-registration journey.
 """
 
 from __future__ import annotations
@@ -15,12 +15,18 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
+from threading import Lock
+from time import monotonic
 from typing import Any, cast
 
+import grpc
+from fastapi import Request
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, aliased, joinedload, lazyload
 
+from sutradhara._proto import layer5_pb2
 from sutradhara.api import delivery_stage as stages
+from sutradhara.api import routes_library
 from sutradhara.api.console import iso_utc, sanitize_text
 from sutradhara.api.paths import DevicePathError, canonical_device_rel_path
 from sutradhara.api.store import DEVICE_RECEIVE_ENDPOINT, IdempotencyRecord
@@ -38,6 +44,7 @@ from sutradhara.catalog.models import (
     ReviewDecision,
     VerifyReceipt,
 )
+from sutradhara.catalog.types import BackendKind, CopyHealth
 from sutradhara.delivery_bag import held_bag_files_for_intakes
 from sutradhara.durability import DurabilityMediaIdentityError, copy_media_identity
 from sutradhara.grpc import store as grpc_store
@@ -67,6 +74,7 @@ from sutradhara.retention import (
 )
 
 logger = logging.getLogger(__name__)
+_TAPE_UUID = re.compile(r"[0-9a-f]{32}")
 _MEDIA_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 _ATTENTION = {
     "check_failed": (
@@ -293,6 +301,129 @@ class _SourceRows:
         return self.session.get(model, identifier)
 
 
+_TAPE_REQUEST = "delivery_journey.tape_request"
+_CACHE_INIT = Lock()
+_LISTING_TTL = 60.0
+
+
+def bind_tape_request(session: Session, request: Request) -> None:
+    """Make remote evidence available only in the route's read session."""
+    session.info[_TAPE_REQUEST] = request
+
+
+@dataclass(frozen=True)
+class _TapeListing:
+    started: float
+    states: dict[str, int] | None
+    candidates: set[str]
+
+
+class _TapeCache:
+    def __init__(self) -> None:
+        self.lock = Lock()
+        self.catalog: object | None = None
+        self.endpoint: str | None = None
+        self.listing: _TapeListing | None = None
+
+
+def _fetch_tapes(request: Request, endpoint: str | None) -> dict[str, int] | None:
+    try:
+        clients = routes_library._remanence_clients(request, endpoint=endpoint)
+    except (ValueError, grpc.RpcError, OSError):
+        # The channel builder rejects unsupported endpoint schemes.
+        return None
+    try:
+        if clients.catalog is None:
+            return None
+        response = clients.catalog.ListTapes(
+            layer5_pb2.ListTapesRequest(kind="all"),
+            timeout=routes_library.REMOTE_TIMEOUT_SECONDS,
+        )
+    except (grpc.RpcError, OSError):
+        return None
+    finally:
+        clients.close()
+
+    if response.next_page_token.value:
+        return None
+    records: dict[str, layer5_pb2.Tape] = {}
+    for tape in response.tapes:
+        if len(tape.tape_uuid) != 16:
+            return None
+        key = tape.tape_uuid.hex()
+        if key in records and records[key] != tape:
+            return None
+        records[key] = tape
+    return {key: tape.state for key, tape in records.items()}
+
+
+def _lost_tape_copies(session: Session, candidates: dict[int, tuple[str, str | None]]) -> set[int]:
+    """Compare covering copy IDs only with the authority for their backend."""
+    request: Request | None = session.info.get(_TAPE_REQUEST)
+    if not candidates or request is None:
+        return set()
+    state = request.app.state
+    with _CACHE_INIT:
+        cache: _TapeCache | None = getattr(state, "_delivery_tape_cache", None)
+        if cache is None:
+            cache = state._delivery_tape_cache = _TapeCache()
+
+    with cache.lock:
+        catalog = getattr(state, "remanence_catalog_client", None)
+        injected = (
+            catalog is not None or getattr(state, "remanence_library_client", None) is not None
+        )
+        endpoint = (
+            None if injected else routes_library._remanence_endpoint(request, session=session)
+        )
+        if cache.catalog is not catalog or cache.endpoint != endpoint:
+            cache.catalog = catalog
+            cache.endpoint = endpoint
+            cache.listing = None
+
+        comparable = {
+            copy_id: uuid
+            for copy_id, (uuid, backend) in candidates.items()
+            if catalog is not None or (endpoint and endpoint.strip() and backend == endpoint)
+        }
+        if not comparable and endpoint:
+            return set()
+
+        uuids = set(comparable.values())
+        previous = cache.listing
+        now = monotonic()
+        # A newly written tape could be missing from an otherwise fresh listing.
+        # Only the pages seen at fetch time may rely on negative evidence.
+        if (
+            previous is None
+            or now - previous.started >= _LISTING_TTL
+            or (
+                previous.states is not None
+                and any(
+                    uuid not in previous.states and uuid not in previous.candidates
+                    for uuid in uuids
+                )
+            )
+        ):
+            cache.listing = None
+            states = _fetch_tapes(request, endpoint) if injected or endpoint is not None else None
+            if states is None:
+                logger.warning("Complete tape listing unavailable for delivery checks")
+                uuids.clear()
+            elif previous is not None:
+                uuids.update(previous.candidates)
+            cache.listing = _TapeListing(now, states, uuids)
+        else:
+            states = previous.states
+    if states is None:
+        return set()
+    return {
+        copy_id
+        for copy_id, uuid in comparable.items()
+        if uuid not in states or states[uuid] == layer5_pb2.Tape.TAPE_STATE_RETIRED
+    }
+
+
 def _journey_payload(session: Session, intake: Intake) -> _Journey:
     """The single-delivery entry uses the same page projection."""
     return _journey_payloads(session, (intake,))[intake.intake_id]
@@ -311,8 +442,8 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
         if intake.handover_team_root is not None and intake.status == "registered"
     ]
     times = _coverage_times_for_intakes(session, eligible) if eligible else {}
-    media_ids = _media_ids_for_intakes(session, eligible) if eligible else {}
     facts = _load_cell_facts(session, eligible)
+    media_ids, losses = _media_ids_for_intakes(session, eligible, facts) if eligible else ({}, {})
     aggregates = {
         intake.intake_id: stages.aggregate(
             [stages.classify_cell(cell, now) for cell in facts[intake.intake_id]],
@@ -444,6 +575,7 @@ def _journey_payloads(session: Session, intakes: Sequence[Intake]) -> dict[str, 
                 intake,
                 times=times.get(intake_id, CoverageTimes(None, None)),
                 media_ids=media_ids.get(intake_id, []),
+                lost_copies=losses.get(intake_id, 0),
                 initial=initial[intake_id],
                 aggregate=aggregates.get(
                     intake_id, stages.aggregate((), None, intake.registered_at)
@@ -481,6 +613,7 @@ def _render_journey(
     *,
     times: CoverageTimes,
     media_ids: list[str],
+    lost_copies: int = 0,
     initial: _StageView | None,
     aggregate: stages.Stage,
     preview: _PreviewFacts,
@@ -504,6 +637,7 @@ def _render_journey(
         hold=hold,
         now=now,
         bag_files=bag_files,
+        lost_copies=lost_copies,
     )
 
     source_paths: list[str] | None = []
@@ -653,8 +787,10 @@ def _render_stage(
     hold: RetentionEvent | None,
     now: dt.datetime,
     bag_files: Sequence[str] = (),
+    lost_copies: int = 0,
 ) -> _StageView:
-    """Keep primary faults ahead of held bag files and independent preview attention."""
+    """Keep primary faults ahead of copy loss, held bag files and preview overlays."""
+    tape_safe = aggregate.tape_safe and not lost_copies
     view = initial
     wait = _wait_words(hold)
     if view is None:
@@ -687,7 +823,7 @@ def _render_stage(
                         if preview.running
                         else "Waiting to make previews",
                         "next_action": None,
-                        "tape_safe": aggregate.tape_safe,
+                        "tape_safe": tape_safe,
                     },
                 )
             else:
@@ -709,7 +845,7 @@ def _render_stage(
                         detail={
                             "reason": words[0] if words is not None else None,
                             "next_action": words[1] if words is not None else None,
-                            "tape_safe": aggregate.tape_safe,
+                            "tape_safe": tape_safe,
                         },
                     )
     if view.stage == "handing_over" and view.detail is None:
@@ -718,15 +854,32 @@ def _render_stage(
             detail={
                 "reason": wait[0] if wait is not None else None,
                 "next_action": wait[1] if wait is not None else None,
-                "tape_safe": aggregate.tape_safe,
+                "tape_safe": tape_safe,
             },
         )
-    if bag_files and view.stage is not None and view.attention is None:
-        view = _StageView(
-            "needs_attention", attention=_attention("bag_file_held", bag_files=bag_files)
-        )
-    if view.stage is not None and view.attention is None and preview.overlay is not None:
-        view = replace(view, attention=_attention(preview.overlay, preview.holds, overlay=True))
+    if view.stage is not None and view.attention is None:
+        if lost_copies:
+            reason = (
+                "1 tape copy of this delivery is on a tape the archive no longer holds."
+                if lost_copies == 1
+                else f"{lost_copies} tape copies of this delivery are on a tape the archive no longer holds."
+            )
+            view = _StageView(
+                "needs_attention",
+                attention={
+                    "code": "copy_lost",
+                    "reason": reason,
+                    "next_action": "Ask the archive administrator to make a new tape copy.",
+                    "holds": [],
+                },
+                detail={"reason": None, "next_action": None, "tape_safe": False},
+            )
+        elif bag_files:
+            view = _StageView(
+                "needs_attention", attention=_attention("bag_file_held", bag_files=bag_files)
+            )
+        elif preview.overlay is not None:
+            view = replace(view, attention=_attention(preview.overlay, preview.holds, overlay=True))
     return view
 
 
@@ -1142,10 +1295,33 @@ def _load_cell_facts(
     return result
 
 
-def _media_ids_for_intakes(session: Session, intakes: Sequence[Intake]) -> dict[str, list[str]]:
-    """Project only safe, opaque Remanence tape identities from covering copies."""
+def _missing_copy_ids(cells: Sequence[stages.CellFacts]) -> set[int]:
+    """Reuse the placement join, excluding the loader's in-progress bundles."""
+    missing: set[int] = set()
+    for cell in cells:
+        sealed = {member.bundle_id for member in cell.members if member.status == "sealed"}
+        missing.update(
+            placement.id
+            for placement in cell.placements
+            if placement.health == CopyHealth.MISSING
+            and placement.deleted_at is None
+            and placement.bundle_id in sealed
+        )
+    return missing
+
+
+def _media_ids_for_intakes(
+    session: Session,
+    intakes: Sequence[Intake],
+    facts: dict[str, tuple[stages.CellFacts, ...]],
+) -> tuple[dict[str, list[str]], dict[str, int]]:
+    """Keep display media on covering copies, counting losses by distinct placement."""
     by_intake = _covering_copy_ids_for_intakes(session, intakes)
-    ids = {copy_id for copy_ids in by_intake.values() for copy_id in copy_ids}
+    missing = {key: _missing_copy_ids(cells) for key, cells in facts.items()}
+    covering = {copy_id for copy_ids in by_intake.values() for copy_id in copy_ids}
+    ids = covering.union(*missing.values())
+    candidates: dict[int, tuple[str, str | None]] = {}
+    lost: set[int] = set()
     result: dict[int, str] = {}
     copies = session.scalars(
         select(Copy)
@@ -1154,6 +1330,16 @@ def _media_ids_for_intakes(session: Session, intakes: Sequence[Intake]) -> dict[
         .options(joinedload(Copy.backend))
     )
     for copy in copies:
+        if copy.id not in covering:
+            if copy.backend.kind == BackendKind.REM_TAPE:
+                lost.add(copy.id)
+            continue
+        if not isinstance(cast(object, copy.native_locator), dict):
+            continue
+        if copy.backend.kind == BackendKind.REM_TAPE:
+            uuid = copy.native_locator.get("tape_uuid")
+            if isinstance(uuid, str) and _TAPE_UUID.fullmatch(uuid):
+                candidates[copy.id] = (uuid, (copy.backend.config or {}).get("daemon_endpoint"))
         try:
             identity = copy_media_identity(copy)
         except DurabilityMediaIdentityError:
@@ -1165,10 +1351,16 @@ def _media_ids_for_intakes(session: Session, intakes: Sequence[Intake]) -> dict[
             logger.debug("omitting malformed tape identity for copy %s", copy.id)
             continue
         result[copy.id] = identity.media_id
-    return {
+    lost.update(_lost_tape_copies(session, candidates))
+    media = {
         intake_id: sorted({result[copy_id] for copy_id in copy_ids if copy_id in result})
         for intake_id, copy_ids in by_intake.items()
     }
+    counts = {
+        intake_id: len(lost.intersection(missing[intake_id].union(copy_ids)))
+        for intake_id, copy_ids in by_intake.items()
+    }
+    return media, counts
 
 
 def _label(value: str | None) -> str | None:
