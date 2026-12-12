@@ -244,24 +244,52 @@ def _stale_receive_kind(child_fd: int, cutoff: dt.datetime) -> str | None:
     return kind
 
 
-def _may_remove_receive(engine: Engine, child: Path, kind: str) -> bool:
-    """Decide ownership in SQL before allowing any filesystem removal."""
+def _same_receive_directory(landing_fd: int, name: str, child_fd: int) -> bool:
+    """Verify that the landing name still denotes the open receive directory."""
+    named = os.stat(name, dir_fd=landing_fd, follow_symlinks=False)
+    return os.path.samestat(named, os.fstat(child_fd))
+
+
+def _may_remove_receive(
+    engine: Engine, child: Path, landing_fd: int, child_fd: int, cutoff: dt.datetime
+) -> bool:
+    """Confirm ownership and staleness together before allowing removal."""
+    try:
+        kind = _stale_receive_kind(child_fd, cutoff)
+    except OSError:
+        return False
+    if kind not in {"grpc-stream", "unreadable"}:
+        return False
     intake_id = child.name
+    # Filesystem names can contain surrogate escapes that cannot be bound as SQL text.
+    intake_id.encode("utf-8")
     state: str | None
     with make_session_factory(engine).begin() as session:
         # Write first so we also serialize with StartIntake's claim before mkdir.
-        if grpc_store.compare_and_set_state(
+        moved = grpc_store.compare_and_set_state(
             session, intake_id, expect="streaming", update="aborted"
-        ):
-            api_store.transition_device_intent_terminal(
-                session, intake_id=intake_id, terminal_state="aborted"
-            )
+        )
+        if moved:
             state = "aborted"
         else:
             state = session.scalar(
                 select(grpc_store.GrpcIntake.state).where(
                     grpc_store.GrpcIntake.intake_id == intake_id
                 )
+            )
+            if state is not None and state != "aborted":
+                return False
+
+        # An upload may have touched the marker or a rolled-back commit may have
+        # left intake.json while we waited for the write. Undo even a successful CAS.
+        if _stale_receive_kind(child_fd, cutoff) != kind or not _same_receive_directory(
+            landing_fd, intake_id, child_fd
+        ):
+            session.rollback()
+            return False
+        if moved:
+            api_store.transition_device_intent_terminal(
+                session, intake_id=intake_id, terminal_state="aborted"
             )
         if not session.in_transaction() or not session.is_active:
             return False
@@ -276,6 +304,27 @@ def _may_remove_receive(engine: Engine, child: Path, kind: str) -> bool:
     return False
 
 
+def _sweep_grpc_candidate(
+    entry: os.DirEntry[str], child: Path, landing_fd: int, cutoff: dt.datetime, engine: Engine
+) -> None:
+    """Keep the original directory open through the transaction and final identity check."""
+    try:
+        # The incoming pass reports visible links.
+        if not entry.is_dir(follow_symlinks=False):
+            return
+        child_fd = open_child_directory(landing_fd, entry.name, child)
+    except OSError:
+        return
+    try:
+        if not _may_remove_receive(engine, child, landing_fd, child_fd, cutoff):
+            return
+        with suppress(FileNotFoundError):
+            if _same_receive_directory(landing_fd, entry.name, child_fd):
+                shutil.rmtree(entry.name, dir_fd=landing_fd)
+    finally:
+        os.close(child_fd)
+
+
 def _sweep_grpc_receives(
     landing_root: Path, landing_fd: int, cutoff: dt.datetime, engine: Engine
 ) -> None:
@@ -283,31 +332,14 @@ def _sweep_grpc_receives(
         for entry in entries:
             child = landing_root / entry.name
             try:
-                # The incoming pass reports visible links.
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                child_fd = open_child_directory(landing_fd, entry.name, child)
-            except OSError:
-                continue
-            try:
-                try:
-                    kind = _stale_receive_kind(child_fd, cutoff)
-                except OSError:
-                    continue
-                if kind is None or kind not in {"grpc-stream", "unreadable"}:
-                    continue
-                if not _may_remove_receive(engine, child, kind):
-                    continue
-                try:
-                    named = os.stat(entry.name, dir_fd=landing_fd, follow_symlinks=False)
-                    if not os.path.samestat(named, os.fstat(child_fd)):
-                        continue
-                except OSError:
-                    continue
-                with suppress(FileNotFoundError):
-                    shutil.rmtree(entry.name, dir_fd=landing_fd)
-            finally:
-                os.close(child_fd)
+                _sweep_grpc_candidate(entry, child, landing_fd, cutoff, engine)
+            except Exception as exc:
+                # One failed lookup must not strand the other receives or the incoming pass.
+                LOG.warning(
+                    "landing sweep failed for receive: folder=%s error=%s",
+                    os.fsencode(child).decode("utf-8", "backslashreplace"),
+                    type(exc).__name__,
+                )
 
 
 def start_sweep_loop(

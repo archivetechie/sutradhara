@@ -290,7 +290,7 @@ fn run_sweep(args: &[OsString]) -> Result<u8, ArgumentError> {
             "removed": result.removed.iter().map(|path| path_to_string(path)).collect::<Vec<_>>(),
         }))?;
     } else if result.removed.is_empty() {
-        println!("(no stale receives)");
+        println!("(no receives removed)");
     } else {
         for path in result.removed {
             println!("removed {}", path.display());

@@ -25,7 +25,7 @@ from sutradhara.api.app import create_app
 from sutradhara.catalog.session import session_scope
 from sutradhara.cli import serve
 from sutradhara.cli.main import cli
-from sutradhara.grpc import assembly, store
+from sutradhara.grpc import assembly, server, store
 from sutradhara.grpc.server import sweep_landing_once
 from sutradhara.grpc.servicer import IntakeServicer
 from sutradhara.intake_watch import process_landing_once
@@ -312,6 +312,64 @@ def test_f4_commit_beats_landing_sweep(receive: Receive, monkeypatch: pytest.Mon
         assert row.manifest_digest == request.manifest_digest
 
 
+def _receive_records(engine: Engine) -> tuple[dict[str, Any], ...]:
+    """Snapshot all three durable records of the single receive in c1_receive."""
+    with session_scope(engine) as session:
+        return tuple(
+            dict(session.execute(select(model.__table__)).mappings().one())
+            for model in (store.GrpcIntake, api_store.IdempotencyRecord, api_store.SourceClaim)
+        )
+
+
+@pytest.mark.parametrize("race", ["upload", "commit-rollback"])
+def test_sweep_rechecks_receive_after_cas(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch, race: str
+) -> None:
+    """Activity or a sentinel between selection and the write must undo the sweep's CAS."""
+    service, context, request = c1_receive
+    engine, identifier = service.config.engine, request.intake_id
+    root = service.config.landing_root / identifier
+    marker = root / ".receiving.json"
+    if race == "commit-rollback":
+        _upload(service, context, request, "clip.mov", b"video")
+    now = dt.datetime.now(dt.UTC)
+    _age(marker, now - dt.timedelta(days=2))
+    move = store.compare_and_set_state
+    snapshots: list[tuple[tuple[dict[str, Any], ...], dict[Path, bytes | None]]] = []
+
+    def before_move(
+        session: Session, intake_id: str, *, expect: str, update: store.GrpcIntakeState
+    ) -> bool:
+        if (intake_id, expect, update) == (identifier, "streaming", "aborted"):
+            if race == "upload":
+                _, intent, claim = _receive_records(engine)
+                _upload(service, context, request, "clip.mov", b"video")
+                _, renewed, owned = _receive_records(engine)
+                assert renewed["last_heartbeat"] > intent["last_heartbeat"]
+                assert owned["last_heartbeat"] > claim["last_heartbeat"]
+                assert marker.stat().st_mtime > (now - dt.timedelta(days=1)).timestamp()
+                assert not (root / "intake.json").exists()
+            else:
+                failure = Mock(side_effect=OSError("digest write failed"))
+                monkeypatch.setattr(store, "set_committed_digest", failure)
+                with pytest.raises(OSError, match="digest write failed"):
+                    service.CommitIntake(request, context)
+                failure.assert_called_once()
+                assert (root / "intake.json").is_file()
+                assert marker.stat().st_mtime < (now - dt.timedelta(days=1)).timestamp()
+            assert (root / "data" / "clip.mov").read_bytes() == b"video"
+            assert _state(engine, identifier) == ("streaming", "started", True)
+            snapshots.append((_receive_records(engine), _tree(root)))
+        return move(session, intake_id, expect=expect, update=update)
+
+    monkeypatch.setattr(store, "compare_and_set_state", before_move)
+    sweep_landing_once(service.config.landing_root, engine=engine, now=now)
+    [(records, files)] = snapshots
+    assert _state(engine, identifier) == ("streaming", "started", True)
+    assert _receive_records(engine) == records
+    assert _tree(root) == files
+
+
 def _authorize(fixture: Receive, key: str) -> intake_pb2.StartIntakeRequest:
     service, context, _ = fixture
     grpc_cases._authorize_receive_intent(
@@ -330,6 +388,102 @@ def _marker(root: Path, data: bytes, when: dt.datetime) -> None:
     path = root / ".receiving.json"
     path.write_bytes(data)
     _age(path, when)
+
+
+def test_sweep_worker_survives_non_utf8_name(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Run the actual worker target synchronously for two bounded ticks."""
+    service, _, request = c1_receive
+    landing = service.config.landing_root
+    odd = landing / os.fsdecode(b"old-\xff")
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+    _marker(odd, BAD, old)
+    before = _tree(odd)
+    temp = landing / request.intake_id / ".incoming" / ("a" * 32 + ".tmp")
+    ticks: list[list[str]] = []
+
+    def tick(*args: Any, **kwargs: Any) -> None:
+        temp.write_bytes(b"partial")
+        _age(temp, old)
+        caplog.clear()
+        sweep_landing_once(*args, **kwargs)
+        assert not temp.exists()
+        assert _tree(odd) == before
+        ticks.append(_warnings(caplog, "landing sweep"))
+
+    clock = Mock()
+    clock.Event.return_value.wait.side_effect = [False, False, True]
+    monkeypatch.setattr(server, "threading", clock)
+    monkeypatch.setattr(server, "sweep_landing_once", tick)
+    server.start_sweep_loop(landing, engine=service.config.engine)
+    clock.Thread.return_value.start.assert_called_once_with()
+    clock.Thread.call_args.kwargs["target"]()
+    assert len(ticks) == 2
+    for messages in ticks:
+        [warning] = messages
+        assert r"old-\xff" in warning
+        warning.encode("utf-8")
+
+
+def test_sweep_rolls_back_lookup_error_and_continues(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An exception after one candidate's SQL write cannot affect another candidate."""
+    service, _, request = c1_receive
+    engine, landing = service.config.engine, service.config.landing_root
+    root = landing / request.intake_id
+    old = dt.datetime.now(dt.UTC) - dt.timedelta(days=2)
+    _age(root / ".receiving.json", old)
+    residue = landing / "no-row-grpc"
+    _marker(residue, GRPC, old)
+    records, files = _receive_records(engine), _tree(root)
+    move = store.compare_and_set_state
+    failures: list[str] = []
+
+    def fail_lookup(
+        session: Session, intake_id: str, *, expect: str, update: store.GrpcIntakeState
+    ) -> bool:
+        moved = move(session, intake_id, expect=expect, update=update)
+        if moved:
+            failures.append(intake_id)
+            raise RuntimeError("intake lookup failed")
+        return moved
+
+    monkeypatch.setattr(store, "compare_and_set_state", fail_lookup)
+    sweep_landing_once(landing, engine=engine)
+    assert failures == [request.intake_id]
+    assert _receive_records(engine) == records
+    assert _tree(root) == files
+    assert not residue.exists()
+    [warning] = _warnings(caplog, "landing sweep")
+    assert request.intake_id in warning
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["python", "native"])
+@pytest.mark.parametrize("alias", ["sweep", "sweep-orphans"])
+def test_sweep_reports_no_removals_for_stale_grpc(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch, native: bool, alias: str
+) -> None:
+    """Both standalone aliases leave even an aborted gRPC receive to the server."""
+    if native:
+        assert vars(core)["_native"] is not None
+    else:
+        monkeypatch.setattr(core, "_native", None)
+    service, _, request = c1_receive
+    landing, identifier = service.config.landing_root, request.intake_id
+    root = landing / identifier
+    with session_scope(service.config.engine) as session:
+        assert store.compare_and_set_state(
+            session, identifier, expect="streaming", update="aborted"
+        )
+    _age(root / ".receiving.json", dt.datetime.now(dt.UTC) - dt.timedelta(days=2))
+    assert not (root / "intake.json").exists()
+    before = _tree(root)
+    result = CliRunner().invoke(cli, ["receive", alias, "--landing", str(landing)])
+    assert result.exit_code == 0, (result.exception, result.output)
+    assert _tree(root) == before
+    assert result.output == "(no receives removed)\n"
 
 
 def test_server_sweep_state_table(
