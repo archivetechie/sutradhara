@@ -443,11 +443,16 @@ class ReceiveDispatcher:
         ):
             incoming._error(503, "unavailable", self.error or _line("configuration"))
 
-    def save_failed(self) -> None:
+    def _record_failure(self) -> None:
         with self.condition:
+            if self.error is not None:
+                return
             self.error = _line("queue_save")
             self.available = False
             self.condition.notify_all()
+
+    def save_failed(self) -> None:
+        self._record_failure()
         LOG.exception("Receive queue could not be saved")
 
     @contextmanager
@@ -615,22 +620,38 @@ class ReceiveDispatcher:
         return result, None
 
     def _run(self) -> None:
+        requested_stop = False
+        try:
+            requested_stop = self._dispatch()
+        finally:
+            # Only an explicit shutdown exit is clean. A later stop request
+            # must not hide an earlier failure outside the writer guard.
+            if not requested_stop:
+                try:
+                    self._record_failure()
+                except Exception:
+                    LOG.exception("Could not record Receive dispatcher failure")
+
+    def _dispatch(self) -> bool:
+        """Return True only when a shutdown request ended the loop."""
         while True:
             try:
                 with self._write_guard():
                     error_before_claim = self.error
-                    if self.stopping or self.stop_requested() or error_before_claim is not None:
-                        return
+                    if self.stopping or self.stop_requested():
+                        return True
+                    if error_before_claim is not None:
+                        return False
                     row = self._claim()
                     if row is None:
                         if self.stopping or self.stop_requested():
-                            return
+                            return True
                         timeout = self._retry_timeout()
                         if timeout != 0:
                             self.condition.wait(timeout)
                         continue
             except Exception:
-                return
+                return False
             hint = None
             try:
                 result, hint = self._execute(row)
@@ -660,7 +681,7 @@ class ReceiveDispatcher:
                             )
                 with self._write_guard():
                     if self.error is not None:
-                        return
+                        return False
                     with _writer(self.engine) as session:
                         current = session.get(ReceiveQueueItem, row.id)
                         if current is None:
@@ -681,7 +702,7 @@ class ReceiveDispatcher:
                     if hint is not None:
                         self._defer(row.id, *hint)
             except Exception:
-                return
+                return False
 
 
 def start_receive_dispatcher(

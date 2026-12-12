@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import logging
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -675,6 +676,53 @@ def test_worker_rechecks_source_before_any_move(app, client, site, monkeypatch, 
             b"new bytes" if guard == "revision" else b"original bytes"
         )
         assert list(site.landing.iterdir()) == []
+
+
+def test_dispatcher_reports_failed_adoption_reload_but_not_shutdown(app, client, site, monkeypatch):
+    # A file in place of the lock directory makes the real adopter fail after minting.
+    adopt.adoption_lock_directory(site.engine).touch(exist_ok=False)
+    real_get = Session.get
+    faults = []
+    with monkeypatch.context() as patch, dispatcher(app, patch) as (worker, _):
+
+        def fail_reload_once(session, entity, ident, *args, **kwargs):
+            # Observation and completion already hold BEGIN IMMEDIATE. Only the
+            # adoption_failed reload reads this row in a fresh session.
+            if (
+                threading.current_thread() is worker.thread
+                and entity is ReceiveQueueItem
+                and not session.in_transaction()
+                and not faults
+            ):
+                faults.append(ident)
+                raise sqlite3.OperationalError("database is locked")
+            return real_get(session, entity, ident, *args, **kwargs)
+
+        patch.setattr(Session, "get", fail_reload_once)
+        response = submit(client, item(client, site.source.name))
+        assert response.status_code == 202, response.text
+        accepted = response.json()["items"][0]["item"]
+        worker.thread.join(10)
+        assert not worker.thread.is_alive()
+        assert faults == [accepted["id"]]
+        assert len(app.state.incoming.share_receive()["failed"]) == 1
+        status = client.get(QUEUE)
+        assert status.status_code == 200, status.text
+        snapshot = status.json()
+        assert snapshot["current"]["id"] == accepted["id"]
+        assert snapshot["current"]["state"] == "running"
+        assert snapshot["current"]["started_at"] is not None
+        assert snapshot["queue_error"] is not None
+
+    restarted = create_app(site.engine, ensure_schema=False)
+    with TestClient(restarted, headers=auth_headers("viewer")) as fresh:
+        replacement = queue.start_receive_dispatcher(restarted)
+        replacement.stop()
+        assert not replacement.thread.is_alive()
+        snapshot = fresh.get(QUEUE).json()
+        assert snapshot["queue_error"] is None
+        assert snapshot["recent"][0]["id"] == accepted["id"]
+        assert snapshot["recent"][0]["code"] == "interrupted"
 
 
 def test_failed_claim_commit_does_not_adopt(app, client, site, monkeypatch):
