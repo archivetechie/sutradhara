@@ -5,15 +5,19 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from sutradhara import handover_fs, retention
+from sutradhara import handover_fs, retention, retention_journal
 from sutradhara.api import delivery_journey
+from sutradhara.api.app import create_app
+from sutradhara.api.identity import OVERSIGHT_GROUP
 from sutradhara.catalog.models import Intake, RetentionEvent
 from sutradhara.catalog.types import RetentionState
 from tests import test_handover_gate as gate
@@ -270,3 +274,81 @@ def test_slow_validation_keeps_witness_window(
     assert len(witnesses) == 1
     assert moves._actions(site) == ["handover_attempted", "staging_handed_over"]
     _check_done(site, result, site.team / gate.DAY / "delivery", b"delivery")
+
+
+def _fail_scan(patch: pytest.MonkeyPatch, directory: Path, number: int) -> None:
+    directory.mkdir()
+    real = os.scandir
+
+    def scan(path: Any = ".") -> Any:
+        if path == directory:
+            raise OSError(number, os.strerror(number), str(directory))
+        return real(path)
+
+    patch.setattr(os, "scandir", scan)
+
+
+def test_unreadable_byte_name_reaches_list_and_journal(
+    site: moves.Site, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    data = _intact_delivery(site)
+    with monkeypatch.context() as patch:
+        _fail_scan(patch, data / os.fsdecode(b"bad-\xff"), errno.EACCES)
+        result = moves._handover(site)
+
+    with Session(site.engine) as session:
+        hold = session.scalars(
+            select(RetentionEvent).where(RetentionEvent.action == "staging_purge_held")
+        ).one()
+        hold_id = hold.event_id
+        assert hold.detail is not None
+        (reason,) = hold.detail["reasons"]
+    assert reason.isascii()
+    assert reason == r'Cannot check the held files. Could not inspect "bad-\udcff" (EACCES).'
+    destination = _check_hold(site, result, reason, {"clip.mov": b"delivery"})
+    with TestClient(create_app(site.engine, ensure_schema=False)) as client:
+        response = client.get("/api/ui/intakes", headers={"X-Authentik-Groups": OVERSIGHT_GROUP})
+    assert response.status_code == 200
+    (row,) = response.json()["intakes"]
+    assert row["attention"]["holds"] == [reason]
+
+    # A successful retry puts a real completion after the hold in the hash chain.
+    _check_done(site, moves._handover(site), destination, b"delivery")
+    journal = tmp_path / "journal"
+    replica = retention_journal.LocalAppendOnlyDestination(tmp_path / "replica")
+    exported = retention_journal.export_journal(
+        site.engine, journal_dir=journal, destination=replica
+    )
+    assert exported.state.retention_event_cursor > hold_id
+    checked = retention_journal.check_journal(site.engine, journal_dir=journal, destination=replica)
+    assert not checked.issues
+    assert checked.state == exported.state
+
+
+def test_unreadable_error_token_does_not_end_batch(
+    site: moves.Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _intact_delivery(site)
+    moves._deliver(site, "second")
+    with monkeypatch.context() as patch, Session(site.engine) as session:
+        _fail_scan(patch, data / "copy (os error 5)", errno.EACCES)
+        batch = moves._batch(session)
+    assert batch.share_fault is None
+    first, second = batch.results
+    assert (first.intake_id, second.intake_id) == ("delivery", "second")
+    reason = 'Cannot check the held files. Could not inspect "copy (os error 5)" (EACCES).'
+    _check_hold(site, first, reason, {"clip.mov": b"delivery"})
+    _check_move(site, second, site.team / gate.DAY / "second", b"second")
+
+
+def test_walk_eio_ends_batch(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _intact_delivery(site)
+    moves._deliver(site, "second")
+    _fail_scan(monkeypatch, data / "folder", errno.EIO)
+    with Session(site.engine) as session:
+        batch = moves._batch(session)
+    assert batch.share_fault == "delivery"
+    assert batch.results == ()
+    assert moves._actions(site) == ["handover_attempted"]
+    assert moves._actions(site, "second") == []
+    assert moves._handover(site).reason == "share-transient"

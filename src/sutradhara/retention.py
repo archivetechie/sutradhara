@@ -2152,8 +2152,11 @@ def _held_files_hold(source: Path, intake_id: str, inventory: _Inventory) -> str
         missing[name] = size
 
     def unreadable(path: str, exc: OSError) -> str:
-        _raise_if_transient(exc)
-        return f"Cannot check the held files. Could not inspect {path} ({_errno_name(exc)})."
+        # A file name in the exception text can itself contain "(os error 5)".
+        if exc.errno in share_probe.TRANSIENT_SHARE_ERRNOS:
+            raise _ShareFault(_errno_name(exc)) from exc
+        quoted = json.dumps(path, ensure_ascii=True)
+        return f"Cannot check the held files. Could not inspect {quoted} ({_errno_name(exc)})."
 
     extra: list[str] = []
     changed: list[str] = []
