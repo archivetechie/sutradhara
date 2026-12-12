@@ -12,11 +12,11 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from sutradhara.catalog.session import (
+    NoCatalogueFile,
     database_url,
     make_engine,
-    require_catalogue_stopped,
     reset_all,
-    rotate_find_catalogue,
+    rotate_connected_catalogue,
 )
 from sutradhara.keys import KeyRegistry, mint_recovery_keypair
 from sutradhara.sealing.rem_object import resolve_rem_bin
@@ -120,10 +120,14 @@ def admin_reset(i_mean_it: bool, echo: bool) -> None:
 
     url = database_url()
     try:
-        require_catalogue_stopped(url)
         click.echo(f"Resetting catalog schema at {url}")
-        engine = make_engine(echo=echo)
-        reset_all(engine)
+        engine = make_engine(url, echo=echo)
+        try:
+            reset_all(engine)
+        finally:
+            engine.dispose()
+    except NoCatalogueFile as exc:
+        raise click.ClickException(str(exc)) from exc
     except (OSError, ValueError, SQLAlchemyError) as exc:
         raise click.ClickException(
             "Cannot reset the catalogue. Stop services and check storage and permissions."
@@ -140,21 +144,20 @@ def admin_rotate_catalogue_id(i_mean_it: bool) -> None:
     url = database_url()
     try:
         parsed = make_url(url)
-        path = parsed.database
         if (
             parsed.get_backend_name() != "sqlite"
             or parsed.host is not None
             or parsed.username is not None
             or parsed.port is not None
-            or parsed.query
-            or not path
-            or path == ":memory:"
-            or path.startswith(("file:", "//"))
-            or not Path(path).is_file()
+            or (parsed.query and parsed.query != {"mode": "memory"})
+            or (parsed.database or "").startswith(("file:", "//"))
         ):
             raise click.ClickException("An existing local SQLite catalogue file is required.")
-        require_catalogue_stopped(url)
-        old, new = rotate_find_catalogue(path)
+        engine = make_engine(url)
+        try:
+            old, new = rotate_connected_catalogue(engine)
+        finally:
+            engine.dispose()
     except (OSError, ValueError, SQLAlchemyError) as exc:
         raise click.ClickException(
             "Cannot rotate the catalogue identity. Stop services and check storage, permissions and user extended attributes."

@@ -34,7 +34,7 @@ from sutradhara.api.console import (
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_restore import ArchiveRestoreError, RemArchiveExtractor
 from sutradhara.catalog.models import IngestItem, Intake
-from sutradhara.catalog.session import find_catalogue_id, find_request, session_scope
+from sutradhara.catalog.session import find_catalogue_id, session_scope
 from sutradhara.hdcache.manager import RestoreDenied
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.models import Job, JobStatus
@@ -57,8 +57,7 @@ class _FindRoute(APIRoute):
 
         async def route(request: Request) -> Any:
             try:
-                with find_request():
-                    return await handler(request)
+                return await handler(request)
             except HTTPException as exc:
                 return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
             except (SQLAlchemyError, ValueError, OSError):
@@ -188,7 +187,7 @@ def _ambiguous(prefix: str | None) -> None:
     raise_console_error(
         409,
         "ambiguous_scope",
-        "This delivery's name matches more than one delivery; select its files one by one"
+        "This delivery cannot be identified uniquely. Select its files one by one."
         if prefix is None
         else "This folder cannot be identified by name; select its files one by one",
     )
@@ -320,7 +319,7 @@ def _foreign_catalogue() -> None:
     raise_console_error(
         409,
         "catalogue_changed",
-        "This basket was made before the records were restored; select the files again",
+        "The catalogue's identity has changed since these files were selected. Search again and select the files.",
     )
 
 
@@ -469,7 +468,7 @@ def _preflight(selections: Any, catalogue_id: str) -> None:
         raise_console_error(
             409,
             "basket_before_update",
-            "This basket was made before this update; select the files again.",
+            "This selection lacks the required information. Reload Find and select the files again.",
         )
     if any(selection["catalogue_id"] != catalogue_id for selection in selections):
         _foreign_catalogue()

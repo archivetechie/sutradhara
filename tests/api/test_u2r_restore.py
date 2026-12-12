@@ -878,15 +878,16 @@ def _conflict(code, text):
 
 _FOREIGN = _conflict(
     "catalogue_changed",
-    "This basket was made before the records were restored; select the files again",
+    "The catalogue's identity has changed since these files were selected. Search again and select the files.",
 )
 _OLD = _conflict(
-    "basket_before_update", "This basket was made before this update; select the files again."
+    "basket_before_update",
+    "This selection lacks the required information. Reload Find and select the files again.",
 )
 _AMBIGUOUS = {
     "delivery": _conflict(
         "ambiguous_scope",
-        "This delivery's name matches more than one delivery; select its files one by one",
+        "This delivery cannot be identified uniquely. Select its files one by one.",
     ),
     "folder": _conflict(
         "ambiguous_scope", "This folder cannot be identified by name; select its files one by one"
@@ -1382,6 +1383,85 @@ def _admin(url, command="rotate-catalogue-id", *, confirm=True):
     if confirm:
         args.append("--i-mean-it")
     return CliRunner().invoke(cli, args, env={"SUTRADHARA_DB_URL": url}, catch_exceptions=False)
+
+
+def test_rotation_uses_connected_file(stopped_db):
+    other = stopped_db.parent / "other"
+    (other / "sub").mkdir(parents=True)
+    link = stopped_db.parent / "link"
+    link.symlink_to(other / "sub", target_is_directory=True)
+    decoy = other / stopped_db.name
+    shutil.copyfile(stopped_db, decoy)
+    via_link = link / ".." / stopped_db.name
+    assert via_link.samefile(decoy)
+    url = f"sqlite:///{via_link}"
+    with _opened(via_link) as (client, engine):
+        with engine.connect() as connection:
+            main = connection.exec_driver_sql("PRAGMA database_list").one()
+            assert Path(main.file).samefile(stopped_db)
+        original = _page_of(client)["catalogue_id"]
+    assert original == _decoded_id(stopped_db)
+    before = _settled(stopped_db)
+    result = _admin(url)
+    assert result.exit_code == 0, result.output
+    rotated = _decoded_id(stopped_db)
+    assert rotated != original
+    assert result.stdout == f"Catalogue identity rotated old={original} new={rotated}\n"
+    assert _mark(decoy) is None
+    assert _settled(stopped_db) == before
+    with worker_lock(f"sqlite:///{stopped_db}"):
+        for command in ("rotate-catalogue-id", "reset"):
+            assert _admin(url, command).exit_code != 0
+            assert _decoded_id(stopped_db) == rotated
+    assert _settled(stopped_db) == before
+    assert _mark(decoy) is None
+
+
+def test_reset_uses_connected_file_despite_memory_option(stopped_db):
+    url = f"sqlite:///{stopped_db}?mode=memory"
+    original = _decoded_id(stopped_db)
+    result = _admin(url, "reset")
+    assert result.exit_code == 0, result.output
+    rotated = _decoded_id(stopped_db)
+    assert rotated != original
+    with worker_lock(f"sqlite:///{stopped_db}"):
+        assert _admin(url, "reset").exit_code != 0
+        assert _decoded_id(stopped_db) == rotated
+    engine = make_engine(url)
+    try:
+        with TestClient(create_app(engine), headers=HEADERS) as client:
+            page = _page_of(client)
+            assert page["catalogue_id"] == rotated
+            assert page["items"] == []
+    finally:
+        engine.dispose()
+    fresh = stopped_db.with_name("fresh.db")
+    engine = make_engine(f"sqlite:///{fresh}?mode=memory")
+    try:
+        with engine.connect():
+            _decoded_id(fresh)
+    finally:
+        engine.dispose()
+    for memory in ("sqlite:///:memory:", "sqlite:///file:temporary?mode=memory&uri=true"):
+        refused = _admin(memory, "reset")
+        assert refused.exit_code != 0
+        assert "A memory or temporary database has no catalogue file." in refused.output
+
+
+def test_jobs_reconnect_does_not_mint(stopped_db):
+    engine = make_engine(f"sqlite:///{stopped_db}")
+    try:
+        with TestClient(
+            create_app(engine), headers=HEADERS, raise_server_exceptions=False
+        ) as client:
+            assert client.get("/api/ui/jobs").status_code == 200
+            engine.dispose()
+            stopped_db.rename(stopped_db.with_suffix(".offline"))
+            assert client.get("/api/ui/jobs").is_server_error
+            assert stopped_db.is_file()
+            assert _mark(stopped_db) is None
+    finally:
+        engine.dispose()
 
 
 def _verify_rotation(path, old):

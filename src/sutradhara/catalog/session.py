@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib import import_module
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from sqlalchemy import Connection, Engine, create_engine, event
@@ -25,7 +25,8 @@ from sutradhara.jobs import worker_lock
 
 LOG = logging.getLogger(__name__)
 _CATALOGUE_ATTR = "user.sutradhara.catalogue_id"
-_IN_FIND_REQUEST = ContextVar("in_find_request", default=False)
+_Operation = Literal["request", "rotate", "reset"]
+_OPERATION: ContextVar[_Operation | None] = ContextVar("catalogue_operation", default=None)
 
 # Default DB URL: a SQLite file in the current working directory. Override
 # with SUTRADHARA_DB_URL. SQLite is the initial default (docs/reference-config.md);
@@ -37,12 +38,8 @@ def database_url() -> str:
     return os.environ.get("SUTRADHARA_DB_URL", DEFAULT_DB_URL)
 
 
-def _file_sqlite(url: URL) -> bool:
-    return (
-        url.get_backend_name() == "sqlite"
-        and url.database not in (None, "", ":memory:", "file::memory:")
-        and url.query.get("mode") != "memory"
-    )
+class NoCatalogueFile(ValueError):
+    """SQLite opened a memory or temporary database."""
 
 
 def _read_only(url: URL) -> bool:
@@ -50,20 +47,20 @@ def _read_only(url: URL) -> bool:
 
 
 @contextmanager
-def find_request() -> Iterator[None]:
-    """Keep automatic file initialization out of Find, even on a pool reconnect."""
-    token = _IN_FIND_REQUEST.set(True)
+def catalogue_operation(operation: _Operation) -> Iterator[None]:
+    """Scope connection hooks to the current request or maintenance operation."""
+    token = _OPERATION.set(operation)
     try:
         yield
     finally:
-        _IN_FIND_REQUEST.reset(token)
+        _OPERATION.reset(token)
 
 
 def _main_path(rows: Any) -> str:
     for _, name, filename in rows:
         if name == "main" and filename:
             return str(filename)
-    raise ValueError("SQLite has no main file")
+    raise NoCatalogueFile("A memory or temporary database has no catalogue file.")
 
 
 def _read_mark(path: str) -> bytes | None:
@@ -121,14 +118,19 @@ def rotate_find_catalogue(path: str, *, create_only: bool = False) -> tuple[str,
 
 def install_find_catalogue_creation(engine: Engine) -> None:
     """Let SQLite create its own file lazily, before any schema or journal writes."""
-    if not _file_sqlite(engine.url) or _read_only(engine.url):
+    if engine.dialect.name != "sqlite" or _read_only(engine.url):
         return
 
     @event.listens_for(engine, "do_connect")
     def _create(dialect: Any, record: Any, args: list[Any], kwargs: dict[str, Any]) -> Any:
-        if _IN_FIND_REQUEST.get():
-            return None
         filename = args[0]
+        operation = _OPERATION.get()
+        # Refuse a missing driver target before SQLite can create it. Only
+        # database_list determines what gets probed and rotated.
+        if operation == "rotate" and not os.path.isfile(filename):
+            raise ValueError("An existing local SQLite catalogue file is required.")
+        if operation is not None:
+            return None
         if kwargs.get("uri") and filename.startswith("file:"):
             filename = unquote(urlsplit(filename).path)
         try:
@@ -147,6 +149,8 @@ def install_find_catalogue_creation(engine: Engine) -> None:
             path = _main_path(rows)
             if os.path.samefile(filename, path) and os.stat(path).st_size == 0:
                 rotate_find_catalogue(path, create_only=True)
+        except NoCatalogueFile:
+            pass
         except (OSError, ValueError, sqlite3.Error):
             LOG.warning(
                 "Could not mint the new Find catalogue identity. Check storage, permissions and user extended attributes."
@@ -157,7 +161,7 @@ def install_find_catalogue_creation(engine: Engine) -> None:
 def prepare_find_catalogue(engine: Engine) -> str:
     """Prepare a writable catalogue at startup only, returning a safe operator summary."""
     failure = "Find cannot search or start restores. Check storage, permissions and user extended attributes."
-    if not _file_sqlite(engine.url) or _read_only(engine.url):
+    if engine.dialect.name != "sqlite" or _read_only(engine.url):
         return f"Catalogue identity needs a writable SQLite file. {failure}"
     try:
         with engine.connect() as connection:
@@ -172,6 +176,8 @@ def prepare_find_catalogue(engine: Engine) -> str:
                 old, new = rotate_find_catalogue(path)
                 return f"Catalogue identity carried from another file, minted old={old} new={new}"
             return f"Catalogue identity read {identity}"
+    except NoCatalogueFile:
+        return f"Catalogue identity needs a writable SQLite file. {failure}"
     except (OSError, SQLAlchemyError):
         return f"Cannot read or store the catalogue identity. {failure}"
     except ValueError:
@@ -180,21 +186,28 @@ def prepare_find_catalogue(engine: Engine) -> str:
 
 def find_catalogue_id(connection: Connection) -> str:
     """Read the identity on this snapshot's file without repairing it."""
-    if not _file_sqlite(connection.engine.url) or _read_only(connection.engine.url):
+    if connection.dialect.name != "sqlite" or _read_only(connection.engine.url):
         raise ValueError("Find requires a file-backed SQLite catalogue")
     return _checked_id(_main_path(connection.exec_driver_sql("PRAGMA database_list")))
 
 
-def require_catalogue_stopped(url: str) -> None:
-    """Maintenance requires stopped services. Probe the two known holders without acquiring."""
-    parsed = make_url(url)
-    if _file_sqlite(parsed):
-        if _read_only(parsed):
-            raise ValueError("maintenance requires a writable catalogue")
-        for namespace in ("worker", "retention-journal-export"):
-            lockfile = worker_lock.process_lockfile_for(url, namespace=namespace)
-            if worker_lock.held_process_lock_identity(lockfile) is not None:
-                raise ValueError("stop catalogue services before maintenance")
+def _require_catalogue_stopped(path: str) -> None:
+    """Probe the two known holders on SQLite's actual main file without acquiring."""
+    url = str(URL.create("sqlite", database=path))
+    for namespace in ("worker", "retention-journal-export"):
+        lockfile = worker_lock.process_lockfile_for(url, namespace=namespace)
+        if worker_lock.held_process_lock_identity(lockfile) is not None:
+            raise ValueError("stop catalogue services before maintenance")
+
+
+def rotate_connected_catalogue(engine: Engine, *, reset: bool = False) -> tuple[str, str]:
+    """Probe and rotate the same file, including when reusing a pooled connection."""
+    if engine.dialect.name != "sqlite" or _read_only(engine.url):
+        raise ValueError("maintenance requires a writable SQLite catalogue")
+    with catalogue_operation("reset" if reset else "rotate"), engine.connect() as connection:
+        path = _main_path(connection.exec_driver_sql("PRAGMA database_list"))
+        _require_catalogue_stopped(path)
+        return rotate_find_catalogue(path)
 
 
 def make_engine(
@@ -267,6 +280,12 @@ def make_read_only_engine(url: str | None = None, *, echo: bool = False) -> Engi
 def _install_sqlite_pragmas(engine: Engine, *, busy_timeout: float = 30) -> None:
     @event.listens_for(engine, "connect")
     def _set_pragmas(dbapi_connection: Any, _conn_record: Any) -> None:
+        if _OPERATION.get() == "rotate":
+            # Offline rotation must not change journal mode or create sidecars.
+            return
+        if _OPERATION.get() == "reset":
+            # On a new connection check before the first potentially writing pragma.
+            _require_catalogue_stopped(_main_path(dbapi_connection.execute("PRAGMA database_list")))
         cursor = dbapi_connection.cursor()
         cursor.execute(f"PRAGMA busy_timeout = {int(busy_timeout * 1000)}")
         cursor.execute("PRAGMA foreign_keys = ON")
@@ -307,11 +326,8 @@ def reset_all(engine: Engine) -> None:
     import_module("sutradhara.hdcache.models")
     import_module("sutradhara.catalog.receive_queue")
     import_module("sutradhara.share_restore_models")
-    if _file_sqlite(engine.url):
-        require_catalogue_stopped(str(engine.url))
-        with engine.connect() as connection:
-            path = _main_path(connection.exec_driver_sql("PRAGMA database_list"))
-            rotate_find_catalogue(path)
+    if engine.dialect.name == "sqlite":
+        rotate_connected_catalogue(engine, reset=True)
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
 

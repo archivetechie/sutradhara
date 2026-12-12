@@ -30,7 +30,12 @@ from sutradhara.api.routes_receive import install_default_state
 from sutradhara.api.routes_receive import router as receive_router
 from sutradhara.api.routes_restore import router as restore_router
 from sutradhara.api.routes_session import router as session_router
-from sutradhara.catalog.session import create_all, make_engine, prepare_find_catalogue
+from sutradhara.catalog.session import (
+    catalogue_operation,
+    create_all,
+    make_engine,
+    prepare_find_catalogue,
+)
 from sutradhara.hdcache.restore_retry import retry_policy_from_env
 
 AGENT_BUNDLE_CONFIG_ENV = "SUTRA_AGENT_BUNDLE_CONFIG"
@@ -84,7 +89,8 @@ def create_app(
                 origin = request.headers.get("origin")
                 if not host or not origin or not _same_origin(origin, host):
                     return _error_response(403, "forbidden_origin", "Origin must match Host")
-        return await call_next(request)  # type: ignore[misc]
+        with catalogue_operation("request"):
+            return await call_next(request)  # type: ignore[misc]
 
     @app.exception_handler(HTTPException)
     async def _http_exception_handler(request: Request, exc: HTTPException) -> JSONResponse:
