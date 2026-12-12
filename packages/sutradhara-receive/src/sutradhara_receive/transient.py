@@ -15,7 +15,7 @@ class ShareTransientError(RuntimeError):
 
 
 def is_transient_share_error(error: BaseException | str) -> bool:
-    """Recognize Linux errno values and exact tokens throughout both exception links."""
+    """Prefer structured errno over rendered paths and follow both exception links."""
     pending: list[BaseException | str] = [error]
     seen: set[int] = set()
     while pending:
@@ -25,8 +25,20 @@ def is_transient_share_error(error: BaseException | str) -> bool:
         seen.add(id(current))
         if isinstance(current, ShareTransientError):
             return True
-        if isinstance(current, OSError) and current.errno in TRANSIENT_SHARE_ERRNOS:
-            return True
+        if isinstance(current, BaseException):
+            cause = current.__cause__
+            for link in (cause, current.__context__):
+                if link is not None:
+                    pending.append(link)
+            # Both the OS message and an explicit wrapper can quote a filename
+            # containing an error token. An implicit context can be unrelated.
+            if isinstance(current, OSError):
+                if current.errno in TRANSIENT_SHARE_ERRNOS:
+                    return True
+                if current.errno is not None:
+                    continue
+            elif isinstance(cause, OSError) and cause.errno is not None:
+                continue
         # Compare normalized decimal strings to avoid int conversion limits on
         # arbitrarily long messages from external tools.
         if any(
@@ -34,10 +46,6 @@ def is_transient_share_error(error: BaseException | str) -> bool:
             for match in _OS_ERROR.findall(str(current))
         ):
             return True
-        if isinstance(current, BaseException):
-            for link in (current.__cause__, current.__context__):
-                if link is not None:
-                    pending.append(link)
     return False
 
 
