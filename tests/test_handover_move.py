@@ -275,10 +275,27 @@ def _extra_copy(session: Session, item: IngestItem, first: Copy) -> Copy:
     return copy
 
 
+def _cache_path(site: Site, name: str) -> Path:
+    """Keep generated files outside the held delivery."""
+    cache = site.held.parent / "cache"
+    cache.mkdir(exist_ok=True)
+    return cache / name
+
+
 def _add_original(
-    session: Session, site: Site, intake: Intake, name: str, metadata: dict[str, Any]
+    session: Session,
+    site: Site,
+    intake: Intake,
+    name: str,
+    metadata: dict[str, Any],
+    *,
+    cached: bool = False,
 ) -> IngestItem:
-    source = site.held / intake.intake_id / "data" / name
+    if cached:
+        source = _cache_path(site, name)
+    else:
+        source = site.held / intake.intake_id / "data" / metadata.get("stored_member_path", name)
+        source.parent.mkdir(parents=True, exist_ok=True)
     source.write_bytes(name.encode())
     digest = hashlib.sha256(name.encode()).digest()
     session.add(LogicalAsset(content_sha256=digest, size_bytes=len(name)))
@@ -714,7 +731,7 @@ def test_receipt(site: Site, monkeypatch: pytest.MonkeyPatch) -> None:
             "received.mov",
             {"payload_root": payload_root, "stored_member_path": "kept/stored.mov"},
         )
-        derived = _add_original(session, site, intake, "preview.jpg", {})
+        derived = _add_original(session, site, intake, "preview.jpg", {}, cached=True)
         session.add(
             AssetDerivation(derived_item_id=derived.id, source_item_id=plain.id, kind="preview")
         )
@@ -853,6 +870,10 @@ def test_an_original_that_becomes_derived_is_prepared_again(
 
     def derive() -> None:
         with Session(site.engine) as other:
+            item = other.get(IngestItem, second_id)
+            assert item is not None
+            cached = Path(item.item_metadata["source_path"]).rename(_cache_path(site, "second.mov"))
+            item.item_metadata = {**item.item_metadata, "source_path": str(cached)}
             other.add(
                 AssetDerivation(derived_item_id=second_id, source_item_id=first_id, kind="preview")
             )
@@ -870,7 +891,9 @@ def test_witness_age_is_checked_in_the_lock(site: Site, monkeypatch: pytest.Monk
     _deliver(site)
     # Fresh at the reservation, stale under the first lock, fresh after the refresh.
     stale = iter([False, True, False])
-    monkeypatch.setattr(retention, "_witness_answers_stale", lambda answers: next(stale))
+    monkeypatch.setattr(
+        retention, "_witness_answers_stale", lambda answers, *, now=None: next(stale)
+    )
     refreshed: list[bool] = []
     real = retention._execute_witness_requests
     sessions: list[Session] = []
@@ -1620,7 +1643,7 @@ def test_a_derived_item_of_another_class_does_not_hold(site: Site) -> None:
         intake = session.get(Intake, "delivery")
         assert intake is not None
         source = session.scalars(select(IngestItem)).one()
-        derived = _add_original(session, site, intake, "clip.jpg", {})
+        derived = _add_original(session, site, intake, "clip.jpg", {}, cached=True)
         derived.artifactclass = "proxy"
         session.add(
             AssetDerivation(derived_item_id=derived.id, source_item_id=source.id, kind="preview")
