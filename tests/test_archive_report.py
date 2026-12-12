@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from sutradhara import retention
 from sutradhara.api.store import DEVICE_RECEIVE_ENDPOINT, IdempotencyRecord
-from sutradhara.archive_report import render_report
+from sutradhara.archive_report import _Report, latest_window_line, render_report
 from sutradhara.backend.remanence import TapeReadFactsError
 from sutradhara.catalog.models import (
     ArtifactClassPool,
@@ -1594,3 +1594,62 @@ def test_cam_f4e_camera_proxy_rules_in_name_order(
         "    zeta: 1 file(s)",
     ]
     assert [line for line in shown if KIT_DROPS.search(line)] == []
+
+
+def test_latest_window_line_absent_empty_or_unreadable(tmp_path: Path) -> None:
+    path = tmp_path / "window.jsonl"
+    assert latest_window_line(path) is None
+    assert latest_window_line(tmp_path) is None
+    for text in ("", " \n\n", '{}\n{"date":'):
+        path.write_text(text)
+        assert latest_window_line(path) is None
+
+
+def test_latest_window_line_skips_bad_tail_and_accepts_old_lines(tmp_path: Path) -> None:
+    path = tmp_path / "window.jsonl"
+    old = {
+        "date": "2026-12-11",
+        "started_at": "2026-12-11T00:00:00Z",
+        "ended_at": "2026-12-11T03:00:00Z",
+        "stop_reason": "deadline",
+    }
+    path.write_text(json.dumps(old))
+    line = latest_window_line(path)
+    assert line is not None
+    assert line.until is None
+    new = {
+        **old,
+        "stop_reason": "load a blank tape",
+        "until": "2026-12-11T07:30:00+05:30",
+        "stop_detail": "long" * 20000,
+    }
+    path.write_text(
+        json.dumps(old) + "\n" + json.dumps(new) + '\n\n{"date":"invalid"}\n' + "x" * 70000
+    )
+    line = latest_window_line(path)
+    assert line is not None
+    assert line.stop_reason == "load a blank tape"
+    assert line.stop_detail == new["stop_detail"]
+    assert line.until == dt.datetime(2026, 12, 11, 2, tzinfo=dt.UTC)
+
+
+def test_utc_overflow_fails_report_snapshot_but_tail_keeps_previous_window(tmp_path: Path) -> None:
+    path = tmp_path / "window.jsonl"
+    previous = {
+        "date": "2026-12-11",
+        "started_at": "2026-12-11T00:00:00Z",
+        "ended_at": "2026-12-11T03:00:00Z",
+        "stop_reason": "deadline",
+    }
+    last = {**previous, "started_at": "0001-01-01T00:00:00+01:00", "stop_reason": "failed"}
+    path.write_text(json.dumps(previous) + "\n" + json.dumps(last) + "\n")
+
+    line = latest_window_line(path)
+    assert line is not None
+    assert line.stop_reason == previous["stop_reason"]
+
+    with Session() as session:
+        report = _Report(session, path, SITE, dt.datetime.now(dt.UTC))
+        path.write_text("")  # The snapshot must retain the original failure.
+        with pytest.raises(OverflowError):
+            report._log_snapshot()

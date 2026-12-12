@@ -125,6 +125,7 @@ def get_job(request: Request, job_id: int) -> dict[str, object]:
 def get_resources(request: Request) -> dict[str, object]:
     """Return worker pools with DB-derived occupancy and the host's own figures."""
     from sutradhara.api.host_figures import sample_host
+    from sutradhara.site_settings import preview_tools_available
 
     require_view(parse_identity(request.headers))
     config = _worker_config(request)
@@ -147,7 +148,11 @@ def get_resources(request: Request) -> dict[str, object]:
                     pools[pool]["in_use"] += count
                 elif _status_value(job.status) == JobStatus.PENDING.value:
                     pools[pool]["waiting"] += 1
-    return {"pools": list(pools.values()), "host": sample_host()}
+    return {
+        "pools": list(pools.values()),
+        "host": sample_host(),
+        "preview_tools": {"available": preview_tools_available()},
+    }
 
 
 def _worker_config(request: Request) -> WorkerConfig:

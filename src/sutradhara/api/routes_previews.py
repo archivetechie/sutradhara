@@ -36,10 +36,14 @@ from sutradhara.catalog.types import IntakeStatus, MediaKind
 from sutradhara.hdcache.fill import effective_privacy_level
 from sutradhara.intake import media_kind_for_path
 from sutradhara.jobs.config import derivation_cache_root
+from sutradhara.jobs.models import ReconciliationCondition
+from sutradhara.jobs.reconcilers.conditions import CONDITION_BLOCKED
 from sutradhara.jobs.reconcilers.derivation import (
     _PREVIEW_MIN_BYTES,
     derivation_entries_for_intake,
+    make_target_key,
 )
+from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.profiles import entries_for
 from sutradhara.occurrence import _original_predicate
 
@@ -47,6 +51,11 @@ router = APIRouter()
 LOG = logging.getLogger(__name__)
 _PRIVATE = {"Cache-Control": "private, no-store"}
 _DIGITS = re.compile(r"[0-9]+")
+_PREVIEW_REASONS = {
+    "stderr-pattern:damage": "damage",
+    "stderr-pattern:capability": "capability",
+    "no-video-stream": "no_video_stream",
+}
 
 
 def _error(status: int, code: str, message: str) -> NoReturn:
@@ -180,6 +189,31 @@ def _cursor(intake_id: str, video: bool, item: IngestItem) -> str:
     return base64.urlsafe_b64encode(data.encode("ascii")).decode("ascii")
 
 
+def _blocked_previews(
+    session: Session, items: list[IngestItem], identity: Identity
+) -> dict[int, tuple[str, str | None]]:
+    """Fetch only blocked transcodes on this page. Other states can hold private notes."""
+    keys = {make_target_key(item.id, "transcode"): item.id for item in items}
+    if not keys:
+        return {}
+    is_admin = identity.has_capability("can_admin")
+    condition = ReconciliationCondition
+    rows = session.execute(
+        select(condition.target_key, condition.reason, condition.message).where(
+            condition.domain == DERIVATION_DOMAIN,
+            condition.condition == CONDITION_BLOCKED,
+            condition.target_key.in_(keys),
+        )
+    )
+    return {
+        keys[key]: (
+            _PREVIEW_REASONS.get(reason or "", "blocked"),
+            sanitize_text(message) if is_admin and message is not None else None,
+        )
+        for key, reason, message in rows
+    }
+
+
 def _item_payload(
     session: Session,
     intake: Intake,
@@ -188,6 +222,7 @@ def _item_payload(
     identity: Identity,
     *,
     camera_proxy_skips: dict[int, str],
+    blocked: tuple[str, str | None] | None,
 ) -> dict[str, object]:
     url = None
     reason = None
@@ -221,7 +256,10 @@ def _item_payload(
         status, reason = "no_preview_by_design", "camera_proxy"
     else:
         status, reason = "unavailable", "not_made"
-    preview = {"status": status, "reason": reason, "url": url}
+    message = None
+    if reason == "not_made" and blocked is not None:
+        reason, message = blocked
+    preview = {"status": status, "reason": reason, "message": message, "url": url}
     if reason == "camera_proxy":
         preview["rule"] = camera_proxy_skips[item.id]
     return {
@@ -268,11 +306,19 @@ def get_items(request: Request, intake_id: str) -> JSONResponse:
         next_cursor = (
             _cursor(intake_id, video, matches[limit - 1]) if len(matches) > limit else None
         )
+        page = matches[:limit]
+        blocked = _blocked_previews(session, page, identity)
         payload = [
             _item_payload(
-                session, intake, item, wanted, identity, camera_proxy_skips=camera_proxy_skips
+                session,
+                intake,
+                item,
+                wanted,
+                identity,
+                camera_proxy_skips=camera_proxy_skips,
+                blocked=blocked.get(item.id),
             )
-            for item in matches[:limit]
+            for item in page
         ]
     return JSONResponse({"items": payload, "next_cursor": next_cursor}, headers=_PRIVATE)
 
