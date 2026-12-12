@@ -386,7 +386,7 @@ def rollback_committing(session: Session, intake_id: str) -> bool:
 
 
 def set_state(session: Session, intake_id: str, state: GrpcIntakeState) -> None:
-    """Set the durable state for an existing gRPC intake."""
+    """Test helper only. Production code never calls this function."""
 
     row = session.get(GrpcIntake, intake_id)
     if row is None:

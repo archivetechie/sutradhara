@@ -5,17 +5,23 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import ipaddress
+import logging
 import os
+import shutil
 import stat
 import threading
 from concurrent import futures
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import grpc
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from sutradhara._proto import device_pb2_grpc, intake_pb2_grpc, restore_pb2_grpc
+from sutradhara.api import store as api_store
+from sutradhara.catalog.session import make_session_factory
+from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.ca import load_server_credentials
 from sutradhara.grpc.device_service import DeviceService, DeviceServiceConfig
 from sutradhara.grpc.incoming import (
@@ -27,9 +33,11 @@ from sutradhara.grpc.incoming import (
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.restore_service import RestoreService, RestoreServiceConfig
-from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer
+from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer, ReceiveActivity
 from sutradhara_receive import sweep_orphans
+from sutradhara_receive.core import _receive_marker_kind
 
+LOG = logging.getLogger(__name__)
 DEFAULT_GRPC_PORT = 50051
 DEFAULT_LANDING_ROOT = Path("/replica/landing")
 DEFAULT_HEARTBEAT_TTL = dt.timedelta(seconds=60)
@@ -57,6 +65,7 @@ class GrpcServerConfig:
     readback_root: Path | None = None
     readback_events: Path | None = None
     max_receive_message_bytes: int = DEFAULT_MAX_RECEIVE_MESSAGE_BYTES
+    activity: ReceiveActivity = field(default_factory=ReceiveActivity, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -95,6 +104,7 @@ def make_server(config: GrpcServerConfig) -> GrpcServerParts:
             GrpcIntakeConfig(
                 engine=config.engine,
                 landing_root=config.landing_root,
+                activity=config.activity,
                 validate_artifactclass=config.validate_artifactclass,
                 progress_registry=progress_registry,
                 readback_root=config.readback_root,
@@ -144,6 +154,8 @@ def validate_bind_address(bind: str) -> None:
 def sweep_landing_once(
     landing_root: Path,
     *,
+    engine: Engine | None = None,
+    activity: ReceiveActivity | None = None,
     older_than: dt.timedelta = dt.timedelta(hours=24),
     now: dt.datetime | None = None,
 ) -> None:
@@ -159,6 +171,8 @@ def sweep_landing_once(
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return
     try:
+        if engine is not None:
+            _sweep_grpc_receives(landing_root, landing_fd, cutoff, engine, activity)
         with os.scandir(landing_fd) as entries:
             for entry in entries:
                 child = landing_root / entry.name
@@ -196,19 +210,175 @@ def sweep_landing_once(
         os.close(landing_fd)
 
 
+def _stale_receive_kind(child_fd: int, cutoff: dt.datetime) -> str | None:
+    """Only a known old marker and a definitely absent sentinel qualify."""
+    name = ".receiving.json"
+    marker = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(marker.st_mode)
+        or dt.datetime.fromtimestamp(marker.st_mtime, dt.UTC) > cutoff
+    ):
+        return None
+    try:
+        os.stat("intake.json", dir_fd=child_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+
+    def open_marker(path: str, flags: int) -> int:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child_fd)
+
+    try:
+        with open(name, "rb", opener=open_marker) as stream:
+            try:
+                opened = os.fstat(stream.fileno())
+            except OSError:
+                return None
+            if not os.path.samestat(marker, opened):
+                return None
+            kind = _receive_marker_kind(stream.read())
+    except OSError:
+        kind = "unreadable"
+    # A missing, replaced or freshly touched marker no longer qualifies.
+    current = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+    if not os.path.samestat(marker, current) or current.st_mtime_ns != marker.st_mtime_ns:
+        return None
+    return kind
+
+
+def _same_receive_directory(landing_fd: int, name: str, child_fd: int) -> bool:
+    """Verify that the landing name still denotes the open receive directory."""
+    named = os.stat(name, dir_fd=landing_fd, follow_symlinks=False)
+    return os.path.samestat(named, os.fstat(child_fd))
+
+
+def _may_remove_receive(
+    engine: Engine, child: Path, landing_fd: int, child_fd: int, cutoff: dt.datetime, kind: str
+) -> bool:
+    """Confirm ownership and staleness together before allowing removal."""
+    intake_id = child.name
+    # Filesystem names can contain surrogate escapes that cannot be bound as SQL text.
+    intake_id.encode("utf-8")
+    state: str | None
+    with make_session_factory(engine).begin() as session:
+        # Write first so we also serialize with StartIntake's claim before mkdir.
+        moved = grpc_store.compare_and_set_state(
+            session, intake_id, expect="streaming", update="aborted"
+        )
+        if moved:
+            state = "aborted"
+        else:
+            state = session.scalar(
+                select(grpc_store.GrpcIntake.state).where(
+                    grpc_store.GrpcIntake.intake_id == intake_id
+                )
+            )
+            if state is not None and state != "aborted":
+                return False
+
+        # An upload may have touched the marker or a rolled-back commit may have
+        # left intake.json while we waited for the write. Undo even a successful CAS.
+        if _stale_receive_kind(child_fd, cutoff) != kind or not _same_receive_directory(
+            landing_fd, intake_id, child_fd
+        ):
+            session.rollback()
+            return False
+        if moved:
+            api_store.transition_device_intent_terminal(
+                session, intake_id=intake_id, terminal_state="aborted"
+            )
+        if not session.in_transaction() or not session.is_active:
+            return False
+    if state == "aborted":
+        return True
+    if state is None:
+        if kind == "grpc-stream":
+            return True
+        LOG.warning(
+            "landing sweep kept unreadable receive marker without grpc intake: folder=%s", child
+        )
+    return False
+
+
+def _sweep_grpc_candidate(
+    entry: os.DirEntry[str],
+    child: Path,
+    landing_fd: int,
+    cutoff: dt.datetime,
+    engine: Engine,
+    activity: ReceiveActivity | None,
+) -> None:
+    """Keep the original directory open through the transaction and final identity check."""
+    try:
+        # The incoming pass reports visible links.
+        if not entry.is_dir(follow_symlinks=False):
+            return
+        child_fd = open_child_directory(landing_fd, entry.name, child)
+    except OSError:
+        return
+    try:
+        try:
+            kind = _stale_receive_kind(child_fd, cutoff)
+        except OSError:
+            return
+        if kind not in {"grpc-stream", "unreadable"}:
+            return
+        # A renewed upload can finish without another SQL write. Exclude it
+        # from the CAS through removal, even after the transaction commits.
+        if activity is not None and not activity.try_start_sweep(entry.name):
+            return
+        try:
+            if not _may_remove_receive(engine, child, landing_fd, child_fd, cutoff, kind):
+                return
+            with suppress(FileNotFoundError):
+                if _same_receive_directory(landing_fd, entry.name, child_fd):
+                    shutil.rmtree(entry.name, dir_fd=landing_fd)
+        finally:
+            if activity is not None:
+                activity.finish_sweep(entry.name)
+    finally:
+        os.close(child_fd)
+
+
+def _sweep_grpc_receives(
+    landing_root: Path,
+    landing_fd: int,
+    cutoff: dt.datetime,
+    engine: Engine,
+    activity: ReceiveActivity | None,
+) -> None:
+    with os.scandir(landing_fd) as entries:
+        for entry in entries:
+            child = landing_root / entry.name
+            try:
+                _sweep_grpc_candidate(entry, child, landing_fd, cutoff, engine, activity)
+            except Exception as exc:
+                # One failed lookup must not strand the other receives or the incoming pass.
+                LOG.warning(
+                    "landing sweep failed for receive: folder=%s error=%s",
+                    os.fsencode(child).decode("utf-8", "backslashreplace"),
+                    type(exc).__name__,
+                )
+
+
 def start_sweep_loop(
     landing_root: Path,
     *,
+    engine: Engine,
+    activity: ReceiveActivity,
     interval_seconds: float = 3600.0,
     older_than: dt.timedelta = dt.timedelta(hours=24),
 ) -> tuple[threading.Event, threading.Thread]:
-    """Start a background stale-receive sweep loop for ``serve-grpc``."""
+    """Sweep stale receives using the same activity tracker as the gRPC servicer."""
 
     stop = threading.Event()
 
     def run() -> None:
         while not stop.wait(interval_seconds):
-            sweep_landing_once(landing_root, older_than=older_than)
+            sweep_landing_once(
+                landing_root, engine=engine, activity=activity, older_than=older_than
+            )
 
     thread = threading.Thread(target=run, name="sutra-grpc-sweep", daemon=True)
     thread.start()

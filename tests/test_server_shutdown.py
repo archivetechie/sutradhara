@@ -521,6 +521,7 @@ def _exercise(
                     acquire("incoming.watch", sweeps("incoming"), "incoming"),
                 )
                 patch.setattr(module, "create_app", acquire("create_app", app))
+                patch.setattr(module, "_abort_stranded_commits", lambda engine: 0)
                 patch.setattr(module, "start_receive_dispatcher", receive_start)
                 patch.setattr(module, "_bind_unix_socket", bind)
                 patch.setattr(module, "validate_tcp_host", acquire("validate_tcp_host", None))

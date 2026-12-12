@@ -212,7 +212,7 @@ def sweep_text_lines(result: OrphanSweepResult) -> list[str]:
     """Return human-readable stdout lines for an orphan sweep command."""
 
     if not result.removed:
-        return ["(no stale receives)"]
+        return ["(no receives removed)"]
     return [f"removed {path}" for path in result.removed]
 
 

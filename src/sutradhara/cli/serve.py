@@ -18,12 +18,14 @@ from typing import TextIO
 
 import click
 import uvicorn
+from sqlalchemy import Engine, select
 from uvicorn.main import STARTUP_FAILURE
 
+from sutradhara.api import store as api_store
 from sutradhara.api.app import create_app
 from sutradhara.api.receive_queue import ReceiveDispatcher, start_receive_dispatcher
 from sutradhara.api.routes_incoming import _MAX_DEPTH, _WatchSettings, start_incoming_watch_loop
-from sutradhara.catalog.session import create_all, make_engine
+from sutradhara.catalog.session import create_all, make_engine, make_session_factory
 from sutradhara.cli._server_shutdown import ServerShutdown
 from sutradhara.cli.api import (
     DEFAULT_API_SOCKET,
@@ -32,6 +34,7 @@ from sutradhara.cli.api import (
     validate_tcp_host,
 )
 from sutradhara.grpc import ca, readback
+from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.server import (
@@ -44,8 +47,36 @@ from sutradhara.grpc.server import (
     start_registry_sweep_loop,
     start_sweep_loop,
 )
+from sutradhara.grpc.servicer import ReceiveActivity
 
+LOG = logging.getLogger(__name__)
 _INCOMING_WATCH_HANDLER_MARKER = "_sutradhara_incoming_watch_handler"
+
+
+def _abort_stranded_commits(engine: Engine) -> int:
+    """Only merged server startup can establish that no commit handler is live."""
+    factory = make_session_factory(engine)
+    moved: list[str] = []
+    with factory.begin() as session:
+        intake_ids = list(
+            session.scalars(
+                select(grpc_store.GrpcIntake.intake_id)
+                .where(grpc_store.GrpcIntake.state == "committing")
+                .order_by(grpc_store.GrpcIntake.intake_id)
+            )
+        )
+        for intake_id in intake_ids:
+            if grpc_store.compare_and_set_state(
+                session, intake_id, expect="committing", update="aborted"
+            ):
+                api_store.transition_device_intent_terminal(
+                    session, intake_id=intake_id, terminal_state="aborted"
+                )
+                moved.append(intake_id)
+    for intake_id in moved:
+        LOG.warning("aborted stranded grpc intake: intake_id=%s", intake_id)
+    LOG.warning("stranded grpc intakes aborted: count=%d", len(moved))
+    return len(moved)
 
 
 class _IncomingWatchStderrHandler(logging.StreamHandler[TextIO]):
@@ -194,6 +225,7 @@ def serve_cmd(
         create_all(engine)
         registry = ConnectedDeviceRegistry()
         progress_registry = ReceiveProgressRegistry()
+        activity = ReceiveActivity()
         landing_root.mkdir(parents=True, exist_ok=True)
         if gate.check_pending():
             return
@@ -202,6 +234,7 @@ def serve_cmd(
             GrpcServerConfig(
                 engine=engine,
                 landing_root=landing_root,
+                activity=activity,
                 pki_dir=pki_dir,
                 bind=grpc_bind,
                 port=grpc_port,
@@ -224,6 +257,9 @@ def serve_cmd(
         )
         if gate.check_pending():
             return
+        _abort_stranded_commits(engine)
+        if gate.check_pending():
+            return
         dispatcher = start_receive_dispatcher(
             app,
             stop_requested=lambda: (
@@ -240,7 +276,7 @@ def serve_cmd(
         grpc_server.start()
         if gate.check_pending():
             return
-        sweep_stop, sweep_thread = start_sweep_loop(landing_root)
+        sweep_stop, sweep_thread = start_sweep_loop(landing_root, engine=engine, activity=activity)
         if gate.check_pending():
             return
         registry_stop, registry_thread = start_registry_sweep_loop(registry)

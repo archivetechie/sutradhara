@@ -23,6 +23,7 @@ from sutradhara.grpc.server import (
     start_registry_sweep_loop,
     start_sweep_loop,
 )
+from sutradhara.grpc.servicer import ReceiveActivity
 from sutradhara.grpc.store import issue_enroll_token as issue_enroll_token_row
 
 
@@ -162,6 +163,7 @@ def serve_grpc_cmd(
 
         registry = ConnectedDeviceRegistry()
         progress_registry = ReceiveProgressRegistry()
+        activity = ReceiveActivity()
         landing_root.mkdir(parents=True, exist_ok=True)
         if gate.check_pending():
             return
@@ -169,6 +171,7 @@ def serve_grpc_cmd(
             GrpcServerConfig(
                 engine=engine,
                 landing_root=landing_root,
+                activity=activity,
                 pki_dir=pki_dir,
                 bind=bind,
                 port=port,
@@ -190,7 +193,7 @@ def serve_grpc_cmd(
         server.start()
         if gate.check_pending():
             return
-        sweep_stop, sweep_thread = start_sweep_loop(landing_root)
+        sweep_stop, sweep_thread = start_sweep_loop(landing_root, engine=engine, activity=activity)
         if gate.check_pending():
             return
         registry_stop, registry_thread = start_registry_sweep_loop(registry)
