@@ -6,6 +6,7 @@ import datetime as dt
 import logging
 import os
 import shutil
+import threading
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from importlib import import_module
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 from unittest.mock import Mock
 
+import grpc
 import pytest
 from click.testing import CliRunner
 from sqlalchemy import Engine, event, select
@@ -23,6 +25,7 @@ from sutradhara.api import store as api_store
 from sutradhara.api.activity import read_activity
 from sutradhara.api.app import create_app
 from sutradhara.catalog.session import session_scope
+from sutradhara.cli import grpc as grpc_cli
 from sutradhara.cli import serve
 from sutradhara.cli.main import cli
 from sutradhara.grpc import assembly, server, store
@@ -321,6 +324,155 @@ def _receive_records(engine: Engine) -> tuple[dict[str, Any], ...]:
         )
 
 
+def test_sweep_skips_upload_after_lease_renewal(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pause after the renewal commits, while the marker still looks abandoned."""
+    service, context, request = c1_receive
+    engine, identifier = service.config.engine, request.intake_id
+    root = service.config.landing_root / identifier
+    marker = root / ".receiving.json"
+    now = dt.datetime.now(dt.UTC)
+    _age(marker, now - dt.timedelta(days=2))
+    stale = marker.stat().st_mtime_ns
+    _, intent, claim = _receive_records(engine)
+    renewed, release = threading.Event(), threading.Event()
+    renew = api_store.renew_device_intake_lease
+    terminal = api_store.transition_device_intent_terminal
+    outcomes: list[Any] = []
+    renewals: list[str] = []
+
+    def hold_renewal(*args: Any, **kwargs: Any) -> str:
+        result = renew(*args, **kwargs)
+        renewals.append(result)
+        renewed.set()
+        if not release.wait(30):
+            pytest.fail("upload was not released")
+        return result
+
+    def upload() -> None:
+        try:
+            outcomes.append(_upload(service, context, request, "clip.mov", b"video"))
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    def finish_upload() -> None:
+        release.set()
+        worker.join(30)
+        assert not worker.is_alive()
+        [answer] = outcomes
+        if isinstance(answer, BaseException):
+            raise answer
+
+    def before_terminal(*args: Any, **kwargs: Any) -> bool:
+        # If cleanup reaches this point, let the client get its receipt between
+        # the last eligibility check and the deletion that used to follow it.
+        finish_upload()
+        return terminal(*args, **kwargs)
+
+    move = Mock(wraps=store.compare_and_set_state)
+    monkeypatch.setattr(store, "compare_and_set_state", move)
+    monkeypatch.setattr(api_store, "renew_device_intake_lease", hold_renewal)
+    monkeypatch.setattr(api_store, "transition_device_intent_terminal", before_terminal)
+    worker = threading.Thread(target=upload, daemon=True)
+    worker.start()
+    try:
+        assert renewed.wait(30)
+        records = _receive_records(engine)
+        assert records[1]["last_heartbeat"] > intent["last_heartbeat"]
+        assert records[2]["last_heartbeat"] > claim["last_heartbeat"]
+        assert marker.stat().st_mtime_ns == stale
+        sweep_landing_once(
+            service.config.landing_root, engine=engine, activity=service.config.activity, now=now
+        )
+        held = _state(engine, identifier)
+    finally:
+        finish_upload()
+    assert renewals == ["renewed"]
+    [receipt] = outcomes
+    assert isinstance(receipt, intake_pb2.FileReceipt)
+    assert (receipt.relpath, receipt.received_bytes) == ("clip.mov", 5)
+    assert root.is_dir(), (receipt, held)
+    assert held == ("streaming", "started", True)
+    move.assert_not_called()
+    assert _receive_records(engine) == records
+    assert marker.stat().st_mtime_ns > stale
+    assert (root / "data" / "clip.mov").read_bytes() == b"video"
+    assert receipt.server_sha256 in (root / "receive-receipts.jsonl").read_text()
+
+
+def test_upload_refused_during_landing_sweep(
+    c1_receive: Receive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Try a single-chunk upload while the sweep is about to execute its CAS."""
+    service, context, request = c1_receive
+    engine, identifier = service.config.engine, request.intake_id
+    root = service.config.landing_root / identifier
+    marker = root / ".receiving.json"
+    _age(marker, dt.datetime.now(dt.UTC) - dt.timedelta(days=2))
+    move = store.compare_and_set_state
+    answers: list[Any] = []
+    after: list[tuple[Any, ...]] = []
+
+    def snapshot() -> tuple[Any, ...]:
+        return (
+            _receive_records(engine),
+            _tree(root),
+            marker.stat().st_mtime_ns,
+            service.progress_registry.snapshot(identifier),
+        )
+
+    before = snapshot()
+
+    def before_move(
+        session: Session, intake_id: str, *, expect: str, update: store.GrpcIntakeState
+    ) -> bool:
+        if (intake_id, expect, update) == (identifier, "streaming", "aborted"):
+            try:
+                answers.append(_upload(service, context, request, "clip.mov", b"video"))
+            except grpc_cases._Abort as exc:
+                answers.append((exc.code, exc.details))
+            after.append(snapshot())
+        return move(session, intake_id, expect=expect, update=update)
+
+    receive_file = Mock(wraps=service._receive_file)
+    monkeypatch.setattr(service, "_receive_file", receive_file)
+    monkeypatch.setattr(store, "compare_and_set_state", before_move)
+    sweep_landing_once(service.config.landing_root, engine=engine, activity=service.config.activity)
+    assert answers == [(grpc.StatusCode.UNAVAILABLE, "receive is being cleaned up; retry")]
+    assert after == [before]
+    receive_file.assert_not_called()
+    assert _state(engine, identifier) == ("aborted", "aborted", False)
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("command", ["serve", "serve-grpc"])
+def test_cli_shares_upload_activity_with_sweep(
+    c1_receive: Receive, command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _, _ = c1_receive
+    landing = service.config.landing_root
+    module = serve if command == "serve" else grpc_cli
+    stop = RuntimeError("reached landing sweep")
+    make = Mock()
+    sweep = Mock(side_effect=stop)
+    monkeypatch.setattr(module, "make_engine", lambda: service.config.engine)
+    monkeypatch.setattr(module, "make_server", make)
+    monkeypatch.setattr(module, "start_sweep_loop", sweep)
+    monkeypatch.setattr(serve, "create_app", Mock())
+    monkeypatch.setattr(serve, "start_receive_dispatcher", Mock())
+    result = CliRunner().invoke(
+        cli, [command, "--landing-root", str(landing), "--pki-dir", str(landing.parent / "pki")]
+    )
+    assert result.exception is stop, (result.output, result.exception)
+    make.assert_called_once()
+    sweep.assert_called_once()
+    assert "activity" in sweep.call_args.kwargs
+    activity = sweep.call_args.kwargs["activity"]
+    assert activity is not None
+    assert make.call_args.args[0].activity is activity
+
+
 @pytest.mark.parametrize("race", ["upload", "commit-rollback"])
 def test_sweep_rechecks_receive_after_cas(
     c1_receive: Receive, monkeypatch: pytest.MonkeyPatch, race: str
@@ -404,6 +556,7 @@ def test_sweep_worker_survives_non_utf8_name(
     ticks: list[list[str]] = []
 
     def tick(*args: Any, **kwargs: Any) -> None:
+        assert kwargs["activity"] is service.config.activity
         temp.write_bytes(b"partial")
         _age(temp, old)
         caplog.clear()
@@ -416,7 +569,7 @@ def test_sweep_worker_survives_non_utf8_name(
     clock.Event.return_value.wait.side_effect = [False, False, True]
     monkeypatch.setattr(server, "threading", clock)
     monkeypatch.setattr(server, "sweep_landing_once", tick)
-    server.start_sweep_loop(landing, engine=service.config.engine)
+    server.start_sweep_loop(landing, engine=service.config.engine, activity=service.config.activity)
     clock.Thread.return_value.start.assert_called_once_with()
     clock.Thread.call_args.kwargs["target"]()
     assert len(ticks) == 2

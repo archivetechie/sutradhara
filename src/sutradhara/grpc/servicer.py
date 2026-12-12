@@ -63,6 +63,42 @@ LOG = logging.getLogger(__name__)
 LEASE_LOST_DETAIL = "source lease lost during upload"
 
 
+class ReceiveActivity:
+    """Exclude the landing sweep while any upload for the same intake is active.
+
+    Only admission and release take the lock. Neither SQL nor file I/O needs it.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._uploads: dict[str, int] = {}
+        self._sweeping: set[str] = set()
+
+    def try_start_upload(self, intake_id: str) -> bool:
+        with self._lock:
+            if intake_id in self._sweeping:
+                return False
+            self._uploads[intake_id] = self._uploads.get(intake_id, 0) + 1
+            return True
+
+    def finish_upload(self, intake_id: str) -> None:
+        with self._lock:
+            self._uploads[intake_id] -= 1
+            if not self._uploads[intake_id]:
+                del self._uploads[intake_id]
+
+    def try_start_sweep(self, intake_id: str) -> bool:
+        with self._lock:
+            if intake_id in self._uploads or intake_id in self._sweeping:
+                return False
+            self._sweeping.add(intake_id)
+            return True
+
+    def finish_sweep(self, intake_id: str) -> None:
+        with self._lock:
+            self._sweeping.remove(intake_id)
+
+
 @dataclass(frozen=True)
 class GrpcIntakeConfig:
     """Runtime dependencies for the IntakeService."""
@@ -77,6 +113,7 @@ class GrpcIntakeConfig:
     readback_root: Path | None = None
     readback_events: Path | None = None
     readback_mount_check: Callable[[int, int], None] = readback.check_mount
+    activity: ReceiveActivity = field(default_factory=ReceiveActivity, kw_only=True)
 
 
 @dataclass
@@ -223,26 +260,37 @@ class IntakeServicer(intake_pb2_grpc.IntakeServiceServicer):
         except StopIteration:
             _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "UploadFile requires chunks")
         relpath = _validate_wire_relpath(first.relpath, context)
-        runtime = self._runtime_for(first.intake_id)
-        with runtime.lock:
-            row = self._owned_row(first.intake_id, context)
-            if row.state != "streaming":
-                _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
-            # Judge decoded bytes before creating a temporary or consuming more chunks.
-            display = tuple(relpath.split("/"))
-            try:
-                _check_receivable_names(
-                    [(tuple(unescape_member_name(part) for part in display), display, True)]
-                )
-            except ReceiveError as exc:
-                self._abort_intake(row.intake_id, context, refusal_detail=str(exc))
-                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
-            runtime.in_flight += 1
+        intake_id = first.intake_id
+        runtime = self._runtime_for(intake_id)
+        registered = False
         try:
-            return self._receive_file(row, relpath, first, iterator, runtime, context)
-        finally:
             with runtime.lock:
-                runtime.in_flight = max(0, runtime.in_flight - 1)
+                row = self._owned_row(intake_id, context)
+                if row.state != "streaming":
+                    _abort(context, grpc.StatusCode.FAILED_PRECONDITION, "intake is not streaming")
+                registered = self.config.activity.try_start_upload(intake_id)
+                if not registered:
+                    _abort(
+                        context, grpc.StatusCode.UNAVAILABLE, "receive is being cleaned up; retry"
+                    )
+                # Judge decoded bytes before creating a temporary or consuming more chunks.
+                display = tuple(relpath.split("/"))
+                try:
+                    _check_receivable_names(
+                        [(tuple(unescape_member_name(part) for part in display), display, True)]
+                    )
+                except ReceiveError as exc:
+                    self._abort_intake(row.intake_id, context, refusal_detail=str(exc))
+                    _abort(context, grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+                runtime.in_flight += 1
+            try:
+                return self._receive_file(row, relpath, first, iterator, runtime, context)
+            finally:
+                with runtime.lock:
+                    runtime.in_flight = max(0, runtime.in_flight - 1)
+        finally:
+            if registered:
+                self.config.activity.finish_upload(intake_id)
 
     def ListIntakeFiles(self, request: Any, context: Any) -> Any:
         row = self._owned_row(request.intake_id, context)

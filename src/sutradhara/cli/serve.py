@@ -47,6 +47,7 @@ from sutradhara.grpc.server import (
     start_registry_sweep_loop,
     start_sweep_loop,
 )
+from sutradhara.grpc.servicer import ReceiveActivity
 
 LOG = logging.getLogger(__name__)
 _INCOMING_WATCH_HANDLER_MARKER = "_sutradhara_incoming_watch_handler"
@@ -224,6 +225,7 @@ def serve_cmd(
         create_all(engine)
         registry = ConnectedDeviceRegistry()
         progress_registry = ReceiveProgressRegistry()
+        activity = ReceiveActivity()
         landing_root.mkdir(parents=True, exist_ok=True)
         if gate.check_pending():
             return
@@ -232,6 +234,7 @@ def serve_cmd(
             GrpcServerConfig(
                 engine=engine,
                 landing_root=landing_root,
+                activity=activity,
                 pki_dir=pki_dir,
                 bind=grpc_bind,
                 port=grpc_port,
@@ -273,7 +276,7 @@ def serve_cmd(
         grpc_server.start()
         if gate.check_pending():
             return
-        sweep_stop, sweep_thread = start_sweep_loop(landing_root, engine=engine)
+        sweep_stop, sweep_thread = start_sweep_loop(landing_root, engine=engine, activity=activity)
         if gate.check_pending():
             return
         registry_stop, registry_thread = start_registry_sweep_loop(registry)

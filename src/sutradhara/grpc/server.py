@@ -12,7 +12,7 @@ import stat
 import threading
 from concurrent import futures
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import grpc
@@ -33,7 +33,7 @@ from sutradhara.grpc.incoming import (
 from sutradhara.grpc.progress import ReceiveProgressRegistry
 from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.restore_service import RestoreService, RestoreServiceConfig
-from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer
+from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer, ReceiveActivity
 from sutradhara_receive import sweep_orphans
 from sutradhara_receive.core import _receive_marker_kind
 
@@ -65,6 +65,7 @@ class GrpcServerConfig:
     readback_root: Path | None = None
     readback_events: Path | None = None
     max_receive_message_bytes: int = DEFAULT_MAX_RECEIVE_MESSAGE_BYTES
+    activity: ReceiveActivity = field(default_factory=ReceiveActivity, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ def make_server(config: GrpcServerConfig) -> GrpcServerParts:
             GrpcIntakeConfig(
                 engine=config.engine,
                 landing_root=config.landing_root,
+                activity=config.activity,
                 validate_artifactclass=config.validate_artifactclass,
                 progress_registry=progress_registry,
                 readback_root=config.readback_root,
@@ -153,6 +155,7 @@ def sweep_landing_once(
     landing_root: Path,
     *,
     engine: Engine | None = None,
+    activity: ReceiveActivity | None = None,
     older_than: dt.timedelta = dt.timedelta(hours=24),
     now: dt.datetime | None = None,
 ) -> None:
@@ -169,7 +172,7 @@ def sweep_landing_once(
         return
     try:
         if engine is not None:
-            _sweep_grpc_receives(landing_root, landing_fd, cutoff, engine)
+            _sweep_grpc_receives(landing_root, landing_fd, cutoff, engine, activity)
         with os.scandir(landing_fd) as entries:
             for entry in entries:
                 child = landing_root / entry.name
@@ -251,15 +254,9 @@ def _same_receive_directory(landing_fd: int, name: str, child_fd: int) -> bool:
 
 
 def _may_remove_receive(
-    engine: Engine, child: Path, landing_fd: int, child_fd: int, cutoff: dt.datetime
+    engine: Engine, child: Path, landing_fd: int, child_fd: int, cutoff: dt.datetime, kind: str
 ) -> bool:
     """Confirm ownership and staleness together before allowing removal."""
-    try:
-        kind = _stale_receive_kind(child_fd, cutoff)
-    except OSError:
-        return False
-    if kind not in {"grpc-stream", "unreadable"}:
-        return False
     intake_id = child.name
     # Filesystem names can contain surrogate escapes that cannot be bound as SQL text.
     intake_id.encode("utf-8")
@@ -305,7 +302,12 @@ def _may_remove_receive(
 
 
 def _sweep_grpc_candidate(
-    entry: os.DirEntry[str], child: Path, landing_fd: int, cutoff: dt.datetime, engine: Engine
+    entry: os.DirEntry[str],
+    child: Path,
+    landing_fd: int,
+    cutoff: dt.datetime,
+    engine: Engine,
+    activity: ReceiveActivity | None,
 ) -> None:
     """Keep the original directory open through the transaction and final identity check."""
     try:
@@ -316,23 +318,41 @@ def _sweep_grpc_candidate(
     except OSError:
         return
     try:
-        if not _may_remove_receive(engine, child, landing_fd, child_fd, cutoff):
+        try:
+            kind = _stale_receive_kind(child_fd, cutoff)
+        except OSError:
             return
-        with suppress(FileNotFoundError):
-            if _same_receive_directory(landing_fd, entry.name, child_fd):
-                shutil.rmtree(entry.name, dir_fd=landing_fd)
+        if kind not in {"grpc-stream", "unreadable"}:
+            return
+        # A renewed upload can finish without another SQL write. Exclude it
+        # from the CAS through removal, even after the transaction commits.
+        if activity is not None and not activity.try_start_sweep(entry.name):
+            return
+        try:
+            if not _may_remove_receive(engine, child, landing_fd, child_fd, cutoff, kind):
+                return
+            with suppress(FileNotFoundError):
+                if _same_receive_directory(landing_fd, entry.name, child_fd):
+                    shutil.rmtree(entry.name, dir_fd=landing_fd)
+        finally:
+            if activity is not None:
+                activity.finish_sweep(entry.name)
     finally:
         os.close(child_fd)
 
 
 def _sweep_grpc_receives(
-    landing_root: Path, landing_fd: int, cutoff: dt.datetime, engine: Engine
+    landing_root: Path,
+    landing_fd: int,
+    cutoff: dt.datetime,
+    engine: Engine,
+    activity: ReceiveActivity | None,
 ) -> None:
     with os.scandir(landing_fd) as entries:
         for entry in entries:
             child = landing_root / entry.name
             try:
-                _sweep_grpc_candidate(entry, child, landing_fd, cutoff, engine)
+                _sweep_grpc_candidate(entry, child, landing_fd, cutoff, engine, activity)
             except Exception as exc:
                 # One failed lookup must not strand the other receives or the incoming pass.
                 LOG.warning(
@@ -346,16 +366,19 @@ def start_sweep_loop(
     landing_root: Path,
     *,
     engine: Engine,
+    activity: ReceiveActivity,
     interval_seconds: float = 3600.0,
     older_than: dt.timedelta = dt.timedelta(hours=24),
 ) -> tuple[threading.Event, threading.Thread]:
-    """Start a background stale-receive sweep loop for ``serve-grpc``."""
+    """Sweep stale receives using the same activity tracker as the gRPC servicer."""
 
     stop = threading.Event()
 
     def run() -> None:
         while not stop.wait(interval_seconds):
-            sweep_landing_once(landing_root, engine=engine, older_than=older_than)
+            sweep_landing_once(
+                landing_root, engine=engine, activity=activity, older_than=older_than
+            )
 
     thread = threading.Thread(target=run, name="sutra-grpc-sweep", daemon=True)
     thread.start()
