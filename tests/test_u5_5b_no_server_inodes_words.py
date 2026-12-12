@@ -25,8 +25,8 @@ from tests.test_occurrence_coverage import _intake
 H = "handover-share:no-server-inodes"
 F = "no-server-inodes"
 R = (
-    "The archive could not get the file server's file numbers from the share mount when it last "
-    "checked, so it could not confirm it had the right folder and did not do this step."
+    "When the archive held this step, it could not get the file server's file numbers from the "
+    "share mount, so it could not confirm it had the right folder."
 )
 A = (
     "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
