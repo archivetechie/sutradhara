@@ -545,7 +545,11 @@ class _Report:
                                 .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
                                 .limit(1)
                             ).first()
-                current_reasons = (current.detail or {}).get("reasons") if current else None
+                current_reasons = (
+                    current.detail.get("reasons")
+                    if current is not None and isinstance(current.detail, dict)
+                    else None
+                )
                 words = None
                 first_hit = None
                 if isinstance(current_reasons, list):

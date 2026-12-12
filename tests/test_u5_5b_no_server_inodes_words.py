@@ -25,8 +25,8 @@ from tests.test_occurrence_coverage import _intake
 H = "handover-share:no-server-inodes"
 F = "no-server-inodes"
 R = (
-    "The share mount stopped reporting the file server's file numbers. "
-    "The hand-over is waiting because it cannot check that it is moving the right folder."
+    "The file server's file numbers are not available on the share mount, so the archive "
+    "cannot confirm it has the right folder and has not done this step."
 )
 A = (
     "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
@@ -131,6 +131,48 @@ def test_report(world: reports._World, case: str) -> None:
     assert lines == expected
     kept = [line for line in text.splitlines() if not reports.KIT_DROPS.search(line)]
     assert f"      reason: {H} {R} {A}" in kept
+
+
+def test_malformed_masked_report(world: reports._World) -> None:
+    engine = make_engine(world.url)
+    try:
+        with session_scope(engine) as session:
+            intake = session.get(Intake, "d-released")
+            assert intake is not None
+            intake.released_at = world.now - dt.timedelta(hours=3)
+            session.add(
+                RetentionEvent(
+                    intake_id=intake.intake_id,
+                    subject_type="intake",
+                    subject_id=intake.intake_id,
+                    action="staging_purge_held",
+                    operation_id=f"handover:{intake.intake_id}",
+                    actor="test",
+                    at=world.now - dt.timedelta(hours=1),
+                    detail=["bad"],
+                )
+            )
+            _event(
+                session,
+                intake,
+                action="staging_purge_held",
+                at=world.now - dt.timedelta(minutes=30),
+                operation="purge:d-released",
+                detail={"reasons": ["purge-only"]},
+            )
+    finally:
+        engine.dispose()
+    before = (world.db_path.read_bytes(), world.log_path.read_bytes())
+    text = world.render()
+    assert (world.db_path.read_bytes(), world.log_path.read_bytes()) == before
+    section = world.section("5. Deliveries held", text)
+    assert not any("unavailable" in line for line in section), section
+    assert _released_lines(world, text) == [
+        "Wednesday (d-released): released, waiting for hand-over",
+        "reason: purge-only",
+    ]
+    assert R not in text
+    assert A not in text
 
 
 def test_run(site: moves.Site, monkeypatch: pytest.MonkeyPatch) -> None:
