@@ -11,17 +11,18 @@ import hashlib
 import json
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import PureWindowsPath
-from typing import Any
+from typing import Any, NamedTuple, NoReturn
 from uuid import uuid4
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from sqlalchemy import func, or_, select
+from sqlalchemy import Engine, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, lazyload
 
 from sutradhara.api.console import (
     ABSOLUTE_PATH_RE,
@@ -33,6 +34,7 @@ from sutradhara.api.console import (
 )
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_restore import ArchiveRestoreError, RemArchiveExtractor
+from sutradhara.backend.port import StorageBackend
 from sutradhara.catalog.models import IngestItem, Intake
 from sutradhara.catalog.session import find_catalogue_id, session_scope
 from sutradhara.hdcache.manager import RestoreDenied
@@ -127,9 +129,13 @@ def _configured_destination() -> tuple[str, str | None]:
     return relative, windows
 
 
+def _snapshot(request: Request) -> AbstractContextManager[Session]:
+    return _read_snapshot(request.app.state.engine)
+
+
 @contextmanager
-def _snapshot(request: Request) -> Iterator[Session]:
-    with session_scope(request.app.state.engine) as session:
+def _read_snapshot(engine: Engine) -> Iterator[Session]:
+    with session_scope(engine) as session:
         if session.get_bind().dialect.name == "sqlite":
             session.connection().exec_driver_sql("BEGIN")
         yield session
@@ -255,10 +261,28 @@ def _resolve_scopes(session: Session, scopes: list[_Scope]) -> dict[_Scope, _Sco
     return resolved
 
 
+def _backends_for_class(session: Session, artifactclass: str) -> dict[int, StorageBackend]:
+    # Each search or admission owns one read session, including its adapter cache.
+    cache: dict[str, dict[int, StorageBackend] | Exception] = session.info.setdefault(
+        "find_backends", {}
+    )
+    if artifactclass not in cache:
+        try:
+            cache[artifactclass] = restore_backends(session, artifactclass)
+        except Exception as exc:
+            cache[artifactclass] = exc
+    result = cache[artifactclass]
+    if isinstance(result, Exception):
+        raise result
+    return result
+
+
 def _denial(session: Session, item: IngestItem) -> str | None:
     try:
-        backends = restore_backends(session, item.artifactclass)
-        extractor = RemArchiveExtractor()
+        backends = _backends_for_class(session, item.artifactclass)
+        if "find_extractor" not in session.info:
+            session.info["find_extractor"] = RemArchiveExtractor()
+        extractor = session.info["find_extractor"]
     except Exception as exc:
         # This boundary only constructs metadata/configuration adapters; no byte
         # work has begun. Include optional-adapter/config parser failures too.
@@ -300,7 +324,7 @@ def _dates(request: Request) -> tuple[dt.datetime | None, dt.datetime | None]:
     return start, end
 
 
-def _file_token(item: IngestItem) -> str:
+def _file_token(item: IngestItem | _Occurrence) -> str:
     raw = json.dumps(
         [item.id, item.intake_id, item.as_received_path], ensure_ascii=True, separators=(",", ":")
     )
@@ -385,6 +409,9 @@ def search(request: Request) -> dict[str, Any]:
 
 _FILE_FIELDS = {"kind", "item_id", "intake_id", "path"}
 _CURRENT_FILE_FIELDS = _FILE_FIELDS | {"catalogue_id", "file_token"}
+_MAX_ITEM_ID = 2**63 - 1
+_ID_CHUNK = 500
+_Original = tuple[IngestItem, str | None]
 
 
 def _valid_identity(intake_id: object, path: object) -> bool:
@@ -401,7 +428,7 @@ def _public_file(item_id: int, intake_id: str, path: str) -> dict[str, Any]:
     return {"kind": "file", "item_id": item_id, "intake_id": intake_id, "path": path}
 
 
-def _file_selection(item: IngestItem, catalogue_id: str) -> dict[str, Any]:
+def _file_selection(item: IngestItem | _Occurrence, catalogue_id: str) -> dict[str, Any]:
     return {
         **_public_file(item.id, item.intake_id, item.as_received_path),
         "catalogue_id": catalogue_id,
@@ -422,6 +449,40 @@ def _changed_files(
             for key in ("file_token", "intake_id", "path")
         )
     ]
+
+
+def _selection_changed(paths: list[str]) -> NoReturn:
+    raise HTTPException(
+        409,
+        {
+            "error": "selection_changed",
+            "detail": "Some selected files no longer match the archive's records. "
+            "Search again and select the files you want.",
+            "count": len(paths),
+            "paths": [_path_text(path) for path in paths[:20]],
+        },
+    )
+
+
+def _originals_by_id(session: Session, ids: list[int]) -> dict[int, _Original]:
+    # Neither phase needs the two select-in derivation collections.
+    query = _original_query().options(lazyload("*"))
+    rows = {}
+    for start in range(0, len(ids), _ID_CHUNK):
+        chunk = ids[start : start + _ID_CHUNK]
+        for item, label in session.execute(query.where(IngestItem.id.in_(chunk))):
+            rows[item.id] = (item, label)
+    return rows
+
+
+def _file_ids(selections: list[dict[str, Any]]) -> list[int]:
+    # Preflight validated all fields. Leave oversized ids for their own lookup.
+    ids = {
+        selection["item_id"]
+        for selection in selections
+        if selection["kind"] == "file" and selection["item_id"] <= _MAX_ITEM_ID
+    }
+    return sorted(ids)
 
 
 def _preflight(selections: Any, catalogue_id: str) -> None:
@@ -474,7 +535,7 @@ def _preflight(selections: Any, catalogue_id: str) -> None:
         _foreign_catalogue()
 
 
-def _expand(session: Session, selections: Any, catalogue_id: str) -> tuple[list[Any], str]:
+def _expand(session: Session, selections: Any, catalogue_id: str) -> tuple[list[_Original], str]:
     _preflight(selections, catalogue_id)
     scopes = _resolve_scopes(
         session,
@@ -484,20 +545,28 @@ def _expand(session: Session, selections: Any, catalogue_id: str) -> tuple[list[
             if selection["kind"] != "file"
         ],
     )
-    selected: dict[int, tuple[IngestItem, str | None]] = {}
+    selected: dict[int, _Original] = {}
+    files = None
     labels = []
     for selection in selections:
         kind = selection["kind"]
-        query = _original_query()
         if kind == "file":
-            query = query.where(IngestItem.id == selection["item_id"])
+            item_id = selection["item_id"]
+            if files is None and item_id <= _MAX_ITEM_ID:
+                files = _originals_by_id(session, _file_ids(selections))
+            if files is not None and item_id in files:
+                rows = [files[item_id]]
+            else:
+                # Preserve the original lookup for missing and out-of-range ids.
+                query = _original_query().where(IngestItem.id == item_id)
+                rows = list(session.execute(query.order_by(IngestItem.id)).tuples())
         else:
             resolved = scopes[selection["intake_id"], selection.get("path")]
             if resolved is None:
                 raise_console_error(404, "not_found", "selection was not found")
             intake_id, prefix = resolved
-            query = _scope(query, intake_id, prefix)
-        rows = list(session.execute(query.order_by(IngestItem.id)))
+            query = _scope(_original_query(), intake_id, prefix)
+            rows = list(session.execute(query.order_by(IngestItem.id)).tuples())
         if not rows:
             if kind == "delivery" and session.get(Intake, intake_id) is not None:
                 raise_console_error(400, "bad_request", "selection contains no original files")
@@ -515,16 +584,7 @@ def _expand(session: Session, selections: Any, catalogue_id: str) -> tuple[list[
         {item_id: _file_selection(item, catalogue_id) for item_id, (item, _) in selected.items()},
     )
     if changed:
-        raise HTTPException(
-            409,
-            {
-                "error": "selection_changed",
-                "detail": "Some selected files no longer match the archive's records. "
-                "Search again and select the files you want.",
-                "count": len(changed),
-                "paths": [_path_text(selection["path"]) for selection in changed[:20]],
-            },
-        )
+        _selection_changed([selection["path"] for selection in changed])
     return [selected[key] for key in sorted(selected)], "; ".join(dict.fromkeys(labels))
 
 
@@ -537,6 +597,29 @@ def queue_positions(session: Session) -> dict[int, int]:
     return {job_id: index for index, job_id in enumerate(ids, 1)}
 
 
+class _Occurrence(NamedTuple):
+    id: int
+    logical_asset_hash: bytes
+    artifactclass: str
+    size_bytes: int
+    intake_id: str
+    as_received_path: str
+
+    @classmethod
+    def from_item(cls, item: IngestItem) -> _Occurrence:
+        return cls(
+            item.id,
+            item.logical_asset_hash,
+            item.artifactclass,
+            item.size_bytes,
+            item.intake_id,
+            item.as_received_path,
+        )
+
+
+_FrozenRows = list[tuple[_Occurrence, str | None]]
+
+
 @router.post("/api/ui/backup-restores", status_code=201)
 async def admit(request: Request) -> dict[str, Any]:
     require_restore(parse_identity(request.headers))
@@ -547,9 +630,17 @@ async def admit(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict) or set(body) != {"selections"}:
         raise_console_error(400, "bad_request", "only selections may be submitted")
     _configured_destination()
-    with _snapshot(request) as session:
+    engine = request.app.state.engine
+    rows, label, catalogue_id = await anyio.to_thread.run_sync(
+        _read_admission, engine, body["selections"]
+    )
+    return await anyio.to_thread.run_sync(_write_admission, engine, rows, label, catalogue_id)
+
+
+def _read_admission(engine: Engine, selections: Any) -> tuple[_FrozenRows, str, str]:
+    with _read_snapshot(engine) as session:
         catalogue_id = find_catalogue_id(session.connection())
-        rows, label = _expand(session, body["selections"], catalogue_id)
+        rows, label = _expand(session, selections, catalogue_id)
         denied = [
             (item, reason) for item, _ in rows if (reason := _denial(session, item)) is not None
         ]
@@ -564,6 +655,29 @@ async def admit(request: Request) -> dict[str, Any]:
                     "paths": [_path_text(item.as_received_path) for item, _ in denied[:20]],
                 },
             )
+        frozen = [(_Occurrence.from_item(item), delivery) for item, delivery in rows]
+        return frozen, label, catalogue_id
+
+
+def _write_admission(
+    engine: Engine, rows: _FrozenRows, label: str, catalogue_id: str
+) -> dict[str, Any]:
+    # A heartbeat can invalidate a read snapshot for writes. Take the writer slot
+    # before re-reading identities. The worker checks eligibility again before I/O.
+    with session_scope(engine) as session:
+        connection = session.connection()
+        if connection.dialect.name == "sqlite":
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        if find_catalogue_id(connection) != catalogue_id:
+            _foreign_catalogue()
+        live = _originals_by_id(session, [item.id for item, _ in rows])
+        changed = [
+            item.as_received_path
+            for item, _ in rows
+            if item.id not in live or _Occurrence.from_item(live[item.id][0]) != item
+        ]
+        if changed:
+            _selection_changed(changed)
         request_id = str(uuid4())
         requested_at = dt.datetime.now(dt.UTC)
         job = submit(
