@@ -28,6 +28,7 @@ from sutradhara.retention import (
     abandon_retention,
     accept_skipped_entries,
     confirm_offsite,
+    handover_file_number_words,
     handover_staging_batch,
     relocate_flat_handovers,
     resolve_handover,
@@ -362,7 +363,12 @@ def handover_run_cmd(limit: int) -> None:
         elif result.reason == "unresolved":
             click.echo(f"{result.intake_id}: unresolved")
         else:
-            click.echo(f"{result.intake_id}: held: {', '.join(result.reasons or (result.reason,))}")
+            reasons = result.reasons or (result.reason,)
+            words = handover_file_number_words(reasons)
+            text = f"{result.intake_id}: held: {', '.join(reasons)}"
+            if words is not None:
+                text += f" {words[0]} {words[1]}"
+            click.echo(text)
     if handover.share_fault is not None:
         click.echo(f"{handover.share_fault}: share fault, pass ended")
     if handover.refused:
@@ -403,7 +409,12 @@ def handover_date_folders_cmd(apply_changes: bool) -> None:
         click.echo("share unavailable: nothing read, nothing moved")
         raise click.exceptions.Exit(1)
     for line in result.lines:
-        click.echo(f"{line.intake_id}: {line.text}")
+        text = line.text
+        if text.startswith("left: "):
+            words = handover_file_number_words((text[len("left: ") :],))
+            if words is not None:
+                text += f" {words[0]} {words[1]}"
+        click.echo(f"{line.intake_id}: {text}")
     if result.share_fault is not None:
         click.echo(f"{result.share_fault}: share fault, run ended")
         raise click.exceptions.Exit(1)

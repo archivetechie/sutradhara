@@ -1623,9 +1623,11 @@ class _ResolveMove(_Move[HandoverResult]):
 
     def held(self, session: Session, row: Intake, reasons: list[str]) -> HandoverResult:
         session.rollback()
-        raise RetentionError(
-            f"cannot resolve the hand-over of {self.intake_id!r}: {', '.join(reasons)}"
-        )
+        words = handover_file_number_words(reasons)
+        message = f"cannot resolve the hand-over of {self.intake_id!r}: {', '.join(reasons)}"
+        if words is not None:
+            message += f" {words[0]} {words[1]}"
+        raise RetentionError(message)
 
     def reserve(self, session: Session, row: Intake) -> list[str]:
         # The attempt was recorded by the hand-over; resolve writes none.
@@ -1727,6 +1729,18 @@ HANDOVER_WAITS: dict[str, tuple[str, str]] = {
         "Close any file or window open inside the folder. If it stays held, ask the archive administrator to check the rights.",
     ),
 }
+
+
+def handover_file_number_words(reasons: Sequence[str]) -> tuple[str, str] | None:
+    """Explain only the recorded refusal for missing server file numbers."""
+    if any(reason in {"handover-share:no-server-inodes", "no-server-inodes"} for reason in reasons):
+        return (
+            "The share mount stopped reporting the file server's file numbers. "
+            "The hand-over is waiting because it cannot check that it is moving the right folder.",
+            "Ask the archive administrator to follow “Card: a hand-over held because the share lost "
+            "its file numbers”.",
+        )
+    return None
 
 
 def _handover_share_holds(row: Intake, share: _ShareSetting) -> tuple[Path | None, list[str]]:

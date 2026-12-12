@@ -63,6 +63,7 @@ from sutradhara.retention import (
     _profile_needs_deadline,
     _reduce_profile_holds,
     _running_preview_holds,
+    handover_file_number_words,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,6 +205,10 @@ def _handover_attention(hold: RetentionEvent) -> dict[str, object]:
     raw = _raw_holds(hold)
     reasons = [reason for reason in raw if isinstance(reason, str)] if isinstance(raw, list) else []
     result = _attention("handover_held", [sanitize_text(reason) for reason in reasons])
+    words = handover_file_number_words(reasons)
+    if words is not None:
+        result["reason"], result["next_action"] = words
+        return result
     for reason in reasons:
         if reason in _HOLD_ATTENTION and reason not in HANDOVER_WAITS:
             result["reason"], result["next_action"] = _HOLD_ATTENTION[reason]

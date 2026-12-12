@@ -72,7 +72,7 @@ from sutradhara.jobs.reconcilers.derivation import DOMAIN as DERIVATION_DOMAIN
 from sutradhara.jobs.reconcilers.derivation import derivation_entries_for_intake, make_target_key
 from sutradhara.occurrence import occurrence_coverage
 from sutradhara.rem_archive_cli import visible_escapes
-from sutradhara.retention import HANDOVER_WAITS, retention_status
+from sutradhara.retention import HANDOVER_WAITS, handover_file_number_words, retention_status
 
 _PREVIEW_FACT = "preview-v1"
 _BUNDLE_COPY_DOMAIN = "bundle_copy"
@@ -526,10 +526,45 @@ class _Report:
                 .limit(1)
             ).first()
             if newest is not None:
+                current = None
+                if intake.released_at is not None:
+                    released_at = _as_utc(intake.released_at)
+                    if _as_utc(newest.at) > released_at:
+                        operation = f"handover:{intake.intake_id}"
+                        if newest.operation_id == operation:
+                            current = newest
+                        else:
+                            current = session.scalars(
+                                select(RetentionEvent)
+                                .where(
+                                    RetentionEvent.action == "staging_purge_held",
+                                    RetentionEvent.intake_id == intake.intake_id,
+                                    RetentionEvent.operation_id == operation,
+                                    RetentionEvent.at > released_at,
+                                )
+                                .order_by(RetentionEvent.at.desc(), RetentionEvent.event_id.desc())
+                                .limit(1)
+                            ).first()
+                current_reasons = (current.detail or {}).get("reasons") if current else None
+                words = None
+                first_hit = None
+                if isinstance(current_reasons, list):
+                    for index, reason in enumerate(current_reasons):
+                        if isinstance(reason, str):
+                            words = handover_file_number_words((reason,))
+                            if words is not None:
+                                first_hit = index
+                                break
                 reasons = (newest.detail or {}).get("reasons") or []
-                for reason in reasons:
+                if words is not None:
+                    reasons = current_reasons
+                for index, reason in enumerate(reasons):
+                    if words is not None and not isinstance(reason, str):
+                        continue
                     text = _display(reason)
-                    if isinstance(reason, str) and reason in HANDOVER_WAITS:
+                    if words is not None and index == first_hit:
+                        text += f" {words[0]} {words[1]}"
+                    elif words is None and isinstance(reason, str) and reason in HANDOVER_WAITS:
                         text += f": {HANDOVER_WAITS[reason][0]}"
                     out.append(f"    reason: {text}")
             skipped_seen |= self._skipped(intake, out)
