@@ -191,6 +191,7 @@ class _PreparedVisit:
 
     root_inputs: tuple[str | None, bool] | None = None
     root_result: Path | Exception | None = None
+    source_error: Exception | None = None
     scan_inputs: tuple[str, Path, str | None, str | Path | None] | None = None
     scan_result: dict[str, Any] | Exception | None = None
     root_used: bool = False
@@ -290,6 +291,38 @@ def _prepare_held_visit(session: Session, intake_id: str) -> _PreparedVisit:
         prepared.reasons.add("preparation read miss: ruleset")
         return prepared
     ruleset = policy[0]
+    if obligated:
+        # A speculative scan also visits the entire tree. Check every class
+        # first, without loading or refreshing any caller-held ORM objects.
+        try:
+            originals = session.execute(
+                select(IngestItem.id, IngestItem.item_metadata, IngestItem.as_received_path)
+                .where(
+                    IngestItem.intake_id == intake_id,
+                    ~exists().where(AssetDerivation.derived_item_id == IngestItem.id),
+                )
+                .order_by(IngestItem.as_received_path)
+            ).all()
+        except Exception as exc:
+            prepared.reasons.add(f"preparation read miss: originals ({type(exc).__name__})")
+            return prepared
+        if not originals:
+            prepared.reasons.add("preparation read miss: originals")
+            return prepared
+        try:
+            _validate_delivery_id(intake_id)
+            for item_id, metadata, received in originals:
+                metadata = metadata or {}
+                member_path = _member_path(metadata, received)
+                archive_path = obligated_member_name(intake_id, member_path)
+                _original_source(intake_id, item_id, metadata, root, archive_path)
+        except (ArchiveEnqueueError, MemberNamingError):
+            # Only the fresh locked visit can refuse a delivery.
+            return prepared
+        except Exception as exc:
+            # A second lookup could hide a one-shot filesystem failure.
+            prepared.source_error = exc
+            return prepared
     # enqueue_held_deliveries has no rem_bin argument; its call uses the default.
     prepared.scan_inputs = (artifactclass, root, ruleset, None)
     try:
@@ -342,6 +375,8 @@ def _visit_scan(
 
 class ArchiveEnqueueError(Exception):
     """Base class for enqueue-batch failures."""
+
+    refused_ids: tuple[str, ...] = ()
 
 
 class BatchScanHeld(ArchiveEnqueueError):
@@ -589,12 +624,11 @@ def enqueue_intake_batch(
     )
     for item in originals:
         metadata = item.item_metadata or {}
-        stored = metadata.get("stored_member_path")
-        member_path = stored if isinstance(stored, str) and stored else item.as_received_path
+        member_path = _member_path(metadata, item.as_received_path)
         archive_path = obligated_member_name(intake_id, member_path) if obligated else None
         source = scan_root / member_path
         if archive_path is not None:
-            source = _original_source(item, scan_root, archive_path)
+            source = _original_source(intake_id, item.id, metadata, scan_root, archive_path)
         items_by_class.setdefault(item.artifactclass, []).append(
             EnqueueItem(
                 logical_asset_hash=item.logical_asset_hash,
@@ -743,12 +777,18 @@ def _validate_delivery_id(identifier: str) -> None:
         raise ArchiveEnqueueError(f"invalid obligated intake id {identifier!r}: {exc}") from exc
 
 
-def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Path:
+def _member_path(metadata: dict[str, Any], received: str) -> str:
+    stored = metadata.get("stored_member_path")
+    return stored if isinstance(stored, str) and stored else received
+
+
+def _original_source(
+    intake_id: str, item_id: int, metadata: dict[str, Any], scan_root: Path, archive_path: str
+) -> Path:
     """Keep registered physical spelling separate from canonical archive names."""
-    metadata = item.item_metadata or {}
     raw_source, raw_root = metadata.get("source_path"), metadata.get("payload_root")
     if not isinstance(raw_source, str) or not isinstance(raw_root, str):
-        raise ArchiveEnqueueError(f"original {item.id} has no recorded physical source/root")
+        raise ArchiveEnqueueError(f"original {item_id} has no recorded physical source/root")
     recorded_root = Path(raw_root).absolute()
     source = Path(raw_source)
     if not source.is_absolute():
@@ -758,16 +798,26 @@ def _original_source(item: IngestItem, scan_root: Path, archive_path: str) -> Pa
     for value in (str(source), str(recorded_root), archive_path):
         if any(unicodedata.category(char) == "Cc" for char in value):
             raise ArchiveEnqueueError(
-                f"original {item.id} has a REM-unrepresentable path: {value!r}"
+                f"original {item_id} has a REM-unrepresentable path: {value!r}"
             )
         try:
             value.encode("utf-8")
         except UnicodeEncodeError as exc:
-            raise ArchiveEnqueueError(f"original {item.id} has a non-UTF-8 physical path") from exc
-    root = recorded_root.resolve(strict=True)
-    resolved_source = source.resolve(strict=True)
-    if root != scan_root or not resolved_source.is_relative_to(root):
-        raise ArchiveEnqueueError(f"original {item.id} source escapes its recorded payload root")
+            raise ArchiveEnqueueError(f"original {item_id} has a non-UTF-8 physical path") from exc
+    try:
+        root = recorded_root.resolve(strict=True)
+        resolved_source = source.resolve(strict=True)
+        if root != scan_root or not resolved_source.is_relative_to(root):
+            raise ArchiveEnqueueError(
+                f"original {item_id} source escapes its recorded payload root"
+            )
+        mode = resolved_source.stat().st_mode
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise ArchiveEnqueueError(
+            f"Delivery {intake_id!r} is missing the file {str(source)!r}."
+        ) from exc
+    if not stat.S_ISREG(mode):
+        raise ArchiveEnqueueError(f"In delivery {intake_id!r}, {str(source)!r} is not a file.")
     return source
 
 
@@ -920,6 +970,7 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
         selected = _held_delivery_selection(session)
         visited: list[str] = []
         refused: list[str] = []
+        refused_ids: list[str] = []
         for identifier in selected:
             prepared = _prepare_held_visit(session, identifier)
             session.info[_PREPARED_VISITS] = {identifier: prepared}
@@ -935,6 +986,8 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
                     prepared.reasons.add("ineligible")
                     session.rollback()
                     continue
+                if prepared.source_error is not None:
+                    raise prepared.source_error
                 session.info[_HELD_CHUNKS] = _HeldChunks(
                     intake=intake,
                     delivery_values=(
@@ -963,6 +1016,7 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
                     else str(exc)
                 )
                 refused.append(f"{identifier!r}: {reason}")
+                refused_ids.append(identifier)
             except Exception as exc:
                 prepared.reasons.add(f"exception: {type(exc).__name__}")
                 session.rollback()
@@ -986,7 +1040,9 @@ def enqueue_held_deliveries(session: Session) -> list[str]:
                         "; ".join(sorted(prepared.reasons)),
                     )
         if refused:
-            raise ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
+            error = ArchiveEnqueueError("refused held deliveries:\n" + "\n".join(refused))
+            error.refused_ids = tuple(refused_ids)
+            raise error
         return visited
     finally:
         _LOGGER.info("held enqueue summary fallback_visits=%d", fallback_visits)

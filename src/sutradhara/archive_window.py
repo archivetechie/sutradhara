@@ -36,7 +36,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_enqueue import enqueue_held_deliveries
+from sutradhara.archive_enqueue import ArchiveEnqueueError, enqueue_held_deliveries
 from sutradhara.archive_sweeper import due_selection
 from sutradhara.backend import factory
 from sutradhara.backend.remanence import TORN_TAIL_MARK
@@ -57,13 +57,14 @@ from sutradhara.jobs.reconcilers.conditions import (
     CONDITION_BLOCKED,
     REASON_MEDIA_SETTLING,
 )
-from sutradhara.media_readiness import is_settling, settling_operation_id
+from sutradhara.media_readiness import is_rollover, is_settling, settling_operation_id
 from sutradhara.rem_archive_cli import operator_words
 from sutradhara.share_probe import is_transient_share_error, probe_share
 
 # The contract's waits, in seconds. They are not site settings.
 SHARE_WAIT_SECONDS = 300
 SHARE_STRIKE_LIMIT = 3
+ROLLOVER_LIMIT = 3
 IDLE_WAIT_SECONDS = 300
 BAY_POLL_SECONDS = 60
 BAY_BUSY_LIMIT_SECONDS = 1800
@@ -161,7 +162,6 @@ _STOP_FOR_CLASS = {
 }
 
 # The daemon's own words (Remanence 0.2.0), matched as fragments.
-_ROLL_FRAGMENT = "terminal finalization is decided, reopen against the pool to roll placement"
 _TOO_LARGE_FRAGMENTS = (
     "object too large for an empty tape:",
     "rejected the Object on a fresh tape",
@@ -294,9 +294,11 @@ class _Night:
     failed: list[dict[str, Any]] = field(default_factory=list)
     strikes: dict[str, _ShareStrike] = field(default_factory=dict)
     settling: dict[str, dt.datetime] = field(default_factory=dict)
+    rollovers: dict[str, int] = field(default_factory=dict)
     released: set[str] = field(default_factory=set)
     share_waits: dict[str, int] = field(default_factory=dict)
     enqueue_errors: list[str] = field(default_factory=list)
+    enqueue_refused: set[str] = field(default_factory=set)
     # Bundles an unrecognised failure took out of both lanes for this window.
     excluded: set[str] = field(default_factory=set)
     # Every bundle selected, tried or repaired: the pools ``last_tape`` reads.
@@ -332,7 +334,7 @@ def classify_failure(kind: str, text: str, *, probe: Callable[[], bool]) -> str:
         or _TORN_PROBE_READ.search(text) is not None
     ):
         return CLASS_TORN_END
-    if _ROLL_FRAGMENT in text:
+    if is_rollover(text):
         return CLASS_ROLLED
     if any(fragment in text for fragment in _TOO_LARGE_FRAGMENTS):
         return CLASS_TOO_LARGE
@@ -423,6 +425,8 @@ def run_window(
     }
     if night.share_waits:
         line["share_waits"] = dict(night.share_waits)
+    if night.enqueue_refused:
+        line["enqueue_refused"] = sorted(night.enqueue_refused)
     _append_line(log_path, line)
     return WindowResult(stop_reason=stop.reason, stop_detail=line["stop_detail"], line=line)
 
@@ -472,7 +476,19 @@ class _Window:
             with session_scope(self.engine) as session:
                 enqueue_held_deliveries(session)
         except Exception as exc:
-            if is_transient_share_error(exc):
+            if isinstance(exc, ArchiveEnqueueError):
+                # Refusal text includes delivery names that can look like OS
+                # errors. Only a linked share fault counts as one.
+                transient = any(
+                    is_transient_share_error(link)
+                    for link in (exc.__cause__, exc.__context__)
+                    if link is not None
+                )
+                if not transient:
+                    self.night.enqueue_refused.update(exc.refused_ids)
+            else:
+                transient = is_transient_share_error(exc)
+            if transient:
                 self._share_wait("enqueue")
                 return None
             # A delivery that cannot be enqueued must not stop batches that are
@@ -751,6 +767,7 @@ class _Window:
                     self.night.flushed.append(bundle_id)
                     self.night.strikes.pop(bundle_id, None)
                     self.night.settling.pop(bundle_id, None)
+                    self.night.rollovers.pop(bundle_id, None)
                     self.night.failing = False
                     continue
                 stop = self._other(bundle_id, _LANE_FLUSH, _KIND_UNVERIFIED, _TEXT_UNVERIFIED)
@@ -777,6 +794,7 @@ class _Window:
             self.night.repaired.append(bundle_id)
             self.night.strikes.pop(bundle_id, None)
             self.night.settling.pop(bundle_id, None)
+            self.night.rollovers.pop(bundle_id, None)
             self.night.failing = False
             return None
         reason, message = self._condition_text(bundle_id)
@@ -819,10 +837,16 @@ class _Window:
             self._share_wait(lane)
             return None
         if failure_class == CLASS_ROLLED:
-            # Remanence is closing the full tape itself; the repair lane writes
-            # this batch again onto the pool's next tape, so it is not excluded.
-            if bundle_id and bundle_id not in self.night.rolled:
+            if not bundle_id:
+                return None
+            if bundle_id not in self.night.rolled:
                 self.night.rolled.append(bundle_id)
+            # Flush and repair share one limit for this window. A roll never
+            # spends a durable repair attempt.
+            rolls = self.night.rollovers.get(bundle_id, 0) + 1
+            self.night.rollovers[bundle_id] = rolls
+            if rolls >= ROLLOVER_LIMIT:
+                return self._other(bundle_id, lane, kind, text, tries=ROLLOVER_LIMIT)
             return None
         if failure_class in _STOP_FOR_CLASS:
             return _Stop(_STOP_FOR_CLASS[failure_class], text)
@@ -941,6 +965,7 @@ class _Window:
         self.night.failed.append(entry)
         self.night.strikes.pop(bundle_id, None)
         self.night.settling.pop(bundle_id, None)
+        self.night.rollovers.pop(bundle_id, None)
         if seen:
             # A further failure of a bundle already skipped is recorded, not counted.
             return None

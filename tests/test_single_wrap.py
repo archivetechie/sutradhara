@@ -490,7 +490,9 @@ def test_t3_refusals_do_not_retry(engine, tmp_path, text, midstream, classificat
     assert store.aborts == 1
     assert not any(m.HasField("chunk") for m in store.messages)
     assert sum(m.HasField("finish") for m in store.messages) == int(midstream)
-    assert result.condition_reason == "transient-backend-failure"
+    assert result.condition_reason == (
+        "tape-rollover" if classification == "rolled" else "transient-backend-failure"
+    )
     assert text in result.condition_message
     with session_scope(engine) as session:
         assert session.get(Bundle, bundle_id).status == "sealed"
