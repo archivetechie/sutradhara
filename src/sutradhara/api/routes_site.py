@@ -28,7 +28,7 @@ def _stop_text(value: str | None) -> str | None:
 @router.get("/api/ui/site")
 def get_site(request: Request) -> dict[str, object]:
     """Show the site's schedule and the last window-wide stop."""
-    require_view(parse_identity(request.headers))
+    identity = require_view(parse_identity(request.headers))
     try:
         timezone = site_zone().key
     except ValueError:
@@ -44,7 +44,9 @@ def get_site(request: Request) -> dict[str, object]:
             "ended_at": iso_utc(line.ended_at),
             "until": iso_utc(line.until) if line.until is not None else None,
             "stop_reason": _stop_text(line.stop_reason),
-            "stop_detail": _stop_text(line.stop_detail),
+            "stop_detail": _stop_text(line.stop_detail)
+            if identity.has_capability("can_admin")
+            else None,
         }
     return {
         "tape_window": {"opens_at": window_opens(), "timezone": timezone, "latest": latest},

@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from sutradhara import site_settings
+from sutradhara.api.console import sanitize_text
 from tests.api.conftest import auth_headers, make_api_app
 
 
@@ -63,13 +64,14 @@ def test_site_latest_window_is_safe_for_viewers(
     monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "Europe/London")
     monkeypatch.setenv("SUTRA_WINDOW_OPENS", "22:15")
     monkeypatch.setenv("SUTRA_TAPE_LOADER_LABEL", "  the night crew  ")
+    detail = "could not read /private/host/file.mov"
     latest = {
         "date": "2026-12-10",
         "started_at": "2026-12-10T22:15:00+00:00",
         "ended_at": "2026-12-11T02:11:00+00:00",
         "until": "2026-12-11T07:30:00+00:00",
         "stop_reason": "load a blank tape",
-        "stop_detail": "could not read /private/host/file.mov",
+        "stop_detail": detail,
         "last_tape": "private identifier",
         "failed": [{"said": "private failure"}],
     }
@@ -88,9 +90,12 @@ def test_site_latest_window_is_safe_for_viewers(
             "ended_at": "2026-12-11T02:11:00+00:00",
             "until": "2026-12-11T07:30:00+00:00",
             "stop_reason": "load a blank tape",
-            "stop_detail": "could not read <path>",
+            "stop_detail": None,
         },
     }
+    admin = client.get("/api/ui/site", headers=auth_headers("admin"))
+    assert admin.status_code == 200
+    assert admin.json()["tape_window"]["latest"]["stop_detail"] == sanitize_text(detail)
 
     monkeypatch.setenv("SUTRA_TAPE_LOADER_LABEL", "   ")
     monkeypatch.setenv("SUTRA_WINDOW_TIMEZONE", "invalid/zone")
@@ -113,19 +118,34 @@ def _window_record(reason: str, detail: str) -> str:
     )
 
 
-def test_viewer_site_redacts_path_with_spaces(
-    api_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mnt/Media Vault/private/cache/file.mov",
+        "/mnt/Media Vault 02/private/x.mov",
+        r"C:\New Media Vault\private\x.mov",
+    ],
+)
+def test_site_stop_detail_requires_admin(
+    api_engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
     log = tmp_path / "window.jsonl"
     monkeypatch.setenv("SUTRA_WINDOW_LOG_PATH", str(log))
-    log.write_text(_window_record("failed", "reading /mnt/Media Vault/private/cache/file.mov"))
+    detail = f"reading {path}"
+    log.write_text(_window_record("failed", detail))
     client = TestClient(make_api_app(api_engine))
 
     response = client.get("/api/ui/site", headers=auth_headers("viewer"))
     assert response.status_code == 200
     for part in ("Vault", "private", "cache"):
         assert part not in response.text
-    assert response.json()["tape_window"]["latest"]["stop_detail"] == "reading <path>"
+    latest = response.json()["tape_window"]["latest"]
+    assert latest["stop_reason"] == "failed"
+    assert latest["stop_detail"] is None
+
+    admin = client.get("/api/ui/site", headers=auth_headers("admin"))
+    assert admin.status_code == 200
+    assert admin.json()["tape_window"]["latest"] == {**latest, "stop_detail": sanitize_text(detail)}
 
 
 def test_viewer_site_keeps_latest_window_with_escaped_surrogate(
@@ -143,7 +163,11 @@ def test_viewer_site_keeps_latest_window_with_escaped_surrogate(
     assert response.status_code == 200
     latest = response.json()["tape_window"]["latest"]
     assert latest["stop_reason"] == "failed"
-    assert latest["stop_detail"] == "?"
+    assert latest["stop_detail"] is None
+
+    admin = client.get("/api/ui/site", headers=auth_headers("admin"))
+    assert admin.status_code == 200
+    assert admin.json()["tape_window"]["latest"] == {**latest, "stop_detail": "?"}
 
 
 def test_preview_tools_checked_on_each_request_even_without_host_figures(

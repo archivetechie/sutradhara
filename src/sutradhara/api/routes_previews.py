@@ -190,12 +190,13 @@ def _cursor(intake_id: str, video: bool, item: IngestItem) -> str:
 
 
 def _blocked_previews(
-    session: Session, items: list[IngestItem]
+    session: Session, items: list[IngestItem], identity: Identity
 ) -> dict[int, tuple[str, str | None]]:
     """Fetch only blocked transcodes on this page. Other states can hold private notes."""
     keys = {make_target_key(item.id, "transcode"): item.id for item in items}
     if not keys:
         return {}
+    is_admin = identity.has_capability("can_admin")
     condition = ReconciliationCondition
     rows = session.execute(
         select(condition.target_key, condition.reason, condition.message).where(
@@ -207,7 +208,7 @@ def _blocked_previews(
     return {
         keys[key]: (
             _PREVIEW_REASONS.get(reason or "", "blocked"),
-            sanitize_text(message) if message is not None else None,
+            sanitize_text(message) if is_admin and message is not None else None,
         )
         for key, reason, message in rows
     }
@@ -306,7 +307,7 @@ def get_items(request: Request, intake_id: str) -> JSONResponse:
             _cursor(intake_id, video, matches[limit - 1]) if len(matches) > limit else None
         )
         page = matches[:limit]
-        blocked = _blocked_previews(session, page)
+        blocked = _blocked_previews(session, page, identity)
         payload = [
             _item_payload(
                 session,

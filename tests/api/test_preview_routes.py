@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from starlette.requests import ClientDisconnect
 
 from sutradhara.api import routes_previews as routes
+from sutradhara.api.console import sanitize_text
 from sutradhara.catalog.models import AssetDerivation, IngestItem
 from sutradhara.catalog.types import IngestDisposition, IntakeStatus, RetentionState
 from sutradhara.jobs.models import ReconciliationCondition
@@ -69,8 +70,12 @@ def _error(response: Any, status: int, code: str, detail: str) -> None:
     assert response.headers["cache-control"] == "private, no-store"
 
 
-def _page(client: TestClient, intake: str = "delivery", **params: Any) -> dict[str, Any]:
-    response = client.get(f"/api/ui/intakes/{intake}/items", params=params, headers=VIEW)
+def _page(
+    client: TestClient, intake: str = "delivery", *, role: str = "viewer", **params: Any
+) -> dict[str, Any]:
+    response = client.get(
+        f"/api/ui/intakes/{intake}/items", params=params, headers=auth_headers(role)
+    )
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "private, no-store"
     return response.json()
@@ -1637,8 +1642,9 @@ def test_cam_t9_camera_proxy_reason_and_facts(
         assert "rule" not in rows[str(proxies[name])]["preview"]
 
 
+@pytest.mark.parametrize("role", ["viewer", "admin"])
 def test_items_only_explain_blocked_preview_transcodes(
-    api_engine: Engine, client: TestClient, cache_root: Path
+    api_engine: Engine, client: TestClient, cache_root: Path, role: str
 ) -> None:
     cases = {
         "damage": "stderr-pattern:damage",
@@ -1683,7 +1689,7 @@ def test_items_only_explain_blocked_preview_transcodes(
         _preview(ready, cache_root)
         session.commit()
 
-    page = _page(client)
+    page = _page(client, role=role)
     assert "/private" not in str(page)
     assert private not in str(page)
     previews = {row["virtual_path"]: row["preview"] for row in page["items"]}
@@ -1691,7 +1697,9 @@ def test_items_only_explain_blocked_preview_transcodes(
         assert previews[f"{name}.mov"] == {
             "status": "unavailable",
             "reason": name,
-            "message": None if name == "blocked" else f"{name} reading <path>",
+            "message": sanitize_text(f"{name} reading /private/cache/file.mov")
+            if role == "admin" and name != "blocked"
+            else None,
             "url": None,
         }
     for name in ("suppressed", "backoff", "satisfied", "index", "other"):
@@ -1707,7 +1715,16 @@ def test_items_only_explain_blocked_preview_transcodes(
     assert previews["ready.mov"]["message"] is None
 
 
-def test_viewer_preview_redacts_path_with_spaces(api_engine: Engine, client: TestClient) -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mnt/Media Vault/private/cache/file.mov",
+        "/mnt/Media Vault 02/private/x.mov",
+        r"C:\New Media Vault\private\x.mov",
+    ],
+)
+def test_preview_message_requires_admin(api_engine: Engine, client: TestClient, path: str) -> None:
+    message = f"damage reading {path}"
     with Session(api_engine) as session:
         intake = _intake(session, "delivery")
         item = _add_item(session, intake, "clip.mov", 2_000_000)
@@ -1718,7 +1735,7 @@ def test_viewer_preview_redacts_path_with_spaces(api_engine: Engine, client: Tes
                 observed_state="missing",
                 condition="blocked",
                 reason="stderr-pattern:damage",
-                message="damage reading /mnt/Media Vault/private/cache/file.mov",
+                message=message,
             )
         )
         session.commit()
@@ -1727,4 +1744,9 @@ def test_viewer_preview_redacts_path_with_spaces(api_engine: Engine, client: Tes
     assert response.status_code == 200
     for part in ("Vault", "private", "cache"):
         assert part not in response.text
-    assert response.json()["items"][0]["preview"]["message"] == "damage reading <path>"
+    preview = response.json()["items"][0]["preview"]
+    assert preview["reason"] == "damage"
+    assert preview["message"] is None
+
+    admin_preview = _page(client, role="admin")["items"][0]["preview"]
+    assert admin_preview == {**preview, "message": sanitize_text(message)}
