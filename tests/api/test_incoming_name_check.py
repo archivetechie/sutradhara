@@ -40,6 +40,7 @@ NAME_TAKEN = {
     "next_action": "",
     "problems": [],
     "problem_count": 0,
+    "problem_reasons": [],
 }
 
 

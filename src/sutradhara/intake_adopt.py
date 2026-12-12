@@ -83,11 +83,43 @@ class AdoptionRefused(ValueError):
     """Admission refused; the source was not moved (idle A wrappers may be swept)."""
 
     def __init__(
-        self, message: str, *, code: str = "refused", problems: tuple[str, ...] = ()
+        self,
+        message: str,
+        *,
+        code: str = "refused",
+        problems: tuple[str, ...] = (),
+        problem_reasons: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.problems = problems
+        self.problem_reasons = problem_reasons if problem_reasons is not None else {}
+
+
+_PUBLIC_PROBLEM_CLAUSES = {
+    "unsupported symlink": "it is a link or alias, which the archive does not receive",
+    "unsupported special": "it is a special file, which the archive does not receive",
+    "source contains no regular file": "the folder holds no files",
+    "top-level data is reserved": "a top-level item may not be named data",
+    "line boundary, control or non-UTF-8 path": "its name has a line break, a control character or a character the archive cannot store",
+    "eventual payload-root is not UTF-8/control-safe": "the archive's receiving folder has a name the archive cannot store; ask the archive administrator",
+    "canonical name changes": "its name would change when stored",
+    "canonical path collision": "its name clashes with another item's once stored",
+    "native package root": "its name marks it as an app or media library package, which the archive does not receive from a shared folder",
+    "native package directory": "its name marks it as an app or media library package, which the archive does not receive from a shared folder",
+    "nested different-device directory": "it is another drive or volume mounted inside the folder",
+}
+
+
+def _public_problem_clause(reason: str) -> str | None:
+    """Map private inventory diagnostics to fixed public clauses, never exception text."""
+    if reason.startswith(("traversal error: ", "stat error: ")):
+        return "the archive could not read it"
+    if reason.startswith("read-only open denied: "):
+        return "the archive could not open it for reading"
+    if reason.startswith("name rejected by registration: "):
+        return "the archive cannot receive its name"
+    return _PUBLIC_PROBLEM_CLAUSES.get(reason)
 
 
 class AdoptionFailed(RuntimeError):
@@ -811,6 +843,8 @@ def _inventory(
     pending = [source]
     source_device = _device(source)
     regular_count = 0
+    traversal_complete = True
+    saw_non_directory = False
 
     def bad(path: str, reason: str) -> None:
         errors.setdefault(path, set()).add(reason)
@@ -829,8 +863,10 @@ def _inventory(
                     for entry in scan:
                         entries.append(entry)
                 except OSError as exc:
+                    traversal_complete = False
                     bad(relative_dir, f"traversal error: {exc}")
         except OSError as exc:
+            traversal_complete = False
             bad(relative_dir, f"traversal error: {exc}")
             continue
         for entry in sorted(entries, key=lambda entry: entry.name):
@@ -857,15 +893,19 @@ def _inventory(
             try:
                 found = _lstat(path)
             except OSError as exc:
+                traversal_complete = False
                 bad(relative, f"stat error: {exc}")
                 continue
             kind = _kind(found)
+            if kind != "directory":
+                saw_non_directory = True
             names[relative] = (components, display, kind != "directory")
             rows.append((relative, kind, found.st_size, found.st_mtime_ns))
             if kind == "directory":
                 if _is_package_boundary(relative):
                     bad(relative, "native package directory")
                 if _device(path) != source_device:
+                    traversal_complete = False
                     bad(relative, "nested different-device directory")
                 else:
                     pending.append(path)
@@ -874,19 +914,26 @@ def _inventory(
                 if open_probe:
                     try:
                         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                        os.close(descriptor)
                     except OSError as exc:
                         bad(relative, f"read-only open denied: {exc}")
+                    else:
+                        try:
+                            os.close(descriptor)
+                        except OSError as exc:
+                            bad(relative, f"read-only close failed: {exc}")
             else:
                 bad(relative, f"unsupported {kind}")
     for paths in keys.values():
-        if len(paths) > 1:
+        if len(set(paths)) > 1:
             for member in paths:
                 bad(member, "canonical path collision")
+        elif len(paths) > 1:
+            bad(paths[0], "repeated raw relative path")
     if not regular_count:
         bad(".", "source contains no regular file")
     shared_lines: list[str] = []
     shared_paths: set[str] = set()
+    name_reasons: dict[str, str] = {}
     ordered_names = sorted(names)
     try:
         _check_receivable_names(names[name] for name in ordered_names)
@@ -900,8 +947,10 @@ def _inventory(
         line = next(remaining, None)
         for name in reversed(ordered_names):
             display_path = _printable_name("/".join(names[name][1]))
-            if line is not None and line.startswith(f'cannot receive "{display_path}": '):
+            prefix = f'cannot receive "{display_path}": '
+            if line is not None and line.startswith(prefix):
                 shared_paths.add(name)
+                name_reasons[name] = line[len(prefix) :]
                 line = next(remaining, None)
     if errors or shared_lines:
         other_names = sorted(errors)
@@ -909,6 +958,19 @@ def _inventory(
             f"{name!r}: {'; '.join(sorted(errors[name]))}" for name in other_names[:50]
         ]
         lines.append(f"{max(0, len(other_names) - 50)} additional offending paths")
+        problem_reasons: dict[str, str] = {}
+        for name in sorted(set(errors) | shared_paths):
+            clauses = [name_reasons[name]] if name in name_reasons else []
+            for raw_reason in sorted(errors.get(name, ())):
+                if raw_reason == "source contains no regular file" and (
+                    not traversal_complete or saw_non_directory
+                ):
+                    continue
+                clause = _public_problem_clause(raw_reason)
+                if clause is not None and clause not in clauses:
+                    clauses.append(clause)
+            if clauses:
+                problem_reasons[name] = "; ".join(clauses)
         raise AdoptionRefused(
             "\n".join(lines),
             code=(
@@ -917,6 +979,7 @@ def _inventory(
                 else "folder_contents"
             ),
             problems=tuple(sorted(set(errors) | shared_paths)),
+            problem_reasons=problem_reasons,
         )
     return tuple(sorted(rows))
 

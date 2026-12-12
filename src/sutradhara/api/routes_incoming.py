@@ -19,7 +19,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
@@ -100,7 +100,11 @@ def _error(status: int, code: str, detail: str) -> NoReturn:
 
 
 def _refusal(
-    code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
+    code: str,
+    *,
+    problems: tuple[str, ...] = (),
+    settle_seconds: int = 0,
+    problem_reasons: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     if code not in _REFUSALS:
         code = "refused"
@@ -115,6 +119,7 @@ def _refusal(
             for key in keys[:50]
         ],
         "problem_count": len(keys),
+        "problem_reasons": [(problem_reasons or {}).get(key) for key in keys[:50]],
     }
 
 
@@ -212,6 +217,15 @@ class _SettleStore:
                 and entry.first_seen is not None
                 and (now - entry.first_seen).total_seconds() >= seconds
             )
+
+
+def _settle_first_seen(
+    store: _SettleStore, root: Path, folder_id: str, revision: str
+) -> dt.datetime | None:
+    """Return when the selected revision was first seen, if it is still current."""
+    with store.lock:
+        entry = store.entries.get((root, folder_id))
+        return entry.first_seen if entry is not None and entry.revision == revision else None
 
 
 class _IncomingState:
@@ -415,6 +429,7 @@ class _Resolved:
     ready: bool = False
     hidden: bool = False
     observed_at: dt.datetime | None = None
+    problem_reasons: dict[str, str] = field(default_factory=dict)
 
 
 def _vanished(child: Path) -> bool:
@@ -621,7 +636,9 @@ def _inspect_child(
         if _vanished(child):
             return _Resolved(code="folder_missing", hidden=True)
         if isinstance(exc, adopt.AdoptionRefused):
-            return _Resolved(code=exc.code, problems=exc.problems)
+            return _Resolved(
+                code=exc.code, problems=exc.problems, problem_reasons=exc.problem_reasons
+            )
         return _Resolved(code="unreadable" if isinstance(exc, OSError) else "refused")
 
 
@@ -670,6 +687,7 @@ def _folder(config: _Configuration, segments: tuple[str, ...], result: _Resolved
         else _refusal(
             result.code or "still_being_written",
             problems=result.problems,
+            problem_reasons=result.problem_reasons,
             settle_seconds=config.settle_seconds,
         ),
     }
@@ -1204,9 +1222,18 @@ class _ReceiveRequest(BaseModel):
 
 
 def _post_refusal(
-    code: str, *, problems: tuple[str, ...] = (), settle_seconds: int = 0
+    code: str,
+    *,
+    problems: tuple[str, ...] = (),
+    settle_seconds: int = 0,
+    problem_reasons: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return {"status": "refused", **_refusal(code, problems=problems, settle_seconds=settle_seconds)}
+    return {
+        "status": "refused",
+        **_refusal(
+            code, problems=problems, settle_seconds=settle_seconds, problem_reasons=problem_reasons
+        ),
+    }
 
 
 def _receive_worker(
@@ -1252,7 +1279,11 @@ def _receive_worker(
         with _read_engine(app_engine) as engine:
             result = _find(config, segments, operator, name, engine, state.settle)
             if result.inspection is None:
-                return _post_refusal(result.code or "refused", problems=result.problems)
+                return _post_refusal(
+                    result.code or "refused",
+                    problems=result.problems,
+                    problem_reasons=result.problem_reasons,
+                )
             if result.inspection.revision != body.revision:
                 return _post_refusal("folder_changed")
             if not result.ready:
@@ -1286,7 +1317,9 @@ def _receive_worker(
                     state.settle.refused(
                         config.incoming, body.folder_id, number, exc.code, known=True
                     )
-                    return _post_refusal(exc.code, problems=exc.problems)
+                    return _post_refusal(
+                        exc.code, problems=exc.problems, problem_reasons=exc.problem_reasons
+                    )
                 except adopt.AdoptionFailed:
                     LOG.exception("Incoming adoption failed")
                     state.settle.refused(

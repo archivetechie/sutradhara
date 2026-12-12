@@ -683,6 +683,11 @@ def test_row144_incoming_http_admission(client, site, monkeypatch):
         **short_refusal("folder_contents", site.source.name),
         "problems": [r"back\slash.bin", r"bad_\xff.bin", "control_\x01.bin"],
         "problem_count": 3,
+        "problem_reasons": [
+            r'the name "back\\slash.bin" contains "\", which Windows does not allow in a name; the archive cannot receive its name',
+            r'the name "bad_\xff.bin" is not valid UTF-8; its name has a line break, a control character or a character the archive cannot store; the archive cannot receive its name',
+            r'the name "control_\x01.bin" contains a control character, which Windows does not allow in a name; its name has a line break, a control character or a character the archive cannot store; the archive cannot receive its name',
+        ],
     }
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before
@@ -1151,7 +1156,11 @@ def test_row144_incoming_fifty_name_display_full_count(client, site):
     for name in reversed(names):
         (site.source / name).write_bytes(b"refused")
     before = _snapshot(site.source), _snapshot(site.landing)
-    expected = incoming._refusal("folder_contents", problems=names)
+    reasons = {
+        name: f'the name "{name}" contains "?", which Windows does not allow in a name'
+        for name in names
+    }
+    expected = incoming._refusal("folder_contents", problems=names, problem_reasons=reasons)
     listing = client.get(LIST)
     assert listing.status_code == 200
     listed = next(row for row in listing.json()["folders"] if row["id"] == site.source.name)
@@ -1178,6 +1187,7 @@ def test_row144_incoming_fifty_name_display_full_count(client, site):
         **short_refusal("folder_contents", site.source.name),
         "problems": expected["problems"],
         "problem_count": expected["problem_count"],
+        "problem_reasons": [reasons[name] for name in names[:50]],
     }
     assert str(site.base) not in response.text
     assert (_snapshot(site.source), _snapshot(site.landing)) == before

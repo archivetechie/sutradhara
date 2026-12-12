@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -285,6 +286,38 @@ def test_adopt_member_refusals(adopt_site, monkeypatch, case, native):
     _assert_refused(site, contains=cause)
 
 
+def test_adopt_duplicate_directory_entry_has_no_collision_clause(adopt_site, monkeypatch):
+    site = adopt_site
+    real_scandir = os.scandir
+
+    def repeat_file(scan):
+        for entry in scan:
+            yield entry
+            if entry.name == "clip.mov":
+                yield entry
+
+    @contextmanager
+    def scandir(path):
+        with real_scandir(path) as scan:
+            yield repeat_file(scan) if path == site.source else scan
+
+    monkeypatch.setattr(adopt.os, "scandir", scandir)
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    refused = caught.value
+    assert refused.code == "folder_contents"
+    assert refused.problems == ("clip.mov",)
+    assert "its name clashes with another item's once stored" not in refused.problem_reasons.get(
+        "clip.mov", ""
+    )
+    assert refused.problem_reasons == {}
+    assert "'clip.mov': repeated raw relative path" in str(refused)
+    assert "canonical path collision" not in str(refused)
+    assert (site.source / "clip.mov").read_bytes() == b"original bytes"
+    assert list(site.landing.iterdir()) == []
+    assert _catalog_rows(site)["intake"] == []
+
+
 @pytest.mark.parametrize(
     "root", ["share_root", "landing_root", "restored_root", "previews_root", "team"]
 )
@@ -408,6 +441,38 @@ def test_adopt_collects_access_errors(adopt_site, monkeypatch, failure):
     assert "bad\\u2028path" in str(caught.value)
     assert list(site.landing.iterdir()) == []
     assert _catalog_rows(site)["intake"] == []
+
+
+def _fail_read_only_close(monkeypatch, path):
+    """Close real probe descriptors before reporting a failure, without leaking them."""
+    real_open, real_close = os.open, os.close
+    descriptors = set()
+    failures = []
+
+    def opened(candidate, *args, **kwargs):
+        descriptor = real_open(candidate, *args, **kwargs)
+        if candidate == path:
+            descriptors.add(descriptor)
+        return descriptor
+
+    def closed(descriptor):
+        real_close(descriptor)
+        if descriptor in descriptors:
+            descriptors.remove(descriptor)
+            failures.append(descriptor)
+            raise OSError(errno.EIO, "secret error", str(path))
+
+    monkeypatch.setattr(adopt.os, "open", opened)
+    monkeypatch.setattr(adopt.os, "close", closed)
+    return failures
+
+
+def test_adopt_close_failure_has_its_own_private_reason(adopt_site, monkeypatch):
+    path = adopt_site.source / "clip.mov"
+    failures = _fail_read_only_close(monkeypatch, path)
+    message = _assert_refused(adopt_site, contains="'clip.mov': read-only close failed: ")
+    assert failures
+    assert "read-only open denied" not in message
 
 
 @pytest.mark.parametrize("count", [49, 50, 53])
