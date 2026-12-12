@@ -41,7 +41,15 @@ UNCONFIRMED = "The share did not confirm the save of {file}. Check the file at {
 
 
 def _admit(client: TestClient, selections: list[dict[str, Any]]) -> str:
-    response = client.post("/api/ui/backup-restores", json={"selections": selections})
+    """Admit what Find hands out: each choice carries Find's catalogue identity (and a file its token)."""
+    page = find._page_of(client)
+    current = [
+        next(find._hit_file(hit) for hit in page["items"] if hit["item_id"] == selection["item_id"])
+        if selection["kind"] == "file"
+        else find._scope_choice(page, selection["intake_id"], selection.get("path"))
+        for selection in selections
+    ]
+    response = client.post("/api/ui/backup-restores", json={"selections": current})
     assert response.status_code == 201, response.text
     return str(response.json()["request_id"])
 
