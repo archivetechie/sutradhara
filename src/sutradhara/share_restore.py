@@ -416,8 +416,18 @@ def restore_to_share(
     try:
         checked_destination(final, root=bound_root)
         final.parent.mkdir(parents=True, exist_ok=True)
-        fd, raw = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=final.parent)
-        temporary = Path(raw)
+        for _ in range(2):
+            fd, raw = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=final.parent)
+            temporary = Path(raw)
+            if temporary != final:
+                break
+            # A requested dotfile can itself be the name mkstemp just created.
+            os.close(fd)
+            collision = temporary
+            temporary = None
+            collision.unlink()
+        else:
+            raise ShareRestoreError(DESTINATION_FAILED)
         output = os.fdopen(fd, "wb")
         try:
             _copy_staged(staged, output, result.asset_hash, result.size_bytes)

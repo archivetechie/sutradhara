@@ -5,7 +5,8 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -196,7 +197,9 @@ def test_publish(archive: Archive, monkeypatch: pytest.MonkeyPatch, case: str) -
     assert injections == ([case] if case in {"flip", "truncate", "dirsync", "second"} else [])
 
 
-def _restore_explicit(archive: Archive, destination: Path) -> None:
+def _restore_explicit(
+    archive: Archive, destination: Path, *, before_publish: Callable[[], None] | None = None
+) -> None:
     """Use the CLI form of the publisher, with its own staging directory."""
     _, engine, digest, _, _ = archive
     with session_scope(engine) as session:
@@ -205,6 +208,7 @@ def _restore_explicit(archive: Archive, destination: Path) -> None:
             asset_hash=digest,
             artifactclass="s-masters",
             destination=destination,
+            before_publish=before_publish,
             backends=share.restore_backends(session, "s-masters"),
         )
 
@@ -526,3 +530,35 @@ def test_d3_later_cleanup(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> 
         error=share.STOPPED,
     )
     assert injected == ["close"]
+
+
+def test_d4_temporary_never_final(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> None:
+    final = archive[-1] / ".restore-abcdefgh.tmp"
+
+    def force_collision() -> None:
+        # Start the sequence after staging has drawn its own temporary names.
+        local.setattr(tempfile, "_name_sequence", iter(("abcdefgh", "ijklmnop")))
+
+    failure = OSError(errno.EIO, "copy failed after a partial write")
+
+    def fail_copy(staged: Path, output: BinaryIO, digest: bytes, size: int) -> None:
+        assert staged.read_bytes() == DATA
+        output.write(DATA[:3])
+        _fail_temporary_unlink(local, errno.ENOSPC)
+        raise failure
+
+    with monkeypatch.context() as local:
+        local.setattr(share, "_copy_staged", fail_copy)
+        with pytest.raises(share.ShareRestoreError) as caught:
+            _restore_explicit(archive, final, before_publish=force_collision)
+        assert caught.value.__cause__ is failure
+        assert not final.exists()
+        leftover = final.with_name(".restore-ijklmnop.tmp")
+        assert leftover.read_bytes() == DATA[:3]
+    leftover.unlink()
+
+    with monkeypatch.context() as local:
+        _restore_explicit(archive, final, before_publish=force_collision)
+    assert final.read_bytes() == DATA
+    assert list(final.parent.iterdir()) == [final]
+    assert list(share.staging_root().iterdir()) == []
