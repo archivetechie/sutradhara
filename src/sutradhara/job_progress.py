@@ -405,7 +405,7 @@ def sample_write_progress(
             return WriteProgress(index, count, None, None, None, readback)
         # Do not join partial or malformed data to a live session.
         _timestamp(data["sampled_at"])
-        if index is None or not isinstance(data["library_serial"], str):
+        if not isinstance(data["library_serial"], str):
             return None
         uuid = data["drive_uuid"]
         if uuid is not None and (

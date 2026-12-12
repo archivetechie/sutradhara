@@ -90,7 +90,7 @@ def test_repair_finishing_before_rename(tmp_path, monkeypatch):
 
 
 def test_progress_rejects_symlinks_and_ambiguous_jobs(live_root):
-    alias = live_root.parent / "sutradhara-bundle-b2-alias"
+    alias = live_root.parent / "sutradhara-bundle-b2-alias123"
     alias.symlink_to(live_root)
     assert progress.find_live_work_dir("b2") is None
     assert progress.find_live_work_dir("../b1") is None
@@ -379,6 +379,23 @@ def test_readback_outside_basis_has_no_index(live_root):
         assert data["pool_id"] == "new"
         assert data["copy_index"] is None
         assert progress.sample_write_progress(live_root, None) == progress.WriteProgress(
+            None, 2, None, None, None, data["readback_started_at"]
+        )
+
+
+def test_write_and_readback_outside_basis_have_no_index(live_root):
+    library = _Library()
+    with progress.bind_copy_progress(live_root, "new", ["p1", "p2"]):
+        progress.record_write_open(library, b"session")
+        library.drive.lifetime_write_bytes = 55
+        status = progress.live_drive_status(library)
+        write = progress.sample_write_progress(live_root, status)
+        progress.mark_readback_started()
+        readback = progress.sample_write_progress(live_root, None)
+        data = json.loads((live_root / ".write-progress.json").read_text())
+        assert data["baseline_write_bytes"] == 10
+        assert write == progress.WriteProgress(None, 2, 45, 0, status.sampled_at, None)
+        assert readback == progress.WriteProgress(
             None, 2, None, None, None, data["readback_started_at"]
         )
 
