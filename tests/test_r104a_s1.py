@@ -46,6 +46,7 @@ R1 = "no-recorded-creation-time"
 WRONG = "handover-identity:EXDEV"
 FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _link = os.readlink
+_share_mount = getattr(fs, "share_mount", None)
 
 
 def _path(fd: int) -> Path:
@@ -168,6 +169,7 @@ def _stored(
     flat: bool = False,
     variant: str = "valid",
     identifier: str = "delivery",
+    destination_name: str | None = None,
     completed: bool = False,
     released: bool = True,
 ) -> Path:
@@ -175,6 +177,8 @@ def _stored(
     moves._deliver(site, identifier, released=released)
     source = _source(site, identifier)
     destination = site.team / identifier if flat else _dest(site, identifier)
+    if destination_name is not None:
+        destination = destination.with_name(destination_name)
     paths = {"source_path": str(source), "destination_path": str(destination)}
     detail: dict[str, Any] = {
         **paths,
@@ -660,6 +664,137 @@ def test_reader_failure_holds(site: Site, server: _Server, number: int) -> None:
             ("staging_purge_held", {"reasons": list(result.reasons)}),
         ]
     assert server.calls == [_source(site)]
+    _intact(site)
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize(
+    ("name", "number"),
+    [("Camera (os error 5)", errno.EACCES), ("Camera", errno.EACCES), ("Camera", errno.EIO)],
+)
+def test_batch_reader_error(
+    site: Site,
+    server: _Server,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    number: int,
+    *,
+    flag: bool,
+) -> None:
+    server.flag(flag)
+    occupied = _stored(site, destination_name=name)
+    occupied.mkdir(parents=True)
+    occupant = occupied.lstat()
+    before = moves._events(site)
+    moves._deliver(site, "second")
+    real_open = os.open
+    denied: list[Path] = []
+
+    def fail_open(path: Any, flags: int, *args: Any, **kw: Any) -> int:
+        if Path(path) == occupied:
+            assert flags == FLAGS
+            denied.append(occupied)
+            raise OSError(number, "open failed", str(path))
+        return real_open(path, flags, *args, **kw)
+
+    monkeypatch.setattr(os, "open", fail_open)
+    with Session(site.engine) as session:
+        batch = r.handover_staging_batch(session, actor="ops")
+    assert denied == [occupied]
+    assert os.path.samestat(occupied.lstat(), occupant)
+    _intact(site)
+    if number == errno.EIO:
+        assert batch.share_fault == "delivery"
+        assert batch.results == ()
+        assert moves._events(site) == before
+        assert moves._events(site, "second") == []
+        assert (_source(site, "second") / "clip.mov").read_bytes() == b"second"
+        return
+    assert batch.share_fault is None
+    reason = "handover-identity:EACCES"
+    destination = _dest(site, "second")
+    assert batch.results == (
+        r.HandoverResult("delivery", False, None, reason, (reason,)),
+        r.HandoverResult("second", True, str(destination), "handed-over"),
+    )
+    assert moves._events(site) == [*before, ("staging_purge_held", {"reasons": [reason]})]
+    assert moves._actions(site, "second") == ["handover_attempted", "staging_handed_over"]
+    assert moves._state(site, "second") == RetentionState.HANDED_OVER
+    assert moves._receipt(site, "second")["destination_path"] == str(destination)
+    assert not _source(site, "second").exists()
+    assert (destination / "clip.mov").read_bytes() == b"second"
+
+
+@pytest.mark.parametrize(
+    ("native", "hold"),
+    [(True, "handover-date-folder:EXDEV"), (False, "handover-destination:date-folder")],
+)
+def test_date_folder_exdev(
+    site: Site, monkeypatch: pytest.MonkeyPatch, hold: str, *, native: bool
+) -> None:
+    moves._deliver(site)
+    folder = site.team / DAY
+    folder.mkdir()
+    lstat = os.lstat
+
+    def lookup(path: Any, *args: Any, **kw: Any) -> os.stat_result:
+        if Path(path) != folder:
+            return lstat(path, *args, **kw)
+        if native:
+            raise OSError(errno.EXDEV, "lstat failed", str(path))
+        fields = list(lstat(path, *args, **kw))
+        fields[stat.ST_DEV] += 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "lstat", lookup)
+    assert moves._handover(site).reasons == (hold,)
+    assert moves._actions(site) == ["staging_purge_held"]
+    assert not list(folder.iterdir())
+    _intact(site)
+
+
+@pytest.mark.parametrize(
+    ("role", "hold"),
+    [("held", "staging-path:EXDEV"), ("team", "handover-destination:team-root"), ("drift", WRONG)],
+)
+def test_reservation_root_exdev(
+    site: Site, server: _Server, monkeypatch: pytest.MonkeyPatch, role: str, hold: str
+) -> None:
+    moves._deliver(site)
+    target = site.team if role == "team" else _source(site).parent
+    locks = moves._before_lock(monkeypatch, {})
+    choose = r._handover_destination
+    failures: list[Path] = []
+
+    def statfs(name: str) -> int:
+        if Path(name) == target and role != "drift":
+            failures.append(target)
+            raise OSError(errno.EXDEV, "statfs failed", name)
+        return moves.CIFS_MAGIC
+
+    def fstatfs(fd: int) -> int:
+        if _path(fd) == target and role == "drift":
+            failures.append(target)
+            return moves.TMPFS_MAGIC
+        return moves.CIFS_MAGIC
+
+    def select(*args: Any, **kw: Any) -> tuple[Path | None, str | None]:
+        chosen = choose(*args, **kw)
+        if locks == [1]:
+            assert chosen == (_dest(site), None)
+            # Exercise the production statfs path for the trailing reread.
+            monkeypatch.setattr(fs, "share_mount", _share_mount)
+            monkeypatch.setattr(fs, "_statfs_magic", statfs)
+            monkeypatch.setattr(fs, "_fstatfs_magic", fstatfs)
+        return chosen
+
+    monkeypatch.setattr(r, "_handover_destination", select)
+    result = moves._handover(site)
+    assert failures == [target]
+    assert result.reasons == (hold,)
+    assert locks == [1]
+    assert moves._actions(site) == ["staging_purge_held"]
+    assert not _dest(site).exists()
     _intact(site)
 
 

@@ -19,11 +19,13 @@ import re
 import stat
 import struct
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, ParamSpec, TypeVar
 
 from sutradhara.site_zone import site_zone
+from sutradhara_receive.transient import TRANSIENT_SHARE_ERRNOS, ShareTransientError
 
 # /usr/include/linux/magic.h
 CIFS_MAGICS = frozenset({0xFF534D42, 0xFE534D42})
@@ -179,10 +181,51 @@ def _names_its_date(name: str) -> bool:
     return _render_date(tokens, day) == name
 
 
+class _MountMismatch(OSError):
+    """Observed mount facts disagree. A native EXDEV is a lookup error instead."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(errno.EXDEV, message)
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+def _transient_cause(error: BaseException) -> ShareTransientError | None:
+    """Preserve genuine share faults without testing paths or native messages as text."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        exc = pending.pop()
+        if id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, ShareTransientError) or (
+            isinstance(exc, OSError) and exc.errno in TRANSIENT_SHARE_ERRNOS
+        ):
+            return ShareTransientError("transient directory read failure")
+        for link in (exc.__cause__, exc.__context__):
+            if link is not None:
+                pending.append(link)
+    return None
+
+
+def _read(call: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Keep filesystem names out of the share classifier, including both exception links."""
+    try:
+        return call(*args, **kwargs)
+    except (OSError, ShareTransientError) as exc:
+        number = exc.errno if isinstance(exc, OSError) else None
+        cause = _transient_cause(exc)
+    # Raising inside the handler would expose the original via __context__ even from None.
+    raise OSError(number, "directory read failed") from cause
+
+
 def share_mount(path: Path | str) -> ShareMount:
     """The filesystem and device, independent of mount options."""
     name = os.fspath(path)
-    return ShareMount(_statfs_magic(name), os.stat(name).st_dev)
+    return ShareMount(_read(_statfs_magic, name), _read(os.stat, name).st_dev)
 
 
 def share_identity(path: Path | str) -> ShareIdentity:
@@ -197,8 +240,8 @@ def share_identity(path: Path | str) -> ShareIdentity:
 
 
 def _mount_id(fd: int) -> int:
-    with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
-        ids = [line for line in info if line.startswith(b"mnt_id:")]
+    info = _read(Path(f"/proc/self/fdinfo/{fd}").read_bytes)
+    ids = [line for line in info.split(b"\n") if line.startswith(b"mnt_id:")]
     match = re.fullmatch(rb"mnt_id:\s+([0-9]{1,20})\s*", ids[0]) if len(ids) == 1 else None
     if match is None:
         raise OSError(errno.EPROTO, "missing or ambiguous mount ID")
@@ -212,22 +255,22 @@ def _fstatfs_magic(fd: int) -> int:
     buffer = ctypes.create_string_buffer(_STATFS_BUFFER_BYTES)
     if fstatfs(fd, buffer) != 0:
         number = ctypes.get_errno()
-        raise OSError(number, os.strerror(number))
+        raise OSError(number, "cannot read directory filesystem")
     return ctypes.c_long.from_buffer(buffer).value & 0xFFFFFFFF
 
 
 def _check_path(fd: int, expected: str) -> None:
-    if os.readlink(f"/proc/self/fd/{fd}") != expected:
+    if _read(os.readlink, f"/proc/self/fd/{fd}") != expected:
         raise OSError(errno.EPROTO, "directory path changed")
 
 
 def _check_cifs_fd(fd: int, device: int, mount_id: int) -> None:
     if (
         _fstatfs_magic(fd) not in CIFS_MAGICS
-        or os.fstat(fd).st_dev != device
+        or _read(os.fstat, fd).st_dev != device
         or _mount_id(fd) != mount_id
     ):
-        raise OSError(errno.EXDEV, "directory is outside the admitted mount")
+        raise _MountMismatch("directory is outside the admitted mount")
 
 
 def _full_share_source(source: str) -> bool:
@@ -246,8 +289,8 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
     """Use only the admitted mount's full-share mapping, even below a junction."""
     try:
         name.encode("utf-8")
-    except UnicodeError as exc:
-        raise OSError(errno.EPROTO, "unencodable directory name") from exc
+    except UnicodeError:
+        raise OSError(errno.EPROTO, "unencodable directory name") from None
     if (
         not name.startswith("/")
         or "\0" in name
@@ -260,8 +303,9 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
     # Only a single autofs trigger can share the point with its CIFS child.
     # Keep its ID until we know the parent, regardless of mountinfo row order.
     points: dict[str, str | None] = {}
-    with open(_MOUNTINFO, encoding="utf-8", errors="surrogateescape") as mounts:
-        for line in mounts:
+    mounts = _read(open, _MOUNTINFO, encoding="utf-8", errors="surrogateescape")
+    try:
+        for line in iter(lambda: _read(mounts.readline), ""):
             before, sep, after = line.rstrip("\n").partition(" - ")
             fields = before.split(" ")
             if not sep or len(fields) < 6:
@@ -280,7 +324,7 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
             point = candidate
             parent_id = fields[1]
             if fields[2] != f"{os.major(device)}:{os.minor(device)}":
-                raise OSError(errno.EXDEV, "mount device changed")
+                raise _MountMismatch("mount device changed")
             server = after.split(" ", 2)
             if (
                 len(server) != 3
@@ -289,6 +333,8 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
                 or not _full_share_source(_unescape_mount_field(server[1]))
             ):
                 raise OSError(errno.EPROTO, "cannot prove a full share")
+    finally:
+        _read(mounts.close)
     if (
         point is None
         or (point in points and points[point] != parent_id)
@@ -307,7 +353,7 @@ def _query_folder(fd: int, name: str, expected: tuple[str, ...]) -> FolderIdenti
     struct.pack_into("=6I", data, 0, 1, 18, 0, 0, _ALL_INFO_SIZE, 0)
     _check_path(fd, name)
     try:
-        fcntl.ioctl(fd, _CIFS_QUERY_INFO, data, True)
+        _read(fcntl.ioctl, fd, _CIFS_QUERY_INFO, data, True)
     finally:
         _check_path(fd, name)
     if len(data) < 24:
@@ -329,8 +375,8 @@ def _query_folder(fd: int, name: str, expected: tuple[str, ...]) -> FolderIdenti
             raise OSError(errno.EPROTO, "invalid file name length")
         try:
             returned = bytes(body[100 : 100 + size]).decode("utf-16le")
-        except UnicodeError as exc:
-            raise OSError(errno.EPROTO, "invalid file name") from exc
+        except UnicodeError:
+            raise OSError(errno.EPROTO, "invalid file name") from None
         if returned.casefold().split("\\") != ["", *(part.casefold() for part in expected)]:
             raise OSError(errno.EPROTO, "query returned a different directory")
     return FolderIdentity(inode, created)
@@ -342,11 +388,11 @@ def folder_identity(
     """None means present but not a directory. Only a lookup miss raises FileNotFoundError."""
     name = os.fspath(path)
     if kind == "local":
-        found = os.lstat(path)
+        found = _read(os.lstat, path)
         if not stat.S_ISDIR(found.st_mode):
             return None
         if found.st_dev != expected_device:
-            raise OSError(errno.EXDEV, "directory is on a different device")
+            raise _MountMismatch("directory is on a different device")
         return FolderIdentity(found.st_ino, None)
     if kind != "cifs" or share_root_fd is None:
         raise OSError(errno.EINVAL, "CIFS requires an open share root")
@@ -358,7 +404,7 @@ def folder_identity(
         expected = _share_relative_name(name, expected_device, mount_id)
         looking_up = True
         try:
-            fd = os.open(path, _DIRECTORY_FLAGS)
+            fd = _read(os.open, path, _DIRECTORY_FLAGS)
         except OSError as exc:
             if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
                 return None
@@ -368,7 +414,7 @@ def folder_identity(
             _check_cifs_fd(fd, expected_device, mount_id)
             return _query_folder(fd, name, expected)
         finally:
-            os.close(fd)
+            _read(os.close, fd)
     except FileNotFoundError as exc:
         if looking_up:
             raise
@@ -380,15 +426,15 @@ def folder_identity(
 
 def _cifs_listing(path: Path, device: int, mount_id: int) -> list[str]:
     """Read to EOF on a newly opened, verified parent."""
-    fd = os.open(path, _DIRECTORY_FLAGS)
+    fd = _read(os.open, path, _DIRECTORY_FLAGS)
     try:
         _check_cifs_fd(fd, device, mount_id)
         _check_path(fd, os.fspath(path))
-        names = os.listdir(fd)
+        names = _read(os.listdir, fd)
         _check_path(fd, os.fspath(path))
         return names
     finally:
-        os.close(fd)
+        _read(os.close, fd)
 
 
 def rename_noreplace(source: Path | str, destination: Path | str) -> None:

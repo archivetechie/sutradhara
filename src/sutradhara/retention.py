@@ -1904,7 +1904,7 @@ def _sentinel_on_device(sentinels: tuple[str, ...], device: int) -> bool:
 
 def _root_error(path: Path, team_root: Path, exc: OSError) -> str:
     _raise_if_transient(exc)
-    if exc.errno == errno.EXDEV:
+    if isinstance(exc, handover_fs._MountMismatch):
         return "handover-identity:EXDEV"
     if path == team_root:
         return "handover-destination:team-root"
@@ -1912,14 +1912,17 @@ def _root_error(path: Path, team_root: Path, exc: OSError) -> str:
 
 
 def _root_fd(path: Path, mount: handover_fs.ShareMount) -> int:
-    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = handover_fs._read(os.open, path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        if os.fstat(fd).st_dev != mount.device or handover_fs._fstatfs_magic(fd) != mount.magic:
-            raise OSError(errno.EXDEV, "root filesystem changed")
+        if (
+            handover_fs._read(os.fstat, fd).st_dev != mount.device
+            or handover_fs._fstatfs_magic(fd) != mount.magic
+        ):
+            raise handover_fs._MountMismatch("root filesystem changed")
         handover_fs._check_path(fd, os.fspath(path))
         return fd
     except BaseException:
-        os.close(fd)
+        handover_fs._read(os.close, fd)
         raise
 
 
@@ -1933,7 +1936,7 @@ def _admit_root(
             try:
                 mount_id = handover_fs._mount_id(fd)
             finally:
-                os.close(fd)
+                handover_fs._read(os.close, fd)
         except OSError as exc:
             return _root_error(path, team_root, exc)
     roots[path] = share, mount, mount_id
@@ -1954,7 +1957,7 @@ def _reread_roots(roots: _Roots) -> str | None:
                 if handover_fs._mount_id(fd) != mount_id:
                     return "handover-identity:EXDEV"
             finally:
-                os.close(fd)
+                handover_fs._read(os.close, fd)
         except OSError as exc:
             return _root_error(path, team, exc)
     return None
@@ -2089,12 +2092,12 @@ def _observe(
             return None, None
         finally:
             if fd is not None:
-                os.close(fd)
+                handover_fs._read(os.close, fd)
     except OSError as exc:
         _raise_if_transient(exc)
         if share.kind == "cifs":
             return None, _share_hold(exc, "handover-identity")
-        if exc.errno == errno.EXDEV and local_error == "handover-date-folder:":
+        if isinstance(exc, handover_fs._MountMismatch) and local_error == "handover-date-folder:":
             return None, "handover-destination:date-folder"
         return None, local_error + _errno_name(exc) if local_error.endswith(":") else local_error
 
