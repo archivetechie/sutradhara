@@ -68,6 +68,7 @@ from sutradhara.catalog.models import (
 )
 from sutradhara.catalog.types import CopyHealth
 from sutradhara.durability import BundleTarget, bundle_replication_status, durable_placements
+from sutradhara.job_progress import bind_copy_progress
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.components import touch_asset, touch_copy_tape
 from sutradhara.jobs.reconcilers import bundle_copy
@@ -301,6 +302,7 @@ def _repair_after_preflight(
     resolved_pool_ids: set[str] = set()
     with bundle_work_dir(f"sutradhara-bundle-repair-{bundle_id}-") as raw:
         temp_root = Path(raw)
+        target_pools_ordered = [target.pool_id for _, target in targets]
         pool_ids = list(
             ctx.session.scalars(
                 select(BundleCopyWriteAttempt.pool_id)
@@ -320,14 +322,15 @@ def _repair_after_preflight(
             backend, target = pool_entry(pool_id)
             read_dir = temp_root / f"resolve-{_pool_slug(pool_id)}"
             read_dir.mkdir(exist_ok=True)
-            copy, problem, may_rebuild = resolve_identity(
-                ctx.session,
-                bundle_id=bundle_id,
-                target=target,
-                backend=backend,
-                builder=builder,
-                work_dir=read_dir,
-            )
+            with bind_copy_progress(temp_root, pool_id, target_pools_ordered):
+                copy, problem, may_rebuild = resolve_identity(
+                    ctx.session,
+                    bundle_id=bundle_id,
+                    target=target,
+                    backend=backend,
+                    builder=builder,
+                    work_dir=read_dir,
+                )
             _remember_copy_problem(ctx.session, bundle_id, pool_id, problem)
             if copy is not None:
                 reread_copy_ids.add(copy.id)
@@ -361,7 +364,7 @@ def _repair_after_preflight(
             read_dir.mkdir()
             artifact = _artifact_from_copy(ctx.session, copy, read_dir)
             locator, metadata = dict(copy.native_locator), dict(copy.storage_metadata)
-            with point.window():
+            with bind_copy_progress(temp_root, pool_id, target_pools_ordered), point.window():
                 result, error = _read_copy_result(
                     backend=backend,
                     locator=locator,
@@ -413,15 +416,16 @@ def _repair_after_preflight(
             backend, target = pool_entry(pool_id)
             read_dir = temp_root / f"lookup-{newest.id}"
             read_dir.mkdir()
-            copy, problem, may_rebuild = resolve_identity(
-                ctx.session,
-                bundle_id=bundle_id,
-                target=target,
-                backend=backend,
-                builder=builder,
-                work_dir=read_dir,
-                copy_id=newest.id,
-            )
+            with bind_copy_progress(temp_root, pool_id, target_pools_ordered):
+                copy, problem, may_rebuild = resolve_identity(
+                    ctx.session,
+                    bundle_id=bundle_id,
+                    target=target,
+                    backend=backend,
+                    builder=builder,
+                    work_dir=read_dir,
+                    copy_id=newest.id,
+                )
             _remember_copy_problem(ctx.session, bundle_id, pool_id, problem)
             if may_rebuild:
                 rebuild.add(pool_id)
@@ -572,6 +576,8 @@ def _repair_after_preflight(
                         builder=builder,
                         key_epoch=key_epoch,
                         work_dir=temp_root / "build",
+                        work_dir_root=temp_root,
+                        all_pool_ids=target_pools_ordered,
                     )
                 )
             except FlushPreflightShort as exc:
@@ -963,6 +969,8 @@ def _repair_missing_targets(
     builder: ArchiveBuilder,
     key_epoch: str | None,
     work_dir: Path,
+    work_dir_root: Path | None = None,
+    all_pool_ids: Sequence[str] | None = None,
 ) -> set[str]:
     repaired: set[str] = set()
     for index, (backend, target) in enumerate(targets):
@@ -971,16 +979,17 @@ def _repair_missing_targets(
         target_dir = work_dir / f"target-{index:02d}-{_pool_slug(target.pool_id)}"
         target_dir.mkdir(parents=True, exist_ok=True)
         try:
-            copy = build_bundle_copy_for_pool(
-                ctx.session,
-                bundle=bundle,
-                target=target,
-                member_sources=member_sources,
-                builder=builder,
-                backend=backend,
-                key_epoch=key_epoch,
-                work_dir=target_dir,
-            )
+            with bind_copy_progress(work_dir_root, target.pool_id, all_pool_ids or ()):
+                copy = build_bundle_copy_for_pool(
+                    ctx.session,
+                    bundle=bundle,
+                    target=target,
+                    member_sources=member_sources,
+                    builder=builder,
+                    backend=backend,
+                    key_epoch=key_epoch,
+                    work_dir=target_dir,
+                )
         except (PoolWriteFailure, TransientPoolFanoutError):
             continue
         except (ArchiveFanoutError, ArchiveRestoreError, BackendError, OSError) as exc:

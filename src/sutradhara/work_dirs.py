@@ -20,10 +20,11 @@ from sutradhara.api.sources import DEFAULT_LANDING_ROOT as _DEFAULT_GRPC_LANDING
 from sutradhara.structured_logs import emit_structured_event
 
 _MARKER = ".sutradhara-work"
-_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_DIRECTORY_FLAGS = DIRECTORY_FLAGS
 
 
-def _work_root() -> Path:
+def work_root() -> Path:
     """Select the same validated root for batch makers and the worker's sweep."""
     value = os.environ.get("SUTRA_BUNDLE_WORK_DIR")
     if not value:
@@ -68,7 +69,7 @@ def _identity(info: os.stat_result) -> bytes:
 @contextmanager
 def bundle_work_dir(prefix: str) -> Iterator[str]:
     """Hold the directory lock through normal cleanup; degrade safely if marking fails."""
-    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=_work_root())
+    directory = tempfile.TemporaryDirectory(prefix=prefix, dir=work_root())
     descriptor = None
     marker_created = False
     try:
@@ -109,6 +110,12 @@ def _marker_matches(descriptor: int, identity: bytes) -> bool:
         return stat.S_ISREG(os.fstat(marker).st_mode) and os.read(marker, 64) == identity
     finally:
         os.close(marker)
+
+
+def marker_matches(descriptor: int) -> bool:
+    """Check that the marker belongs to this open work directory and service user."""
+    info = os.fstat(descriptor)
+    return info.st_uid == os.geteuid() and _marker_matches(descriptor, _identity(info))
 
 
 def _sweep_one(root: int, name: str) -> str | None:
@@ -163,7 +170,7 @@ def sweep_leftover_work_dirs() -> list[str]:
     root = None
     try:
         try:
-            root = _work_root()
+            root = work_root()
         except ValueError as exc:
             emit_structured_event(
                 "bundle_work_dir_left",

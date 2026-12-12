@@ -1373,3 +1373,65 @@ def test_sw_s2_encrypted_target_keeps_spool_allowance(engine, tmp_path, monkeypa
         assert f"needs {required}" in result.detail
         assert backend.reads == []
         assert len(backend.writes) == writes
+
+
+def test_progress_flush_repair_and_direct_reread(engine, tmp_path, monkeypatch):
+    """Observe the locked root while the ledger's media window is open."""
+    from sutradhara import job_progress
+    from sutradhara._proto import layer5_pb2
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    observed = []
+
+    class ObservedBackend(_Backend):
+        def GetLiveStatus(self, request, timeout=None):
+            return layer5_pb2.GetLiveStatusResponse(
+                libraries=[
+                    layer5_pb2.LibraryState(
+                        drives=[
+                            layer5_pb2.Drive(
+                                session_id=b"opened", lifetime_write_bytes=100, counter_epoch=0
+                            )
+                        ]
+                    )
+                ]
+            )
+
+        def write_object_to_pool(self, source, pool, **kwargs):
+            job_progress.record_write_open(self, b"opened")
+            return super().write_object_to_pool(source, pool, **kwargs)
+
+        def verify(self, locator, *, observe=None):
+            root = job_progress.find_live_work_dir("bundle-a")
+            assert root is not None
+            data = json.loads((root / ".write-progress.json").read_text())
+            assert dt.datetime.fromisoformat(data.pop("readback_started_at")).tzinfo is not None
+            if data:
+                assert data["pool_id"] == locator["pool_id"]
+                assert data["baseline_write_bytes"] == 100
+            observed.append(
+                ("repair-" in root.name, data.get("copy_index"), data.get("copy_count"))
+            )
+            return super().verify(locator, observe=observe)
+
+    backend = ObservedBackend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    assert observed == [(False, 1, 2), (False, 2, 2)]
+    monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _row: backend)
+    monkeypatch.setattr(
+        bundle_repair, "make_archive_builder", lambda rem_bin=None: _OutputsBuilder()
+    )
+    with session_scope(engine) as session:
+        p2 = session.scalars(select(Copy).where(Copy.pool_id == "p2")).one()
+        p2.health = CopyHealth.MISSING
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        assert run_one(session, job.id).ok
+        assert observed[2:] == [(True, 2, 2)]
+        placed = session.scalars(
+            select(Copy).where(Copy.pool_id == "p2", Copy.health == CopyHealth.OK)
+        ).one()
+        placed.health = CopyHealth.SUSPECT
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        assert run_one(session, job.id).ok
+        assert observed[3:] == [(True, None, None)]
+    assert job_progress.find_live_work_dir(bundle_id) is None

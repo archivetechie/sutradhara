@@ -835,3 +835,30 @@ def test_default_landing_roots_agree():
 
     assert work_dirs._DEFAULT_GRPC_LANDING_ROOT == sources.DEFAULT_LANDING_ROOT
     assert sources.DEFAULT_LANDING_ROOT == server.DEFAULT_LANDING_ROOT
+
+
+def test_progress_checks_directory_lock_and_marker_across_processes(temp_root):
+    from sutradhara.job_progress import find_live_work_dir
+
+    child, path = _child()
+    try:
+        assert work_dirs.work_root() == temp_root
+        assert find_live_work_dir("child") == path
+        marker = path / ".sutradhara-work"
+        identity = marker.read_bytes()
+        marker.write_bytes(b"0:0")
+        assert find_live_work_dir("child") is None
+        marker.write_bytes(identity)
+    finally:
+        child.kill()
+        child.communicate(timeout=20)
+
+    descriptor = os.open(path, work_dirs.DIRECTORY_FLAGS)
+    try:
+        assert work_dirs.marker_matches(descriptor)
+        # A marker lock cannot substitute for the worker's directory lock.
+        with marker.open("rb") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert find_live_work_dir("child") is None
+    finally:
+        os.close(descriptor)

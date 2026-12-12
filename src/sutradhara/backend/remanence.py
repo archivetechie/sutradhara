@@ -21,7 +21,9 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import logging
 import math
+import os
 import threading
 import time
 import uuid
@@ -368,6 +370,101 @@ class _LibraryClient(Protocol):
     def GetLiveStatus(
         self, request: layer5_pb2.GetLiveStatusRequest, timeout: float | None = None
     ) -> layer5_pb2.GetLiveStatusResponse: ...
+
+
+@dataclass(frozen=True)
+class LiveDrive:
+    """One drive in a snapshot. Byte identities use the catalogue's hex spelling."""
+
+    drive_bay: int | None
+    status: int
+    drive_serial: str | None
+    loaded_tape_uuid: str | None
+    drive_uuid: str | None
+    session_id: str | None
+    lifetime_write_bytes: int | None
+    counter_epoch: int | None
+    feed_bytes_per_second: int | None
+
+
+@dataclass(frozen=True)
+class LiveLibrary:
+    """Keep drives with their own changer and slot inventory, including physical libraries."""
+
+    library: layer5_pb2.Library
+    drives: tuple[LiveDrive, ...]
+    slots: tuple[layer5_pb2.Slot, ...]
+    import_export_ports: tuple[layer5_pb2.PortalSlot, ...]
+
+    @classmethod
+    def from_state(cls, state: layer5_pb2.LibraryState, *, live: bool) -> LiveLibrary:
+        """Map one library. Only a live snapshot can supply current drive counters."""
+        return cls(
+            state.library,
+            tuple(_live_drive(drive, live=live) for drive in state.drives),
+            tuple(state.slots),
+            tuple(state.import_export_ports),
+        )
+
+
+@dataclass(frozen=True)
+class LiveDriveStatus:
+    """One daemon snapshot for all libraries, shared by every row on a page."""
+
+    sampled_at: str | None
+    daemon_epoch: int | None
+    libraries: tuple[LiveLibrary, ...]
+
+    def session_drive(self, session_id: str) -> tuple[str, LiveDrive] | None:
+        """Return the unique session match. A bay alone cannot identify a session."""
+        matches = [
+            (state.library.library_serial, drive)
+            for state in self.libraries
+            for drive in state.drives
+            if session_id and drive.session_id == session_id
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+
+def _live_drive(drive: layer5_pb2.Drive, *, live: bool) -> LiveDrive:
+    return LiveDrive(
+        drive_bay=drive.element_address if drive.HasField("element_address") else None,
+        status=drive.status,
+        drive_serial=drive.drive_serial if drive.HasField("drive_serial") else None,
+        loaded_tape_uuid=drive.loaded_tape_uuid.hex()
+        if drive.HasField("loaded_tape_uuid")
+        else None,
+        drive_uuid=drive.drive_uuid.hex() if live and drive.HasField("drive_uuid") else None,
+        session_id=drive.session_id.hex() if live and drive.HasField("session_id") else None,
+        lifetime_write_bytes=drive.lifetime_write_bytes
+        if live and drive.HasField("lifetime_write_bytes")
+        else None,
+        counter_epoch=drive.counter_epoch if live and drive.HasField("counter_epoch") else None,
+        feed_bytes_per_second=(
+            drive.tape_io_window_feed_bytes_per_second
+            if live and drive.HasField("tape_io_window_feed_bytes_per_second")
+            else None
+        ),
+    )
+
+
+def live_drive_status(client: _LibraryClient) -> LiveDriveStatus | None:
+    """Sample once. SUTRA_PROGRESS_TIMEOUT_SECONDS defaults to one second and can shorten it."""
+    try:
+        timeout = float(os.environ.get("SUTRA_PROGRESS_TIMEOUT_SECONDS", "1"))
+        if not 0 < timeout <= 1:
+            raise ValueError("progress timeout must be in (0, 1] seconds")
+        response = client.GetLiveStatus(layer5_pb2.GetLiveStatusRequest(), timeout=timeout)
+        return LiveDriveStatus(
+            sampled_at=response.snapshot_at_utc or None,
+            daemon_epoch=response.daemon_epoch or None,
+            libraries=tuple(
+                LiveLibrary.from_state(state, live=True) for state in response.libraries
+            ),
+        )
+    except Exception:
+        logging.getLogger(__name__).debug("Live drive status unavailable", exc_info=True)
+        return None
 
 
 class _DaemonClient(Protocol):
@@ -1195,6 +1292,14 @@ class RemanenceBackend:
             if _has_torn_tail_label(e):
                 message = f"{message} {TORN_TAIL_MARK}"
             raise error_type(message) from e
+        if self._library is not None:
+            try:
+                from sutradhara.job_progress import record_write_open
+
+                record_write_open(self._library, session.session_id)
+            except Exception:
+                # The caller cannot abort this session until we return its BatchWriter.
+                logging.getLogger(__name__).debug("Write baseline unavailable", exc_info=True)
         report_session_open(
             session_id=session.session_id,
             drive_element_address=session.drive_element_address,
