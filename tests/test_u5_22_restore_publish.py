@@ -5,7 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-import tempfile
+import secrets
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -532,33 +532,56 @@ def test_d3_later_cleanup(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> 
     assert injected == ["close"]
 
 
-def test_d4_temporary_never_final(archive: Archive, monkeypatch: pytest.MonkeyPatch) -> None:
-    final = archive[-1] / ".restore-abcdefgh.tmp"
+@pytest.mark.parametrize(
+    ("case", "leaf"),
+    [
+        ("case", ".RESTORE-ABCDEFGH.TMP"),
+        ("unicode", ".RE\u017fTORE-\uff21BCDEFGH.TMP"),
+        ("exhausted", ".restore-abcdefgh.tmp"),
+        ("occupied", "explicit.mov"),
+    ],
+    ids=["case", "unicode", "exhausted", "occupied"],
+)
+def test_d4_temporary_never_final(
+    archive: Archive, monkeypatch: pytest.MonkeyPatch, case: str, leaf: str
+) -> None:
+    final = archive[-1] / leaf
+    first = final.with_name(".restore-abcdefgh.tmp")
+    second = final.with_name(".restore-0123456789abcdef.tmp")
+    if case == "occupied":
+        first.write_bytes(b"other writer")
+        original = first.stat()
 
-    def force_collision() -> None:
-        # Start the sequence after staging has drawn its own temporary names.
-        local.setattr(tempfile, "_name_sequence", iter(("abcdefgh", "ijklmnop")))
+    tokens = ["abcdefgh"] * 3 if case == "exhausted" else ["abcdefgh", "0123456789abcdef"]
+    draw = Mock(side_effect=tokens)
+    opened: list[Path] = []
+    open_fd = os.open
 
-    failure = OSError(errno.EIO, "copy failed after a partial write")
+    def observe(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path).parent == final.parent:
+            opened.append(Path(path))
+        return open_fd(path, flags, *args, **kwargs)
 
-    def fail_copy(staged: Path, output: BinaryIO, digest: bytes, size: int) -> None:
-        assert staged.read_bytes() == DATA
-        output.write(DATA[:3])
-        _fail_temporary_unlink(local, errno.ENOSPC)
-        raise failure
+    def watch_publication() -> None:
+        monkeypatch.setattr(secrets, "token_hex", draw)
+        monkeypatch.setattr(os, "open", observe)
 
-    with monkeypatch.context() as local:
-        local.setattr(share, "_copy_staged", fail_copy)
+    if case == "exhausted":
         with pytest.raises(share.ShareRestoreError) as caught:
-            _restore_explicit(archive, final, before_publish=force_collision)
-        assert caught.value.__cause__ is failure
-        assert not final.exists()
-        leftover = final.with_name(".restore-ijklmnop.tmp")
-        assert leftover.read_bytes() == DATA[:3]
-    leftover.unlink()
-
-    with monkeypatch.context() as local:
-        _restore_explicit(archive, final, before_publish=force_collision)
-    assert final.read_bytes() == DATA
-    assert list(final.parent.iterdir()) == [final]
+            _restore_explicit(archive, final, before_publish=watch_publication)
+        assert str(caught.value) == share.DESTINATION_FAILED
+        assert opened == []
+        assert list(final.parent.iterdir()) == []
+    else:
+        _restore_explicit(archive, final, before_publish=watch_publication)
+        assert opened == ([first, second] if case == "occupied" else [second])
+        assert final.read_bytes() == DATA
+        if case == "occupied":
+            assert first.stat() == original
+            assert first.read_bytes() == b"other writer"
+            assert set(final.parent.iterdir()) == {first, final}
+        else:
+            assert list(final.parent.iterdir()) == [final]
+    assert draw.call_count == len(tokens)
+    assert all(call.args == (8,) for call in draw.call_args_list)
     assert list(share.staging_root().iterdir()) == []

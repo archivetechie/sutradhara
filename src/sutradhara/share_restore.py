@@ -11,7 +11,9 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import secrets
 import tempfile
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import replace
@@ -416,16 +418,26 @@ def restore_to_share(
     try:
         checked_destination(final, root=bound_root)
         final.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
-            fd, raw = tempfile.mkstemp(prefix=".restore-", suffix=".tmp", dir=final.parent)
-            temporary = Path(raw)
-            if temporary != final:
-                break
-            # A requested dotfile can itself be the name mkstemp just created.
-            os.close(fd)
-            collision = temporary
-            temporary = None
-            collision.unlink()
+        # Exclude aliases of the requested name before creating anything on the share.
+        final_key = unicodedata.normalize("NFKC", final.name).casefold()
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        for _ in range(3):
+            name = f".restore-{secrets.token_hex(8)}.tmp"
+            if unicodedata.normalize("NFKC", name).casefold() == final_key:
+                continue
+            candidate = final.parent / name
+            try:
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
         else:
             raise ShareRestoreError(DESTINATION_FAILED)
         output = os.fdopen(fd, "wb")
