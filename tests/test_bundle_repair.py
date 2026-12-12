@@ -1076,6 +1076,24 @@ def test_repair_checks_source_keys_after_recovering_suspect_copy(
     assert backend.writes == writes_before
 
 
+def _apply_pool_policy(s, pool_ids):
+    apply_artifactclass_policy(
+        s,
+        "class-a",
+        ArtifactClassPolicy(
+            ruleset="",
+            placements=tuple(PlacementPolicy(pool_id) for pool_id in pool_ids),
+            bundling=BundlingPolicy(target_gb=1, max_age_seconds=60),
+            restore_preference=pool_ids,
+            expect="messy",
+            durability=DurabilityPolicy(
+                min_copies=len(pool_ids),
+                min_impl_families=1,
+            ),
+        ),
+    )
+
+
 def _flushed_bundle(
     engine: Engine,
     tmp_path: Path,
@@ -1099,23 +1117,7 @@ def _flushed_bundle(
                 )
             )
         s.flush()
-        apply_artifactclass_policy(
-            s,
-            "class-a",
-            ArtifactClassPolicy(
-                ruleset="",
-                placements=tuple(PlacementPolicy(pool_id) for pool_id in pool_ids),
-                bundling=BundlingPolicy(target_gb=1, max_age_seconds=60),
-                restore_preference=pool_ids,
-                expect="messy",
-                durability=DurabilityPolicy(
-                    min_copies=len(pool_ids),
-                    min_impl_families=1,
-                ),
-            ),
-        )
-        # The basis must name the real pools: fan-out and repair both read
-        # their target list from group_basis, in basis order (§2/§5).
+        _apply_pool_policy(s, pool_ids)
         bundle = Bundle(
             id="bundle-a",
             **bundle_kwargs_for_class(s, "class-a"),
@@ -1373,3 +1375,195 @@ def test_sw_s2_encrypted_target_keeps_spool_allowance(engine, tmp_path, monkeypa
         assert f"needs {required}" in result.detail
         assert backend.reads == []
         assert len(backend.writes) == writes
+
+
+class _ProgressBackend(_Backend):
+    def GetLiveStatus(self, request, timeout=None):
+        from sutradhara._proto import layer5_pb2
+
+        return layer5_pb2.GetLiveStatusResponse(
+            libraries=[
+                layer5_pb2.LibraryState(
+                    drives=[
+                        layer5_pb2.Drive(
+                            session_id=b"opened", lifetime_write_bytes=100, counter_epoch=0
+                        )
+                    ]
+                )
+            ]
+        )
+
+
+def test_progress_flush_repair_and_direct_reread(engine, tmp_path, monkeypatch):
+    """Observe the locked root while the ledger's media window is open."""
+    from sutradhara import job_progress
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    observed = []
+
+    class ObservedBackend(_ProgressBackend):
+        awaiting_readback = False
+
+        def write_object_to_pool(self, source, pool, **kwargs):
+            self.awaiting_readback = True
+            job_progress.record_write_open(self, b"opened")
+            return super().write_object_to_pool(source, pool, **kwargs)
+
+        def verify(self, locator, *, observe=None):
+            root = job_progress.find_live_work_dir("bundle-a")
+            assert root is not None
+            data = json.loads((root / ".write-progress.json").read_text())
+            assert dt.datetime.fromisoformat(data.pop("readback_started_at")).tzinfo is not None
+            assert data["pool_id"] == locator["pool_id"]
+            if self.awaiting_readback:
+                assert data["baseline_write_bytes"] == 100
+                self.awaiting_readback = False
+            else:
+                assert "baseline_write_bytes" not in data
+            observed.append(
+                ("repair-" in root.name, data.get("copy_index"), data.get("copy_count"))
+            )
+            return super().verify(locator, observe=observe)
+
+    backend = ObservedBackend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    assert observed == [(False, 1, 2), (False, 2, 2)]
+    monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _row: backend)
+    monkeypatch.setattr(
+        bundle_repair, "make_archive_builder", lambda rem_bin=None: _OutputsBuilder()
+    )
+    with session_scope(engine) as session:
+        p2 = session.scalars(select(Copy).where(Copy.pool_id == "p2")).one()
+        p2.health = CopyHealth.MISSING
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        assert run_one(session, job.id).ok
+        assert observed[2:] == [(True, 2, 2)]
+        placed = session.scalars(
+            select(Copy).where(Copy.pool_id == "p2", Copy.health == CopyHealth.OK)
+        ).one()
+        placed.health = CopyHealth.SUSPECT
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        assert run_one(session, job.id).ok
+        assert observed[3:] == [(True, 2, 2)]
+    assert job_progress.find_live_work_dir(bundle_id) is None
+
+
+def test_repair_progress_for_pool_added_after_sealing(engine, tmp_path, monkeypatch):
+    from sutradhara import job_progress
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    observed = []
+
+    def sample():
+        root = job_progress.find_live_work_dir(bundle_id)
+        assert root is not None
+        return job_progress.sample_write_progress(root, None)
+
+    class ObservedBackend(_ProgressBackend):
+        def write_object_to_pool(self, source, pool, **kwargs):
+            if pool == "p3":
+                job_progress.record_write_open(self, b"opened")
+                observed.append(sample())
+            return super().write_object_to_pool(source, pool, **kwargs)
+
+        def verify(self, locator, *, observe=None):
+            if locator["pool_id"] == "p3":
+                observed.append(sample())
+            return super().verify(locator, observe=observe)
+
+    backend = ObservedBackend()
+    bundle_id, backend_id, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _row: backend)
+    monkeypatch.setattr(
+        bundle_repair, "make_archive_builder", lambda rem_bin=None: _OutputsBuilder()
+    )
+    with session_scope(engine) as session:
+        session.add(
+            Pool(id="p3", backend_id=backend_id, representation=Representation.REM_OBJECT_V1.value)
+        )
+        session.flush()
+        _apply_pool_policy(session, ("p1", "p2", "p3"))
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        assert run_one(session, job.id).ok
+
+    assert backend.writes == ["p1", "p2", "p3"]
+    write, readback = observed
+    assert write == job_progress.WriteProgress(None, 2, None, None, None, None)
+    assert readback is not None
+    assert readback.readback_started_at
+    assert replace(readback, readback_started_at=None) == write
+
+
+@pytest.mark.parametrize("step", ["unresolved", "missing-present"], ids=["step1", "step3"])
+def test_repair_lookup_keeps_frozen_copy_number(engine, tmp_path, monkeypatch, step):
+    from sutradhara import job_progress
+    from tests.test_bundle_sweeper import _rba2d_flush, _rba_seed, _RbaBackend
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    bundle_id = _rba_seed(engine, tmp_path)
+    backend = _RbaBackend("in-doubt" if step == "unresolved" else "ok")
+    _rba2d_flush(engine, bundle_id, backend)
+    observed = []
+    verify = backend.verify
+
+    def observe_read(locator, **kwargs):
+        root = job_progress.find_live_work_dir(bundle_id)
+        assert root is not None
+        observed.append(job_progress.sample_write_progress(root, None))
+        return verify(locator, **kwargs)
+
+    monkeypatch.setattr(backend, "verify", observe_read)
+    monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _row: backend)
+    monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: LocalArchiveBuilder())
+    with session_scope(engine) as session:
+        session.get(Pool, "p-a").accepts_writes = False
+        if step == "missing-present":
+            session.scalars(
+                select(Copy).where(Copy.pool_id == "p-b")
+            ).one().health = CopyHealth.MISSING
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        assert result.ok, result.detail
+    assert backend.writes == ["p-a", "p-b"]
+    (sample,) = observed
+    assert sample.readback_started_at
+    assert (sample.copy_index, sample.copy_count, sample.written_bytes) == (2, 2, None)
+
+
+def test_step2_clears_readback_before_extracting_repair_source(engine, tmp_path, monkeypatch):
+    from sutradhara import job_progress
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    backend = _Backend()
+    bundle_id, _, _ = _flushed_bundle(engine, tmp_path, backend, ("p1", "p2"))
+    events = []
+    verify = backend.verify
+    extract = bundle_repair._extract_member_sources
+
+    def sample():
+        root = job_progress.find_live_work_dir(bundle_id)
+        assert root is not None
+        return job_progress.sample_write_progress(root, None)
+
+    def observe_read(locator, **kwargs):
+        events.append((locator["pool_id"], sample()))
+        return verify(locator, **kwargs)
+
+    def observe_extract(**kwargs):
+        events.append(("extract", sample()))
+        return extract(**kwargs)
+
+    monkeypatch.setattr(backend, "verify", observe_read)
+    monkeypatch.setattr(bundle_repair, "_extract_member_sources", observe_extract)
+    monkeypatch.setattr(bundle_repair.factory, "backend_from_row", lambda _row: backend)
+    monkeypatch.setattr(bundle_repair, "make_archive_builder", lambda **kw: _OutputsBuilder())
+    with session_scope(engine) as session:
+        session.scalars(select(Copy).where(Copy.pool_id == "p1")).one().health = CopyHealth.SUSPECT
+        session.scalars(select(Copy).where(Copy.pool_id == "p2")).one().health = CopyHealth.MISSING
+        job = submit(session, "bundle-repair", {"bundle_id": bundle_id})
+        result = run_one(session, job.id)
+        assert result.ok, result.detail
+    assert [name for name, _ in events] == ["p1", "extract", "p2"]
+    assert events[0][1].readback_started_at
+    assert events[1][1] is None
+    assert events[2][1].readback_started_at

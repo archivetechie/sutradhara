@@ -84,6 +84,7 @@ from sutradhara.evidence_recorder import (
     record_unmeasured_promotion,
 )
 from sutradhara.hdcache.fill import enqueue_post_flush_hdcache_fills
+from sutradhara.job_progress import bind_copy_progress, mark_readback_started, progress_pool_ids
 from sutradhara.jobs.attempts import default_worker_id
 from sutradhara.jobs.commit_point import commit_point_for
 from sutradhara.jobs.engine import AttemptBoundaryError, AttemptSuperseded, is_sqlite_lock_error
@@ -347,6 +348,7 @@ def _read_copy_result(
     work_dir: Path,
 ) -> tuple[VerifyResult | None, Exception | None]:
     """Collect read-back evidence while preserving worker control flow."""
+    mark_readback_started()
     view = _ReadCopyView(native_locator=dict(locator), storage_metadata=dict(metadata))
     try:
         return _verify_members_from_copy(
@@ -1242,6 +1244,7 @@ def _flush_bundle(
                     builder=builder,
                     key_epoch=key_epoch,
                     work_dir=attempt_dir,
+                    work_dir_root=work_dir,
                     map_path=map_path,
                     map_sha256=map_digest,
                     deliverables_dir=deliverables_dir,
@@ -1683,6 +1686,7 @@ def _fan_out_targets(
     builder: ArchiveBuilder,
     key_epoch: str | None,
     work_dir: Path,
+    work_dir_root: Path | None = None,
     map_path: Path,
     map_sha256: str,
     deliverables_dir: Path | str | None,
@@ -1710,6 +1714,7 @@ def _fan_out_targets(
     point = commit_point_for(session)
     bundle_id = bundle.id
     source_roots = _original_source_checks(session, member_rows, members)
+    pool_ids = progress_pool_ids(bundle)
     fresh_targets = []
     resolved_copy_ids = []
     write_failures: list[PoolWriteFailure] = []
@@ -1726,14 +1731,15 @@ def _fan_out_targets(
         if needs_resolution:
             target_dir = work_dir / f"resolve-{index:02d}-{_pool_slug(target.pool_id)}"
             target_dir.mkdir(exist_ok=True)
-            resolved_copy, problem, may_rebuild = resolve_identity(
-                session,
-                bundle_id=bundle_id,
-                target=target,
-                backend=backend,
-                builder=builder,
-                work_dir=target_dir,
-            )
+            with bind_copy_progress(work_dir_root, target.pool_id, pool_ids):
+                resolved_copy, problem, may_rebuild = resolve_identity(
+                    session,
+                    bundle_id=bundle_id,
+                    target=target,
+                    backend=backend,
+                    builder=builder,
+                    work_dir=target_dir,
+                )
             if may_rebuild:
                 problem = _copy_problem(
                     target.pool_id,
@@ -1811,15 +1817,16 @@ def _fan_out_targets(
     for backend, target, target_dir, artifact in prepared:
         copy: Copy | None = None
         try:
-            copy = write_bundle_copy_for_pool(
-                session,
-                bundle=bundle,
-                target=target,
-                artifact=artifact,
-                builder=builder,
-                backend=backend,
-                work_dir=target_dir,
-            )
+            with bind_copy_progress(work_dir_root, target.pool_id, pool_ids):
+                copy = write_bundle_copy_for_pool(
+                    session,
+                    bundle=bundle,
+                    target=target,
+                    artifact=artifact,
+                    builder=builder,
+                    backend=backend,
+                    work_dir=target_dir,
+                )
         except TransientPoolFanoutError as exc:
             transient_failures.append(exc)
             continue

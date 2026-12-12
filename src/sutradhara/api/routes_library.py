@@ -12,8 +12,7 @@ import datetime as dt
 import hashlib
 import json
 from collections import Counter
-from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import grpc
@@ -22,15 +21,16 @@ from google.protobuf.empty_pb2 import Empty
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, contains_eager, lazyload
 
-from sutradhara._proto import layer5_pb2, layer5_pb2_grpc
+from sutradhara._proto import layer5_pb2
 from sutradhara.api.console import iso_utc, raise_console_error, require_view, sanitize_text
 from sutradhara.api.identity import parse_identity
-from sutradhara.backend.remanence import _grpc_channel_options, _grpc_target
+from sutradhara.backend.remanence import LiveDrive, LiveLibrary, live_drive_status
 from sutradhara.catalog.models import Backend, Copy, OffsiteConfirmation
 from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import BackendKind, CopyHealth
 from sutradhara.hdcache.models import CacheDisk, CacheEntry
 from sutradhara.hdcache.repopulate import DrillStatus, drill_status
+from sutradhara.job_progress import RemanenceClients, remanence_clients, remanence_endpoint
 from sutradhara.replication import _copy_media_id
 
 router = APIRouter()
@@ -38,7 +38,6 @@ router = APIRouter()
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 REMOTE_TIMEOUT_SECONDS = 3.0
-VTL_REVISIONS = frozenset({"D.00", "D2D0"})
 TAPE_BACKENDS = frozenset({BackendKind.REM_TAPE.value, BackendKind.D2_TAPE.value})
 HEALTH_PRIORITY = {
     CopyHealth.CORRUPT.value: 4,
@@ -77,17 +76,6 @@ class _TapeCatalogEntry:
 class _TapeCatalog:
     by_uuid: dict[str, _TapeCatalogEntry]
     by_media_id: dict[str, _TapeCatalogEntry]
-
-
-@dataclass(frozen=True)
-class _RemanenceClients:
-    library: Any | None
-    catalog: Any | None
-    channel: grpc.Channel | None = None
-
-    def close(self) -> None:
-        if self.channel is not None:
-            self.channel.close()
 
 
 @router.get("/api/ui/library/disks")
@@ -219,7 +207,7 @@ def _tape_counts(groups: list[_TapeGroup], *, confirmed_media_ids: set[str]) -> 
 
 @router.get("/api/ui/library/drives")
 def get_library_drives(request: Request) -> dict[str, object]:
-    """Return complete Remanence VTL drive and slot enumeration."""
+    """List physical and virtual libraries, retaining inventory during a status outage."""
 
     identity = require_view(parse_identity(request.headers))
     is_admin = identity.has_capability("can_admin")
@@ -227,17 +215,11 @@ def get_library_drives(request: Request) -> dict[str, object]:
     if clients.library is None:
         raise_console_error(503, "unavailable", "remanence library service unreachable")
     try:
-        response = clients.library.ListLibraries(Empty(), timeout=REMOTE_TIMEOUT_SECONDS)
-        libraries: list[dict[str, object]] = []
-        for listed_library in response.libraries:
-            state = clients.library.GetLibrary(
-                layer5_pb2.GetLibraryRequest(library_uuid=listed_library.library_uuid),
-                timeout=REMOTE_TIMEOUT_SECONDS,
-            )
-            state_library = _effective_library(state.library, listed_library)
-            if state_library.product_revision not in VTL_REVISIONS:
-                continue
-            libraries.append(_library_payload(state, library=state_library, is_admin=is_admin))
+        snapshot = live_drive_status(clients.library)
+        states = (
+            snapshot.libraries if snapshot is not None else _inventory_libraries(clients.library)
+        )
+        libraries = [_library_payload(state, is_admin=is_admin) for state in states]
     except grpc.RpcError:
         raise_console_error(503, "unavailable", "remanence library service unreachable")
     finally:
@@ -245,7 +227,25 @@ def get_library_drives(request: Request) -> dict[str, object]:
     libraries.sort(
         key=lambda row: (_revision_rank(str(row["changer_revision"])), str(row["library"]))
     )
-    return {"libraries": libraries}
+    return {
+        "libraries": libraries,
+        "sampled_at": _optional_text(snapshot.sampled_at) if snapshot else None,
+        "daemon_epoch": snapshot.daemon_epoch if snapshot else None,
+    }
+
+
+def _inventory_libraries(client: Any) -> list[LiveLibrary]:
+    """Use the ordinary inventory when live status is unavailable or unsupported."""
+    response = client.ListLibraries(Empty(), timeout=REMOTE_TIMEOUT_SECONDS)
+    libraries = []
+    for listed in response.libraries:
+        state = client.GetLibrary(
+            layer5_pb2.GetLibraryRequest(library_uuid=listed.library_uuid),
+            timeout=REMOTE_TIMEOUT_SECONDS,
+        )
+        inventory = LiveLibrary.from_state(state, live=False)
+        libraries.append(replace(inventory, library=_effective_library(state.library, listed)))
+    return libraries
 
 
 def _disk_counts_subquery() -> Any:
@@ -410,11 +410,11 @@ def _health_rollup(health_by_copy: dict[int, str]) -> str:
 
 
 def _library_payload(
-    state: layer5_pb2.LibraryState,
+    state: LiveLibrary,
     *,
-    library: layer5_pb2.Library,
     is_admin: bool,
 ) -> dict[str, object]:
+    library = state.library
     uuid_to_voltag = _uuid_to_voltag(state)
     payload: dict[str, object] = {
         "library": _library_label(library),
@@ -453,24 +453,28 @@ def _revision_rank(revision: str) -> int:
     return 2
 
 
-def _drive_sort_key(drive: layer5_pb2.Drive) -> tuple[bool, int]:
+def _drive_sort_key(drive: LiveDrive) -> tuple[bool, int]:
     """Order known bays numerically and retain unknown bays at the end."""
-    known = drive.HasField("element_address")
-    return (not known, int(drive.element_address) if known else 0)
+    return (drive.drive_bay is None, drive.drive_bay or 0)
 
 
 def _drive_payload(
-    drive: layer5_pb2.Drive,
+    drive: LiveDrive,
     *,
     uuid_to_voltag: dict[str, str],
     is_admin: bool,
 ) -> dict[str, object]:
     payload: dict[str, object] = {
-        "bay": (str(int(drive.element_address)) if drive.HasField("element_address") else None),
+        "bay": str(drive.drive_bay) if drive.drive_bay is not None else None,
         "status": _drive_status(drive.status),
+        "drive_uuid": drive.drive_uuid,
+        "session_id": drive.session_id,
+        "lifetime_write_bytes": drive.lifetime_write_bytes,
+        "counter_epoch": drive.counter_epoch,
+        "feed_bytes_per_second": drive.feed_bytes_per_second,
     }
     if is_admin:
-        loaded_uuid = drive.loaded_tape_uuid.hex() if drive.loaded_tape_uuid else None
+        loaded_uuid = drive.loaded_tape_uuid
         payload["serial"] = _optional_text(drive.drive_serial)
         payload["voltag"] = None if loaded_uuid is None else uuid_to_voltag.get(loaded_uuid)
     return payload
@@ -486,7 +490,7 @@ def _slot_payload(slot: layer5_pb2.Slot, *, is_admin: bool) -> dict[str, object]
     return payload
 
 
-def _uuid_to_voltag(state: layer5_pb2.LibraryState) -> dict[str, str]:
+def _uuid_to_voltag(state: LiveLibrary) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for slot in state.slots:
         if slot.tape_uuid and slot.voltag:
@@ -576,7 +580,7 @@ def _configured_tape_catalog(configured: object) -> _TapeCatalog:
     return _TapeCatalog(by_uuid=by_uuid, by_media_id=by_media_id)
 
 
-def _catalog_libraries(clients: _RemanenceClients) -> list[tuple[bytes, str]]:
+def _catalog_libraries(clients: RemanenceClients) -> list[tuple[bytes, str]]:
     if clients.library is None:
         return []
     response = clients.library.ListLibraries(Empty(), timeout=REMOTE_TIMEOUT_SECONDS)
@@ -612,43 +616,21 @@ def _record_tapes_from_catalog(
         page_token = layer5_pb2.PageToken(value=response.next_page_token.value)
 
 
-def _remanence_clients(request: Request, *, endpoint: str | None = None) -> _RemanenceClients:
-    library = getattr(request.app.state, "remanence_library_client", None)
-    catalog = getattr(request.app.state, "remanence_catalog_client", None)
-    if library is not None or catalog is not None:
-        return _RemanenceClients(library=library, catalog=catalog)
-    if endpoint is None:
-        endpoint = _remanence_endpoint(request)
-    if endpoint is None:
-        return _RemanenceClients(library=None, catalog=None)
-    channel = grpc.insecure_channel(_grpc_target(endpoint), options=_grpc_channel_options(endpoint))
-    return _RemanenceClients(
-        library=layer5_pb2_grpc.LibraryServiceStub(channel),  # type: ignore[no-untyped-call]
-        catalog=layer5_pb2_grpc.CatalogStub(channel),  # type: ignore[no-untyped-call]
-        channel=channel,
-    )
+# Item 11's delivery journey names these; the shared helpers in job_progress are the one funnel.
+_RemanenceClients = RemanenceClients
+
+
+def _remanence_clients(request: Request, *, endpoint: str | None = None) -> RemanenceClients:
+    if endpoint is not None:
+        return remanence_clients(request.app, lambda: endpoint)
+    return remanence_clients(request.app, lambda: _remanence_endpoint(request))
 
 
 def _remanence_endpoint(request: Request, *, session: Session | None = None) -> str | None:
-    configured = getattr(request.app.state, "remanence_endpoint", None)
-    if isinstance(configured, str) and configured:
-        return configured
-    with (
-        nullcontext(session) if session is not None else session_scope(request.app.state.engine)
-    ) as reader:
-        rows = list(
-            reader.scalars(
-                select(Backend)
-                .options(lazyload("*"))
-                .where(Backend.kind == BackendKind.REM_TAPE)
-                .order_by(Backend.name, Backend.id)
-            )
-        )
-    for backend in rows:
-        endpoint = (backend.config or {}).get("daemon_endpoint")
-        if isinstance(endpoint, str) and endpoint:
-            return endpoint
-    return None
+    if session is not None:
+        return remanence_endpoint(request.app, session)
+    with session_scope(request.app.state.engine) as reader:
+        return remanence_endpoint(request.app, reader)
 
 
 def _first_locator_string(locator: dict[str, Any], keys: tuple[str, ...]) -> str | None:

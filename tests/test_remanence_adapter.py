@@ -2921,3 +2921,184 @@ def test_c3b_refused_write_open_carries_the_torn_end_mark(case: str) -> None:
         # Byte-identical to the base's message: nothing but the label adds the mark.
         assert message == base
     assert caught.value.__cause__ is error
+
+
+def test_status_outage_at_open_does_not_interrupt_write(tmp_path: Path) -> None:
+    from sutradhara.job_progress import bind_copy_progress
+
+    class Offline:
+        calls = 0
+
+        def GetLiveStatus(self, request, timeout=None):
+            self.calls += 1
+            raise grpc.RpcError("offline")
+
+    library = Offline()
+    client = _CheckpointBatchClient()
+    backend = RemanenceBackend("direct", library=library, write_session=client)
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    with bind_copy_progress(tmp_path, "checkpoint-pool", ["checkpoint-pool"]):
+        result = backend.write_object_to_pool(source, "checkpoint-pool")
+
+    assert library.calls == 1
+    assert result.session_id == client.session_id
+    assert result.logical_id == hashlib.sha256(b"payload").digest()
+    assert not client.aborted
+    assert not (tmp_path / ".write-progress.json").exists()
+
+
+class _ProgressLibrary:
+    def __init__(self, session_id: bytes):
+        self.timeouts: list[float | None] = []
+        self.response = layer5_pb2.GetLiveStatusResponse(
+            libraries=[
+                layer5_pb2.LibraryState(
+                    library=layer5_pb2.Library(library_serial="vtl", product_revision="D.00"),
+                    drives=[layer5_pb2.Drive(element_address=0x202)],
+                ),
+                layer5_pb2.LibraryState(
+                    library=layer5_pb2.Library(library_serial="physical", product_revision="X.00"),
+                    drives=[
+                        layer5_pb2.Drive(
+                            element_address=0,
+                            session_id=session_id,
+                            drive_uuid=b"drive",
+                            lifetime_write_bytes=0,
+                            counter_epoch=0,
+                            tape_io_window_feed_bytes_per_second=0,
+                            tape_io_effective_feed_bytes_per_second=42,
+                            host_device_path="/private/host/path",
+                        )
+                    ],
+                ),
+            ],
+        )
+
+    def GetLiveStatus(self, request, timeout=None):
+        self.timeouts.append(timeout)
+        return self.response
+
+
+def test_progress_drive_optional_zeroes_and_snapshot_scalars(monkeypatch):
+    monkeypatch.setenv("SUTRA_PROGRESS_TIMEOUT_SECONDS", "0.25")
+    library = _ProgressLibrary(b"session")
+    status = remanence_module.live_drive_status(library)
+    assert library.timeouts == [0.25]
+    assert status is not None
+    assert status.daemon_epoch is None
+    assert status.sampled_at is None
+    vtl, physical = status.libraries
+    absent = vtl.drives[0]
+    assert absent.drive_uuid is absent.session_id is None
+    assert (
+        absent.lifetime_write_bytes is absent.counter_epoch is absent.feed_bytes_per_second is None
+    )
+    observed = physical.drives[0]
+    assert observed.drive_uuid == b"drive".hex()
+    assert observed.session_id == b"session".hex()
+    assert observed.drive_bay == observed.lifetime_write_bytes == observed.counter_epoch == 0
+    assert observed.feed_bytes_per_second == 0
+    assert "/private" not in repr(status)
+
+
+@pytest.mark.parametrize("case", ["match", "other", "duplicate", "unbound", "sidecar-error"])
+def test_open_samples_by_session_only_and_fails_open(tmp_path, monkeypatch, case):
+    import json
+    from contextlib import nullcontext
+
+    from sutradhara import job_progress
+
+    client = _CheckpointBatchClient()
+    library = _ProgressLibrary(b"other" if case == "other" else client.session_id)
+    if case == "duplicate":
+        library.response.libraries[0].drives[0].session_id = client.session_id
+    if case == "sidecar-error":
+
+        def denied(*args):
+            raise OSError("read only")
+
+        monkeypatch.setattr(job_progress.os, "replace", denied)
+    library.response.snapshot_at_utc = "2026-01-02T03:04:05Z"
+    backend = RemanenceBackend("direct", library=library, write_session=client)
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    binding = job_progress.bind_copy_progress(
+        tmp_path, "checkpoint-pool", ["other", "checkpoint-pool"]
+    )
+    with nullcontext() if case == "unbound" else binding:
+        result = backend.write_object_to_pool(source, "checkpoint-pool")
+        assert result.logical_id == hashlib.sha256(b"payload").digest()
+        assert not client.aborted
+        assert len(library.timeouts) == (0 if case == "unbound" else 1)
+        sidecar = tmp_path / ".write-progress.json"
+        if case != "match":
+            assert not sidecar.exists()
+            return
+        assert json.loads(sidecar.read_text()) == {
+            "session_id": client.session_id.hex(),
+            "drive_uuid": b"drive".hex(),
+            "library_serial": "physical",
+            "drive_bay": 0,
+            "baseline_write_bytes": 0,
+            "counter_epoch": 0,
+            "sampled_at": "2026-01-02T03:04:05Z",
+            "copy_index": 2,
+            "copy_count": 2,
+            "pool_id": "checkpoint-pool",
+        }
+    assert not sidecar.exists()
+
+
+def test_status_outage_at_open_keeps_readback_number(tmp_path, monkeypatch):
+    from sutradhara import job_progress
+    from sutradhara.work_dirs import bundle_work_dir
+
+    class Offline(_ProgressLibrary):
+        def GetLiveStatus(self, request, timeout=None):
+            self.timeouts.append(timeout)
+            raise grpc.RpcError("offline")
+
+    monkeypatch.setenv("SUTRA_BUNDLE_WORK_DIR", str(tmp_path))
+    client = _CheckpointBatchClient()
+    library = Offline(client.session_id)
+    backend = RemanenceBackend("direct", library=library, write_session=client)
+    source = tmp_path / "source"
+    source.write_bytes(b"payload")
+    with bundle_work_dir("sutradhara-bundle-b1-") as raw:
+        root = Path(raw)
+        with job_progress.bind_copy_progress(root, "checkpoint-pool", ["other", "checkpoint-pool"]):
+            result = backend.write_object_to_pool(source, "checkpoint-pool")
+            assert result.session_id == client.session_id
+            assert not (root / ".write-progress.json").exists()
+            job_progress.mark_readback_started()
+            sample = job_progress.sample_write_progress(root, None)
+            assert sample.readback_started_at
+            assert (sample.copy_index, sample.copy_count, sample.written_bytes) == (2, 2, None)
+        assert len(library.timeouts) == 1
+        assert job_progress.sample_write_progress(root, None) is None
+
+
+@pytest.mark.parametrize("setting", ["", "invalid", "0", "-1", "1.1", "nan", "inf"])
+def test_invalid_progress_timeout_warns_once_and_samples(monkeypatch, caplog, setting):
+    monkeypatch.setenv("SUTRA_PROGRESS_TIMEOUT_SECONDS", setting)
+    library = _ProgressLibrary(b"session")
+    for _ in range(2):
+        assert remanence_module.live_drive_status(library) is not None
+    assert library.timeouts == [1.0, 1.0]
+    warnings = [
+        record for record in caplog.records if "SUTRA_PROGRESS_TIMEOUT_SECONDS" in record.message
+    ]
+    assert [record.levelname for record in warnings] == ["WARNING"]
+
+
+@pytest.mark.parametrize("setting", [None, "1", "0.01"])
+def test_valid_progress_timeout_without_warning(monkeypatch, caplog, setting):
+    if setting is None:
+        monkeypatch.delenv("SUTRA_PROGRESS_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("SUTRA_PROGRESS_TIMEOUT_SECONDS", setting)
+    library = _ProgressLibrary(b"session")
+    assert remanence_module.live_drive_status(library) is not None
+    assert library.timeouts == [float(setting or "1")]
+    assert "SUTRA_PROGRESS_TIMEOUT_SECONDS" not in caplog.text

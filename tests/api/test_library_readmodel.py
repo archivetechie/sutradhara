@@ -51,7 +51,15 @@ TAPE_KEYS = {
     "last_checked_at",
     "offsite_confirmed",
 }
-DRIVE_PUBLIC_KEYS = {"bay", "status"}
+DRIVE_PUBLIC_KEYS = {
+    "bay",
+    "status",
+    "drive_uuid",
+    "session_id",
+    "lifetime_write_bytes",
+    "counter_epoch",
+    "feed_bytes_per_second",
+}
 DRIVE_ADMIN_KEYS = {"serial", "voltag"}
 SLOT_PUBLIC_KEYS = {"address", "full"}
 SLOT_ADMIN_KEYS = {"voltag"}
@@ -288,10 +296,10 @@ def test_library_tapes_grouping_opacity_admin_shaping_and_offsite_match(
     assert reconfirmed_by_media[f"d2tape:{d2_uuid}"]["offsite_confirmed"] is True
 
 
-def test_library_drives_two_vtl_filter_and_admin_shaping(api_engine: Engine) -> None:
+def test_library_drives_vtls_physical_and_admin_shaping(api_engine: Engine) -> None:
     main_uuid = b"\x01" * 16
     d2_uuid = b"\x02" * 16
-    ignored_uuid = b"\x03" * 16
+    physical_uuid = b"\x03" * 16
     loaded_tape = b"\xaa" * 16
     app = make_api_app(api_engine)
     app.state.remanence_library_client = _FakeLibraryClient(
@@ -306,6 +314,13 @@ def test_library_drives_two_vtl_filter_and_admin_shaping(api_engine: Engine) -> 
                     layer5_pb2.Drive(
                         element_address=1,
                         drive_serial="DRV-MAIN-1",
+                        host_device_path="/private/host/drive",
+                        drive_uuid=b"d" * 16,
+                        session_id=b"s" * 16,
+                        lifetime_write_bytes=0,
+                        counter_epoch=0,
+                        tape_io_window_feed_bytes_per_second=0,
+                        tape_io_effective_feed_bytes_per_second=91,
                         loaded_tape_uuid=loaded_tape,
                         status=layer5_pb2.Drive.DRIVE_STATUS_LOADED,
                     )
@@ -336,12 +351,21 @@ def test_library_drives_two_vtl_filter_and_admin_shaping(api_engine: Engine) -> 
                 ],
                 slots=[layer5_pb2.Slot(element_address=201)],
             ),
-            ignored_uuid: layer5_pb2.LibraryState(
+            physical_uuid: layer5_pb2.LibraryState(
                 library=layer5_pb2.Library(
                     library_serial="otherlib",
                     product_revision="X.00",
-                    library_uuid=ignored_uuid,
+                    library_uuid=physical_uuid,
                 ),
+                drives=[
+                    layer5_pb2.Drive(
+                        element_address=0,
+                        drive_serial="DRV-PHYSICAL",
+                        lifetime_write_bytes=4321,
+                        counter_epoch=15,
+                        tape_io_window_feed_bytes_per_second=123,
+                    )
+                ],
             ),
         }
     )
@@ -354,13 +378,49 @@ def test_library_drives_two_vtl_filter_and_admin_shaping(api_engine: Engine) -> 
     assert admin.status_code == 200
     viewer_libraries = viewer.json()["libraries"]
     admin_libraries = admin.json()["libraries"]
-    assert [row["library"] for row in viewer_libraries] == ["mainlib", "d2lib"]
-    assert [row["changer_revision"] for row in viewer_libraries] == ["D.00", "D2D0"]
+    assert app.state.remanence_library_client.live_calls == 2
+    assert app.state.remanence_library_client.list_calls == 0
+    for response in (viewer, admin):
+        assert set(response.json()) == {"libraries", "sampled_at", "daemon_epoch"}
+        assert response.json()["sampled_at"] == "2026-01-02T03:04:05Z"
+        assert response.json()["daemon_epoch"] == 42
+        assert "/private" not in response.text
+    assert [row["library"] for row in viewer_libraries] == ["mainlib", "d2lib", "otherlib"]
+    assert [row["changer_revision"] for row in viewer_libraries] == ["D.00", "D2D0", "X.00"]
+    assert "DRV-" not in viewer.text
+    assert "VOL001" not in viewer.text
+    assert viewer_libraries[1]["drives"][0] == {
+        "bay": "2",
+        "status": "unreachable",
+        "drive_uuid": None,
+        "session_id": None,
+        "lifetime_write_bytes": None,
+        "counter_epoch": None,
+        "feed_bytes_per_second": None,
+    }
+    assert viewer_libraries[2]["drives"][0] == {
+        "bay": "0",
+        "status": "unspecified",
+        "drive_uuid": None,
+        "session_id": None,
+        "lifetime_write_bytes": 4321,
+        "counter_epoch": 15,
+        "feed_bytes_per_second": 123,
+    }
+    assert admin_libraries[2]["drives"][0]["serial"] == "DRV-PHYSICAL"
 
     main_viewer = viewer_libraries[0]
     assert set(main_viewer["drives"][0]) == DRIVE_PUBLIC_KEYS
     assert set(main_viewer["slots"][0]) == SLOT_PUBLIC_KEYS
-    assert main_viewer["drives"][0] == {"bay": "1", "status": "loaded"}
+    assert main_viewer["drives"][0] == {
+        "bay": "1",
+        "status": "loaded",
+        "drive_uuid": (b"d" * 16).hex(),
+        "session_id": (b"s" * 16).hex(),
+        "lifetime_write_bytes": 0,
+        "counter_epoch": 0,
+        "feed_bytes_per_second": 0,
+    }
     assert main_viewer["slots"][0] == {"address": 101, "full": True}
 
     main_admin = admin_libraries[0]
@@ -374,6 +434,61 @@ def test_library_drives_two_vtl_filter_and_admin_shaping(api_engine: Engine) -> 
     assert admin_libraries[1]["drives"][1]["bay"] is None
 
 
+def test_library_drives_status_outage_keeps_inventory_without_stale_counters(
+    api_engine: Engine,
+) -> None:
+    library_uuid = b"l" * 16
+    state = layer5_pb2.LibraryState(
+        library=layer5_pb2.Library(
+            library_serial="otherlib", library_uuid=library_uuid, product_revision="X.00"
+        ),
+        drives=[
+            layer5_pb2.Drive(
+                element_address=9,
+                status=layer5_pb2.Drive.DRIVE_STATUS_BUSY,
+                drive_serial="SECRET",
+                host_device_path="/private/device",
+                drive_uuid=b"d",
+                session_id=b"s",
+                lifetime_write_bytes=99,
+                counter_epoch=4,
+                tape_io_window_feed_bytes_per_second=52,
+            )
+        ],
+        slots=[layer5_pb2.Slot(element_address=23)],
+    )
+    app = make_api_app(api_engine)
+    library = _FakeLibraryClient({library_uuid: state})
+    library.fail_status = True
+    app.state.remanence_library_client = library
+    response = TestClient(app).get("/api/ui/library/drives", headers=auth_headers("viewer"))
+
+    assert response.status_code == 200
+    assert library.live_calls == library.list_calls == 1
+    assert response.json() == {
+        "sampled_at": None,
+        "daemon_epoch": None,
+        "libraries": [
+            {
+                "library": "otherlib",
+                "changer_revision": "X.00",
+                "slots": [{"address": 23, "full": False}],
+                "drives": [
+                    {
+                        "bay": "9",
+                        "status": "busy",
+                        "drive_uuid": None,
+                        "session_id": None,
+                        "lifetime_write_bytes": None,
+                        "counter_epoch": None,
+                        "feed_bytes_per_second": None,
+                    }
+                ],
+            }
+        ],
+    }
+
+
 def test_library_drives_unreachable_uses_nested_error_envelope(api_engine: Engine) -> None:
     app = make_api_app(api_engine)
     app.state.remanence_library_client = _UnavailableLibraryClient()
@@ -381,6 +496,34 @@ def test_library_drives_unreachable_uses_nested_error_envelope(api_engine: Engin
 
     response = client.get("/api/ui/library/drives", headers=auth_headers("viewer"))
 
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": {
+            "error": "unavailable",
+            "detail": "remanence library service unreachable",
+        }
+    }
+
+
+def test_library_drives_incomplete_inventory_uses_503_envelope(api_engine: Engine) -> None:
+    class IncompleteInventory(_FakeLibraryClient):
+        def GetLibrary(self, request, timeout=None):
+            if request.library_uuid == b"b":
+                raise _UnavailableRpcError()
+            return super().GetLibrary(request, timeout)
+
+    library = IncompleteInventory(
+        {
+            uuid: layer5_pb2.LibraryState(library=layer5_pb2.Library(library_uuid=uuid))
+            for uuid in (b"a", b"b")
+        }
+    )
+    library.fail_status = True
+    app = make_api_app(api_engine)
+    app.state.remanence_library_client = library
+    response = TestClient(app).get("/api/ui/library/drives", headers=auth_headers("viewer"))
+
+    assert library.live_calls == library.list_calls == 1
     assert response.status_code == 503
     assert response.json() == {
         "detail": {
@@ -409,11 +552,27 @@ def test_library_read_models_require_can_view(api_engine: Engine) -> None:
 class _FakeLibraryClient:
     def __init__(self, states: dict[bytes, layer5_pb2.LibraryState]) -> None:
         self.states = states
+        self.live_calls = 0
+        self.list_calls = 0
+        self.fail_status = False
+
+    def GetLiveStatus(
+        self, request: layer5_pb2.GetLiveStatusRequest, timeout: float | None = None
+    ) -> layer5_pb2.GetLiveStatusResponse:
+        self.live_calls += 1
+        if self.fail_status:
+            raise _UnavailableRpcError()
+        return layer5_pb2.GetLiveStatusResponse(
+            libraries=list(reversed(self.states.values())),
+            snapshot_at_utc="2026-01-02T03:04:05Z",
+            daemon_epoch=42,
+        )
 
     def ListLibraries(
         self, request: object, timeout: float | None = None
     ) -> layer5_pb2.ListLibrariesResponse:
         del request, timeout
+        self.list_calls += 1
         return layer5_pb2.ListLibrariesResponse(
             libraries=[state.library for state in self.states.values()]
         )
