@@ -7,7 +7,9 @@ so the existing application middleware and other route envelopes stay unchanged.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import PureWindowsPath
@@ -22,6 +24,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from sutradhara.api.console import (
+    ABSOLUTE_PATH_RE,
     iso_utc,
     raise_console_error,
     require_restore,
@@ -31,7 +34,7 @@ from sutradhara.api.console import (
 from sutradhara.api.identity import parse_identity
 from sutradhara.archive_restore import ArchiveRestoreError, RemArchiveExtractor
 from sutradhara.catalog.models import IngestItem, Intake
-from sutradhara.catalog.session import session_scope
+from sutradhara.catalog.session import find_catalogue_id, session_scope
 from sutradhara.hdcache.manager import RestoreDenied
 from sutradhara.jobs.engine import submit
 from sutradhara.jobs.models import Job, JobStatus
@@ -147,11 +150,9 @@ def _literal(value: str) -> str:
     return value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
-def _scope(query: Any, intake_id: str | None, prefix: str | None) -> Any:
-    if intake_id is not None:
-        if not intake_id:
-            raise_console_error(400, "bad_request", "intake_id must not be empty")
-        query = query.where(IngestItem.intake_id == intake_id)
+def _validate_scope(intake_id: str | None, prefix: str | None) -> None:
+    if intake_id == "":
+        raise_console_error(400, "bad_request", "intake_id must not be empty")
     if prefix is not None:
         if intake_id is None:
             raise_console_error(400, "bad_request", "path_prefix requires intake_id")
@@ -159,6 +160,12 @@ def _scope(query: Any, intake_id: str | None, prefix: str | None) -> Any:
             relative_path(prefix)
         except ArchiveRestoreError:
             raise_console_error(400, "bad_request", "invalid folder path")
+
+
+def _scope(query: Any, intake_id: str, prefix: str | None) -> Any:
+    _validate_scope(intake_id, prefix)
+    query = query.where(IngestItem.intake_id == intake_id)
+    if prefix is not None:
         query = query.where(
             func.substr(IngestItem.as_received_path, 1, len(prefix) + 1) == prefix + "/"
         )
@@ -171,6 +178,81 @@ def _original_query() -> Any:
         .join(Intake, Intake.intake_id == IngestItem.intake_id)
         .where(_originals())
     )
+
+
+_Scope = tuple[str, str | None]
+
+
+def _ambiguous(prefix: str | None) -> None:
+    raise_console_error(
+        409,
+        "ambiguous_scope",
+        "This delivery cannot be identified uniquely. Select its files one by one."
+        if prefix is None
+        else "This folder cannot be identified by name; select its files one by one",
+    )
+
+
+def _folder_candidates(session: Session, intake_id: str, wanted: set[str]) -> dict[str, set[str]]:
+    """Map each requested public folder to the raw prefixes at surviving slashes."""
+    candidates: dict[str, set[str]] = {prefix: set() for prefix in wanted}
+    paths = (
+        _original_query()
+        .with_only_columns(IngestItem.as_received_path)
+        .where(IngestItem.intake_id == intake_id)
+    )
+    for path in session.scalars(paths):
+        shown = _path_text(path)
+        for slash in re.finditer("/", shown):
+            prefix = shown[: slash.start()]
+            if prefix not in candidates:
+                continue
+            # Only actual substitutions change the coordinate of this slash.
+            # A literal "<path>" in either string is not evidence of redaction.
+            index = slash.start()
+            if shown != path:
+                for span in ABSOLUTE_PATH_RE.finditer(path):
+                    if span.start() >= index:
+                        break
+                    index += span.end() - span.start() - len("<path>")
+            candidates[prefix].add(path[:index])
+    return candidates
+
+
+def _resolve_scopes(session: Session, scopes: list[_Scope]) -> dict[_Scope, _Scope | None]:
+    """Scan intake ids once and the original paths once per requested folder intake."""
+    if not scopes:
+        return {}
+    intakes: dict[str, list[str]] = {public: [] for public, _ in scopes}
+    wanted: dict[str, set[str]] = {}
+    for public, prefix in scopes:
+        if prefix is not None:
+            wanted.setdefault(public, set()).add(prefix)
+    for raw in session.scalars(select(Intake.intake_id)):
+        shown = sanitize_text(raw)
+        if shown in intakes:
+            intakes[shown].append(raw)
+
+    folders: dict[str, dict[str, set[str]]] = {}
+    resolved: dict[_Scope, _Scope | None] = {}
+    for public, prefix in scopes:
+        matches = intakes[public]
+        if len(matches) > 1:
+            _ambiguous(prefix)
+        if not matches:
+            resolved[public, prefix] = None
+            continue
+        intake_id = matches[0]
+        if prefix is None:
+            resolved[public, prefix] = (intake_id, None)
+            continue
+        if intake_id not in folders:
+            folders[intake_id] = _folder_candidates(session, intake_id, wanted[public])
+        prefixes = folders[intake_id][prefix]
+        if len(prefixes) > 1:
+            _ambiguous(prefix)
+        resolved[public, prefix] = (intake_id, next(iter(prefixes))) if prefixes else None
+    return resolved
 
 
 def _denial(session: Session, item: IngestItem) -> str | None:
@@ -218,17 +300,38 @@ def _dates(request: Request) -> tuple[dt.datetime | None, dt.datetime | None]:
     return start, end
 
 
+def _file_token(item: IngestItem) -> str:
+    raw = json.dumps(
+        [item.id, item.intake_id, item.as_received_path], ensure_ascii=True, separators=(",", ":")
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _valid_hex(value: object, size: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == size
+        and re.fullmatch("[0-9a-f]+", value) is not None
+    )
+
+
+def _foreign_catalogue() -> None:
+    raise_console_error(
+        409,
+        "catalogue_changed",
+        "This request carries a catalogue identity that does not match the current catalogue. Search again and select the files.",
+    )
+
+
 @router.get("/api/ui/backup-search")
 def search(request: Request) -> dict[str, Any]:
     require_view(parse_identity(request.headers))
-    offset, limit = _page(request)
     relative, windows = _configured_destination()
     start, end = _dates(request)
-    query = _scope(
-        _original_query(),
-        request.query_params.get("intake_id"),
-        request.query_params.get("path_prefix"),
-    )
+    intake_id = request.query_params.get("intake_id")
+    prefix = request.query_params.get("path_prefix")
+    _validate_scope(intake_id, prefix)
+    query = _original_query()
     term = "%" + _literal(request.query_params.get("q", "").casefold()) + "%"
     query = query.where(
         or_(
@@ -243,6 +346,18 @@ def search(request: Request) -> dict[str, Any]:
     if end is not None:
         query = query.where(Intake.receive_started_at < end)
     with _snapshot(request) as session:
+        catalogue_id = find_catalogue_id(session.connection())
+        supplied = request.query_params.get("catalogue_id")
+        if supplied is not None:
+            if not _valid_hex(supplied, 32):
+                raise_console_error(400, "bad_request", "invalid catalogue_id")
+            if supplied != catalogue_id:
+                _foreign_catalogue()
+        offset, limit = _page(request)
+        if intake_id is not None:
+            key = (intake_id, prefix)
+            resolved = _resolve_scopes(session, [key])[key]
+            query = _scope(query, *resolved) if resolved is not None else query.where(False)
         rows = list(session.execute(query.order_by(IngestItem.id).offset(offset).limit(limit + 1)))
         items = []
         for item, label in rows[:limit]:
@@ -250,6 +365,8 @@ def search(request: Request) -> dict[str, Any]:
             items.append(
                 {
                     "item_id": item.id,
+                    "catalogue_id": catalogue_id,
+                    "file_token": _file_token(item),
                     "intake_id": sanitize_text(item.intake_id),
                     "delivery": sanitize_text(label or item.intake_id),
                     "path": _path_text(item.as_received_path),
@@ -259,35 +376,79 @@ def search(request: Request) -> dict[str, Any]:
                 }
             )
     return {
+        "catalogue_id": catalogue_id,
         "items": items,
         "next_offset": offset + limit if len(rows) > limit else None,
         "destination": {"relative": relative, "windows": windows},
     }
 
 
-def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
+_FILE_FIELDS = {"kind", "item_id", "intake_id", "path"}
+_CURRENT_FILE_FIELDS = _FILE_FIELDS | {"catalogue_id", "file_token"}
+
+
+def _valid_identity(intake_id: object, path: object) -> bool:
+    return all(isinstance(value, str) and value != "" for value in (intake_id, path))
+
+
+def _file_identity(intake_id: str, path: str) -> tuple[str, str]:
+    """Use the exact public values returned by Find, independent of the delivery label."""
+    return sanitize_text(intake_id), _path_text(path)
+
+
+def _public_file(item_id: int, intake_id: str, path: str) -> dict[str, Any]:
+    intake_id, path = _file_identity(intake_id, path)
+    return {"kind": "file", "item_id": item_id, "intake_id": intake_id, "path": path}
+
+
+def _file_selection(item: IngestItem, catalogue_id: str) -> dict[str, Any]:
+    return {
+        **_public_file(item.id, item.intake_id, item.as_received_path),
+        "catalogue_id": catalogue_id,
+        "file_token": _file_token(item),
+    }
+
+
+def _changed_files(
+    selections: list[dict[str, Any]], resolved_by_id: dict[int, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Compare every explicit choice before overlaps are collapsed for admission."""
+    return [
+        selection
+        for selection in selections
+        if selection["kind"] == "file"
+        and any(
+            selection[key] != resolved_by_id[selection["item_id"]][key]
+            for key in ("file_token", "intake_id", "path")
+        )
+    ]
+
+
+def _preflight(selections: Any, catalogue_id: str) -> None:
     if not isinstance(selections, list) or not selections:
         raise_console_error(400, "bad_request", "selections must be a nonempty list")
-    selected: dict[int, tuple[IngestItem, str | None]] = {}
-    labels = []
+    old = False
     for selection in selections:
         if not isinstance(selection, dict):
             raise_console_error(400, "bad_request", "invalid selection")
         kind = selection.get("kind")
-        expected = {
-            "file": {"kind", "item_id"},
-            "folder": {"kind", "intake_id", "path"},
-            "delivery": {"kind", "intake_id"},
-        }
-        if not isinstance(kind, str) or kind not in expected or set(selection) != expected[kind]:
-            raise_console_error(400, "bad_request", "invalid selection fields")
-        query = _original_query()
+        fields = selection.keys()
         if kind == "file":
+            legacy = fields == {"kind", "item_id"} or fields == _FILE_FIELDS
+            if not legacy and (
+                fields != _CURRENT_FILE_FIELDS or not _valid_hex(selection["file_token"], 64)
+            ):
+                raise_console_error(400, "bad_request", "invalid selection fields")
             item_id = selection["item_id"]
             if type(item_id) is not int or item_id < 1:
                 raise_console_error(400, "bad_request", "item_id must be a positive integer")
-            query = query.where(IngestItem.id == item_id)
-        else:
+            if "path" in fields and not _valid_identity(selection["intake_id"], selection["path"]):
+                raise_console_error(400, "bad_request", "invalid selection fields")
+        elif kind in ("folder", "delivery"):
+            expected = {"kind", "intake_id", "path"} if kind == "folder" else {"kind", "intake_id"}
+            legacy = fields == expected
+            if not legacy and fields != expected | {"catalogue_id"}:
+                raise_console_error(400, "bad_request", "invalid selection fields")
             intake_id = selection["intake_id"]
             prefix = selection.get("path")
             if (
@@ -296,10 +457,49 @@ def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
                 or (kind == "folder" and not isinstance(prefix, str))
             ):
                 raise_console_error(400, "bad_request", "invalid scope")
+            _validate_scope(intake_id, prefix)
+        else:
+            raise_console_error(400, "bad_request", "invalid selection fields")
+        if legacy:
+            old = True
+        elif not _valid_hex(selection["catalogue_id"], 32):
+            raise_console_error(400, "bad_request", "invalid selection fields")
+    if old:
+        raise_console_error(
+            409,
+            "basket_before_update",
+            "This selection lacks the required information. Reload Find and select the files again.",
+        )
+    if any(selection["catalogue_id"] != catalogue_id for selection in selections):
+        _foreign_catalogue()
+
+
+def _expand(session: Session, selections: Any, catalogue_id: str) -> tuple[list[Any], str]:
+    _preflight(selections, catalogue_id)
+    scopes = _resolve_scopes(
+        session,
+        [
+            (selection["intake_id"], selection.get("path"))
+            for selection in selections
+            if selection["kind"] != "file"
+        ],
+    )
+    selected: dict[int, tuple[IngestItem, str | None]] = {}
+    labels = []
+    for selection in selections:
+        kind = selection["kind"]
+        query = _original_query()
+        if kind == "file":
+            query = query.where(IngestItem.id == selection["item_id"])
+        else:
+            resolved = scopes[selection["intake_id"], selection.get("path")]
+            if resolved is None:
+                raise_console_error(404, "not_found", "selection was not found")
+            intake_id, prefix = resolved
             query = _scope(query, intake_id, prefix)
         rows = list(session.execute(query.order_by(IngestItem.id)))
         if not rows:
-            if kind == "delivery" and session.get(Intake, selection["intake_id"]) is not None:
+            if kind == "delivery" and session.get(Intake, intake_id) is not None:
                 raise_console_error(400, "bad_request", "selection contains no original files")
             raise_console_error(404, "not_found", "selection was not found")
         delivery = rows[0][1] or rows[0][0].intake_id
@@ -310,6 +510,21 @@ def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
         )
         labels.append(label)
         selected.update((item.id, (item, label)) for item, label in rows)
+    changed = _changed_files(
+        selections,
+        {item_id: _file_selection(item, catalogue_id) for item_id, (item, _) in selected.items()},
+    )
+    if changed:
+        raise HTTPException(
+            409,
+            {
+                "error": "selection_changed",
+                "detail": "Some selected files no longer match the archive's records. "
+                "Search again and select the files you want.",
+                "count": len(changed),
+                "paths": [_path_text(selection["path"]) for selection in changed[:20]],
+            },
+        )
     return [selected[key] for key in sorted(selected)], "; ".join(dict.fromkeys(labels))
 
 
@@ -333,7 +548,8 @@ async def admit(request: Request) -> dict[str, Any]:
         raise_console_error(400, "bad_request", "only selections may be submitted")
     _configured_destination()
     with _snapshot(request) as session:
-        rows, label = _expand(session, body["selections"])
+        catalogue_id = find_catalogue_id(session.connection())
+        rows, label = _expand(session, body["selections"], catalogue_id)
         denied = [
             (item, reason) for item, _ in rows if (reason := _denial(session, item)) is not None
         ]
@@ -361,7 +577,7 @@ async def admit(request: Request) -> dict[str, Any]:
             job_id=job.id,
             requested_at=requested_at,
             selection_label=sanitize_text(label),
-            selections=[{"kind": "file", "item_id": item.id} for item, _ in rows],
+            selections=[_file_selection(item, catalogue_id) for item, _ in rows],
             state="queued",
             files_done=0,
             files_total=len(rows),
@@ -398,13 +614,83 @@ async def admit(request: Request) -> dict[str, Any]:
         }
 
 
-def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str, Any]:
+def _is_legacy(selections: Any) -> bool:
+    """Validate all three saved shapes. Only id-only records need frozen item reads."""
+    if not isinstance(selections, list) or not selections or not isinstance(selections[0], dict):
+        raise ValueError("invalid saved selections")
+    fields = set(selections[0])
+    legacy = fields == {"kind", "item_id"}
+    current = fields == _CURRENT_FILE_FIELDS
+    if not legacy and not current and fields != _FILE_FIELDS:
+        raise ValueError("invalid saved selection fields")
+    for selection in selections:
+        if (
+            not isinstance(selection, dict)
+            or selection.keys() != fields
+            or selection["kind"] != "file"
+            or type(selection["item_id"]) is not int
+            or selection["item_id"] < 1
+            or (not legacy and not _valid_identity(selection["intake_id"], selection["path"]))
+        ):
+            raise ValueError("invalid saved file")
+        if current and (
+            not _valid_hex(selection["catalogue_id"], 32)
+            or selection["catalogue_id"] != selections[0]["catalogue_id"]
+            or not _valid_hex(selection["file_token"], 64)
+        ):
+            raise ValueError("invalid saved catalogue or file token")
+    return legacy
+
+
+def _saved_selections(
+    session: Session, records: list[ShareRestoreRequest]
+) -> dict[str, list[dict[str, Any]]]:
+    """Resolve old id-only lists from their own frozen items within the GET snapshot."""
+    saved = {record.id: record.selections for record in records}
+    legacy: dict[str, list[tuple[int, int, str, str]]] = {
+        request_id: [] for request_id, files in saved.items() if _is_legacy(files)
+    }
+    if not legacy:
+        return saved
+
+    query = (
+        select(
+            ShareRestoreItem.request_id,
+            ShareRestoreItem.ordinal,
+            ShareRestoreItem.occurrence_id,
+            ShareRestoreItem.intake_id,
+            ShareRestoreItem.path,
+        )
+        .where(ShareRestoreItem.request_id.in_(list(legacy)))
+        .order_by(ShareRestoreItem.request_id, ShareRestoreItem.ordinal)
+    )
+    for request_id, ordinal, occurrence_id, intake_id, path in session.execute(query):
+        legacy[request_id].append((ordinal, occurrence_id, intake_id, path))
+
+    for request_id, items in legacy.items():
+        selections = saved[request_id]
+        if len(items) != len(selections):
+            raise ValueError("wrong number of frozen restore items")
+        files = []
+        for index, (ordinal, occurrence_id, intake_id, path) in enumerate(items):
+            if ordinal != index or occurrence_id != selections[index]["item_id"]:
+                raise ValueError("frozen item does not match the saved selection")
+            if not _valid_identity(intake_id, path):
+                raise ValueError("invalid frozen file identity")
+            files.append(_public_file(occurrence_id, intake_id, path))
+        saved[request_id] = files
+    return saved
+
+
+def _payload(
+    record: ShareRestoreRequest, positions: dict[int, int], selections: list[dict[str, Any]]
+) -> dict[str, Any]:
     return {
         "request_id": record.id,
         "job_id": record.job_id,
         "requested_at": iso_utc(record.requested_at),
         "selection_label": sanitize_text(record.selection_label),
-        "selections": record.selections,
+        "selections": selections,
         "state": record.state,
         "queue_position": positions.get(record.job_id) if record.state == "queued" else None,
         "files_done": record.files_done,
@@ -431,8 +717,10 @@ def recent(request: Request) -> dict[str, Any]:
             )
         )
         positions = queue_positions(session)
+        page = rows[:limit]
+        saved = _saved_selections(session, page)
         return {
-            "requests": [_payload(row, positions) for row in rows[:limit]],
+            "requests": [_payload(row, positions, saved[row.id]) for row in page],
             "next_offset": offset + limit if len(rows) > limit else None,
         }
 
@@ -444,4 +732,5 @@ def detail(request: Request, request_id: str) -> dict[str, Any]:
         record = session.get(ShareRestoreRequest, request_id)
         if record is None:
             raise_console_error(404, "not_found", "restore request was not found")
-        return _payload(record, queue_positions(session))
+        saved = _saved_selections(session, [record])
+        return _payload(record, queue_positions(session), saved[record.id])

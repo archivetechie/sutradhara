@@ -8,8 +8,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import click
+from sqlalchemy.exc import SQLAlchemyError
 
-from sutradhara.catalog.session import database_url, make_engine, reset_all
+from sutradhara.catalog.session import (
+    InvalidCatalogueTarget,
+    NoCatalogueFile,
+    database_url,
+    make_engine,
+    require_catalogue_stopped,
+    reset_all,
+    rotate_connected_catalogue,
+)
 from sutradhara.keys import KeyRegistry, mint_recovery_keypair
 from sutradhara.sealing.rem_object import resolve_rem_bin
 
@@ -111,10 +120,46 @@ def admin_reset(i_mean_it: bool, echo: bool) -> None:
         raise click.UsageError("admin reset requires --i-mean-it")
 
     url = database_url()
-    click.echo(f"Resetting catalog schema at {url}")
-    engine = make_engine(echo=echo)
-    reset_all(engine)
+    try:
+        require_catalogue_stopped(url)
+        click.echo(f"Resetting catalog schema at {url}")
+        engine = make_engine(url, echo=echo)
+        try:
+            reset_all(engine)
+        finally:
+            engine.dispose()
+    except (InvalidCatalogueTarget, NoCatalogueFile) as exc:
+        raise click.ClickException(str(exc)) from exc
+    except (OSError, ValueError, SQLAlchemyError) as exc:
+        raise click.ClickException(
+            "Cannot reset the catalogue. Stop services and check storage and permissions."
+        ) from exc
     click.echo("OK.")
+
+
+@admin_group.command("rotate-catalogue-id")
+@click.option("--i-mean-it", is_flag=True, help="Confirm rotation after stopping services.")
+def admin_rotate_catalogue_id(i_mean_it: bool) -> None:
+    """Replace the Find identity after placing a catalogue, with all services stopped."""
+    if not i_mean_it:
+        raise click.UsageError("admin rotate-catalogue-id requires --i-mean-it")
+    url = database_url()
+    try:
+        path = require_catalogue_stopped(url)
+        if not Path(path).is_file():
+            raise click.ClickException("An existing local SQLite catalogue file is required.")
+        engine = make_engine(url)
+        try:
+            old, new = rotate_connected_catalogue(engine)
+        finally:
+            engine.dispose()
+    except (InvalidCatalogueTarget, NoCatalogueFile) as exc:
+        raise click.ClickException(str(exc)) from exc
+    except (OSError, ValueError, SQLAlchemyError) as exc:
+        raise click.ClickException(
+            "Cannot rotate the catalogue identity. Stop services and check storage, permissions and user extended attributes."
+        ) from exc
+    click.echo(f"Catalogue identity rotated old={old} new={new}")
 
 
 @admin_group.command("doctor")
