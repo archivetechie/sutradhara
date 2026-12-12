@@ -1791,11 +1791,12 @@ def _validate_bag(
 
     actual = {record.relpath: record.sha256_hex for record in actual_records}
     mismatch = manifest_mismatch(actual, manifest)
-    # A failed listing leaves descendants unknown, rather than demonstrably absent.
+    # A failed listing leaves the entry itself and any descendants unknown.
     missing = [
         path
         for path in mismatch.get("missing", [])
-        if listing_errors.unlistable.isdisjoint(PurePosixPath(path).parents)
+        if (candidate := PurePosixPath(path)) not in listing_errors.unlistable
+        and listing_errors.unlistable.isdisjoint(candidate.parents)
     ]
     extra = list(mismatch.get("extra", []))
     mismatched = list(mismatch.get("mismatched", []))
