@@ -265,6 +265,35 @@ def search(request: Request) -> dict[str, Any]:
     }
 
 
+_FILE_FIELDS = {"kind", "item_id", "intake_id", "path"}
+
+
+def _valid_identity(intake_id: object, path: object) -> bool:
+    return all(isinstance(value, str) and value != "" for value in (intake_id, path))
+
+
+def _file_identity(intake_id: str, path: str) -> tuple[str, str]:
+    """Use the exact public values returned by Find, independent of the delivery label."""
+    return sanitize_text(intake_id), _path_text(path)
+
+
+def _file_selection(item_id: int, intake_id: str, path: str) -> dict[str, Any]:
+    intake_id, path = _file_identity(intake_id, path)
+    return {"kind": "file", "item_id": item_id, "intake_id": intake_id, "path": path}
+
+
+def _changed_files(
+    selections: list[dict[str, Any]], resolved_by_id: dict[int, tuple[str, str]]
+) -> list[dict[str, Any]]:
+    """Compare every explicit choice before overlaps are collapsed for admission."""
+    return [
+        selection
+        for selection in selections
+        if selection["kind"] == "file"
+        and (selection["intake_id"], selection["path"]) != resolved_by_id[selection["item_id"]]
+    ]
+
+
 def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
     if not isinstance(selections, list) or not selections:
         raise_console_error(400, "bad_request", "selections must be a nonempty list")
@@ -275,7 +304,7 @@ def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
             raise_console_error(400, "bad_request", "invalid selection")
         kind = selection.get("kind")
         expected = {
-            "file": {"kind", "item_id"},
+            "file": _FILE_FIELDS,
             "folder": {"kind", "intake_id", "path"},
             "delivery": {"kind", "intake_id"},
         }
@@ -286,6 +315,8 @@ def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
             item_id = selection["item_id"]
             if type(item_id) is not int or item_id < 1:
                 raise_console_error(400, "bad_request", "item_id must be a positive integer")
+            if not _valid_identity(selection["intake_id"], selection["path"]):
+                raise_console_error(400, "bad_request", "invalid selection fields")
             query = query.where(IngestItem.id == item_id)
         else:
             intake_id = selection["intake_id"]
@@ -310,6 +341,24 @@ def _expand(session: Session, selections: Any) -> tuple[list[Any], str]:
         )
         labels.append(label)
         selected.update((item.id, (item, label)) for item, label in rows)
+    changed = _changed_files(
+        selections,
+        {
+            item_id: _file_identity(item.intake_id, item.as_received_path)
+            for item_id, (item, _) in selected.items()
+        },
+    )
+    if changed:
+        raise HTTPException(
+            409,
+            {
+                "error": "selection_changed",
+                "detail": "Some selected files no longer match the archive's records. "
+                "Search again and select the files you want.",
+                "count": len(changed),
+                "paths": [_path_text(selection["path"]) for selection in changed[:20]],
+            },
+        )
     return [selected[key] for key in sorted(selected)], "; ".join(dict.fromkeys(labels))
 
 
@@ -361,7 +410,9 @@ async def admit(request: Request) -> dict[str, Any]:
             job_id=job.id,
             requested_at=requested_at,
             selection_label=sanitize_text(label),
-            selections=[{"kind": "file", "item_id": item.id} for item, _ in rows],
+            selections=[
+                _file_selection(item.id, item.intake_id, item.as_received_path) for item, _ in rows
+            ],
             state="queued",
             files_done=0,
             files_total=len(rows),
@@ -398,13 +449,76 @@ async def admit(request: Request) -> dict[str, Any]:
         }
 
 
-def _payload(record: ShareRestoreRequest, positions: dict[int, int]) -> dict[str, Any]:
+def _is_legacy(selections: Any) -> bool:
+    """Only a uniform, nonempty list of complete or id-only files is replayable."""
+    if not isinstance(selections, list) or not selections or not isinstance(selections[0], dict):
+        raise ValueError("invalid saved selections")
+    fields = set(selections[0])
+    legacy = fields == {"kind", "item_id"}
+    if not legacy and fields != _FILE_FIELDS:
+        raise ValueError("invalid saved selection fields")
+    for selection in selections:
+        if (
+            not isinstance(selection, dict)
+            or selection.keys() != fields
+            or selection["kind"] != "file"
+            or type(selection["item_id"]) is not int
+            or selection["item_id"] < 1
+            or (not legacy and not _valid_identity(selection["intake_id"], selection["path"]))
+        ):
+            raise ValueError("invalid saved file")
+    return legacy
+
+
+def _saved_selections(
+    session: Session, records: list[ShareRestoreRequest]
+) -> dict[str, list[dict[str, Any]]]:
+    """Resolve old id-only lists from their own frozen items within the GET snapshot."""
+    saved = {record.id: record.selections for record in records}
+    legacy: dict[str, list[tuple[int, int, str, str]]] = {
+        request_id: [] for request_id, files in saved.items() if _is_legacy(files)
+    }
+    if not legacy:
+        return saved
+
+    query = (
+        select(
+            ShareRestoreItem.request_id,
+            ShareRestoreItem.ordinal,
+            ShareRestoreItem.occurrence_id,
+            ShareRestoreItem.intake_id,
+            ShareRestoreItem.path,
+        )
+        .where(ShareRestoreItem.request_id.in_(list(legacy)))
+        .order_by(ShareRestoreItem.request_id, ShareRestoreItem.ordinal)
+    )
+    for request_id, ordinal, occurrence_id, intake_id, path in session.execute(query):
+        legacy[request_id].append((ordinal, occurrence_id, intake_id, path))
+
+    for request_id, items in legacy.items():
+        selections = saved[request_id]
+        if len(items) != len(selections):
+            raise ValueError("wrong number of frozen restore items")
+        files = []
+        for index, (ordinal, occurrence_id, intake_id, path) in enumerate(items):
+            if ordinal != index or occurrence_id != selections[index]["item_id"]:
+                raise ValueError("frozen item does not match the saved selection")
+            if not _valid_identity(intake_id, path):
+                raise ValueError("invalid frozen file identity")
+            files.append(_file_selection(occurrence_id, intake_id, path))
+        saved[request_id] = files
+    return saved
+
+
+def _payload(
+    record: ShareRestoreRequest, positions: dict[int, int], selections: list[dict[str, Any]]
+) -> dict[str, Any]:
     return {
         "request_id": record.id,
         "job_id": record.job_id,
         "requested_at": iso_utc(record.requested_at),
         "selection_label": sanitize_text(record.selection_label),
-        "selections": record.selections,
+        "selections": selections,
         "state": record.state,
         "queue_position": positions.get(record.job_id) if record.state == "queued" else None,
         "files_done": record.files_done,
@@ -431,8 +545,10 @@ def recent(request: Request) -> dict[str, Any]:
             )
         )
         positions = queue_positions(session)
+        page = rows[:limit]
+        saved = _saved_selections(session, page)
         return {
-            "requests": [_payload(row, positions) for row in rows[:limit]],
+            "requests": [_payload(row, positions, saved[row.id]) for row in page],
             "next_offset": offset + limit if len(rows) > limit else None,
         }
 
@@ -444,4 +560,5 @@ def detail(request: Request, request_id: str) -> dict[str, Any]:
         record = session.get(ShareRestoreRequest, request_id)
         if record is None:
             raise_console_error(404, "not_found", "restore request was not found")
-        return _payload(record, queue_positions(session))
+        saved = _saved_selections(session, [record])
+        return _payload(record, queue_positions(session), saved[record.id])

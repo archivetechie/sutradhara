@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from sutradhara.backend.memory import MemoryBackend
 from sutradhara.catalog.models import Copy, IngestItem, Intake
 from sutradhara.catalog.session import create_all, make_engine, session_scope
 from sutradhara.jobs.models import Job
+from sutradhara.jobs.worker import JobWorker
 from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
 from tests.test_hdcache_restore_manager import _seed_archived_asset
 
@@ -84,13 +86,307 @@ def post(client, selections):
     return client.post("/api/ui/backup-restores", json={"selections": selections})
 
 
+def _search_files(client, **params):
+    response = client.get("/api/ui/backup-search", params=params)
+    assert response.status_code == 200, response.text
+    hits = response.json()["items"]
+    assert hits
+    assert all(hit["restorable"] for hit in hits)
+    return [
+        {"kind": "file", **{key: hit[key] for key in ("item_id", "intake_id", "path")}}
+        for hit in hits
+    ]
+
+
+def _delivery_files():
+    return [
+        {"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"},
+        {"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"},
+        {"kind": "file", "item_id": 3, "intake_id": "delivery", "path": "A/100%_!.mov"},
+    ]
+
+
+def _changed_response(count, paths):
+    return {
+        "detail": {
+            "error": "selection_changed",
+            "detail": "Some selected files no longer match the archive's records. "
+            "Search again and select the files you want.",
+            "count": count,
+            "paths": paths,
+        }
+    }
+
+
+def _seed_clip(engine, backend, intake_id, data):
+    backend.add(data)
+    with session_scope(engine) as session:
+        digest, _, _ = _seed_archived_asset(session, data=data)
+        session.add(
+            Intake(
+                intake_id=intake_id,
+                operator="test",
+                source_kind="share",
+                artifactclass="s-masters",
+                status="registered",
+            )
+        )
+        session.flush()
+        session.add(
+            IngestItem(
+                intake_id=intake_id,
+                logical_asset_hash=digest,
+                artifactclass="s-masters",
+                as_received_path="clip.mov",
+                virtual_path="clip.mov",
+                size_bytes=len(data),
+            )
+        )
+
+
+def test_recovered_catalogue_reuses_kept_file_id(setup, tmp_path):
+    client, engine, _, backend, root = setup
+    recovered = make_engine(f"sqlite:///{tmp_path / 'recovered.db'}")
+    try:
+        with engine.connect() as source, recovered.connect() as target:
+            source.connection.driver_connection.backup(target.connection.driver_connection)
+        _seed_clip(engine, backend, "Monday", b"Monday bytes")
+        (kept,) = _search_files(client, intake_id="Monday")
+        client.app.state.engine = recovered
+        absent = post(client, [kept])
+
+        _seed_clip(recovered, backend, "Friday", b"Friday bytes")
+        (replacement,) = _search_files(client, intake_id="Friday")
+        assert kept["intake_id"] == "Monday"
+        assert kept["path"] == "clip.mov"
+        assert replacement == {**kept, "intake_id": "Friday"}
+        inserts = []
+
+        def observe(conn, cursor, statement, params, context, many):
+            if statement.lstrip().upper().startswith("INSERT"):
+                inserts.append(statement)
+
+        event.listen(recovered, "before_cursor_execute", observe)
+        try:
+            with patch.object(routes, "_denial", wraps=routes._denial) as denial:
+                stale = post(client, [kept])
+        finally:
+            event.remove(recovered, "before_cursor_execute", observe)
+
+        assert stale.status_code == 409, stale.text
+        assert inserts == []
+        denial.assert_not_called()
+        assert stale.json() == _changed_response(1, ["clip.mov"])
+        assert absent.status_code == 404, absent.text
+        assert absent.json() == {
+            "detail": {"error": "not_found", "detail": "selection was not found"}
+        }
+        assert counts(recovered) == (0, 0, 0)
+        assert JobWorker(recovered).drain() == []
+        assert not any(path.is_file() for path in root.rglob("*"))
+    finally:
+        client.app.state.engine = engine
+        recovered.dispose()
+
+
+def _check_saved_files(client, engine, request_id, expected, *, item_reads):
+    statements = []
+
+    def observe(conn, cursor, statement, params, context, many):
+        statements.append(statement.strip().lower())
+
+    for url in ("/api/ui/backup-restores/" + request_id, "/api/ui/backup-restores"):
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            response = client.get(url)
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        if "requests" in payload:
+            (payload,) = [row for row in payload["requests"] if row["request_id"] == request_id]
+        assert payload["selections"] == expected
+        assert sum("share_restore_item" in sql for sql in statements) == item_reads
+        assert not any(sql.startswith(("insert", "update", "delete")) for sql in statements)
+    return payload["selections"]
+
+
+def test_fresh_file_restores_search_identity_and_bytes(setup):
+    client, engine, _, _, root = setup
+    kept = _search_files(client, q="one.mov")
+    assert kept == [_delivery_files()[0]]
+    result = post(client, kept)
+    assert result.status_code == 201, result.text
+    assert counts(engine) == (1, 1, 1)
+    request_id = result.json()["request_id"]
+    with session_scope(engine) as session:
+        assert session.get(ShareRestoreRequest, request_id).selections == kept
+    _check_saved_files(client, engine, request_id, kept, item_reads=0)
+    (outcome,) = JobWorker(engine).drain()
+    assert outcome.job_id == result.json()["job_id"]
+    assert outcome.result.ok, outcome
+    (restored,) = root.glob("*/A/one.mov")
+    assert restored.read_bytes() == b"original bytes from tape"
+
+
+def test_old_tab_and_invalid_file_fields(setup):
+    client, engine, _, _, _ = setup
+    old = {"kind": "file", "item_id": 1}
+    complete = _delivery_files()[0]
+    invalid = [old]
+    for field in ("intake_id", "path"):
+        invalid.append({key: value for key, value in complete.items() if key != field})
+        invalid.extend([{**complete, field: ""}, {**complete, field: 1}])
+    for selection in invalid:
+        response = post(client, [selection])
+        assert response.status_code == 400, response.text
+        assert response.json() == {
+            "detail": {"error": "bad_request", "detail": "invalid selection fields"}
+        }
+        assert counts(engine) == (0, 0, 0)
+
+
+def _assert_unavailable(client, request_id):
+    for url in ("/api/ui/backup-restores/" + request_id, "/api/ui/backup-restores"):
+        response = client.get(url)
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["error"] == "unavailable"
+
+
+def test_old_record_replays_frozen_files_only(setup):
+    client, engine, _, _, _ = setup
+    result = post(client, [{"kind": "delivery", "intake_id": "delivery"}])
+    assert result.status_code == 201, result.text
+    request_id = result.json()["request_id"]
+    expected = _delivery_files()
+    legacy = [{"kind": "file", "item_id": n} for n in (1, 2, 3)]
+    with session_scope(engine) as session:
+        session.get(ShareRestoreRequest, request_id).selections = legacy
+    with session_scope(engine) as session:
+        session.get(IngestItem, 1).as_received_path = "changed.mov"
+    saved = _check_saved_files(client, engine, request_id, expected, item_reads=1)
+    with session_scope(engine) as session:
+        assert session.get(ShareRestoreRequest, request_id).selections == legacy
+    stale = post(client, saved)
+    assert stale.status_code == 409, stale.text
+    assert stale.json() == _changed_response(1, ["A/one.mov"])
+    assert counts(engine) == (1, 3, 1)
+    with session_scope(engine) as session:
+        session.get(IngestItem, 1).as_received_path = "A/one.mov"
+    replay = post(client, saved)
+    assert replay.status_code == 201, replay.text
+    replay_id = replay.json()["request_id"]
+    assert replay_id != request_id
+
+    # Two legacy requests share one page read, with distinct frozen row ids.
+    with session_scope(engine) as session:
+        session.get(ShareRestoreRequest, replay_id).selections = legacy
+    _check_saved_files(client, engine, replay_id, expected, item_reads=1)
+    for invalid in (
+        [],
+        legacy[0],
+        [None],
+        [expected[0], *legacy[1:]],
+        [{**legacy[0], "item_id": True}, *legacy[1:]],
+        [{**expected[0], "item_id": 0}],
+        [{**expected[0], "item_id": True}],
+        [{**expected[0], "kind": "folder"}],
+        [{**expected[0], "extra": 1}],
+        [{**expected[0], "path": ""}],
+        [{**expected[0], "intake_id": 1}],
+    ):
+        with session_scope(engine) as session:
+            session.get(ShareRestoreRequest, request_id).selections = invalid
+        _assert_unavailable(client, request_id)
+
+    first = select(ShareRestoreItem).where(
+        ShareRestoreItem.request_id == request_id, ShareRestoreItem.ordinal == 0
+    )
+    with session_scope(engine) as session:
+        session.get(ShareRestoreRequest, request_id).selections = legacy
+        session.scalar(first).occurrence_id = 2
+    _assert_unavailable(client, request_id)
+    with session_scope(engine) as session:
+        item = session.scalar(first)
+        item.occurrence_id = 1
+        session.add(
+            ShareRestoreItem(
+                request_id=request_id,
+                ordinal=3,
+                occurrence_id=item.occurrence_id,
+                intake_id=item.intake_id,
+                label=item.label,
+                path=item.path,
+                asset_hash=item.asset_hash,
+                artifactclass=item.artifactclass,
+                size_bytes=item.size_bytes,
+                published=False,
+            )
+        )
+    _assert_unavailable(client, request_id)
+    with session_scope(engine) as session:
+        items = session.scalars(
+            select(ShareRestoreItem).where(
+                ShareRestoreItem.request_id == request_id, ShareRestoreItem.ordinal >= 2
+            )
+        )
+        for item in items:
+            session.delete(item)
+    _assert_unavailable(client, request_id)
+
+
+def test_several_changed_files_preserve_submission_order(setup):
+    client, engine, digest, _, _ = setup
+    with session_scope(engine) as session:
+        for index in range(21):
+            path = f"Clips (1)/{index}.mov"
+            session.add(
+                IngestItem(
+                    intake_id="delivery",
+                    logical_asset_hash=digest,
+                    artifactclass="s-masters",
+                    as_received_path=path,
+                    virtual_path=path,
+                    size_bytes=len(b"original bytes from tape"),
+                )
+            )
+    files = _search_files(client)
+    changed = list(reversed(files[3:]))
+    assert len(changed) == 21
+    with session_scope(engine) as session:
+        for kept in changed:
+            session.get(IngestItem, kept["item_id"]).as_received_path = kept["path"].lower()
+    scope = {"kind": "delivery", "intake_id": "delivery"}
+    response = post(client, [*changed, files[0], scope])
+    assert response.status_code == 409, response.text
+    assert response.json() == _changed_response(21, [kept["path"] for kept in changed[:20]])
+    assert counts(engine) == (0, 0, 0)
+
+    stale = changed[0]
+    path = stale["path"]
+    matching = {**stale, "path": path.lower()}
+    mixed = post(client, [stale, matching])
+    assert mixed.status_code == 409, mixed.text
+    assert mixed.json() == _changed_response(1, [path])
+    repeated = post(client, [stale, stale])
+    assert repeated.status_code == 409, repeated.text
+    assert repeated.json() == _changed_response(2, [path, path])
+    missing = post(client, [stale, {**matching, "item_id": 9999}])
+    assert missing.status_code == 404, missing.text
+    assert missing.json()["detail"]["error"] == "not_found"
+    assert counts(engine) == (0, 0, 0)
+
+
 @pytest.mark.parametrize("group", ["sutradhara-ingest", "sutradhara-oversight"])
 def test_backup_restore_requires_can_restore_without_writing_rows(setup, group):
     """Find refuses non-restoring roles before queuing any restore work."""
     client, engine, _, _, _ = setup
     client.headers["X-Authentik-Groups"] = group
 
-    response = post(client, [{"kind": "file", "item_id": 2}])
+    response = post(
+        client, [{"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"}]
+    )
 
     assert response.status_code == 403, response.text
     assert response.json() == {
@@ -103,7 +399,9 @@ def test_backup_restore_requires_can_restore_without_writing_rows(setup, group):
 def test_view_only_login_reads_all_find_gets(setup, group):
     """View-only Find logins can search and read admitted restore requests."""
     client, _, _, _, _ = setup
-    response = post(client, [{"kind": "file", "item_id": 1}])
+    response = post(
+        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
+    )
     assert response.status_code == 201, response.text
     request_id = response.json()["request_id"]
 
@@ -221,7 +519,7 @@ def test_atomic_overlap_and_frozen_get_selections(setup):
         client,
         [
             {"kind": "folder", "intake_id": "delivery", "path": "A"},
-            {"kind": "file", "item_id": 1},
+            {"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"},
             {"kind": "delivery", "intake_id": "delivery"},
         ],
     )
@@ -229,7 +527,7 @@ def test_atomic_overlap_and_frozen_get_selections(setup):
     assert result.json()["queue_position"] == 1
     assert counts(engine) == (1, 3, 1)
     detail = client.get("/api/ui/backup-restores/" + result.json()["request_id"]).json()
-    assert detail["selections"] == [{"kind": "file", "item_id": n} for n in (1, 2, 3)]
+    assert detail["selections"] == _delivery_files()
     assert detail["files_total"] == 3
     assert detail["files_done"] == 0
     assert detail["bytes_total"] == 3 * len(b"original bytes from tape")
@@ -305,10 +603,21 @@ def test_rollback_after_submit_flush_leaves_zero_rows(setup, monkeypatch):
     ("selection", "status"),
     [
         ([], 400),
-        ([{"kind": "file", "item_id": True}], 400),
-        ([{"kind": "file", "item_id": 1, "override": True}], 400),
+        ([{"kind": "file", "item_id": True, "intake_id": "delivery", "path": "A/one.mov"}], 400),
+        (
+            [
+                {
+                    "kind": "file",
+                    "item_id": 1,
+                    "override": True,
+                    "intake_id": "delivery",
+                    "path": "A/one.mov",
+                }
+            ],
+            400,
+        ),
         ([{"kind": "folder", "intake_id": "delivery", "path": "../A"}], 400),
-        ([{"kind": "file", "item_id": 9999}], 404),
+        ([{"kind": "file", "item_id": 9999, "intake_id": "delivery", "path": "A/one.mov"}], 404),
         ([{"kind": "delivery", "intake_id": "missing"}], 404),
         ([{"kind": "folder", "intake_id": "delivery", "path": "missing"}], 404),
     ],
@@ -334,7 +643,12 @@ def test_auth_middleware_config_and_route_envelopes(setup, monkeypatch):
         assert response.json() == {
             "detail": {"error": "forbidden", "detail": "operator has no sutradhara role"}
         }
-    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 403
+    assert (
+        post(
+            client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
+        ).status_code
+        == 403
+    )
     client.headers.update(HEADERS)
     assert client.get("/api/ui/backup-restores/missing").status_code == 404
     assert client.get("/api/ui/backup-search?limit=1").status_code == 400
@@ -380,7 +694,12 @@ def test_empty_delivery_and_unavailable_staging_refuse_truthfully(setup, monkeyp
     assert client.get("/api/ui/backup-search").json()["destination"]["windows"] is None
     monkeypatch.delenv("SUTRA_RESTORE_STAGING_ROOT")
     assert client.get("/api/ui/backup-search").status_code == 503
-    assert post(client, [{"kind": "file", "item_id": 1}]).status_code == 503
+    assert (
+        post(
+            client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
+        ).status_code
+        == 503
+    )
     assert client.get("/api/ui/backup-restores").status_code == 200
     assert counts(engine) == (0, 0, 0)
 
@@ -394,11 +713,15 @@ def test_find_redacts_original_paths_and_labels_in_all_responses(setup):
     assert rows[0]["path"] == "<path>"
     assert rows[0]["delivery"] == "Shoot <path>"
     assert rows[1]["path"] == "AB/two.mov"
-    denied = post(client, [{"kind": "file", "item_id": 1}])
+    denied = post(
+        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "<path>"}]
+    )
     assert denied.status_code == 409
     assert denied.json()["detail"]["paths"] == ["<path>"]
     assert counts(engine) == (0, 0, 0)
-    admitted = post(client, [{"kind": "file", "item_id": 2}])
+    admitted = post(
+        client, [{"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"}]
+    )
     assert admitted.status_code == 201
     request_id = admitted.json()["request_id"]
     with session_scope(engine) as session:
@@ -436,7 +759,9 @@ def test_backend_configuration_errors_have_unavailable_envelope(setup, kind):
         backend = session.scalar(select(Backend))
         backend.kind = BackendKind(kind)
         backend.config = {"bucket": 42} if kind == "s3" else {}
-    response = post(client, [{"kind": "file", "item_id": 1}])
+    response = post(
+        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
+    )
     assert response.status_code == 503
     assert response.json()["detail"]["error"] == "unavailable"
     assert set(response.json()) == {"detail"}
@@ -453,7 +778,9 @@ def test_unmapped_privacy_does_not_suggest_cli(setup):
             "enabled": True,
             "privacy_level": "p4",
         }
-    response = post(client, [{"kind": "file", "item_id": 1}])
+    response = post(
+        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
+    )
     assert response.status_code == 409
     assert response.json()["detail"]["detail"] == PRIVACY_UNMAPPED
     assert "command" not in response.text
@@ -493,7 +820,9 @@ def test_path_fields_preserve_relative_punctuation_and_redact_absolute(setup, ab
         session.get(IngestItem, 1).as_received_path = path
     search = client.get("/api/ui/backup-search").json()
     assert search["items"][0]["path"] == shown
-    response = post(client, [{"kind": "file", "item_id": 2}])
+    response = post(
+        client, [{"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"}]
+    )
     assert response.status_code == 201
     request_id = response.json()["request_id"]
     with session_scope(engine) as session:
@@ -501,7 +830,7 @@ def test_path_fields_preserve_relative_punctuation_and_redact_absolute(setup, ab
         record = session.get(ShareRestoreRequest, request_id)
         record.current_file = path
         record.output_folders = folders
-    denied = post(client, [{"kind": "file", "item_id": 1}])
+    denied = post(client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": shown}])
     assert denied.status_code == 409
     assert denied.json()["detail"]["paths"] == [shown]
     detail = client.get("/api/ui/backup-restores/" + request_id).json()
