@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -283,6 +284,38 @@ def test_adopt_member_refusals(adopt_site, monkeypatch, case, native):
         ),
     }[case]
     _assert_refused(site, contains=cause)
+
+
+def test_adopt_duplicate_directory_entry_has_no_collision_clause(adopt_site, monkeypatch):
+    site = adopt_site
+    real_scandir = os.scandir
+
+    def repeat_file(scan):
+        for entry in scan:
+            yield entry
+            if entry.name == "clip.mov":
+                yield entry
+
+    @contextmanager
+    def scandir(path):
+        with real_scandir(path) as scan:
+            yield repeat_file(scan) if path == site.source else scan
+
+    monkeypatch.setattr(adopt.os, "scandir", scandir)
+    with pytest.raises(adopt.AdoptionRefused) as caught:
+        adopt.adopt_intake(site.source, **site.kwargs())
+    refused = caught.value
+    assert refused.code == "folder_contents"
+    assert refused.problems == ("clip.mov",)
+    assert "its name clashes with another item's once stored" not in refused.problem_reasons.get(
+        "clip.mov", ""
+    )
+    assert refused.problem_reasons == {}
+    assert "'clip.mov': repeated raw relative path" in str(refused)
+    assert "canonical path collision" not in str(refused)
+    assert (site.source / "clip.mov").read_bytes() == b"original bytes"
+    assert list(site.landing.iterdir()) == []
+    assert _catalog_rows(site)["intake"] == []
 
 
 @pytest.mark.parametrize(

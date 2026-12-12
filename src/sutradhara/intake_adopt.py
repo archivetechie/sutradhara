@@ -924,9 +924,11 @@ def _inventory(
             else:
                 bad(relative, f"unsupported {kind}")
     for paths in keys.values():
-        if len(paths) > 1:
+        if len(set(paths)) > 1:
             for member in paths:
                 bad(member, "canonical path collision")
+        elif len(paths) > 1:
+            bad(paths[0], "repeated raw relative path")
     if not regular_count:
         bad(".", "source contains no regular file")
     shared_lines: list[str] = []
