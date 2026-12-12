@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -74,19 +75,20 @@ def test_cli_stages_verifies_closes_then_publishes(setup, tmp_path, monkeypatch,
             events.append("closed")
 
     monkeypatch.setattr(backend, "open_materialized_range_chunks", transport)
-    original_temp = share.tempfile.mkstemp
+    original_open_fd = os.open
     destination = tmp_path / "share" / ".ordinary-dotfile"
 
-    def temp(*args, **kwargs):
-        if Path(kwargs["dir"]) == destination.parent:
+    def temp(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT and Path(path).parent == destination.parent:
+            assert re.fullmatch(r"\.restore-[0-9a-f]{16}\.tmp", Path(path).name)
             events.append("share")
             assert events[:2] == ["read", "closed"]
             assert next(stage.glob("sutradhara-restore-*/verified")).read_bytes() == DATA
-        else:
-            assert Path(kwargs["dir"]).is_relative_to(stage)
-        return original_temp(*args, **kwargs)
+        elif flags & os.O_CREAT:
+            assert Path(path).parent.is_relative_to(stage)
+        return original_open_fd(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(share.tempfile, "mkstemp", temp)
+    monkeypatch.setattr(os, "open", temp)
     result = invoke(kind, digest, destination)
     assert events == ["read", "closed", "share"]
     assert result.exit_code == 0, (result.output, result.exception)
@@ -188,10 +190,10 @@ def test_publication_faults_cleanup_and_preserve_existing(setup, tmp_path, monke
 
         monkeypatch.setattr(share.os, "fsync", fsync)
     else:
-        original = share._copy_staged
+        copy = share._copy_staged
 
-        def collide(source, destination):
-            original(source, destination)
+        def collide(source, destination, expected_sha256, expected_size_bytes):
+            copy(source, destination, expected_sha256, expected_size_bytes)
             final.write_bytes(b"winner")
 
         monkeypatch.setattr(share, "_copy_staged", collide)
@@ -207,7 +209,7 @@ def test_publication_faults_cleanup_and_preserve_existing(setup, tmp_path, monke
     )
     assert expected in result.output
     assert final.read_bytes() == b"winner" if fault == "race" else not final.exists()
-    assert list(tmp_path.glob(".out.*")) == []
+    assert list(tmp_path.glob(".restore-*.tmp")) == []
     assert list(stage.iterdir()) == []
 
 

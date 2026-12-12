@@ -161,7 +161,10 @@ def test_first_failure_preserves_completed_file_and_stops(setup, monkeypatch):
     assert state["files_done"] == 1
     assert state["bytes_done"] == 24
     assert pair(engine, request) == (JobStatus.FAILED, "failed")
-    assert state["error"] == MISSING
+    assert (
+        state["error"]
+        == "Restore stopped at AB/two.mov. The files before it were restored. " + MISSING
+    )
     folder = root.parent.parent / state["output_folders"][0]["relative"]
     assert (folder / "A/one.mov").read_bytes() == b"original bytes from tape"
     assert not (folder / "AB/two.mov").exists()
@@ -857,8 +860,16 @@ def test_staging_space_is_checked_per_file_before_tape(setup, monkeypatch, compl
     recent = client.get("/api/ui/backup-restores").json()["requests"][0]
     if completed < 3:
         assert pair(engine, request) == (JobStatus.FAILED, "failed")
-        assert state["error"] == share.STAGING_NO_ROOM
-        assert recent["error"] == "Not enough free space on the staging disk. Ask the archive team."
+        prefix = (
+            "Restore stopped at AB/two.mov. The files before it were restored. "
+            if completed == 1
+            else ""
+        )
+        assert state["error"] == prefix + share.STAGING_NO_ROOM
+        assert (
+            recent["error"]
+            == prefix + "Not enough free space on the staging disk. Ask the archive team."
+        )
     else:
         assert pair(engine, request) == (JobStatus.SUCCEEDED, "done")
         assert recent["error"] is None
@@ -900,11 +911,11 @@ def test_fallback_releases_writer_before_share_copy(damaged_fallback, monkeypatc
     entered, release = Event(), Event()
     copy = share._copy_staged
 
-    def blocked(staged, output):
+    def blocked(staged, output, expected_sha256, expected_size_bytes):
         assert staged.read_bytes() == b"original bytes from tape"
         entered.set()
         assert release.wait(20)
-        copy(staged, output)
+        copy(staged, output, expected_sha256, expected_size_bytes)
 
     monkeypatch.setattr(share, "_copy_staged", blocked)
     independent = make_engine(str(engine.url), busy_timeout=1)
