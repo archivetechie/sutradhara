@@ -24,14 +24,16 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import math
 import os
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, BinaryIO, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, func, select
@@ -74,6 +76,7 @@ from sutradhara.occurrence import occurrence_coverage
 from sutradhara.rem_archive_cli import visible_escapes
 from sutradhara.retention import HANDOVER_WAITS, retention_status
 
+LOG = logging.getLogger(__name__)
 _PREVIEW_FACT = "preview-v1"
 _BUNDLE_COPY_DOMAIN = "bundle_copy"
 _SHORT = 12
@@ -110,6 +113,7 @@ class _WindowLine:
     date: str
     started_at: dt.datetime
     ended_at: dt.datetime
+    until: dt.datetime | None
     stop_reason: str
     stop_detail: str | None
     flushed: tuple[str, ...]
@@ -119,6 +123,40 @@ class _WindowLine:
     failed_entries: tuple[_FailedEntry, ...]
     share_waits: tuple[tuple[str, int], ...]
     last_tape: str | None
+
+
+def _reverse_lines(log: BinaryIO) -> Iterator[bytes]:
+    """Read from a snapshot of the end, joining split records before decoding."""
+    offset = log.seek(0, os.SEEK_END)
+    fragments: list[bytes] = []
+    while offset:
+        size = min(offset, 65536)
+        offset -= size
+        log.seek(offset)
+        lines = log.read(size).split(b"\n")
+        if len(lines) > 1:
+            fragments.append(lines.pop())
+            yield b"".join(reversed(fragments))
+            fragments.clear()
+            yield from reversed(lines[1:])
+        fragments.append(lines[0])
+    if fragments:
+        yield b"".join(reversed(fragments))
+
+
+def latest_window_line(log_path: Path) -> _WindowLine | None:
+    """Return the last valid report record, skipping an incomplete append."""
+    try:
+        with log_path.open("rb") as log:
+            for raw in _reverse_lines(log):
+                if not raw.strip():
+                    continue
+                line = _parse_record(raw.decode("utf-8", errors="replace"))
+                if line is not None:
+                    return line
+    except OSError:
+        LOG.debug("Window log unavailable", exc_info=True)
+    return None
 
 
 def render_report(
@@ -199,10 +237,11 @@ class _Report:
         for text in raw.splitlines():
             if not text.strip():
                 continue
-            try:
-                lines.append(_parse_line(json.loads(text)))
-            except (ValueError, KeyError, TypeError, AttributeError):
+            line = _parse_record(text)
+            if line is None:
                 unreadable += 1
+            else:
+                lines.append(line)
         return lines, unreadable
 
     def _dates(self) -> list[str]:
@@ -807,16 +846,30 @@ def _previews_registered() -> bool:
     )
 
 
+def _parse_record(text: str) -> _WindowLine | None:
+    try:
+        return _parse_line(json.loads(text))
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return None
+
+
 def _parse_line(raw: Any) -> _WindowLine:
     if not isinstance(raw, dict):
         raise TypeError("a window line is a JSON object")
     detail = raw.get("stop_detail")
     tape = raw.get("last_tape")
     failed = raw.get("failed")
+    # Older windows omitted the deadline. A bad optional field must not
+    # invalidate a record that the morning report previously accepted.
+    until = None
+    if isinstance(raw.get("until"), str):
+        with suppress(ValueError, OverflowError):
+            until = _as_utc(dt.datetime.fromisoformat(raw["until"]))
     return _WindowLine(
         date=dt.date.fromisoformat(str(raw["date"])).isoformat(),
         started_at=_as_utc(dt.datetime.fromisoformat(str(raw["started_at"]))),
         ended_at=_as_utc(dt.datetime.fromisoformat(str(raw["ended_at"]))),
+        until=until,
         stop_reason=str(raw["stop_reason"]),
         stop_detail=None if detail is None else str(detail),
         flushed=tuple(str(item) for item in raw.get("flushed") or ()),

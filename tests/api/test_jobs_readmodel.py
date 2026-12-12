@@ -7,6 +7,7 @@ import json
 from typing import Any
 from unittest.mock import ANY
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
@@ -199,7 +200,10 @@ def test_jobs_and_resources_require_can_view(api_engine: Engine) -> None:
         }
 
 
-def test_resources_complete_pool_enumeration_from_worker_config(api_engine: Engine) -> None:
+def test_resources_complete_pool_enumeration_from_worker_config(
+    api_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
     app = make_api_app(api_engine)
     app.state.worker_config = WorkerConfig.defaults().with_pool_overrides(
         {"cpu": 4, "io": 2, "gpu": 1, "tape_drive": 0}
@@ -237,6 +241,7 @@ def test_resources_complete_pool_enumeration_from_worker_config(api_engine: Engi
             {"pool": "tape_drive", "capacity": 0, "in_use": 0, "waiting": 0},
         ],
         "host": ANY,
+        "preview_tools": {"available": False},
     }
 
 

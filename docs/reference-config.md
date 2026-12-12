@@ -90,6 +90,9 @@ app's in-memory Receive slot; it does not require the incoming configuration.
 | Variable | Default | Purpose |
 |---|---|---|
 | `SUTRA_CONSOLE_HOST_NAME` | machine's short host name | Machine label in `GET /api/ui/resources`'s `host` figures. Read on every request. (`api/host_figures.py`) |
+| `SUTRA_WINDOW_OPENS` | unset | Opening time shown by the console, in 24-hour `HH:MM` using `SUTRA_WINDOW_TIMEZONE`. Set it to match the site's window timer. This setting does not schedule a run. An unset or invalid value hides the time and logs one warning per server process. (`site_settings.py`) |
+| `SUTRA_WINDOW_LOG_PATH` | `/var/lib/sutradhara/window.jsonl` | Absolute path shared by the archive window, morning report and console. The console shows the last valid window record, or no record if the file is absent, empty or unreadable. (`cli/archive.py`, `site_settings.py`) |
+| `SUTRA_TAPE_LOADER_LABEL` | `the administrator` | Name of the person or team to ask to load the next blank tape. The console trims surrounding whitespace and uses the default for an empty label. (`site_settings.py`) |
 | `SUTRA_CONSOLE_NETWORK` | up interfaces backed by a device (`/sys/class/net/<iface>/device`), except `lo`, sorted and labelled by interface name; virtual interfaces (Docker's `docker0`, `veth*`, `br-*`, and typically software bridges, bond masters and VLAN interfaces: any interface without its own `device` entry) are left out: name them here to show them | `iface=Label;iface=Label`: network interfaces to show, preserving order and labels. Read on every request. Missing configured interfaces are omitted and logged once; a malformed entry gives an empty network list and logs once. Rates are bytes per second against the process's previous reading, or null on the first reading or after more than 600 seconds. `host` is null when Linux memory figures cannot be read. (`api/host_figures.py`) |
 
 ### Hand-over

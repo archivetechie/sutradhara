@@ -20,6 +20,8 @@ from starlette.requests import ClientDisconnect
 from sutradhara.api import routes_previews as routes
 from sutradhara.catalog.models import AssetDerivation, IngestItem
 from sutradhara.catalog.types import IngestDisposition, IntakeStatus, RetentionState
+from sutradhara.jobs.models import ReconciliationCondition
+from sutradhara.jobs.reconcilers.derivation import make_target_key
 from sutradhara.receive_novelty import work_suppression_safe
 from tests.api.conftest import auth_headers, make_api_app
 from tests.test_handover_gate import _cover
@@ -137,12 +139,14 @@ def test_items_status(
     assert rows["own.mov"]["preview"] == {
         "status": "ready",
         "reason": None,
+        "message": None,
         "url": f"/api/ui/previews/{own_id}",
     }
     # Mutation witness: classifying a wanted row as by-design fails here.
     assert rows["wanted.mov"]["preview"] == {
         "status": "unavailable",
         "reason": "not_made",
+        "message": None,
         "url": None,
     }
     assert wanted_id in calls[0]
@@ -155,7 +159,12 @@ def test_items_status(
         ("small.mov", "no_preview_by_design", "below_size_floor"),
         ("slash-twin.mov", "unavailable", "not_made"),
     ):
-        assert rows[name]["preview"] == {"status": status, "reason": reason, "url": None}
+        assert rows[name]["preview"] == {
+            "status": status,
+            "reason": reason,
+            "message": None,
+            "url": None,
+        }
         assert rows[name]["preview_available"] is False
     assert len(rows) == 8
     assert "derived.mp4" not in rows
@@ -174,6 +183,7 @@ def test_items_status(
     assert twin_row["preview"] == {
         "status": "ready",
         "reason": None,
+        "message": None,
         "url": f"/api/ui/previews/by-sha256/{digest}",
     }
 
@@ -194,11 +204,13 @@ def test_items_registration_and_profile(api_engine: Engine, client: TestClient) 
             assert _page(client, status.value)["items"][0]["preview"] == {
                 "status": "unavailable",
                 "reason": "not_registered",
+                "message": None,
                 "url": None,
             }
     assert _page(client, "no-profile")["items"][0]["preview"] == {
         "status": "no_preview_by_design",
         "reason": "not_requested",
+        "message": None,
         "url": None,
     }
 
@@ -437,6 +449,7 @@ def test_playback_privacy_rest(
     assert rows["sub/clip.mov"]["preview"] == {
         "status": "unavailable",
         "reason": "restricted",
+        "message": None,
         "url": None,
     }
     assert rows["unaffected.mov"]["preview"]["status"] == "ready"
@@ -1592,28 +1605,103 @@ def test_cam_t9_camera_proxy_reason_and_facts(
     assert skipped == {
         "status": "no_preview_by_design",
         "reason": "camera_proxy",
+        "message": None,
         "url": None,
         "rule": "sony-sub",
     }
     assert rows[str(proxies["orphan"])]["preview"] == {
         "status": "unavailable",
         "reason": "not_made",
+        "message": None,
         "url": None,
     }
     assert rows[str(proxies["own"])]["preview"] == {
         "status": "ready",
         "reason": None,
+        "message": None,
         "url": f"/api/ui/previews/{proxies['own']}",
     }
     assert rows[str(proxies["donor"])]["preview"] == {
         "status": "ready",
         "reason": None,
+        "message": None,
         "url": f"/api/ui/previews/by-sha256/{donor_digest}",
     }
     assert rows[str(proxies["denied"])]["preview"] == {
         "status": "unavailable",
         "reason": "restricted",
+        "message": None,
         "url": None,
     }
     for name in ("own", "donor", "denied"):
         assert "rule" not in rows[str(proxies[name])]["preview"]
+
+
+def test_items_only_explain_blocked_preview_transcodes(
+    api_engine: Engine, client: TestClient, cache_root: Path
+) -> None:
+    cases = {
+        "damage": "stderr-pattern:damage",
+        "capability": "stderr-pattern:capability",
+        "no_video_stream": "no-video-stream",
+        "blocked": "other",
+    }
+    with Session(api_engine) as session:
+        intake = _intake(session, "delivery")
+
+        def condition(
+            name: str,
+            state: str,
+            reason: str,
+            message: str | None,
+            *,
+            domain: str = "derivation",
+            kind: str = "transcode",
+        ) -> IngestItem:
+            item = _add_item(session, intake, f"{name}.mov", 2_000_000)
+            session.add(
+                ReconciliationCondition(
+                    domain=domain,
+                    target_key=make_target_key(item.id, kind),
+                    observed_state="missing",
+                    condition=state,
+                    reason=reason,
+                    message=message,
+                )
+            )
+            return item
+
+        for name, reason in cases.items():
+            message = None if name == "blocked" else f"{name} reading /private/cache/file.mov"
+            condition(name, "blocked", reason, message)
+        private = "operator name and administrator note"
+        for state in ("suppressed", "backoff", "satisfied"):
+            condition(state, state, cases["damage"], private)
+        condition("index", "blocked", cases["damage"], private, kind="index")
+        condition("other", "blocked", cases["damage"], private, domain="bundle_copy")
+        ready = condition("ready", "blocked", cases["damage"], private)
+        _preview(ready, cache_root)
+        session.commit()
+
+    page = _page(client)
+    assert "/private" not in str(page)
+    assert private not in str(page)
+    previews = {row["virtual_path"]: row["preview"] for row in page["items"]}
+    for name in cases:
+        assert previews[f"{name}.mov"] == {
+            "status": "unavailable",
+            "reason": name,
+            "message": None if name == "blocked" else f"{name} reading <path>",
+            "url": None,
+        }
+    for name in ("suppressed", "backoff", "satisfied", "index", "other"):
+        # No condition reason or note. Keep the existing missing-preview state.
+        assert previews[f"{name}.mov"] == {
+            "status": "unavailable",
+            "reason": "not_made",
+            "message": None,
+            "url": None,
+        }
+    assert previews["ready.mov"]["status"] == "ready"
+    assert previews["ready.mov"]["reason"] is None
+    assert previews["ready.mov"]["message"] is None
