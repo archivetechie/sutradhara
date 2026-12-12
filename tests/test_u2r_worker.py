@@ -26,17 +26,22 @@ from sutradhara.jobs.registry import HandlerNotRegistered
 from sutradhara.jobs.worker import JobWorker
 from sutradhara.share_restore import MISSING, STOPPED
 from sutradhara.share_restore_models import ShareRestoreItem, ShareRestoreRequest
-from tests.api.test_u2r_restore import post
+from tests.api.test_u2r_restore import _delivery_files, _page_of, _scope_choice, post
 from tests.api.test_u2r_restore import setup as api_setup
 
 
 @pytest.fixture(name="setup")
 def worker_setup(tmp_path, monkeypatch):
-    yield from api_setup.__wrapped__(tmp_path, monkeypatch)
+    for values in api_setup.__wrapped__(tmp_path, monkeypatch):
+        client = values[0]
+        client.find_page = _page_of(client)
+        yield values
 
 
 def admitted(client, selections=None):
-    response = post(client, selections or [{"kind": "delivery", "intake_id": "delivery"}])
+    response = post(
+        client, selections if selections is not None else [_scope_choice(client.find_page)]
+    )
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -71,9 +76,7 @@ def test_capacity_order_blocked_reader_progress_and_restore_again(setup, monkeyp
     client, engine, _, backend, root = setup
     fixed_clock(monkeypatch)
     first = admitted(client)
-    second = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    second = admitted(client, [_delivery_files(client.find_page)[0]])
     entered, release = Event(), Event()
     original = backend.open_materialized_range_chunks
     observations = []
@@ -228,9 +231,7 @@ def test_tape_read_failure_reports_public_reason(setup, monkeypatch, tape_read_f
             "content_sha256": digest.hex(),
         }
         copy.native_locator_key = locator_key(copy.native_locator)
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     observed = []
 
     def observe(error):
@@ -265,9 +266,7 @@ def test_mixed_tape_read_failure_keeps_existing_reason(setup, monkeypatch, other
     from sutradhara.backend.port import BackendStoredCorruptError, BackendUnavailableError
 
     client, engine, _, backend, root = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     other = {
         "integrity": StoredMemberIntegrityError("member digest mismatch"),
         "missing": BackendNotFoundError("missing member"),
@@ -330,9 +329,7 @@ def test_restart_after_one_file_fails_pair_without_second_read(setup, monkeypatc
 
 def test_terminal_transaction_rollback_keeps_pair_together(setup):
     client, engine, _, _, _ = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     snapshots = []
 
     def fail_terminal(session):
@@ -359,12 +356,8 @@ def test_terminal_transaction_rollback_keeps_pair_together(setup):
 @pytest.mark.parametrize("fault", ["binding", "missing-handler", "never-fit", "frozen"])
 def test_prehandler_or_admission_failure_projects_only_bound_request(setup, monkeypatch, fault):
     client, engine, _, backend, _ = setup
-    first = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
-    other = admitted(
-        client, [{"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"}]
-    )
+    first = admitted(client, [_delivery_files(client.find_page)[0]])
+    other = admitted(client, [_delivery_files(client.find_page)[1]])
     with session_scope(engine) as session:
         second_job = session.get(Job, other["job_id"])
         second_job.not_before = second_job.not_before.replace(year=2099)
@@ -438,9 +431,9 @@ def test_equal_labels_and_invalid_label_fallback_get_distinct_folders(setup, mon
     request = admitted(
         client,
         [
-            {"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"},
-            {"kind": "delivery", "intake_id": "same"},
-            {"kind": "delivery", "intake_id": "fallback"},
+            _delivery_files(client.find_page)[0],
+            _scope_choice(client.find_page, "same"),
+            _scope_choice(client.find_page, "fallback"),
         ],
     )
     outcomes = JobWorker(engine).drain()
@@ -461,9 +454,7 @@ def test_terminal_lock_exhaustion_defers_failure_without_handler_replay(setup, m
     import sutradhara.jobs.engine as job_engine
 
     client, engine, _, _, _ = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     handler = job_engine.get_handler("restore-share")
     calls = []
 
@@ -500,9 +491,7 @@ def test_terminal_lock_exhaustion_defers_failure_without_handler_replay(setup, m
 
 def test_config_failure_is_public_and_terminal_request_never_executes(setup, monkeypatch):
     client, engine, _, backend, _ = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     staging = os.environ["SUTRA_RESTORE_STAGING_ROOT"]
     monkeypatch.delenv("SUTRA_RESTORE_STAGING_ROOT")
     JobWorker(engine).drain()
@@ -528,9 +517,9 @@ def test_folder_scope_preserves_case_and_rejects_windows_absolute_paths(setup):
                 size_bytes=24,
             )
         )
-    request = admitted(client, [{"kind": "folder", "intake_id": "delivery", "path": "A"}])
+    request = admitted(client, [_scope_choice(client.find_page, path="A")])
     assert progress(client, request)["files_total"] == 2
-    invalid = post(client, [{"kind": "folder", "intake_id": "delivery", "path": "C:/outside"}])
+    invalid = post(client, [_scope_choice(client.find_page, path="C:/outside")])
     assert invalid.status_code == 400
 
 
@@ -538,9 +527,7 @@ def test_stage_cleanup_failure_keeps_durable_publication_count(setup, monkeypatc
     import errno
 
     client, engine, _, _, root = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     original = Path.unlink
 
     def unlink(path, *args, **kwargs):
@@ -622,9 +609,7 @@ def test_damaged_candidate_does_not_lock_catalog_during_fallback(setup, monkeypa
     client, engine, _, backend, _ = setup
     damaged_id = fallback_copy(engine)
     monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     entered, release = Event(), Event()
     original = backend.open_materialized_range_chunks
 
@@ -650,7 +635,7 @@ def test_damaged_candidate_does_not_lock_catalog_during_fallback(setup, monkeypa
             assert entered.wait(20)
             second = admitted(
                 client,
-                [{"kind": "file", "item_id": 2, "intake_id": "delivery", "path": "AB/two.mov"}],
+                [_delivery_files(client.find_page)[1]],
             )
             assert progress(client, second)["state"] == "queued"
             assert progress(client, request)["files_done"] == 0
@@ -709,9 +694,7 @@ def test_kind_lookup_lock_is_retried_or_projected_to_terminal(setup, monkeypatch
     import sutradhara.jobs.worker as job_worker
 
     client, engine, _, _, _ = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     attempts = []
 
     class LookupSession(Session):
@@ -740,9 +723,7 @@ def test_post_publication_cleanup_always_counts_file(setup, monkeypatch, fault):
     from sutradhara import share_restore as share
 
     client, engine, _, _, root = setup
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     renamed = []
     rename, unlink, close = share.rename_noreplace, Path.unlink, os.close
     injected = []
@@ -799,9 +780,7 @@ def test_deferred_observation_preserves_concurrent_corrupt_verdict(setup, monkey
     client, engine, _, backend, _ = setup
     damaged_id = fallback_copy(engine)
     monkeypatch.setattr("sutradhara.backend.factory.MemoryBackend", lambda name: backend)
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     entered, release = Event(), Event()
     original = backend.open_materialized_range_chunks
 
@@ -925,9 +904,7 @@ def test_fallback_releases_writer_before_share_copy(damaged_fallback, monkeypatc
     from sutradhara.catalog.types import CopyHealth
 
     client, engine, _, _, _, damaged_id = damaged_fallback
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     entered, release = Event(), Event()
     copy = share._copy_staged
 
@@ -966,9 +943,7 @@ def test_fallback_releases_writer_before_share_copy(damaged_fallback, monkeypatc
 def test_reader_commit_failure_prevents_publication(damaged_fallback, monkeypatch):
     client, engine, _, _, root, _ = damaged_fallback
     staging = Path(os.environ["SUTRA_RESTORE_STAGING_ROOT"])
-    request = admitted(
-        client, [{"kind": "file", "item_id": 1, "intake_id": "delivery", "path": "A/one.mov"}]
-    )
+    request = admitted(client, [_delivery_files(client.find_page)[0]])
     snapshots = []
 
     class CommitFailureSession(Session):

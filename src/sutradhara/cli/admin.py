@@ -8,8 +8,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import click
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import SQLAlchemyError
 
-from sutradhara.catalog.session import database_url, make_engine, reset_all
+from sutradhara.catalog.session import (
+    database_url,
+    make_engine,
+    require_catalogue_stopped,
+    reset_all,
+    rotate_find_catalogue,
+)
 from sutradhara.keys import KeyRegistry, mint_recovery_keypair
 from sutradhara.sealing.rem_object import resolve_rem_bin
 
@@ -111,10 +119,47 @@ def admin_reset(i_mean_it: bool, echo: bool) -> None:
         raise click.UsageError("admin reset requires --i-mean-it")
 
     url = database_url()
-    click.echo(f"Resetting catalog schema at {url}")
-    engine = make_engine(echo=echo)
-    reset_all(engine)
+    try:
+        require_catalogue_stopped(url)
+        click.echo(f"Resetting catalog schema at {url}")
+        engine = make_engine(echo=echo)
+        reset_all(engine)
+    except (OSError, ValueError, SQLAlchemyError) as exc:
+        raise click.ClickException(
+            "Cannot reset the catalogue. Stop services and check storage and permissions."
+        ) from exc
     click.echo("OK.")
+
+
+@admin_group.command("rotate-catalogue-id")
+@click.option("--i-mean-it", is_flag=True, help="Confirm rotation after stopping services.")
+def admin_rotate_catalogue_id(i_mean_it: bool) -> None:
+    """Replace the Find identity after placing a catalogue, with all services stopped."""
+    if not i_mean_it:
+        raise click.UsageError("admin rotate-catalogue-id requires --i-mean-it")
+    url = database_url()
+    try:
+        parsed = make_url(url)
+        path = parsed.database
+        if (
+            parsed.get_backend_name() != "sqlite"
+            or parsed.host is not None
+            or parsed.username is not None
+            or parsed.port is not None
+            or parsed.query
+            or not path
+            or path == ":memory:"
+            or path.startswith(("file:", "//"))
+            or not Path(path).is_file()
+        ):
+            raise click.ClickException("An existing local SQLite catalogue file is required.")
+        require_catalogue_stopped(url)
+        old, new = rotate_find_catalogue(path)
+    except (OSError, ValueError, SQLAlchemyError) as exc:
+        raise click.ClickException(
+            "Cannot rotate the catalogue identity. Stop services and check storage, permissions and user extended attributes."
+        ) from exc
+    click.echo(f"Catalogue identity rotated old={old} new={new}")
 
 
 @admin_group.command("doctor")

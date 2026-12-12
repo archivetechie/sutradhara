@@ -14,7 +14,7 @@ from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from sutradhara.catalog.models import Base
-from sutradhara.catalog.session import database_url
+from sutradhara.catalog.session import database_url, install_find_catalogue_creation
 
 config = context.config
 
@@ -54,6 +54,7 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
 
+    install_find_catalogue_creation(connectable)
     with connectable.connect() as connection:
         context.configure(
             connection=connection,

@@ -30,7 +30,7 @@ from sutradhara.api.routes_receive import install_default_state
 from sutradhara.api.routes_receive import router as receive_router
 from sutradhara.api.routes_restore import router as restore_router
 from sutradhara.api.routes_session import router as session_router
-from sutradhara.catalog.session import create_all, make_engine
+from sutradhara.catalog.session import create_all, make_engine, prepare_find_catalogue
 from sutradhara.hdcache.restore_retry import retry_policy_from_env
 
 AGENT_BUNDLE_CONFIG_ENV = "SUTRA_AGENT_BUNDLE_CONFIG"
@@ -52,6 +52,7 @@ def create_app(
     final_engine = engine or make_engine()
     if ensure_schema:
         create_all(final_engine)
+    LOG.warning("%s", prepare_find_catalogue(final_engine))
     app = FastAPI(title="sutradhara API")
     app.state.engine = final_engine
     app.state.restore_retry_policy = retry_policy_from_env()

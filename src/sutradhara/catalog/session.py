@@ -2,18 +2,30 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import logging
 import os
+import sqlite3
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from importlib import import_module
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
-from sqlalchemy import Engine, create_engine, event
-from sqlalchemy.engine import make_url
+from sqlalchemy import Connection, Engine, create_engine, event
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from sutradhara.catalog.models import Base
+from sutradhara.jobs import worker_lock
+
+LOG = logging.getLogger(__name__)
+_CATALOGUE_ATTR = "user.sutradhara.catalogue_id"
+_IN_FIND_REQUEST = ContextVar("in_find_request", default=False)
 
 # Default DB URL: a SQLite file in the current working directory. Override
 # with SUTRADHARA_DB_URL. SQLite is the initial default (docs/reference-config.md);
@@ -23,6 +35,166 @@ DEFAULT_DB_URL = "sqlite:///./sutradhara.db"
 
 def database_url() -> str:
     return os.environ.get("SUTRADHARA_DB_URL", DEFAULT_DB_URL)
+
+
+def _file_sqlite(url: URL) -> bool:
+    return (
+        url.get_backend_name() == "sqlite"
+        and url.database not in (None, "", ":memory:", "file::memory:")
+        and url.query.get("mode") != "memory"
+    )
+
+
+def _read_only(url: URL) -> bool:
+    return url.query.get("mode") == "ro" or url.query.get("immutable") == "1"
+
+
+@contextmanager
+def find_request() -> Iterator[None]:
+    """Keep automatic file initialization out of Find, even on a pool reconnect."""
+    token = _IN_FIND_REQUEST.set(True)
+    try:
+        yield
+    finally:
+        _IN_FIND_REQUEST.reset(token)
+
+
+def _main_path(rows: Any) -> str:
+    for _, name, filename in rows:
+        if name == "main" and filename:
+            return str(filename)
+    raise ValueError("SQLite has no main file")
+
+
+def _read_mark(path: str) -> bytes | None:
+    try:
+        return os.getxattr(path, _CATALOGUE_ATTR)
+    except OSError as exc:
+        if exc.errno == errno.ENODATA:
+            return None
+        raise
+
+
+def _decode_mark(value: bytes) -> tuple[str, int]:
+    if len(value) != 24:
+        raise ValueError("invalid catalogue identity length")
+    identity = uuid.UUID(bytes=value[:16])
+    if identity.variant != uuid.RFC_4122 or identity.version != 4:
+        raise ValueError("invalid catalogue identity UUID")
+    return identity.hex, int.from_bytes(value[16:], "big")
+
+
+def _checked_id(path: str) -> str:
+    value = _read_mark(path)
+    if value is None:
+        raise ValueError("missing catalogue identity")
+    identity, inode = _decode_mark(value)
+    if inode != os.stat(path).st_ino:
+        raise ValueError("catalogue identity belongs to another file")
+    return identity
+
+
+def rotate_find_catalogue(path: str, *, create_only: bool = False) -> tuple[str, str]:
+    """Write and verify one file-bound UUID. Automatic mints never overwrite a winner."""
+    previous = _read_mark(path)
+    old = "absent"
+    if previous is not None:
+        try:
+            old, _ = _decode_mark(previous)
+        except ValueError:
+            old = "invalid"
+    identity = uuid.uuid4()
+    value = identity.bytes + os.stat(path).st_ino.to_bytes(8, "big")
+    try:
+        os.setxattr(path, _CATALOGUE_ATTR, value, os.XATTR_CREATE if create_only else 0)
+    except OSError as exc:
+        if not create_only or exc.errno != errno.EEXIST:
+            raise
+        winner = _checked_id(path)
+        return winner, winner
+    if _checked_id(path) != identity.hex:
+        raise ValueError("catalogue identity did not persist")
+    if not create_only:
+        LOG.warning("Catalogue identity rotated old=%s new=%s", old, identity.hex)
+    return old, identity.hex
+
+
+def install_find_catalogue_creation(engine: Engine) -> None:
+    """Let SQLite create its own file lazily, before any schema or journal writes."""
+    if not _file_sqlite(engine.url) or _read_only(engine.url):
+        return
+
+    @event.listens_for(engine, "do_connect")
+    def _create(dialect: Any, record: Any, args: list[Any], kwargs: dict[str, Any]) -> Any:
+        if _IN_FIND_REQUEST.get():
+            return None
+        filename = args[0]
+        if kwargs.get("uri") and filename.startswith("file:"):
+            filename = unquote(urlsplit(filename).path)
+        try:
+            os.stat(filename)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return None
+        else:
+            return None
+
+        connection = dialect.connect(*args, **kwargs)
+        try:
+            # Use SQLite's actual main file. Never open a second fd over its locks.
+            rows = connection.execute("PRAGMA database_list").fetchall()
+            path = _main_path(rows)
+            if os.path.samefile(filename, path) and os.stat(path).st_size == 0:
+                rotate_find_catalogue(path, create_only=True)
+        except (OSError, ValueError, sqlite3.Error):
+            LOG.warning(
+                "Could not mint the new Find catalogue identity. Check storage, permissions and user extended attributes."
+            )
+        return connection
+
+
+def prepare_find_catalogue(engine: Engine) -> str:
+    """Prepare a writable catalogue at startup only, returning a safe operator summary."""
+    failure = "Find cannot search or start restores. Check storage, permissions and user extended attributes."
+    if not _file_sqlite(engine.url) or _read_only(engine.url):
+        return f"Catalogue identity needs a writable SQLite file. {failure}"
+    try:
+        with engine.connect() as connection:
+            path = _main_path(connection.exec_driver_sql("PRAGMA database_list"))
+            value = _read_mark(path)
+            if value is None:
+                old, new = rotate_find_catalogue(path, create_only=True)
+                action = "read" if old == new else "minted"
+                return f"Catalogue identity {action} {new}"
+            identity, inode = _decode_mark(value)
+            if inode != os.stat(path).st_ino:
+                old, new = rotate_find_catalogue(path)
+                return f"Catalogue identity carried from another file, minted old={old} new={new}"
+            return f"Catalogue identity read {identity}"
+    except (OSError, SQLAlchemyError):
+        return f"Cannot read or store the catalogue identity. {failure}"
+    except ValueError:
+        return f"Invalid catalogue identity. {failure}"
+
+
+def find_catalogue_id(connection: Connection) -> str:
+    """Read the identity on this snapshot's file without repairing it."""
+    if not _file_sqlite(connection.engine.url) or _read_only(connection.engine.url):
+        raise ValueError("Find requires a file-backed SQLite catalogue")
+    return _checked_id(_main_path(connection.exec_driver_sql("PRAGMA database_list")))
+
+
+def require_catalogue_stopped(url: str) -> None:
+    """Maintenance requires stopped services. Probe the two known holders without acquiring."""
+    parsed = make_url(url)
+    if _file_sqlite(parsed):
+        if _read_only(parsed):
+            raise ValueError("maintenance requires a writable catalogue")
+        for namespace in ("worker", "retention-journal-export"):
+            lockfile = worker_lock.process_lockfile_for(url, namespace=namespace)
+            if worker_lock.held_process_lock_identity(lockfile) is not None:
+                raise ValueError("stop catalogue services before maintenance")
 
 
 def make_engine(
@@ -51,6 +223,7 @@ def make_engine(
     )
 
     if final_url.startswith("sqlite"):
+        install_find_catalogue_creation(engine)
         _install_sqlite_pragmas(engine, busy_timeout=busy_timeout)
 
         @event.listens_for(engine, "connect")
@@ -134,6 +307,11 @@ def reset_all(engine: Engine) -> None:
     import_module("sutradhara.hdcache.models")
     import_module("sutradhara.catalog.receive_queue")
     import_module("sutradhara.share_restore_models")
+    if _file_sqlite(engine.url):
+        require_catalogue_stopped(str(engine.url))
+        with engine.connect() as connection:
+            path = _main_path(connection.exec_driver_sql("PRAGMA database_list"))
+            rotate_find_catalogue(path)
     Base.metadata.drop_all(engine)
     Base.metadata.create_all(engine)
 
