@@ -36,7 +36,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session
 
-from sutradhara.archive_enqueue import enqueue_held_deliveries
+from sutradhara.archive_enqueue import ArchiveEnqueueError, enqueue_held_deliveries
 from sutradhara.archive_sweeper import due_selection
 from sutradhara.backend import factory
 from sutradhara.backend.remanence import TORN_TAIL_MARK
@@ -472,7 +472,16 @@ class _Window:
             with session_scope(self.engine) as session:
                 enqueue_held_deliveries(session)
         except Exception as exc:
-            if is_transient_share_error(exc):
+            if isinstance(exc, ArchiveEnqueueError):
+                # Refusal text includes delivery names. Only linked faults count.
+                transient = any(
+                    is_transient_share_error(link)
+                    for link in (exc.__cause__, exc.__context__)
+                    if link is not None
+                )
+            else:
+                transient = is_transient_share_error(exc)
+            if transient:
                 self._share_wait("enqueue")
                 return None
             # A delivery that cannot be enqueued must not stop batches that are
