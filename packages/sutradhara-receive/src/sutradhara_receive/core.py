@@ -1272,6 +1272,23 @@ class _ListingErrors(list[str]):
         self.unlistable: set[PurePosixPath] = set()
 
 
+def _record_listing_error(root: Path, path: Path, exc: OSError, listing_errors: list[str]) -> None:
+    if is_transient_share_error(exc):
+        raise ShareTransientError(str(exc)) from exc
+    message = (
+        f"cannot list {DATA_DIR_NAME}/{path.relative_to(root).as_posix()}: "
+        f"{exc.strerror or str(exc)}"
+    )
+    if message not in listing_errors:
+        listing_errors.append(message)
+    if isinstance(listing_errors, _ListingErrors):
+        listing_errors.unlistable.add(
+            PurePosixPath(canonicalize_filesystem_path(path, root))
+            if path != root
+            else PurePosixPath(".")
+        )
+
+
 def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator[Path]:
     """Retain readable paths and record directories validation could not list."""
 
@@ -1283,30 +1300,17 @@ def _validation_payload_paths(root: Path, listing_errors: list[str]) -> Iterator
             with os.scandir(current) as scan:
                 entries = list(scan)
         except OSError as exc:
-            if is_transient_share_error(exc):
-                raise ShareTransientError(str(exc)) from exc
-            listing_errors.append(
-                f"cannot list {DATA_DIR_NAME}/{current.relative_to(root).as_posix()}: "
-                f"{exc.strerror or str(exc)}"
-            )
-            if isinstance(listing_errors, _ListingErrors):
-                listing_errors.unlistable.add(
-                    PurePosixPath(canonicalize_filesystem_path(current, root))
-                    if current != root
-                    else PurePosixPath(".")
-                )
+            _record_listing_error(root, current, exc, listing_errors)
             continue
         directories: list[Path] = []
         for entry in entries:
             path = Path(entry.path)
-            yield path
             try:
                 is_directory = entry.is_dir(follow_symlinks=False)
             except OSError as exc:
-                if is_transient_share_error(exc):
-                    raise ShareTransientError(str(exc)) from exc
-                # pathlib's traversal treats a failed entry-type lookup as a file.
-                is_directory = False
+                _record_listing_error(root, path, exc, listing_errors)
+                continue
+            yield path
             if is_directory:
                 directories.append(path)
         # Reversed, so subdirectories are walked in entry order: the recursive pre-order.
@@ -1354,9 +1358,10 @@ def _hash_payload_tree(
                 try:
                     is_file = candidate.is_file()
                 except OSError as exc:
-                    if validation and is_transient_share_error(exc):
-                        raise ShareTransientError(str(exc)) from exc
-                    raise
+                    if not validation:
+                        raise
+                    _record_listing_error(root, candidate, exc, listing_errors)
+                    continue
                 if is_file:
                     actual_paths[canonicalize_filesystem_path(candidate, root)] = candidate
             for record in records:
@@ -1368,9 +1373,16 @@ def _hash_payload_tree(
                     st_dev = None
                     st_ino = None
                 except OSError as exc:
-                    if validation and is_transient_share_error(exc):
-                        raise ShareTransientError(str(exc)) from exc
-                    raise
+                    if not validation:
+                        raise
+                    # The safe fallback may have resolved the root. Report its lexical path.
+                    failed_path = (
+                        destination
+                        if relpath in actual_paths
+                        else root.joinpath(*PurePosixPath(relpath).parts)
+                    )
+                    _record_listing_error(root, failed_path, exc, listing_errors)
+                    st_dev = st_ino = None
                 else:
                     st_dev = getattr(stat_result, "st_dev", None)
                     st_ino = getattr(stat_result, "st_ino", None)
