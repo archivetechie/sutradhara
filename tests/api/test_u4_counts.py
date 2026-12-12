@@ -19,7 +19,7 @@ from sutradhara.api import routes_jobs
 from sutradhara.catalog.models import OffsiteConfirmation
 from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import BackendKind, CopyHealth
-from sutradhara.jobs.models import Job, JobStatus
+from sutradhara.jobs.models import Job, JobStatus, ReconciliationCondition
 from tests.api.conftest import auth_headers, make_api_app
 from tests.api.test_jobs_readmodel import _add_job
 from tests.api.test_library_readmodel import _add_backend_pool, _add_copy
@@ -116,23 +116,27 @@ def test_empty_tape_counts(api_engine: Engine) -> None:
     assert response.json()["counts"] == {"by_pool": [], "by_health": {}, "offsite": 0}
 
 
+ALL_COUNTS = {"pending": 4, "running": 2, "failed": 1, "succeeded": 2, "cancelled": 1}
+VERIFY_COUNTS = {"pending": 3, "running": 2, "failed": 1}
+
+
 @pytest.mark.parametrize(
-    ("filters", "nonzero_counts"),
+    ("filters", "expected_total", "nonzero_counts"),
     [
-        ({}, {"pending": 4, "running": 2, "failed": 1, "succeeded": 2, "cancelled": 1}),
-        ({"kind": "verify"}, {"pending": 3, "running": 2, "failed": 1}),
-        ({"kind": "restore"}, {"pending": 1, "succeeded": 2, "cancelled": 1}),
-        ({"state": "pending"}, {"pending": 4}),
-        ({"state": "failed"}, {"failed": 1}),
-        ({"kind": "verify", "state": "pending"}, {"pending": 3}),
-        ({"kind": "verify", "state": "succeeded"}, {}),
-        ({"kind": "unknown"}, {}),
+        ({}, 10, ALL_COUNTS),
+        ({"kind": "verify"}, 6, VERIFY_COUNTS),
+        ({"kind": "restore"}, 4, {"pending": 1, "succeeded": 2, "cancelled": 1}),
+        ({"state": "pending"}, 4, ALL_COUNTS),
+        ({"state": "failed"}, 1, ALL_COUNTS),
+        ({"kind": "verify", "state": "pending"}, 3, VERIFY_COUNTS),
+        ({"kind": "verify", "state": "succeeded"}, 0, VERIFY_COUNTS),
+        ({"kind": "unknown"}, 0, {}),
     ],
 )
 def test_job_status_counts_cover_filtered_table_without_loading_rows(
-    api_engine: Engine, filters: dict[str, str], nonzero_counts: dict[str, int]
+    api_engine: Engine, filters: dict[str, str], expected_total: int, nonzero_counts: dict[str, int]
 ) -> None:
-    """One grouped scalar query counts all matches, preserving zero status keys."""
+    """One grouped scalar query counts the entire kind, preserving zero status keys."""
     with session_scope(api_engine) as session:
         for kind, status, count in [
             ("verify", JobStatus.PENDING, 3),
@@ -169,7 +173,8 @@ def test_job_status_counts_cover_filtered_table_without_loading_rows(
     expected = {status.value: nonzero_counts.get(status.value, 0) for status in JobStatus}
     assert body["status_counts"] == expected
     assert set(body["status_counts"]) == {status.value for status in JobStatus}
-    assert sum(body["status_counts"].values()) == body["total"] == sum(nonzero_counts.values())
+    assert sum(body["status_counts"].values()) == sum(nonzero_counts.values())
+    assert body["total"] == expected_total
     assert len(body["jobs"]) == min(2, body["total"])
     assert body["truncated"] is (body["total"] > 2)
     assert len(loaded_ids) == len(body["jobs"])
@@ -188,6 +193,7 @@ def test_empty_job_status_counts(api_engine: Engine) -> None:
     body = response.json()
     assert body["total"] == 0
     assert body["status_counts"] == {status.value: 0 for status in JobStatus}
+    assert body["blocked_status_counts"] == {status.value: 0 for status in JobStatus}
 
 
 def test_job_counts_share_page_snapshot_during_concurrent_insert(
@@ -203,8 +209,8 @@ def test_job_counts_share_page_snapshot_during_concurrent_insert(
     committed_ids: list[int] = []
 
     def counts_after_commit(
-        session: Session, *, state_filter: str | None, kind_filter: str | None
-    ) -> dict[str, int]:
+        session: Session, *, kind_filter: str | None
+    ) -> tuple[dict[str, int], dict[str, int]]:
         with session_scope(api_engine) as writer:
             # Both sessions hold connections at once; this must be another SQLite reader/writer.
             assert (
@@ -212,8 +218,15 @@ def test_job_counts_share_page_snapshot_during_concurrent_insert(
                 is not session.connection().connection.driver_connection
             )
             job = _add_job(writer, kind="verify", status=JobStatus.RUNNING)
+            job.recon_domain = "d"
+            job.recon_target_key = "x"
+            writer.add(
+                ReconciliationCondition(
+                    domain="d", target_key="x", observed_state="missing", condition="blocked"
+                )
+            )
         committed_ids.append(job.id)
-        return original_counts(session, state_filter=state_filter, kind_filter=kind_filter)
+        return original_counts(session, kind_filter=kind_filter)
 
     with monkeypatch.context() as patch:
         patch.setattr(routes_jobs, "_job_status_counts", counts_after_commit)
@@ -238,3 +251,5 @@ def test_job_counts_share_page_snapshot_during_concurrent_insert(
     assert sum(next_body["status_counts"].values()) == 2
     assert next_body["status_counts"]["running"] == 1
     assert committed_ids[0] in {row["id"] for row in next_body["jobs"]}
+    assert body["blocked_status_counts"]["running"] == 0
+    assert next_body["blocked_status_counts"]["running"] == 1
