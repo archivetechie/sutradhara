@@ -410,6 +410,38 @@ def test_adopt_collects_access_errors(adopt_site, monkeypatch, failure):
     assert _catalog_rows(site)["intake"] == []
 
 
+def _fail_read_only_close(monkeypatch, path):
+    """Close real probe descriptors before reporting a failure, without leaking them."""
+    real_open, real_close = os.open, os.close
+    descriptors = set()
+    failures = []
+
+    def opened(candidate, *args, **kwargs):
+        descriptor = real_open(candidate, *args, **kwargs)
+        if candidate == path:
+            descriptors.add(descriptor)
+        return descriptor
+
+    def closed(descriptor):
+        real_close(descriptor)
+        if descriptor in descriptors:
+            descriptors.remove(descriptor)
+            failures.append(descriptor)
+            raise OSError(errno.EIO, "secret error", str(path))
+
+    monkeypatch.setattr(adopt.os, "open", opened)
+    monkeypatch.setattr(adopt.os, "close", closed)
+    return failures
+
+
+def test_adopt_close_failure_has_its_own_private_reason(adopt_site, monkeypatch):
+    path = adopt_site.source / "clip.mov"
+    failures = _fail_read_only_close(monkeypatch, path)
+    message = _assert_refused(adopt_site, contains="'clip.mov': read-only close failed: ")
+    assert failures
+    assert "read-only open denied" not in message
+
+
 @pytest.mark.parametrize("count", [49, 50, 53])
 def test_adopt_error_cap_counts_distinct_paths(adopt_site, count):
     site = adopt_site

@@ -12,6 +12,7 @@ from tests.api.test_incoming_routes import site as site
 from tests.api.test_receive_queue import app as app
 from tests.api.test_receive_queue import client as client
 from tests.api.test_receive_queue import dispatcher, submit
+from tests.test_intake_adopt import _fail_read_only_close
 from tests.test_intake_adopt import adopt_site as adopt_site
 from tests.test_intake_adopt import adopt_template as adopt_template
 
@@ -45,6 +46,27 @@ def _deny_stat(monkeypatch, path):
         return original(candidate)
 
     monkeypatch.setattr(adopt, "_lstat", denied)
+
+
+def test_close_failure_refuses_press_without_open_clause(client, app, site, monkeypatch):
+    (site.source / "link").symlink_to("clip.mov")
+    failures = _fail_read_only_close(monkeypatch, site.source / "clip.mov")
+    with dispatcher(app, monkeypatch, paused=True):
+        response = submit(client, {"folder_id": site.source.name, "revision": "0" * 64, "name": ""})
+        assert response.status_code == 202, response.text
+        outcome = response.json()["items"][0]
+        assert failures
+        assert outcome["disposition"] == "refused"
+        assert outcome["code"] == "folder_contents"
+        assert outcome["problems"] == ["clip.mov", "link"]
+        assert outcome["problem_count"] == 2
+        assert outcome["problem_reasons"] == [
+            None,
+            "it is a link or alias, which the archive does not receive",
+        ]
+        assert "could not open it for reading" not in response.text
+        assert "secret error" not in response.text
+        assert str(site.base) not in response.text
 
 
 def test_share_reasons_align_and_redact_in_listing_detail_and_press(client, app, site, monkeypatch):

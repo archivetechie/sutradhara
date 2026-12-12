@@ -914,9 +914,13 @@ def _inventory(
                 if open_probe:
                     try:
                         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-                        os.close(descriptor)
                     except OSError as exc:
                         bad(relative, f"read-only open denied: {exc}")
+                    else:
+                        try:
+                            os.close(descriptor)
+                        except OSError as exc:
+                            bad(relative, f"read-only close failed: {exc}")
             else:
                 bad(relative, f"unsupported {kind}")
     for paths in keys.values():
