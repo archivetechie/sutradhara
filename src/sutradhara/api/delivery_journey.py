@@ -326,11 +326,18 @@ class _TapeCache:
         self.listing: _TapeListing | None = None
 
 
-def _fetch_tapes(request: Request, endpoint: str | None) -> dict[str, int] | None:
-    try:
-        clients = routes_library._remanence_clients(request, endpoint=endpoint)
-    except (ValueError, grpc.RpcError, OSError):
-        # The channel builder rejects unsupported endpoint schemes.
+def _fetch_tapes(
+    request: Request, endpoint: str | None, *, injected: routes_library._RemanenceClients | None
+) -> dict[str, int] | None:
+    if injected is not None:
+        clients = injected
+    elif endpoint is not None:
+        try:
+            clients = routes_library._remanence_clients(request, endpoint=endpoint)
+        except (ValueError, grpc.RpcError, OSError):
+            # The channel builder rejects unsupported endpoint schemes.
+            return None
+    else:
         return None
     try:
         if clients.catalog is None:
@@ -369,12 +376,17 @@ def _lost_tape_copies(session: Session, candidates: dict[int, tuple[str, str | N
             cache = state._delivery_tape_cache = _TapeCache()
 
     with cache.lock:
+        library = getattr(state, "remanence_library_client", None)
         catalog = getattr(state, "remanence_catalog_client", None)
         injected = (
-            catalog is not None or getattr(state, "remanence_library_client", None) is not None
+            routes_library._RemanenceClients(library=library, catalog=catalog)
+            if library is not None or catalog is not None
+            else None
         )
         endpoint = (
-            None if injected else routes_library._remanence_endpoint(request, session=session)
+            None
+            if injected is not None
+            else routes_library._remanence_endpoint(request, session=session)
         )
         if cache.catalog is not catalog or cache.endpoint != endpoint:
             cache.catalog = catalog
@@ -406,7 +418,7 @@ def _lost_tape_copies(session: Session, candidates: dict[int, tuple[str, str | N
             )
         ):
             cache.listing = None
-            states = _fetch_tapes(request, endpoint) if injected or endpoint is not None else None
+            states = _fetch_tapes(request, endpoint, injected=injected)
             if states is None:
                 logger.warning("Complete tape listing unavailable for delivery checks")
                 uuids.clear()
@@ -1326,7 +1338,7 @@ def _media_ids_for_intakes(
     copies = session.scalars(
         select(Copy)
         .options(lazyload("*"))
-        .where(Copy.id.in_(ids))
+        .where(Copy.id.in_(_json_ids(ids)))
         .options(joinedload(Copy.backend))
     )
     for copy in copies:

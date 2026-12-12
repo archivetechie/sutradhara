@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -14,7 +15,7 @@ import grpc
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, event, select
 from sqlalchemy.orm import Session
 
 from sutradhara._proto import layer5_pb2 as pb
@@ -188,6 +189,44 @@ def test_retired(engine: Engine) -> None:
 def test_absent(engine: Engine) -> None:
     _seed(engine)
     _single(engine, _Catalog())
+
+
+def test_catalog_switch(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed(engine)
+    held, empty = _Catalog(PRESENT), _Catalog()
+    fetch = journey._fetch_tapes
+
+    def switch_during_fetch(request: Request, *args: Any, **kwargs: Any) -> dict[str, int] | None:
+        # Switch after the cache key is chosen, then restore it before the detail read.
+        with monkeypatch.context() as change:
+            change.setattr(request.app.state, "remanence_catalog_client", empty)
+            return fetch(request, *args, **kwargs)
+
+    monkeypatch.setattr(journey, "_fetch_tapes", switch_during_fetch)
+    with _reads(engine, held) as client:
+        row = _both(client, "delivery", observe=True)
+        assert (row["journey_stage"], row["attention"]) == ("done", None)
+        _evidence(row)
+        assert _get(client, FILTER)["total"] == 0
+    held.check_calls(1)
+    empty.check_calls(0)
+
+
+def test_copy_id_variable_limit(engine: Engine) -> None:
+    limit = 64
+    with session_scope(engine) as session:
+        pool = _pool(session)
+        item = _delivery(session)
+        for _ in range(limit):
+            _record(session, item, pool)
+        _record(session, item, pool).health = CopyHealth.MISSING
+
+    @event.listens_for(engine, "connect")
+    def lower_limit(connection: sqlite3.Connection, record: Any) -> None:
+        connection.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+
+    engine.dispose()  # Reconnect to the seeded file with the lower limit.
+    _single(engine, _Catalog(PRESENT))
 
 
 def test_missing(engine: Engine) -> None:
