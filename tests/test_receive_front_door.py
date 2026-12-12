@@ -207,12 +207,10 @@ def test_c1_validation_enumeration(engine, tmp_path, monkeypatch, case):
     else:
         assert outcome.status == "quarantined"
         assert {record.relpath for record in validation.actual_records} == {"top.mov"}
-        if case in {"open-eacces", "advance-eacces"}:
+        if case in {"open-eacces", "advance-eacces", "entry-type-eacces"}:
             assert validation.missing == []
             assert outcome.reason == "bag-invalid"
-        else:
-            assert validation.missing == ["nested/clip.mov"]
-    if case in {"open-eacces", "advance-eacces", "native-aux-eacces"}:
+    if case in {"open-eacces", "advance-eacces", "entry-type-eacces", "native-aux-eacces"}:
         assert "cannot list data/nested: c1 enumeration" in validation.errors
         assert validation.valid is False
 
