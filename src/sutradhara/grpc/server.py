@@ -5,17 +5,23 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import ipaddress
+import logging
 import os
+import shutil
 import stat
 import threading
 from concurrent import futures
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import grpc
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
 from sutradhara._proto import device_pb2_grpc, intake_pb2_grpc, restore_pb2_grpc
+from sutradhara.api import store as api_store
+from sutradhara.catalog.session import make_session_factory
+from sutradhara.grpc import store as grpc_store
 from sutradhara.grpc.ca import load_server_credentials
 from sutradhara.grpc.device_service import DeviceService, DeviceServiceConfig
 from sutradhara.grpc.incoming import (
@@ -29,7 +35,9 @@ from sutradhara.grpc.registry import ConnectedDeviceRegistry
 from sutradhara.grpc.restore_service import RestoreService, RestoreServiceConfig
 from sutradhara.grpc.servicer import GrpcIntakeConfig, IntakeServicer
 from sutradhara_receive import sweep_orphans
+from sutradhara_receive.core import _receive_marker_kind
 
+LOG = logging.getLogger(__name__)
 DEFAULT_GRPC_PORT = 50051
 DEFAULT_LANDING_ROOT = Path("/replica/landing")
 DEFAULT_HEARTBEAT_TTL = dt.timedelta(seconds=60)
@@ -144,6 +152,7 @@ def validate_bind_address(bind: str) -> None:
 def sweep_landing_once(
     landing_root: Path,
     *,
+    engine: Engine | None = None,
     older_than: dt.timedelta = dt.timedelta(hours=24),
     now: dt.datetime | None = None,
 ) -> None:
@@ -159,6 +168,8 @@ def sweep_landing_once(
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         return
     try:
+        if engine is not None:
+            _sweep_grpc_receives(landing_root, landing_fd, cutoff, engine)
         with os.scandir(landing_fd) as entries:
             for entry in entries:
                 child = landing_root / entry.name
@@ -196,9 +207,113 @@ def sweep_landing_once(
         os.close(landing_fd)
 
 
+def _stale_receive_kind(child_fd: int, cutoff: dt.datetime) -> str | None:
+    """Only a known old marker and a definitely absent sentinel qualify."""
+    name = ".receiving.json"
+    marker = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+    if (
+        not stat.S_ISREG(marker.st_mode)
+        or dt.datetime.fromtimestamp(marker.st_mtime, dt.UTC) > cutoff
+    ):
+        return None
+    try:
+        os.stat("intake.json", dir_fd=child_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        return None
+
+    def open_marker(path: str, flags: int) -> int:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=child_fd)
+
+    try:
+        with open(name, "rb", opener=open_marker) as stream:
+            try:
+                opened = os.fstat(stream.fileno())
+            except OSError:
+                return None
+            if not os.path.samestat(marker, opened):
+                return None
+            kind = _receive_marker_kind(stream.read())
+    except OSError:
+        kind = "unreadable"
+    # A missing, replaced or freshly touched marker no longer qualifies.
+    current = os.stat(name, dir_fd=child_fd, follow_symlinks=False)
+    if not os.path.samestat(marker, current) or current.st_mtime_ns != marker.st_mtime_ns:
+        return None
+    return kind
+
+
+def _may_remove_receive(engine: Engine, child: Path, kind: str) -> bool:
+    """Decide ownership in SQL before allowing any filesystem removal."""
+    intake_id = child.name
+    state: str | None
+    with make_session_factory(engine).begin() as session:
+        # Write first so we also serialize with StartIntake's claim before mkdir.
+        if grpc_store.compare_and_set_state(
+            session, intake_id, expect="streaming", update="aborted"
+        ):
+            api_store.transition_device_intent_terminal(
+                session, intake_id=intake_id, terminal_state="aborted"
+            )
+            state = "aborted"
+        else:
+            state = session.scalar(
+                select(grpc_store.GrpcIntake.state).where(
+                    grpc_store.GrpcIntake.intake_id == intake_id
+                )
+            )
+        if not session.in_transaction() or not session.is_active:
+            return False
+    if state == "aborted":
+        return True
+    if state is None:
+        if kind == "grpc-stream":
+            return True
+        LOG.warning(
+            "landing sweep kept unreadable receive marker without grpc intake: folder=%s", child
+        )
+    return False
+
+
+def _sweep_grpc_receives(
+    landing_root: Path, landing_fd: int, cutoff: dt.datetime, engine: Engine
+) -> None:
+    with os.scandir(landing_fd) as entries:
+        for entry in entries:
+            child = landing_root / entry.name
+            try:
+                # The incoming pass reports visible links.
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                child_fd = open_child_directory(landing_fd, entry.name, child)
+            except OSError:
+                continue
+            try:
+                try:
+                    kind = _stale_receive_kind(child_fd, cutoff)
+                except OSError:
+                    continue
+                if kind is None or kind not in {"grpc-stream", "unreadable"}:
+                    continue
+                if not _may_remove_receive(engine, child, kind):
+                    continue
+                try:
+                    named = os.stat(entry.name, dir_fd=landing_fd, follow_symlinks=False)
+                    if not os.path.samestat(named, os.fstat(child_fd)):
+                        continue
+                except OSError:
+                    continue
+                with suppress(FileNotFoundError):
+                    shutil.rmtree(entry.name, dir_fd=landing_fd)
+            finally:
+                os.close(child_fd)
+
+
 def start_sweep_loop(
     landing_root: Path,
     *,
+    engine: Engine,
     interval_seconds: float = 3600.0,
     older_than: dt.timedelta = dt.timedelta(hours=24),
 ) -> tuple[threading.Event, threading.Thread]:
@@ -208,7 +323,7 @@ def start_sweep_loop(
 
     def run() -> None:
         while not stop.wait(interval_seconds):
-            sweep_landing_once(landing_root, older_than=older_than)
+            sweep_landing_once(landing_root, engine=engine, older_than=older_than)
 
     thread = threading.Thread(target=run, name="sutra-grpc-sweep", daemon=True)
     thread.start()

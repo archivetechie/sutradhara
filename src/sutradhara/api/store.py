@@ -7,7 +7,7 @@ import datetime as dt
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from sqlalchemy import (
     JSON,
@@ -26,6 +26,7 @@ from sqlalchemy import (
     select,
     update,
 )
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
@@ -1217,8 +1218,19 @@ def _reconcile_orphaned_grpc_intakes(
         if latest_activity + ttl >= now:
             row.updated_at = latest_activity
             continue
-        row.state = "aborted"
-        row.updated_at = now
+        # A commit or a heartbeat may have superseded the snapshot during the disk check.
+        result = session.execute(
+            update(GrpcIntake)
+            .where(
+                GrpcIntake.intake_id == row.intake_id,
+                GrpcIntake.state == row.state,
+                GrpcIntake.updated_at == row.updated_at,
+            )
+            .values(state="aborted", updated_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        if cast(CursorResult[Any], result).rowcount != 1:
+            continue
         orphaned += 1
         LOG.warning(
             "terminalized inactive orphan grpc intake: intake_id=%s linked_intent=%s",

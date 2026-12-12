@@ -190,7 +190,7 @@ def serve_grpc_cmd(
         server.start()
         if gate.check_pending():
             return
-        sweep_stop, sweep_thread = start_sweep_loop(landing_root)
+        sweep_stop, sweep_thread = start_sweep_loop(landing_root, engine=engine)
         if gate.check_pending():
             return
         registry_stop, registry_thread = start_registry_sweep_loop(registry)

@@ -1054,15 +1054,51 @@ def sweep_orphans(
     removed: list[Path] = []
     if not landing_root.exists():
         return OrphanSweepResult(removed=())
-    for child in sorted(path for path in landing_root.iterdir() if path.is_dir()):
+    for child in sorted(
+        path for path in landing_root.iterdir() if not path.is_symlink() and path.is_dir()
+    ):
         receiving = child / ".receiving.json"
-        if not receiving.exists() or (child / "intake.json").exists():
+        try:
+            metadata = receiving.lstat()
+            if not stat.S_ISREG(metadata.st_mode) or (child / "intake.json").exists():
+                continue
+            mtime = dt.datetime.fromtimestamp(metadata.st_mtime, tz=dt.UTC)
+            if current - mtime < older_than:
+                continue
+            kind = _receive_marker_kind(receiving.read_bytes())
+        except OSError:
             continue
-        mtime = dt.datetime.fromtimestamp(receiving.stat().st_mtime, tz=dt.UTC)
-        if current - mtime >= older_than:
+        if kind == "ordinary":
             shutil.rmtree(child)
             removed.append(child)
     return OrphanSweepResult(removed=tuple(removed))
+
+
+def _receive_marker_kind(raw: bytes) -> str:
+    """Leave gRPC and unrecognizable markers for the server's database check."""
+
+    def reject_constant(value: str) -> None:
+        # Python's decoder otherwise accepts NaN and infinities outside JSON syntax.
+        raise ValueError(value)
+
+    try:
+        marker = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+    except (ValueError, RecursionError):
+        return "unreadable"
+    if not isinstance(marker, dict):
+        return "unreadable"
+    # serde_json rejects the 128th nested container. Python can decode much deeper
+    # input, so apply the same bound before treating a marker as ordinary.
+    pending: list[tuple[dict[str, Any] | list[Any], int]] = [(marker, 1)]
+    while pending:
+        container, depth = pending.pop()
+        if depth >= 128:
+            return "unreadable"
+        children = container.values() if isinstance(container, dict) else container
+        for child in children:
+            if isinstance(child, (dict, list)):
+                pending.append((child, depth + 1))
+    return "grpc-stream" if marker.get("transport") == "grpc-stream" else "ordinary"
 
 
 def _orphan_sweep_from_native(payload: Mapping[str, Any]) -> OrphanSweepResult:

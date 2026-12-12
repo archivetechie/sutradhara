@@ -1325,22 +1325,37 @@ pub fn sweep_orphans(
     }
     let mut children = Vec::new();
     for entry in fs::read_dir(landing)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            children.push(path);
+        let entry = entry?;
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            children.push(entry.path());
         }
     }
     children.sort();
     for child in children {
         let receiving = child.join(".receiving.json");
-        if !receiving.exists() || child.join("intake.json").exists() {
+        let Ok(metadata) = fs::symlink_metadata(&receiving) else {
+            continue;
+        };
+        if !metadata.is_file() || child.join("intake.json").exists() {
             continue;
         }
-        let modified = fs::metadata(&receiving)?.modified()?;
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
         let age = now
             .duration_since(modified)
             .unwrap_or_else(|_| std::time::Duration::from_secs(0));
         if age >= older_than {
+            // Only the server can check whether a gRPC receive is still owned.
+            let Ok(text) = fs::read_to_string(&receiving) else {
+                continue;
+            };
+            let Ok(Value::Object(marker)) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            if marker.get("transport").and_then(Value::as_str) == Some("grpc-stream") {
+                continue;
+            }
             fs::remove_dir_all(&child)?;
             removed.push(child);
         }
@@ -3874,6 +3889,55 @@ fn os_str_bytes(value: &std::ffi::OsStr) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sweep_keeps_grpc_and_unreadable_markers() {
+        use filetime::{FileTime, set_file_mtime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let landing = temp.path();
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000);
+        let threshold = Duration::from_secs(24 * 3600);
+        let deep = format!("{{\"nested\":{}{}}}", "[".repeat(1500), "]".repeat(1500));
+        let markers = [
+            ("grpc", br#"{"transport":"grpc-stream"}"#.as_slice()),
+            ("malformed", br#"{"transport":"#),
+            ("encoding", b"{\"value\":\"\xff\"}"),
+            ("array", b"[]"),
+            ("depth", deep.as_bytes()),
+            ("ordinary", b"{}"),
+            ("another", br#"{"transport":"local"}"#),
+            ("fresh", b"{}"),
+            ("complete", b"{}"),
+        ];
+        for (name, data) in markers {
+            let child = landing.join(name);
+            fs::create_dir(&child).unwrap();
+            let marker = child.join(".receiving.json");
+            fs::write(&marker, data).unwrap();
+            let modified = if name == "fresh" {
+                now
+            } else {
+                now - threshold
+            };
+            set_file_mtime(marker, FileTime::from_system_time(modified)).unwrap();
+        }
+        fs::write(landing.join("complete/intake.json"), "{}").unwrap();
+
+        let result = sweep_orphans(landing, threshold, now).unwrap();
+        assert_eq!(
+            result.removed,
+            vec![landing.join("another"), landing.join("ordinary")]
+        );
+        for (name, data) in markers {
+            let child = landing.join(name);
+            if matches!(name, "another" | "ordinary") {
+                assert!(!child.exists());
+            } else {
+                assert_eq!(fs::read(child.join(".receiving.json")).unwrap(), data);
+            }
+        }
+    }
 
     /// ROW144 pins the pre-scan name predicate separately from planner collisions.
     #[test]
