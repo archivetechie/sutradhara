@@ -2274,13 +2274,15 @@ def _name_taken(
 
 
 def _folded_listing(
-    folder: Path, team_root: Path, roots: _Roots
+    folder: Path, team_root: Path, roots: _Roots, *, after_mkdir: bool = False
 ) -> tuple[frozenset[str], str | None]:
     _, _, mount_id = roots[team_root]
     try:
         names = _parent_listing(folder, team_root, roots)
         return frozenset(entry.casefold() for entry in names), None
     except OSError as exc:
+        if after_mkdir and mount_id is not None:
+            raise _ShareFault("cannot verify parent listing") from exc
         return frozenset(), _share_hold(
             exc, "handover-date-folder" if mount_id is None else "handover-identity"
         )
@@ -2288,7 +2290,7 @@ def _folded_listing(
 
 def _check_child(destination: Path, team_root: Path, roots: _Roots) -> str | None:
     """After mkdir the child has a real parent. Do not veto our own reservation."""
-    listing, hold = _folded_listing(destination.parent, team_root, roots)
+    listing, hold = _folded_listing(destination.parent, team_root, roots, after_mkdir=True)
     if hold:
         return hold
     taken, hold = _name_taken(destination, listing, frozenset(), team_root, roots)

@@ -32,6 +32,7 @@ from tests.api.conftest import api_engine as api_engine
 from tests.api.conftest import auth_headers, make_api_app
 from tests.api.test_delivery_journey import TIMES, _event, _s1_now
 from tests.test_archive_report import world as world
+from tests.test_grpc_readback import _AUTOFS_ROW, _AUTOMOUNTED_ROW, _BIND_ROW
 from tests.test_handover_gate import DAY
 from tests.test_handover_move import Site
 from tests.test_handover_move import catalog_template as catalog_template
@@ -400,6 +401,88 @@ def test_windows_empty_name(site: Site, server: _Server) -> None:
         os.close(fd)
 
 
+@pytest.mark.parametrize("case", ["on", "off", "bind", "unrelated", "two-parents", "second-cifs"])
+def test_automount_parent(
+    site: Site, server: _Server, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    # Keep the recorded mount IDs and parent links, using the test directory's device.
+    monkeypatch.setattr(fs, "_mount_id", lambda fd: 1719)
+    device = f"{os.major(server.device)}:{os.minor(server.device)}"
+    child = _AUTOMOUNTED_ROW.replace("0:172", device)
+    rows = [_AUTOFS_ROW, child]
+    if case == "off":
+        rows = [child.replace("serverino", "noserverino"), _AUTOFS_ROW]
+    elif case == "bind":
+        rows[0] = _BIND_ROW.replace("r-bind", "r-auto")
+    elif case == "unrelated":
+        rows[0] = _AUTOFS_ROW.replace("1677 ", "1678 ", 1)
+    elif case == "two-parents":
+        rows.append(_AUTOFS_ROW)
+    elif case == "second-cifs":
+        rows.append(child.replace("1719 ", "1720 ", 1))
+    point = _AUTOMOUNTED_ROW.split()[4]
+    server.mounts.write_text("\n".join(rows).replace(point, str(server.root)) + "\n")
+    fd = os.open(server.root, FLAGS)
+    try:
+        if case in {"on", "off"}:
+            assert fs.folder_identity(
+                site.team, "cifs", server.device, share_root_fd=fd
+            ) == fs.FolderIdentity(site.team.stat().st_ino, TICKS)
+            assert server.calls == [site.team]
+        else:
+            with pytest.raises(OSError, match="cannot map directory") as exc:
+                fs.folder_identity(site.team, "cifs", server.device, share_root_fd=fd)
+            assert exc.value.errno == errno.EPROTO
+            assert not server.calls
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        r"//h/share\134sub",
+        "//h/..",
+        "//h/.",
+        "//./s",
+        "//../s",
+        "//h/",
+        r"//h\134x/s",
+        r"//h/s\000x",
+        r"//h/s\057x",
+        "//h/share",
+    ],
+)
+def test_full_share_source(
+    site: Site, server: _Server, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    server.mounts.write_text(server.mounts.read_text().replace("//example/store", source))
+    server.edit = lambda path, data: _reply(data, PAIR, b"")
+    fd = os.open(server.root, FLAGS)
+    try:
+        if source == "//h/share":
+            assert fs.folder_identity(
+                site.team, "cifs", server.device, share_root_fd=fd
+            ) == fs.FolderIdentity(*PAIR)
+            assert server.calls == [site.team]
+            return
+        opened: list[Path] = []
+        real_open = os.open
+
+        def observe(path: Path, flags: int) -> int:
+            opened.append(path)
+            return real_open(path, flags)
+
+        monkeypatch.setattr(os, "open", observe)
+        with pytest.raises(OSError, match="cannot prove a full share") as exc:
+            fs.folder_identity(site.team, "cifs", server.device, share_root_fd=fd)
+        assert exc.value.errno == errno.EPROTO
+        assert not opened
+        assert not server.calls
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("mode", ["on", "off", "flip"])
 @pytest.mark.parametrize(
     "route", ["first", "retry", "taken", "mismatch", "recovered", "flat", "dated"]
@@ -749,6 +832,67 @@ def test_peer_after_mkdir(
         _intact(site)
     assert not renames
     assert (site.team / DAY / alias).is_dir()
+
+
+@pytest.mark.parametrize("flat", [False, True], ids=["act", "relocate"])
+@pytest.mark.parametrize("failure", ["removed", "verify", "list", "local-removed"])
+def test_parent_fault_after_mkdir(
+    site: Site, monkeypatch: pytest.MonkeyPatch, failure: str, *, flat: bool
+) -> None:
+    local = failure == "local-removed"
+    if not local:
+        _Server(monkeypatch, site.team.parent)
+    # Transaction A has already committed. No new attempt or verdict may be written on a fault.
+    recorded = _stored(site, flat=flat, completed=flat, variant="null" if local else "valid")
+    before = moves._events(site)
+    renames = moves._renames(monkeypatch)
+    parent = _dest(site).parent
+    ready = r._ready_date_folder
+    checked: list[Path] = []
+
+    def changed(path: str) -> str:
+        value = _link(path)
+        return value + " (deleted)" if value == str(parent) else value
+
+    def fail_listing(fd: int) -> list[str]:
+        assert _path(fd) == parent
+        raise PermissionError(errno.EACCES, "list")
+
+    def after_ready(*args: Any, **kwargs: Any) -> None:
+        assert ready(*args, **kwargs) is None
+        assert parent.is_dir()
+        checked.append(parent)
+        if failure == "verify":
+            monkeypatch.setattr(os, "readlink", changed)
+        elif failure == "list":
+            monkeypatch.setattr(os, "listdir", fail_listing)
+        else:
+            parent.rmdir()
+
+    monkeypatch.setattr(r, "_ready_date_folder", after_ready)
+    reason = "handover-date-folder:ENOENT"
+    if flat:
+        result = _relocate(site)
+        if local:
+            assert result.share_fault is None
+            assert [line.text for line in result.lines] == [f"left: {reason}"]
+        else:
+            assert result == r._Relocations(True, "delivery", ())
+        assert (recorded / "clip.mov").read_bytes() == b"delivery"
+        assert moves._state(site) == RetentionState.HANDED_OVER
+    else:
+        observed = moves._handover(site)
+        if local:
+            assert observed.reasons == (reason,)
+            before.append(("staging_purge_held", {"reasons": [reason]}))
+        else:
+            assert observed == r.HandoverResult("delivery", False, None, "share-transient")
+        _intact(site)
+    assert checked == [parent]
+    assert moves._events(site) == before
+    assert not renames
+    assert not _receipt(site).exists()
+    assert not _dest(site).exists()
 
 
 @pytest.mark.parametrize("route", ["handover", "flat"])

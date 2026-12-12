@@ -230,6 +230,18 @@ def _check_cifs_fd(fd: int, device: int, mount_id: int) -> None:
         raise OSError(errno.EXDEV, "directory is outside the admitted mount")
 
 
+def _full_share_source(source: str) -> bool:
+    parts = source.split("/")
+    return (
+        len(parts) == 4
+        and parts[:2] == ["", ""]
+        and all(
+            part not in {"", ".", ".."} and "\\" not in part and "\0" not in part
+            for part in parts[2:]
+        )
+    )
+
+
 def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ...]:
     """Use only the admitted mount's full-share mapping, even below a junction."""
     try:
@@ -244,7 +256,10 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
     ):
         raise OSError(errno.EPROTO, "ambiguous directory name")
     point: str | None = None
-    points: set[str] = set()
+    parent_id = ""
+    # Only a single autofs trigger can share the point with its CIFS child.
+    # Keep its ID until we know the parent, regardless of mountinfo row order.
+    points: dict[str, str | None] = {}
     with open(_MOUNTINFO, encoding="utf-8", errors="surrogateescape") as mounts:
         for line in mounts:
             before, sep, after = line.rstrip("\n").partition(" - ")
@@ -253,11 +268,17 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
                 continue
             candidate = _unescape_mount_field(fields[4])
             if fields[0] != str(mount_id):
-                points.add(candidate)
+                trigger = (
+                    candidate not in points
+                    and after.partition(" ")[0] == "autofs"
+                    and fields[0].isdecimal()
+                )
+                points[candidate] = fields[0] if trigger else None
                 continue
             if point is not None:
                 raise OSError(errno.EPROTO, "ambiguous mount ID")
             point = candidate
+            parent_id = fields[1]
             if fields[2] != f"{os.major(device)}:{os.minor(device)}":
                 raise OSError(errno.EXDEV, "mount device changed")
             server = after.split(" ", 2)
@@ -265,12 +286,12 @@ def _share_relative_name(name: str, device: int, mount_id: int) -> tuple[str, ..
                 len(server) != 3
                 or server[0] not in {"cifs", "smb3"}
                 or _unescape_mount_field(fields[3]) != "/"
-                or not re.fullmatch(r"//[^/]+/[^/]+", _unescape_mount_field(server[1]))
+                or not _full_share_source(_unescape_mount_field(server[1]))
             ):
                 raise OSError(errno.EPROTO, "cannot prove a full share")
     if (
         point is None
-        or point in points
+        or (point in points and points[point] != parent_id)
         or not point.startswith("/")
         or not _is_under(name, point)
         or name == point
