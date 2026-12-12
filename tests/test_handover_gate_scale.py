@@ -452,7 +452,7 @@ def test_handover_lock_at_scale(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """H19: what runs under the renaming lock does not grow with the delivery."""
+    """H19: the SQL statement count under the renaming lock stays constant as files grow."""
     sizes = (2000, 200000) if os.environ.get("SUTRA_C3A_SCALE") == "1" else (200, 2000)
     sentinel = tmp_path / "sentinel"
     sentinel.write_bytes(b"share")
@@ -470,6 +470,13 @@ def test_handover_lock_at_scale(
     rows_under_lock: list[list[str]] = []
     for arm, size in enumerate(sizes):
         url, root = _seed(tmp_path / f"handover-{arm}", size)
+        data = root / "data"
+        (data / "stored").mkdir()
+        for i in range(size):
+            folder = data / "stored" if i % 2 == 0 else data
+            suffix = "mov" if i % 3 == 0 else "txt"
+            with (folder / f"{i}.{suffix}").open("wb") as file:
+                file.truncate(1000 + i)
         team = tmp_path / f"team-{arm}"
         team.mkdir()
         engine = make_engine(url)
@@ -511,11 +518,15 @@ def test_handover_lock_at_scale(
                     commit_ends.append(time.perf_counter())
 
                 def stale(
-                    answers: Any, ages: list[float] = ages, real_stale: Any = real_stale
+                    answers: Any,
+                    ages: list[float] = ages,
+                    real_stale: Any = real_stale,
+                    *,
+                    now: dt.datetime | None = None,
                 ) -> bool:
                     oldest = min(answer.observed_at for answer in answers.values())
-                    ages.append((retention._utcnow() - oldest).total_seconds())
-                    return bool(real_stale(answers))
+                    ages.append(((now or retention._utcnow()) - oldest).total_seconds())
+                    return bool(real_stale(answers, now=now))
 
                 def prepare(
                     *args: Any,

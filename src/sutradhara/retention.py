@@ -17,7 +17,7 @@ import shutil
 import stat
 import uuid
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
@@ -72,6 +72,7 @@ from sutradhara.occurrence import (
     _original_predicate,
     _originals,
     _receipt_rows,
+    _stored_name,
     preview_deadline,
 )
 from sutradhara.replication import (
@@ -822,10 +823,11 @@ def _commit_move(
     *,
     witness_answers: WitnessAnswers | None,
 ) -> _R:
-    """The one commit loop of the purge and the hand-over (design 3.5).
+    """Commit a staging purge, hand-over or manual resolution (design 3.5).
 
-    Pre-pass with no lock; the reservation, which makes the attempt durable; then
-    the lock that acts, which re-derives the row and the whole gate before the act.
+    After the pre-pass and durable reservation, each acting transaction derives
+    the row and the whole gate again. Judge witness ages after validation against
+    the moment that transaction took the lock.
     """
     intake_id = row.intake_id
     witnesses, precheck_holds = _move_prepass(session, row, move, witness_answers)
@@ -854,14 +856,15 @@ def _commit_move(
     if stopped:
         return move.held(session, row, stopped)
 
-    # Transaction B owns the point-of-no-return decision.  Check witness ages
-    # only after its local re-gate and path hashing, immediately before the act.
-    # A stale observation rolls B back; the one allowed remote refresh executes
-    # with no transaction open, then a new B re-derives every local predicate.
+    # Check ages after local validation, as of transaction B's lock acquisition.
+    # Time spent validating under the lock does not age the observations.
+    # A stale observation rolls B back for one refresh outside any transaction.
+    # A new B re-derives every local predicate.
     refreshed_after_stale = False
     reprepared = False
     while True:
         _begin_immediate(session)
+        lock_at = _utcnow()
         row = _require_intake(session, intake_id)
         evidence = _GateEvidence()
         commitment_holds = _purge_holds(
@@ -892,7 +895,7 @@ def _commit_move(
             continue
         if checked:
             return move.held(session, row, checked)
-        if _witness_answers_stale(witnesses):
+        if _witness_answers_stale(witnesses, now=lock_at):
             requests = (
                 None
                 if refreshed_after_stale
@@ -1114,6 +1117,9 @@ class _HandoverAttempt:
     inode: int
 
 
+_Inventory = tuple[tuple[str, str, int], ...]
+
+
 @dataclass(frozen=True)
 class _PreparedReceipt:
     """A receipt written to its temporary name with no lock, waiting to be bound."""
@@ -1123,6 +1129,7 @@ class _PreparedReceipt:
     handed_over_at: dt.datetime
     entries: frozenset[_CoveringEntry]
     rows: int
+    inventory: _Inventory
 
 
 _PLAN_RETRY = "retry"
@@ -1454,12 +1461,17 @@ class _HandoverMove(_Move[HandoverResult]):
             return _MoveFinished(self._record_unresolved(session, row))
         if self.plan == _PLAN_TAKEN:
             return ["handover-destination:taken"]
-        if not _receipt_is_bound(self.receipt, evidence, self._held_folder()):
-            if self.reprepared:
-                return ["handover-receipt:stale"]
-            self.reprepared = True
-            return _Reprepare()
-        return []
+        receipt = self.receipt
+        if receipt is not None and _receipt_is_bound(receipt, evidence, self._held_folder()):
+            if self.plan != _PLAN_RETRY:
+                return []
+            if receipt.inventory == _handover_inventory(session, row):
+                hold = _held_files_hold(attempt.source, row.intake_id, receipt.inventory)
+                return [hold] if hold is not None else []
+        if self.reprepared:
+            return ["handover-receipt:stale"]
+        self.reprepared = True
+        return _Reprepare()
 
     def act(self, session: Session, row: Intake) -> list[str] | _MoveFinished[HandoverResult]:
         attempt = self._recorded_attempt()
@@ -1932,13 +1944,16 @@ def _check_date_folder_settings() -> None:
     _incoming_root()
 
 
-def _handover_locations(session: Session) -> tuple[frozenset[str], frozenset[str]]:
-    """Every recorded attempt's destination, and every delivery's current location.
+def _handover_locations(
+    session: Session,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """Return all attempted destinations, current locations and outstanding reservations.
 
     A delivery's current location is the destination of its newest relocation,
-    else of its completion. Both sets are compared under ``str.casefold``.
+    else of its completion. Only that delivery's completion ends its reservation.
+    All three sets contain full paths folded with ``str.casefold``.
     """
-    attempted: set[str] = set()
+    attempts: list[tuple[str, str]] = []
     completed: dict[str, str] = {}
     relocated: dict[str, str] = {}
     events = session.execute(
@@ -1955,12 +1970,15 @@ def _handover_locations(session: Session) -> tuple[frozenset[str], frozenset[str
         if not isinstance(destination, str) or intake_id is None:
             continue
         if action == "handover_attempted":
-            attempted.add(destination.casefold())
+            attempts.append((intake_id, destination.casefold()))
         else:
             (relocated if action == "handover_relocated" else completed).setdefault(
                 intake_id, destination.casefold()
             )
-    return frozenset(attempted), frozenset({**completed, **relocated}.values())
+    attempted = frozenset(path for _, path in attempts)
+    located = frozenset({**completed, **relocated}.values())
+    reserved = frozenset(path for owner, path in attempts if owner not in completed)
+    return attempted, located, reserved
 
 
 def _date_folder_on_share(
@@ -1980,7 +1998,7 @@ def _date_folder_on_share(
 
 def _date_folder_holds(
     session: Session, team_root: Path, date_folder: Path
-) -> tuple[os.stat_result | None, str | None]:
+) -> tuple[os.stat_result | None, str | None, frozenset[str]]:
     """The date-folder checks: what is on the share, then what the catalogue records.
 
     The path of a date folder is never a delivery's own folder: it is neither any
@@ -1988,12 +2006,12 @@ def _date_folder_holds(
     """
     found, hold = _date_folder_on_share(team_root, date_folder)
     if hold is not None:
-        return None, hold
+        return None, hold, frozenset()
     key = str(date_folder).casefold()
-    attempted, located = _handover_locations(session)
+    attempted, located, reserved = _handover_locations(session)
     if key in attempted or key in located:
-        return None, "handover-destination:date-folder"
-    return found, None
+        return None, "handover-destination:date-folder", reserved
+    return found, None, reserved
 
 
 def _ready_date_folder(
@@ -2011,16 +2029,23 @@ def _ready_date_folder(
             _fsync_directory(team_root)
         except OSError as exc:
             return _share_hold(exc, "handover-fsync")
-    _, hold = _date_folder_holds(session, team_root, date_folder)
+    _, hold, _ = _date_folder_holds(session, team_root, date_folder)
     return hold
 
 
-def _name_taken(candidate: Path, listing: frozenset[str]) -> tuple[bool, str | None]:
-    """A name is taken when ``lstat`` finds it or the folder lists it under ``casefold``."""
+def _name_taken(
+    candidate: Path, listing: frozenset[str], reserved: frozenset[str]
+) -> tuple[bool, str | None]:
+    """Check the disk and outstanding reservations before choosing a fresh name."""
     found, hold = _lstat_or_absent(candidate, "handover-destination:team-root")
     if hold is not None:
         return True, hold
-    return found is not None or candidate.name.casefold() in listing, None
+    taken = (
+        found is not None
+        or candidate.name.casefold() in listing
+        or str(candidate).casefold() in reserved
+    )
+    return taken, None
 
 
 def _folded_listing(folder: Path) -> tuple[frozenset[str], str | None]:
@@ -2051,7 +2076,7 @@ def _handover_destination(
     if dated is None:
         return None, "handover-destination:no-receive-start"
     date_folder = team_root / dated
-    found, hold = _date_folder_holds(session, team_root, date_folder)
+    found, hold, reserved = _date_folder_holds(session, team_root, date_folder)
     if hold is not None:
         return None, hold
     listing: frozenset[str] = frozenset()
@@ -2066,7 +2091,7 @@ def _handover_destination(
     if handover_fs.safe_component(second):
         candidates.append(second)
     for candidate in (date_folder / choice for choice in candidates):
-        taken, hold = _name_taken(candidate, listing)
+        taken, hold = _name_taken(candidate, listing, reserved)
         if hold is not None:
             return None, hold
         if not taken:
@@ -2098,6 +2123,72 @@ def _classify_handover(
     ):
         return _PLAN_RECOVERED, None
     return _PLAN_UNRESOLVED, None
+
+
+def _handover_inventory(session: Session, row: Intake) -> _Inventory:
+    """Re-read the receipt's ordered original names and sizes under the renaming lock."""
+    statement = (
+        select(IngestItem.as_received_path, _stored_name(), IngestItem.size_bytes)
+        .where(_original_predicate(row))
+        .order_by(IngestItem.as_received_path, IngestItem.id)
+    )
+    return tuple((received, member, size) for received, member, size in session.execute(statement))
+
+
+def _held_files_hold(source: Path, intake_id: str, inventory: _Inventory) -> str | None:
+    """Compare literal stored names and sizes without reading payload bytes or following links."""
+    prefix = f"{intake_id}/data/"
+    missing: dict[str, int] = {}
+    for _, member, size in inventory:
+        name = member.removeprefix(prefix)
+        if (
+            name == member
+            or name in missing
+            or any(part in {"", ".", ".."} for part in name.split("/"))
+        ):
+            return (
+                "Cannot check the held files. The catalogue has an invalid or repeated file name."
+            )
+        missing[name] = size
+
+    def unreadable(path: str, exc: OSError) -> str:
+        _raise_if_transient(exc)
+        return f"Cannot check the held files. Could not inspect {path} ({_errno_name(exc)})."
+
+    extra: list[str] = []
+    changed: list[str] = []
+    pending = [""]
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(source / directory) as scan:
+                for entry in scan:
+                    name = f"{directory}/{entry.name}" if directory else entry.name
+                    try:
+                        found = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        return unreadable(name, exc)
+                    if stat.S_ISDIR(found.st_mode):
+                        pending.append(name)
+                    elif not stat.S_ISREG(found.st_mode) or name not in missing:
+                        extra.append(name)
+                    elif missing.pop(name) != found.st_size:
+                        changed.append(name)
+        except OSError as exc:
+            return unreadable(directory or ".", exc)
+
+    if not (missing or extra or changed):
+        return None
+
+    def first(names: Collection[str]) -> str:
+        return json.dumps(min(names), ensure_ascii=True) if names else "none"
+
+    return (
+        "Held files differ from the catalogue. "
+        f"Missing {len(missing)} (first {first(missing)}). "
+        f"Extra {len(extra)} (first {first(extra)}). "
+        f"Different size {len(changed)} (first {first(changed)})."
+    )
 
 
 def _receipt_token() -> str:
@@ -2200,6 +2291,9 @@ def _prepare_receipt(
                 (copy_id, bundle_id, *figures[copy_id]) for copy_id, bundle_id in named
             ),
             rows=len(rows),
+            inventory=tuple(
+                (entry.as_received_path, entry.member_name, entry.size_bytes) for entry in rows
+            ),
         ),
         None,
     )
@@ -2486,7 +2580,7 @@ def _relocate_flat(
     if hold is not None:
         return left(hold)
     moved_already = found is None
-    folder_found, hold = _date_folder_holds(session, team_root, date_folder)
+    folder_found, hold, reserved = _date_folder_holds(session, team_root, date_folder)
     if hold is not None:
         return left(hold)
     if moved_already:
@@ -2515,7 +2609,7 @@ def _relocate_flat(
             listing, hold = _folded_listing(date_folder)
             if hold is not None:
                 return left(hold)
-        taken, hold = _name_taken(destination, listing)
+        taken, hold = _name_taken(destination, listing, reserved)
         if hold is not None:
             return left(hold)
         if taken or str(destination).casefold() in planned:
@@ -3549,10 +3643,11 @@ def _fresh_witness_answers(
     return answers
 
 
-def _witness_answers_stale(answers: WitnessAnswers) -> bool:
+def _witness_answers_stale(answers: WitnessAnswers, *, now: dt.datetime | None = None) -> bool:
     """Return whether any release-authorizing remote observation has expired."""
 
-    now = _utcnow()
+    if now is None:
+        now = _utcnow()
     return any(
         answer.eligible and now - _as_utc(answer.observed_at) > WITNESS_MAX_AGE
         for answer in answers.values()
