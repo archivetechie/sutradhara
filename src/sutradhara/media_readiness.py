@@ -1,4 +1,4 @@
-"""Recognise Remanence's temporary media-readiness fence refusals.
+"""Recognise Remanence's media-readiness fence and tape rollover refusals.
 
 The window and the copy-projection funnel share this match so a settling tape
 can be watched without rebuilding a sealed batch or counting a failed try. Only
@@ -24,10 +24,21 @@ import re
 import uuid
 
 _WRAPPER = re.compile(r"Remanence [A-Za-z.]+(?: [A-Za-z.]+)* at '[^']*' failed: ")
+_ROLLOVER = re.compile(
+    r"(?:RESOURCE_EXHAUSTED: whole-Object terminal-capacity rollover was reached "
+    r"before Object tape motion; |FAILED_PRECONDITION: )"
+    r"terminal finalization is decided, reopen against the pool to roll placement(?:\Z|: |; )"
+)
 _FENCE = re.compile(
     r"FAILED_PRECONDITION: [A-Za-z]+(?: [A-Za-z]+)* (?:is )?blocked by "
     r"(?:active )?media-readiness fence "
 )
+
+
+def is_rollover(text: str) -> bool:
+    """Only the first backend wrapper can introduce a tape rollover."""
+    wrapper = _WRAPPER.search(text)
+    return wrapper is not None and _ROLLOVER.match(text, wrapper.end()) is not None
 
 
 def _refusal_tokens(text: str) -> list[str]:

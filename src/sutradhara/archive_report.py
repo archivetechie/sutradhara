@@ -118,6 +118,7 @@ class _WindowLine:
     failed: int
     failed_entries: tuple[_FailedEntry, ...]
     share_waits: tuple[tuple[str, int], ...]
+    enqueue_refused: frozenset[str]
     last_tape: str | None
 
 
@@ -246,6 +247,13 @@ class _Report:
                 if line.stop_reason == STOP_DEADLINE and line.stop_detail is not None:
                     out.append(f"  {_display(line.stop_detail)}")
                 out.extend(_failure_lines(line))
+                refused = len(line.enqueue_refused)
+                if refused:
+                    out.append(
+                        "  1 delivery was refused during batching."
+                        if refused == 1
+                        else f"  {refused} deliveries were refused during batching."
+                    )
         if unreadable:
             out.append(f"unreadable line count in the window log: {unreadable} (skipped)")
         return out
@@ -257,6 +265,11 @@ class _Report:
         if not lines:
             return ["no window has finished yet"]
         newest = lines[-1]
+        refused = len(newest.enqueue_refused)
+        batching = []
+        if refused:
+            deliveries = "1 delivery" if refused == 1 else f"{refused} deliveries"
+            batching.append(f"The last window refused {deliveries} during batching. See section 1.")
         if newest.stop_reason in QUIET_STOP_REASONS:
             if newest.failed > 0:
                 if not newest.failed_entries:
@@ -266,6 +279,7 @@ class _Report:
                         "A sealed batch that does not yet have all its copies is listed in "
                         "section 3. If the same batch is listed again tomorrow, send this "
                         "report to the maintainers.",
+                        *batching,
                     ]
                 batches = ", ".join(
                     _short(identifier) if identifier else "a job that named no batch"
@@ -276,8 +290,9 @@ class _Report:
                     "Their recorded reasons are in section 1. A sealed batch that does not yet "
                     "have all its copies is listed in section 3. If the same batch is listed "
                     "again tomorrow, send this report to the maintainers.",
+                    *batching,
                 ]
-            return [f"nothing: the last window ended on {newest.stop_reason}"]
+            return batching or [f"nothing: the last window ended on {newest.stop_reason}"]
         out = [
             f"the last window stopped: {newest.stop_reason}",
             OPERATOR_SENTENCES.get(newest.stop_reason, "This stop reason has no instruction."),
@@ -288,6 +303,7 @@ class _Report:
             out.append(
                 f"tape last written: {self.tapes.barcode(newest.last_tape)} ({newest.last_tape})"
             )
+        out.extend(batching)
         return out
 
     # --- 3 ----------------------------------------------------------------
@@ -813,6 +829,7 @@ def _parse_line(raw: Any) -> _WindowLine:
     detail = raw.get("stop_detail")
     tape = raw.get("last_tape")
     failed = raw.get("failed")
+    refused = raw.get("enqueue_refused")
     return _WindowLine(
         date=dt.date.fromisoformat(str(raw["date"])).isoformat(),
         started_at=_as_utc(dt.datetime.fromisoformat(str(raw["started_at"]))),
@@ -827,6 +844,9 @@ def _parse_line(raw: Any) -> _WindowLine:
         if isinstance(failed, list)
         else (),
         share_waits=_parse_waits(raw.get("share_waits")),
+        enqueue_refused=frozenset(item for item in refused if isinstance(item, str))
+        if isinstance(refused, list)
+        else frozenset(),
         last_tape=None if tape is None else str(tape),
     )
 

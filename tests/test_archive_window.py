@@ -2351,3 +2351,448 @@ def test_media_settle_ended_flush_after_deadline_never_watches(engine, tmp_path,
     assert batch not in night.returned_nights[-1].excluded
     assert night.status(batch) == "sealed"
     _settle_pending(night, batch)
+
+
+# --- U5-25: held deliveries and tape rollover ----------------------------------
+
+
+def _window_report(night: _Night, log_path: Path | None = None) -> str:
+    from sutradhara.archive_report import render_report
+
+    with Session(night.engine) as session:
+        return render_report(session, log_path or night.log_path, zone=SITE, now=night.now())
+
+
+@pytest.fixture
+def held_night(tmp_path, monkeypatch):
+    from tests.test_archive_enqueue import _c2_cli_catalog
+
+    engine = _c2_cli_catalog(tmp_path, monkeypatch, target=10_000)
+    try:
+        yield _FixNight(engine, tmp_path, monkeypatch, real_enqueue=True)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["missing", "folder", "parent"])
+def test_u525_t1_refuse_one_member_and_retry(held_night, tmp_path, monkeypatch, damage):
+    from unittest.mock import Mock
+
+    from sutradhara import archive_enqueue
+    from sutradhara.catalog.models import BundleMember, Intake
+    from tests.test_archive_enqueue import _c2_register_bag, _c2_tag_names
+
+    night = held_night
+    first = tmp_path / "a-first"
+    later = tmp_path / "b-later"
+    payload = b"original"
+    _c2_register_bag(night.engine, first, {"a.bin": b"sibling", "z/file.bin": payload})
+    _c2_register_bag(night.engine, later, {"one.bin": b"x" * 6000, "two.bin": b"y" * 6000})
+    source = first / "data/z/file.bin"
+    source.unlink()
+    if damage == "folder":
+        source.mkdir()
+    elif damage == "parent":
+        source.parent.rmdir()
+        source.parent.write_bytes(b"obstruction")
+
+    scan = archive_enqueue.run_rem_archive_scan
+    stage = Mock(wraps=archive_enqueue.stage_and_enqueue_artifact)
+    enqueue = Mock(wraps=archive_window.enqueue_held_deliveries)
+    monkeypatch.setattr(archive_enqueue, "stage_and_enqueue_artifact", stage)
+    monkeypatch.setattr(archive_window, "enqueue_held_deliveries", enqueue)
+    result = night.run(seconds=600)
+
+    with Session(night.engine) as session:
+        members = dict(
+            session.execute(select(BundleMember.member_path, BundleMember.bundle_id)).all()
+        )
+        assert "b-later/data/one.bin" in members
+        batch = members["b-later/data/one.bin"]
+        assert members["b-later/data/two.bin"] == batch
+        assert not any(name.startswith("a-first/") for name in members)
+        assert session.get(Intake, first.name).retention_state == "held"
+    assert result.line["flushed"] == [batch]
+    assert night.verified(batch)
+    assert enqueue.call_count > 1
+    assert [call["inputs"] for call in scan.calls] == [[later / "data"]]
+    assert {call.kwargs["member_path"] for call in stage.call_args_list} == {
+        "b-later/data/one.bin",
+        "b-later/data/two.bin",
+    }
+    (line,) = night.lines()
+    assert line["enqueue_refused"] == [first.name]
+    reason = (
+        f"In delivery 'a-first', {str(source)!r} is not a file."
+        if damage == "folder"
+        else f"Delivery 'a-first' is missing the file {str(source)!r}."
+    )
+    assert line["enqueue_errors"] == [f"refused held deliveries:\n'a-first': {reason}"]
+    windows, advice = _window_report(night).split("3. Batches")[0].split("2. What to do")
+    assert "    1 delivery was refused during batching." in windows.splitlines()
+    assert "The last window refused 1 delivery during batching. See section 1." in advice
+    assert "nothing:" not in advice
+    assert first.name not in windows + advice
+
+    if damage == "folder":
+        source.rmdir()
+    elif damage == "parent":
+        source.parent.unlink()
+        source.parent.mkdir()
+    source.write_bytes(payload)
+    with Session(night.engine) as session:
+        assert archive_enqueue.enqueue_held_deliveries(session) == [first.name]
+    with Session(night.engine) as session:
+        restored = set(session.scalars(select(BundleMember.member_path))) - set(members)
+        assert restored == {"a-first/data/a.bin", "a-first/data/z/file.bin"} | _c2_tag_names(
+            first.name
+        )
+    night.run(seconds=60)
+    assert "enqueue_refused" not in night.lines()[-1]
+    assert "nothing: the last window ended on deadline" in _window_report(night)
+
+
+def _one_shot_source_error(root, monkeypatch, failure):
+    from sutradhara import archive_enqueue
+    from sutradhara.catalog.models import BundleMember
+    from tests.test_archive_enqueue import _c2_cli_catalog, _c2_register_bag
+
+    root.mkdir()
+    engine = _c2_cli_catalog(root, monkeypatch)
+    try:
+        for name in ("first", "next"):
+            _c2_register_bag(engine, root / name, {"file.bin": name.encode()})
+        actual = Path.resolve
+        visits = []
+
+        def resolve(path, *, strict=False):
+            if path.name == "file.bin" and strict:
+                visits.append(path)
+                if len(visits) == 1:
+                    raise failure
+            return actual(path, strict=strict)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+        with Session(engine) as session, pytest.raises(OSError, match="one-shot") as caught:
+            archive_enqueue.enqueue_held_deliveries(session)
+        assert caught.value is failure
+        assert visits == [root / "first/data/file.bin"]
+        assert archive_enqueue.run_rem_archive_scan.calls == []
+        with Session(engine) as session:
+            assert session.scalar(select(BundleMember)) is None
+    finally:
+        engine.dispose()
+
+
+def test_u525_t2_refusal_ids_and_fatal_errors(held_night, tmp_path, monkeypatch):
+    import errno
+    from unittest.mock import Mock
+
+    from sutradhara.archive_enqueue import enqueue_held_deliveries
+    from tests.test_archive_enqueue import _c2_register_bag
+
+    night = held_night
+    refused = ("a-missing", "b-missing")
+    for name in (*reversed(refused), "c-healthy"):
+        root = tmp_path / name
+        _c2_register_bag(night.engine, root, {"file.bin": name.encode()})
+        if name in refused:
+            (root / "data").rename(root / "away")
+    with Session(night.engine) as session, pytest.raises(ArchiveEnqueueError) as caught:
+        enqueue_held_deliveries(session)
+    expected = "refused held deliveries:\n" + "\n".join(
+        f"{name!r}: intake {name!r} scan root is missing: {tmp_path / name / 'data'}"
+        for name in refused
+    )
+    assert str(caught.value) == expected
+    assert getattr(caught.value, "refused_ids", ()) == refused
+    assert caught.value.args == (expected,)
+
+    enqueue = Mock(wraps=enqueue_held_deliveries)
+    monkeypatch.setattr(archive_window, "enqueue_held_deliveries", enqueue)
+    night.run(seconds=600)
+    assert enqueue.call_count > 1
+    (line,) = night.lines()
+    assert line["enqueue_refused"] == list(refused)
+    assert line["enqueue_errors"] == [expected]
+    windows, advice = _window_report(night).split("3. Batches")[0].split("2. What to do")
+    count = "    2 deliveries were refused during batching."
+    action = "The last window refused 2 deliveries during batching. See section 1."
+    assert windows.splitlines().count(count) == 1
+    assert advice.strip() == action
+    assert all(name not in windows + advice for name in refused)
+
+    # Compare the same advice with and without the optional field, including
+    # a legacy failure count with no batch details.
+    copy = tmp_path / "variants.jsonl"
+
+    def sections(record):
+        copy.write_text(json.dumps(record) + "\n")
+        return _window_report(night, copy).split("3. Batches")[0].split("2. What to do")
+
+    old = dict(line)
+    del old["enqueue_refused"]
+    old_windows, old_advice = sections(old)
+    assert old_advice.strip() == "nothing: the last window ended on deadline"
+    assert old_windows == windows.replace(count + "\n", "")
+    for value in (None, "bad", [], [False, {}, 7]):
+        assert sections(dict(old, enqueue_refused=value)) == [old_windows, old_advice]
+    for changes, text in (
+        (
+            {"failed": [{"id": "batch", "lane": "repair"}]},
+            "failed attempts on these batches: batch",
+        ),
+        ({"failed": {"legacy": True}}, "no batch details were recorded"),
+        (
+            {"stop_reason": "repair failed", "stop_detail": "detail"},
+            "the last window stopped: repair failed",
+        ),
+    ):
+        before, guidance = sections(dict(old, **changes))
+        assert text in guidance
+        after, combined = sections(
+            dict(old, **changes, enqueue_refused=[*refused, None, refused[0], {}])
+        )
+        assert after.replace(count + "\n", "") == before
+        assert combined.strip() == guidance.strip() + "\n  " + action
+
+    for code in (errno.EACCES, errno.EIO, errno.ESTALE):
+        with monkeypatch.context() as patch:
+            _one_shot_source_error(tmp_path / str(code), patch, OSError(code, "one-shot"))
+
+
+_CAPACITY_ROLL = SESSION + (
+    "RESOURCE_EXHAUSTED: whole-Object terminal-capacity rollover was reached before Object tape motion; "
+    "terminal finalization is decided, reopen against the pool to roll placement: capacity"
+)
+_OUTAGE = OPEN + "UNAVAILABLE: backend unavailable"
+
+
+def _capture_nights(monkeypatch):
+    real_window = archive_window._Window
+    live = []
+
+    def capture(*args, **kwargs):
+        window = real_window(*args, **kwargs)
+        live.append(window.night)
+        return window
+
+    monkeypatch.setattr(archive_window, "_Window", capture)
+    return live
+
+
+def test_u525_t3_roll_after_two_outages(engine, tmp_path, monkeypatch):
+    from sutradhara.catalog.models import Copy
+
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    live = _capture_nights(monkeypatch)
+    night.backend.refuse["pool-w0"] = [_OUTAGE, _OUTAGE, _CAPACITY_ROLL]
+    night.backend.tape_uuid = "01" * 16
+    for attempt in (1, 2):
+        night.run(seconds=3600)
+        row = _condition(engine, batch)
+        assert (row.condition, row.attempt_count) == ("backoff", attempt)
+        assert row.reason == "transient-backend-failure"
+
+    snapshots = []
+
+    def change_tape():
+        if len(night.backend.writes) == 3 and not snapshots:
+            snapshots.append(_condition(engine, batch))
+            night.backend.tape_uuid = "02" * 16
+
+    night.on_enqueue = change_tape
+    result = night.run(seconds=3600)
+    assert night.verified(batch)
+    (after_roll,) = snapshots
+    assert (after_roll.condition, after_roll.attempt_count, after_roll.reason) == (
+        "backoff",
+        2,
+        "tape-rollover",
+    )
+    assert after_roll.next_eligible_at is not None
+    assert after_roll.last_attempt_id is not None
+    assert night.backend.writes == ["pool-w0"] * 4
+    assert _kinds(night) == ["bundle-sweep"] + ["bundle-repair"] * 3
+    assert result.line["rolled"] == result.line["repaired"] == [batch]
+    assert result.line["failed"] == result.line["blocked_repairs"] == []
+    assert live[-1].rollovers == {}
+    assert result.line["last_tape"] == "02" * 16
+    with Session(engine) as session:
+        assert session.scalars(select(Copy.native_locator)).one()["tape_uuid"] == "02" * 16
+    row = _condition(engine, batch)
+    assert (row.condition, row.attempt_count) == ("satisfied", 0)
+
+
+def test_u525_t4_roll_limit_per_batch_and_window(engine, tmp_path, monkeypatch):
+    (batch,) = _due_bundles(engine, tmp_path, 1)
+    night = _Night(engine, tmp_path, monkeypatch)
+    live = _capture_nights(monkeypatch)
+    night.backend.refuse["pool-w0"] = [_CAPACITY_ROLL] * 100
+    for number in (1, 2):
+        result = night.run(seconds=3600)
+        line = night.lines()[-1]
+        assert [entry["id"] for entry in line["failed"]] == [batch]
+        assert line["rolled"] == [batch]
+        assert line["blocked_repairs"] == line["repaired"] == []
+        failure = line["failed"][0]
+        assert (failure["lane"], failure["tries"], failure["kind"]) == (
+            "repair",
+            3,
+            "tape-rollover",
+        )
+        assert _CAPACITY_ROLL in failure["text"]
+        assert (result.stop_reason, result.exit_code) == ("deadline", 0)
+        assert night.backend.writes == ["pool-w0"] * (3 * number)
+        assert len(night.jobs()) == 3 * number
+        assert live[-1].excluded == {batch}
+        assert live[-1].rollovers == {}
+        assert night.status(batch) == "sealed"
+        assert not night.verified(batch)
+        row = _condition(engine, batch)
+        assert (row.condition, row.attempt_count, row.reason) == ("backoff", 0, "tape-rollover")
+        report = _window_report(night)
+        assert report.count(f"batch {batch[:12]} (repair): set aside after 3 tries") == number
+        assert f"the last window recorded failed attempts on these batches: {batch[:12]}" in report
+        assert "Their recorded reasons are in section 1." in report
+        assert f"{batch[:12]}: backoff, attempts 0" in report
+
+    pair = make_engine(f"sqlite:///{tmp_path / 'pair.db'}")
+    create_all(pair)
+    try:
+        batches = _due_bundles(pair, tmp_path, 2, prefix="pair")
+        night = _Night(pair, tmp_path / "pair", monkeypatch)
+        pools = ("pool-pair0", "pool-pair1")
+        night.backend.refuse = {pool: [_CAPACITY_ROLL] * 100 for pool in pools}
+        result = night.run(seconds=3600)
+        assert (result.stop_reason, result.exit_code) == ("repair failed", 2)
+        assert sorted(night.backend.writes) == sorted(pools * 3)
+        assert sorted(result.line["rolled"]) == sorted(batches)
+        assert result.line["blocked_repairs"] == []
+        assert sorted((e["id"], e["lane"], e["tries"]) for e in result.line["failed"]) == [
+            (batch_id, "repair", 3) for batch_id in sorted(batches)
+        ]
+        assert live[-1].excluded == set(batches)
+        assert live[-1].rollovers == {}
+        report = _window_report(night)
+        assert "the last window stopped: repair failed" in report
+        assert archive_window.OPERATOR_SENTENCES["repair failed"] in report
+        for batch_id in batches:
+            assert _condition(pair, batch_id).attempt_count == 0
+            assert f"batch {batch_id[:12]} (repair): set aside after 3 tries" in report
+            assert f"{batch_id[:12]}: backoff, attempts 0" in report
+    finally:
+        pair.dispose()
+
+
+def test_u525_t5_mixed_backoff_precedence(engine, tmp_path, monkeypatch):
+    from sutradhara import archive_fanout
+
+    pools = ("pool-m1", "pool-m2")
+    with session_scope(engine) as session:
+        _install_class(session, "mixed", pools=pools)
+        for suffix in ("a", "b"):
+            bundle = _enqueue(
+                session, artifactclass="mixed", source=_source(tmp_path, suffix), member_path=suffix
+            )
+        batch = bundle.id
+    night = _Night(engine, tmp_path, monkeypatch)
+    project = archive_fanout._project_copy_problems
+    projections = []
+
+    def capture(session, bundle_id):
+        result = project(session, bundle_id)
+        projections.append(result)
+        return result
+
+    monkeypatch.setattr(archive_fanout, "_project_copy_problems", capture)
+    # End each window on the worker drain, before another job can hide the row.
+    night.before_sleep.append(_clock_moves_on(night, 3601))
+    night.backend.refuse = {pools[0]: [_CAPACITY_ROLL] * 2, pools[1]: [_OUTAGE, _CAPACITY_ROLL]}
+    night.run(seconds=3600)
+    assert night.backend.writes == list(pools)
+    assert _kinds(night) == ["bundle-sweep"]
+    (first,) = projections
+    projection, failed_pools = first
+    assert failed_pools == pools
+    assert projection.reason == "transient-backend-failure"
+    assert projection.message.index(_CAPACITY_ROLL) < projection.message.index(_OUTAGE)
+    row = _condition(engine, batch)
+    assert (row.condition, row.reason, row.attempt_count) == (
+        "backoff",
+        "transient-backend-failure",
+        1,
+    )
+    assert row.message == projection.message
+
+    night.run(seconds=3600)
+    assert sorted(night.backend.writes[2:]) == list(pools)
+    assert _kinds(night) == ["bundle-sweep", "bundle-repair"]
+    row = _condition(engine, batch)
+    assert row.attempt_count == 1
+    assert (row.condition, row.reason) == ("backoff", "tape-rollover")
+    assert row.message.count(_CAPACITY_ROLL) == 2
+
+
+def test_u525_t6_false_rolls_and_parked_batch(engine, tmp_path, monkeypatch):
+    from sutradhara.jobs.reconcilers.conditions import record_condition
+
+    path = (
+        OPEN
+        + "INVALID_ARGUMENT: invalid path /tmp/"
+        + ROLL.removeprefix(SESSION + "FAILED_PRECONDITION: ")
+        + "/file"
+    )
+    later = _OUTAGE + "; " + _CAPACITY_ROLL
+
+    def classify(text):
+        return archive_window.classify_failure("sealed-without-copy", text, probe=lambda: True)
+
+    assert classify(path) == "other"
+    assert classify(later) == "other"
+    assert classify(ROLL + "s") == "other"
+    assert classify(ROLL + ":detail") == "other"
+    assert classify(ROLL.replace("FAILED_PRECONDITION", "failed_precondition")) == "other"
+    assert classify(_CAPACITY_ROLL.removeprefix(SESSION)) == "other"
+    assert classify("sealed with no copy: pool p: " + _CAPACITY_ROLL) == "rolled"
+    assert classify(_CAPACITY_ROLL.removesuffix(": capacity")) == "rolled"
+
+    batches = _due_bundles(engine, tmp_path, 2)
+    night = _Night(engine, tmp_path, monkeypatch)
+    night.backend.refuse = {"pool-w0": [path], "pool-w1": [later]}
+    result = night.run(seconds=3600)
+    assert result.line["rolled"] == []
+    assert [entry["id"] for entry in result.line["failed"]] == batches
+    for batch in batches:
+        row = _condition(engine, batch)
+        assert (row.condition, row.reason, row.attempt_count) == (
+            "backoff",
+            "transient-backend-failure",
+            1,
+        )
+
+    with session_scope(engine) as session:
+        row = session.scalars(
+            select(ReconciliationCondition).where(ReconciliationCondition.target_key == batches[0])
+        ).one()
+        row.attempt_count = 2
+        row.condition, row.reason, row.message = "blocked", "old-reason", "parked"
+        row.next_eligible_at = None
+    with session_scope(engine) as session:
+        record_condition(
+            session,
+            domain="bundle_copy",
+            target_key=batches[0],
+            condition="backoff",
+            reason="tape-rollover",
+            message=_CAPACITY_ROLL,
+        )
+    row = _condition(engine, batches[0])
+    assert (row.attempt_count, row.condition, row.reason, row.message) == (
+        2,
+        "blocked",
+        "old-reason",
+        "parked",
+    )
+    assert row.next_eligible_at is None

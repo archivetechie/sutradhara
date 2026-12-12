@@ -167,8 +167,8 @@ def _project_copy_problems(
     """Combine this run and every identity's ledger using the fixed precedence."""
     from dataclasses import replace
 
-    from sutradhara.jobs.reconcilers.conditions import REASON_MEDIA_SETTLING
-    from sutradhara.media_readiness import is_settling
+    from sutradhara.jobs.reconcilers.conditions import REASON_MEDIA_SETTLING, REASON_TAPE_ROLLOVER
+    from sutradhara.media_readiness import is_rollover, is_settling
 
     problems = {
         pool: value
@@ -228,12 +228,12 @@ def _project_copy_problems(
     if not problems:
         return None, ()
     for pool_id, problem in problems.items():
-        if (
-            problem.condition == CONDITION_BACKOFF
-            and problem.reason == "transient-backend-failure"
-            and is_settling(problem.message or "")
-        ):
+        if problem.condition != CONDITION_BACKOFF or problem.reason != "transient-backend-failure":
+            continue
+        if is_settling(problem.message or ""):
             problems[pool_id] = replace(problem, reason=REASON_MEDIA_SETTLING)
+        elif is_rollover(problem.message or ""):
+            problems[pool_id] = replace(problem, reason=REASON_TAPE_ROLLOVER)
     precedence = {
         CONDITION_BLOCKED: (
             "copy-identity-conflict",
@@ -246,6 +246,7 @@ def _project_copy_problems(
             "write-unresolved",
             "transient-backend-failure",
             REASON_MEDIA_SETTLING,
+            REASON_TAPE_ROLLOVER,
         ),
     }
     winner = min(
