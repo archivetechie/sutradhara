@@ -2452,6 +2452,65 @@ def test_u525_t1_refuse_one_member_and_retry(held_night, tmp_path, monkeypatch, 
     assert "nothing: the last window ended on deadline" in _window_report(night)
 
 
+def test_u525_fr1_refused_filename_does_not_delay_due_batch(held_night, tmp_path, monkeypatch):
+    from tests.test_archive_enqueue import _c2_register_bag
+
+    night = held_night
+    _named_healthy_probes(monkeypatch)
+    (batch,) = _due_bundles(night.engine, tmp_path, 1)
+    bag = tmp_path / "held"
+    member = "gone/log (os error 5).txt"
+    _c2_register_bag(night.engine, bag, {member: b"log", "sibling": b"kept"})
+    source = bag / "data" / member
+    source.unlink()
+    source.parent.rmdir()
+
+    # Cross the deadline on the first sleep. Only this cycle can submit a write.
+    night.before_sleep.append(_clock_moves_on(night, 601))
+    night.run(seconds=600)
+    (line,) = night.lines()
+    assert line["enqueue_refused"] == [bag.name]
+    assert "share_waits" not in line
+    assert line["enqueue_errors"] == [
+        f"refused held deliveries:\n'held': Delivery 'held' is missing the file {str(source)!r}."
+    ]
+    assert line["selected"] == line["flushed"] == [batch]
+    assert night.verified(batch)
+    report = _window_report(night)
+    assert "1 delivery was refused during batching." in report
+    assert "share fault" not in report
+
+
+def test_u525_fr1_source_eio_still_waits(held_night, tmp_path, monkeypatch):
+    import errno
+
+    from tests.test_archive_enqueue import _c2_register_bag
+
+    night = held_night
+    _named_healthy_probes(monkeypatch)
+    (batch,) = _due_bundles(night.engine, tmp_path, 1)
+    bag = tmp_path / "held"
+    _c2_register_bag(night.engine, bag, {"file.bin": b"data"})
+    source = bag / "data/file.bin"
+    real_stat = Path.stat
+
+    def stat(path, **kwargs):
+        if path == source:
+            raise OSError(errno.EIO, "input/output error", str(path))
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    night.before_sleep.append(_clock_moves_on(night, 601))
+    night.run(seconds=600)
+    (line,) = night.lines()
+    assert night.sleeps == [300]
+    assert line["share_waits"] == {"enqueue": 1}
+    assert "enqueue_refused" not in line
+    assert line["enqueue_errors"] == line["selected"] == []
+    assert night.status(batch) == "open"
+    assert "waited to retry after a share fault 1 time (enqueue 1)" in _window_report(night)
+
+
 def _one_shot_source_error(root, monkeypatch, failure):
     from sutradhara import archive_enqueue
     from sutradhara.catalog.models import BundleMember

@@ -477,8 +477,10 @@ class _Window:
                 enqueue_held_deliveries(session)
         except Exception as exc:
             if isinstance(exc, ArchiveEnqueueError):
+                # Refusal text includes filenames that can look like OS errors.
+                # A real share fault aborts the pass before it raises the aggregate.
                 self.night.enqueue_refused.update(exc.refused_ids)
-            if is_transient_share_error(exc):
+            elif is_transient_share_error(exc):
                 self._share_wait("enqueue")
                 return None
             # A delivery that cannot be enqueued must not stop batches that are
