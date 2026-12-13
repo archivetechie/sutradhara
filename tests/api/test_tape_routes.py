@@ -1195,3 +1195,329 @@ def test_last_night_staleness(rig):
         body = rig.get()
         assert body["inventory"]["stale"] is (offset < 0)
         decision(body, True, None, INV if offset < 0 else CALM)
+
+
+def test_fr1_neon1_unmatched_active_load(rig):
+    rig.seated()
+    rig.tape.CopyFrom(blank(b"", "B2"))
+    rig.drive.loaded_tape_uuid = rig.assignment.loaded_tape_uuid = B
+    rig.drive.loaded_tape_barcode = "B2"
+    rig.live.drive_assignments.add(library_serial="target", bay=9, state=ACTIVE, loaded_tape_uuid=B)
+    body = rig.get()
+    assert body["cartridges"][0]["spare"] is None
+    assert decision(body, None, "unknown", CHECK)["writing"] is None
+
+
+def test_fr1_neon2a_seal_presence(rig):
+    rig.live.closeout_debt.append(blank(seal_due="full"))
+    body = rig.get()
+    assert body["cartridges"][0]["closing_due"] is None
+    decision(body, None, "unknown", CHECK)
+
+
+def test_fr1_neon2b_epoch_presence(rig):
+    rig.seated()
+    rig.drive.open_epoch_start = 0
+    rig.drive.open_epoch_end = 1
+    assert decision(rig.get(), None, "unknown", CHECK)["amount"] == "unknown"
+
+
+def _other_library(rig):
+    lib = rig.live.libraries.add(managed="rem")
+    lib.library.library_serial = "other"
+    lib.drives.append(drive(0, C))
+    rig.live.drive_assignments.add(library_serial="other", bay=0, state=IDLE)
+    return lib
+
+
+def test_fr1_neon3_disjoint_load(rig):
+    rig.seated()
+    rig.drive.ClearField("loaded_tape_barcode")
+    rig.slot.voltag = "A1"
+    body = rig.get()
+    assert body["cartridges"][0]["writing"] is None
+    decision(body, None, "unknown", INV)
+
+
+@pytest.mark.parametrize("source", ["fence", "debt", "active"])
+def test_fr1_codex2_place_split(rig, source):
+    rig.tape.ClearField("tape_uuid")
+    if source == "fence":
+        rig.live.active_tape_io_fences.add(tape_uuid=A, barcode="B2")
+        rig.live.active_tape_io_fence_count = 1
+    elif source == "debt":
+        rig.live.closeout_debt.append(blank(A, "B2", written_extent_lba=10, closeout_due=True))
+    else:
+        d = _other_library(rig).drives[0]
+        d.status = p.Drive.DRIVE_STATUS_LOADED
+        d.loaded_tape_uuid = A
+        d.loaded_tape_barcode = "B2"
+        rig.live.drive_assignments[-1].state = ACTIVE
+        rig.live.drive_assignments[-1].loaded_tape_uuid = A
+    body = rig.get()
+    if source == "fence":
+        row = decision(body, False, "blocked", PREPARE)
+    else:
+        row = decision(body, None, "unknown", CHECK)
+    if source == "debt":
+        assert row["amount"] == "unknown"
+        assert row["closing_due"] is None
+    else:
+        assert row["amount"] == "unrecorded"
+        assert row["closing_due"] is False
+    assert row["written_bytes"] is None
+
+
+@pytest.mark.parametrize("evidence", ["assignment", "mount"])
+def test_fr1_codex3_idle_contradiction(rig, evidence):
+    if evidence == "assignment":
+        rig.assignment.loaded_tape_uuid = A
+    else:
+        rig.drive.mount_age_seconds = 0
+        rig.drive.unprotected_bytes = 1
+    for listed in (True, False):
+        if not listed:
+            rig.slot.Clear()
+        body = rig.get()
+        assert body["inventory"]["drives"][0]["occupancy"] == "unknown"
+        row = decision(body, None, "unknown", INV)
+        assert row["writing"] is None
+        assert row["location"] != "absent"
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_fr1_codex4_disjoint_slots(rig, remote):
+    rig.seated()
+    rig.drive.ClearField("loaded_tape_barcode")
+    lib = _other_library(rig) if remote else rig.lib
+    lib.slots.add(element_address=2, voltag="A1")
+    body = rig.get()
+    assert body["cartridges"][0]["writing"] is None
+    decision(body, None, "unknown", INV)
+
+
+def test_fr1_codex5_split_facts(rig):
+    rig.tape.written_extent_lba = 4
+    rig.second()
+    rig.live.closeout_debt.append(blank(A, "B2", written_extent_lba=10, closeout_due=True))
+    body = rig.get()
+    assert [r["amount"] for r in body["cartridges"]] == ["unknown", "unknown"]
+    for row in body["cartridges"]:
+        assert row["written_bytes"] is None
+        assert row["closing_due"] is None
+        assert row["spare"] is None
+        assert row["exclusion"] == "unknown"
+    assert body["attention"] == CHECK
+
+
+def test_fr1_codex6_unassigned_debt(rig):
+    rig.live.closeout_debt.append(blank(pool_id=None, seal_due="full"))
+    decision(rig.get(), None, "unknown", CHECK)
+    # Agree on the seal to isolate the missing pool.
+    rig.tape.seal_due = "full"
+    decision(rig.get(), None, "unknown", CHECK)
+
+
+@pytest.mark.parametrize("key", [bytes(16), b"bad"])
+def test_fr1_codex7_malformed_active(rig, key):
+    rig.slot.ClearField("tape_uuid")
+    rig.tape.ClearField("tape_uuid")
+    rig.assignment.state = ACTIVE
+    rig.assignment.loaded_tape_uuid = key
+    assert decision(rig.get(), None, "unknown", CHECK)["writing"] is None
+    rig.tape.tape_uuid = A
+    decision(rig.get(), None, "unknown", CHECK)
+
+
+@pytest.mark.parametrize("fault", ["slots", "drives", "barcode"])
+def test_fr1_control_codex1_inventory(rig, monkeypatch, fault):
+    section = "drives" if fault == "drives" else "slots"
+    if fault == "drives":
+        # Keep the configured bay unique while two other drives claim zero.
+        monkeypatch.setenv("SUTRA_WINDOW_BAY", "1")
+        rig.lib.slots.clear()
+        rig.lib.slots.add(element_address=1)
+        rig.lib.drives.clear()
+        for uid, label in ((A, "A1"), (B, "B2")):
+            rig.lib.drives.add(
+                element_address=0,
+                drive_uuid=uid,
+                status=p.Drive.DRIVE_STATUS_LOADED,
+                loaded_tape_uuid=uid,
+                loaded_tape_barcode=label,
+                **CLEAR,
+            )
+        rig.lib.drives.append(drive(1))
+        rig.assignment.bay = 1
+    else:
+        rig.lib.slots.clear()
+        rig.lib.slots.add(element_address=0, voltag="A1")
+        if fault == "slots":
+            rig.lib.slots.add(element_address=0, voltag="B2")
+        else:
+            rig.lib.slots.add(element_address=2, voltag=" A1 ")
+    if fault != "barcode":
+        rig.catalog.tapes.append(blank(B, "B2"))
+    expected = [
+        dict(address=0, occupancy="occupied", barcode="A1"),
+        dict(
+            address=2 if fault == "barcode" else 0,
+            occupancy="occupied",
+            barcode="A1" if fault == "barcode" else "B2",
+        ),
+    ]
+    if fault == "drives":
+        expected.append(dict(address=1, occupancy="empty", barcode=None))
+    body = rig.get()
+    assert body["inventory"][section] == expected
+    assert body["attention"] == INV
+    assert len(body["cartridges"]) == len(rig.catalog.tapes)
+    for row in body["cartridges"]:
+        assert row["spare"] is None
+        assert row["location"] == "unknown"
+        assert row["address"] is None
+    rig.failure = "list"
+    body = rig.get()
+    assert body["inventory"][section] == expected
+    assert body["attention"] == LIST
+    assert body["cartridges"] is None
+
+
+def test_fr1_control_locations(rig):
+    for missing in (None, "slot", "tape"):
+        rig.reset()
+        if missing:
+            getattr(rig, missing).ClearField("tape_uuid")
+        body = rig.get()
+        assert body["inventory"]["slots"][1] == dict(address=1, occupancy="unknown", barcode=None)
+        row = decision(body, True, None, CALM)
+        assert (row["location"], row["address"], row["writing"]) == ("slot", 0, False)
+
+
+@pytest.mark.parametrize("bridge", ["slot", "fence"])
+def test_fr1_transitive_split_and_unrelated_spare(rig, bridge):
+    rig.tape.ClearField("tape_uuid")
+    rig.second()
+    rig.lib.slots.add(element_address=3, tape_uuid=C, voltag="C3")
+    rig.catalog.tapes.append(blank(C, "C3"))
+    # A1 -- A (place) -- X (remote slot or fence) -- B (debt) -- B2 (catalogue).
+    if bridge == "slot":
+        _other_library(rig).slots.add(element_address=3, tape_uuid=A, voltag="X")
+    else:
+        rig.catalog.active_tape_io_fences.add(tape_uuid=A, barcode="X")
+        rig.catalog.active_tape_io_fence_count = 1
+    rig.live.closeout_debt.append(blank(B, "X", written_extent_lba=7, closeout_due=True))
+    body = rig.get()
+    first, second, unrelated = body["cartridges"]
+    for row in (first, second):
+        assert (row["amount"], row["closing_due"]) == ("unknown", None)
+        assert (row["spare"], row["exclusion"]) == (
+            (False, "blocked") if bridge == "fence" else (None, "unknown")
+        )
+    assert unrelated["spare"] is True
+    assert body["attention"] == CHECK
+
+
+def test_fr1_indirect_debt_cannot_supply_closing(rig):
+    rig.tape.ClearField("tape_uuid")
+    rig.live.closeout_debt.append(blank(A, None, closeout_due=True))
+    row = decision(rig.get(), None, "unknown", CHECK)
+    assert row["closing_due"] is None
+    assert row["location"] == "slot"
+
+
+def test_fr1_optional_presence_with_agreed_due(rig):
+    rig.tape.CopyFrom(
+        blank(
+            seal_due="full",
+            scheme_id="rs",
+            data_blocks_per_stripe=2,
+            parity_blocks_per_stripe=1,
+            stripes_per_neighborhood=1,
+        )
+    )
+    debt = rig.live.closeout_debt.add()
+    for field in (
+        "pool_id",
+        "kind",
+        "block_size_bytes",
+        "scheme_id",
+        "data_blocks_per_stripe",
+        "parity_blocks_per_stripe",
+        "stripes_per_neighborhood",
+        "unprotected_bytes",
+        "closeout_due",
+        "closeout_overdue",
+    ):
+        debt.CopyFrom(rig.tape)
+        debt.ClearField(field)
+        decision(rig.get(), None, "unknown", CHECK)
+    debt.CopyFrom(rig.tape)
+    debt.unprotected_since.SetInParent()
+    decision(rig.get(), None, "unknown", CHECK)
+
+
+@pytest.mark.parametrize("source", ["catalog", "live"])
+def test_fr1_split_fence_keeps_facts(rig, source):
+    second = rig.second()
+    reply = getattr(rig, source)
+    reply.active_tape_io_fences.add(tape_uuid=A, barcode="B2")
+    reply.active_tape_io_fence_count = 1
+    body = rig.get()
+    assert [row["amount"] for row in body["cartridges"]] == ["unrecorded", "unrecorded"]
+    for row in body["cartridges"]:
+        assert row["written_bytes"] is None
+        assert row["closing_due"] is False
+        assert row["spare"] is False
+        assert row["exclusion"] == "blocked"
+    assert body["attention"] == PREPARE
+    # More specific bars still precede blocked in Combine.
+    rig.tape.written_extent_lba = 4
+    second.seal_due = "full"
+    first, last = rig.get()["cartridges"]
+    assert (first["amount"], first["written_bytes"], first["exclusion"]) == (
+        "known",
+        "4096",
+        "written",
+    )
+    assert (last["closing_due"], last["exclusion"]) == (True, "closing")
+
+
+def test_fr1_split_amount_only(rig):
+    rig.second()
+    for field in ("last_committed_tape_file", "written_extent_lba", "open_epoch_start"):
+        rig.live.closeout_debt.clear()
+        rig.live.closeout_debt.add(tape_uuid=A, voltag="B2", **{field: 0})
+        body = rig.get()
+        for row in body["cartridges"]:
+            assert row["closing_due"] is False
+            assert row["amount"] == "unknown"
+            assert row["written_bytes"] is None
+            assert (row["spare"], row["exclusion"]) == (None, "unknown")
+        assert body["attention"] == CHECK
+
+
+def test_fr1_split_closing_only(rig):
+    rig.second()
+    for fields in (dict(seal_due=""), dict(closeout_due=True), dict(closeout_overdue=True)):
+        rig.live.closeout_debt.clear()
+        rig.live.closeout_debt.append(blank(A, "B2", **fields))
+        body = rig.get()
+        for row in body["cartridges"]:
+            assert row["amount"] == "unrecorded"
+            assert row["closing_due"] is None
+            assert (row["spare"], row["exclusion"]) == (None, "unknown")
+        assert body["attention"] == CHECK
+
+
+def test_fr1_split_fence_with_consistent_witnesses(rig):
+    rig.seated()
+    rig.second(seal_due="full")
+    rig.live.closeout_debt.append(rig.catalog.tapes[1])
+    rig.live.active_tape_io_fences.add(tape_uuid=A, barcode="B2")
+    rig.live.active_tape_io_fence_count = 1
+    body = rig.get()
+    first, second = body["cartridges"]
+    assert (first["closing_due"], second["closing_due"]) == (False, True)
+    assert (first["exclusion"], second["exclusion"]) == ("blocked", "closing")
+    assert [row["amount"] for row in (first, second)] == ["unrecorded", "unrecorded"]

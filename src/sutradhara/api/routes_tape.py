@@ -9,6 +9,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Request
@@ -141,12 +142,14 @@ def get_tape(request: Request) -> dict[str, object]:
     window, end = _history(now, zone)
     loader = _loader()
     bay = _configured_drive(target)
-    inventory = _Inventory(target, bay, now, end)
+    identities = _Identities(catalog, live)
+    activity = _Activity(live, identities)
+    inventory = _Inventory(target, bay, now, end, activity)
     rows = None
     if catalog is None:
         attention = _notice("check", "list")
     else:
-        results = _evaluate(catalog, live, target, bay, inventory, blocked)
+        results = _evaluate(catalog, live, target, bay, inventory, blocked, activity)
         rows = [result.row for result in results]
         attention = _attention(results, inventory.incomplete, loader, window["status"])
     return dict(
@@ -239,10 +242,14 @@ class _Keys:
         )
 
 
-def _keys(item: Tape | Slot | Drive | TapeIoFence) -> _Keys:
-    if isinstance(item, Drive):
+def _keys(item: Tape | Slot | Drive | DriveAssignment | TapeIoFence) -> _Keys:
+    if isinstance(item, (Drive, DriveAssignment)):
         raw = item.loaded_tape_uuid if item.HasField("loaded_tape_uuid") else None
-        text = item.loaded_tape_barcode if item.HasField("loaded_tape_barcode") else None
+        text = (
+            item.loaded_tape_barcode
+            if isinstance(item, Drive) and item.HasField("loaded_tape_barcode")
+            else None
+        )
     else:
         raw = (
             item.tape_uuid
@@ -257,6 +264,71 @@ def _keys(item: Tape | Slot | Drive | TapeIoFence) -> _Keys:
     label = _barcode(text) if text is not None else None
     invalid = (raw is not None and uid is None) or (text is not None and label is None)
     return _Keys(uid, label, invalid, bool(raw or (text and text.strip(" "))))
+
+
+_Group = frozenset[bytes | str]
+
+
+class _Identities:
+    """Connected keys propagate doubt. Only direct keys can establish a match."""
+
+    def __init__(self, catalog: ListTapesResponse | None, live: GetLiveStatusResponse):
+        self.catalog = (
+            _Index(_keys(t) for t in catalog.tapes) if catalog is not None else _Index([])
+        )
+        managed = [lib for lib in live.libraries if lib.managed == "rem"]
+        places = [_keys(slot) for lib in managed for slot in lib.slots]
+        self.witnesses: list[tuple[Tape | Drive, _Keys]] = [
+            (t, _keys(t)) for t in live.closeout_debt
+        ]
+        for lib in live.libraries:
+            for d in lib.drives:
+                keys = _keys(d)
+                self.witnesses.append((d, keys))
+                if lib.managed == "rem":
+                    places.append(keys)
+        self.fences = [
+            _keys(f)
+            for reply in (catalog, live)
+            if reply is not None
+            for f in reply.active_tape_io_fences
+        ]
+        edges: dict[bytes | str, set[bytes | str]] = defaultdict(set)
+        for keys in chain(
+            self.catalog.keys,
+            places,
+            map(_keys, live.drive_assignments),
+            (keys for _, keys in self.witnesses),
+        ):
+            for token in keys.tokens:
+                edges[token].update(keys.tokens)
+        # A fence can join two identities for exclusion without making their
+        # otherwise consistent drive or debt observations contradict each other.
+        self.conflicting_keys = {token for token, neighbors in edges.items() if len(neighbors) > 2}
+        for keys in self.fences:
+            for token in keys.tokens:
+                edges[token].update(keys.tokens)
+
+        self.groups: dict[bytes | str, _Group] = {}
+        for root in edges:
+            if root in self.groups:
+                continue
+            pending = [root]
+            members: set[bytes | str] = set()
+            while pending:
+                token = pending.pop()
+                if token not in members:
+                    members.add(token)
+                    pending.extend(edges[token])
+            group = frozenset(members)
+            for token in members:
+                self.groups[token] = group
+        self.rows = Counter(self.group(k) for k in self.catalog.keys if k.tokens)
+        self.listed = Counter(self.group(k) for k in places if k.tokens)
+
+    def group(self, keys: _Keys) -> _Group:
+        tokens = keys.tokens
+        return self.groups[tokens[0]] if tokens else frozenset()
 
 
 class _Index:
@@ -304,13 +376,13 @@ class _Place:
         )
 
 
-def _place(item: Slot | Drive) -> _Place:
+def _place(item: Slot | Drive, serial: str, activity: _Activity) -> _Place:
     keys = _keys(item)
     if isinstance(item, Slot):
         return _Place(keys, item.element_address, "occupied" if keys.occupied else "unknown", None)
     occupancy = "unknown"
     if item.status == Drive.DRIVE_STATUS_IDLE:
-        if not (keys.occupied or keys.invalid):
+        if activity.empty(serial, item):
             occupancy = "empty"
     elif item.status == Drive.DRIVE_STATUS_LOADED or keys.occupied:
         occupancy = "occupied"
@@ -336,13 +408,19 @@ class _Inventory:
     """Positive matches are local. Negative searches need complete coverage."""
 
     def __init__(
-        self, target: LibraryState, bay: Drive | None, now: dt.datetime, end: dt.datetime | None
+        self,
+        target: LibraryState,
+        bay: Drive | None,
+        now: dt.datetime,
+        end: dt.datetime | None,
+        activity: _Activity,
     ):
         self.public: dict[str, object] | None = None
         self.incomplete = True
         self.at = _inventory_at(target, now) if bay is not None else None
-        drives = [_place(d) for d in target.drives]
-        slots = [_place(s) for s in target.slots]
+        serial = target.library.library_serial
+        drives = [_place(d, serial, activity) for d in target.drives]
+        slots = [_place(s, serial, activity) for s in target.slots]
         self.places = drives + slots
         self.index = _Index(p.keys for p in self.places)
         counts = Counter((p.drive is None, p.address) for p in self.places if p.address is not None)
@@ -376,7 +454,9 @@ class _Inventory:
             slots=[p.public() for p in slots],
         )
 
-    def locate(self, catalog: _Index) -> list[tuple[str, _Place | None]]:
+    def locate(self, activity: _Activity) -> list[tuple[str, _Place | None]]:
+        identities = activity.identities
+        catalog = identities.catalog
         # Check both directions. A single-key hit can belong to a split pair
         # on the opposite side, even if neither key was repeated there.
         matches: dict[int, _Place] = {}
@@ -407,6 +487,10 @@ class _Inventory:
                 and catalog.unique(keys)
                 and keys.uid
                 and keys.label
+                and len(identities.group(keys)) == 2
+                and not identities.listed[identities.group(keys)]
+                and not activity.implicated(keys)
+                and identities.group(keys) not in activity.contradictory
             ):
                 locations.append(("absent", None))
             else:
@@ -415,28 +499,11 @@ class _Inventory:
         return locations
 
 
-def _idle_pair(d: Drive, rows: list[DriveAssignment]) -> bool:
-    if len(rows) != 1 or d.HasField("session_id"):
-        return False
-    a = rows[0]
-    if (
-        a.state != DriveAssignment.DRIVE_ASSIGNMENT_STATE_IDLE
-        or a.HasField("current_session_id")
-        or (a.HasField("drive_uuid") and a.drive_uuid != d.drive_uuid)
-    ):
-        return False
-    keys = _keys(d)
-    if keys.invalid:
-        return False
-    if d.status == Drive.DRIVE_STATUS_IDLE:
-        return not keys.occupied and not a.HasField("loaded_tape_uuid")
-    return d.status == Drive.DRIVE_STATUS_LOADED and keys.uid == a.loaded_tape_uuid
-
-
 class _Activity:
     """A session can be a read. Only complete, consistent coverage proves idle."""
 
-    def __init__(self, live: GetLiveStatusResponse, catalog: _Index):
+    def __init__(self, live: GetLiveStatusResponse, identities: _Identities):
+        self.identities = identities
         managed = [lib for lib in live.libraries if lib.managed == "rem"]
         serials = [lib.library.library_serial for lib in managed]
         self.ids = Counter(d.drive_uuid for lib in managed for d in lib.drives)
@@ -444,9 +511,17 @@ class _Activity:
             (lib.library.library_serial, _address(d)) for lib in managed for d in lib.drives
         )
         self.assignments: dict[tuple[str, int], list[DriveAssignment]] = defaultdict(list)
-        self.active: set[bytes | str] = set()
-        active_bays = set()
-        session_or_busy = False
+        self.active: set[_Group] = set()
+        self.unresolved = False
+        self.active_bays: set[tuple[str, int]] = set()
+        self.assigned_loads: set[tuple[str, int]] = set()
+        self.contradictory: set[_Group] = set()
+        seated = {
+            (lib.library.library_serial, d.element_address): d.loaded_tape_uuid
+            for lib in managed
+            for d in lib.drives
+            if d.HasField("element_address") and d.status == Drive.DRIVE_STATUS_LOADED
+        }
         for a in live.drive_assignments:
             key = (a.library_serial, a.bay)
             self.assignments[key].append(a)
@@ -454,7 +529,14 @@ class _Activity:
                 a.HasField("current_session_id")
                 or a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_ACTIVE
             ):
-                active_bays.add(key)
+                self.active_bays.add(key)
+            if a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_IDLE and a.HasField(
+                "loaded_tape_uuid"
+            ):
+                self.assigned_loads.add(key)
+                assigned = _keys(a)
+                if assigned.tokens and (self.bays[key] != 1 or seated.get(key) != assigned.uid):
+                    self.contradictory.add(identities.group(assigned))
         idle = (
             bool(managed)
             and all(lib.managed in ("rem", "foreign") for lib in live.libraries)
@@ -463,44 +545,77 @@ class _Activity:
             and all(lib.drives for lib in managed)
             and len(self.bays) == len(live.drive_assignments)
         )
-        loaded = Counter(t for lib in managed for d in lib.drives for t in _keys(d).tokens)
-        stored = {t for lib in managed for slot in lib.slots for t in _keys(slot).tokens}
-        self.duplicates = {token for token, count in loaded.items() if count > 1 or token in stored}
         labelled = set()
         for lib in live.libraries:
             serial = lib.library.library_serial
             for d in lib.drives:
-                pair = serial, d.element_address
                 keys = _keys(d)
                 if d.HasField("session_id") or d.status == Drive.DRIVE_STATUS_BUSY:
-                    session_or_busy = True
+                    idle = False
                     if _address(d) is not None:
-                        active_bays.add(pair)
-                    self.active.update(keys.tokens)
+                        self.active_bays.add((serial, d.element_address))
+                    self._reserve(keys)
                 if keys.uid and keys.label and not keys.invalid:
                     labelled.add(keys.uid)
-                if lib.managed == "rem":
-                    hits = catalog.hits(keys)
-                    if (
-                        not self.identified(serial, d)
-                        or not self.idle(serial, d)
-                        or len(hits) > 1
-                        or any(keys.clashes(catalog.keys[i]) for i in hits)
-                    ):
-                        idle = False
+                if lib.managed == "rem" and (
+                    not self.identified(serial, d) or not self.idle(serial, d)
+                ):
+                    idle = False
         for lib in live.libraries:
             for d in lib.drives:
                 if (
                     d.HasField("element_address")
-                    and (lib.library.library_serial, d.element_address) in active_bays
+                    and (lib.library.library_serial, d.element_address) in self.active_bays
                 ):
-                    self.active.update(_keys(d).tokens)
-        for key in active_bays:
+                    self._reserve(_keys(d))
+        for key in self.active_bays:
             for a in self.assignments.get(key, []):
-                if _uuid(a.loaded_tape_uuid):
-                    self.active.add(a.loaded_tape_uuid)
-        self.unlabelled = {t for t in self.active if isinstance(t, bytes) and t not in labelled}
-        self.writing = False if idle and not active_bays and not session_or_busy else None
+                self._reserve(_keys(a))
+        self.unlabelled = any(
+            isinstance(t, bytes) and t not in labelled for group in self.active for t in group
+        )
+        self.writing = False if idle and not self.active_bays else None
+
+    def _reserve(self, keys: _Keys) -> None:
+        if keys.tokens:
+            self.active.add(self.identities.group(keys))
+        elif keys.invalid:
+            self.unresolved = True
+
+    @staticmethod
+    def load_evidence(d: Drive) -> bool:
+        # Even a fresh mount has age zero. Vacant drives have no debt fields.
+        keys = _keys(d)
+        return (
+            keys.occupied
+            or keys.invalid
+            or any(
+                d.HasField(name)
+                for name in (
+                    "mount_age_seconds",
+                    "open_epoch_start",
+                    "open_epoch_end",
+                    "unprotected_bytes",
+                    "unprotected_since",
+                    "closeout_due",
+                    "closeout_overdue",
+                )
+            )
+        )
+
+    def empty(self, serial: str, d: Drive) -> bool:
+        return not self.load_evidence(d) and not (
+            d.HasField("element_address") and (serial, d.element_address) in self.assigned_loads
+        )
+
+    def reserved(self, serial: str, d: Drive) -> bool:
+        # A session on either side reserves its own cartridge. Like BUSY it
+        # doesn't bar unrelated slots, but cannot prove an empty drive.
+        return (
+            d.HasField("element_address")
+            and (serial, d.element_address) in self.active_bays
+            and not self.load_evidence(d)
+        )
 
     def identified(self, serial: str, d: Drive) -> bool:
         return (
@@ -512,14 +627,31 @@ class _Activity:
         )
 
     def idle(self, serial: str, d: Drive) -> bool:
+        rows = self.assignments.get((serial, d.element_address), [])
+        if _address(d) is None or len(rows) != 1 or d.HasField("session_id"):
+            return False
+        a = rows[0]
+        if (
+            a.state != DriveAssignment.DRIVE_ASSIGNMENT_STATE_IDLE
+            or a.HasField("current_session_id")
+            or (a.HasField("drive_uuid") and a.drive_uuid != d.drive_uuid)
+        ):
+            return False
+        if d.status == Drive.DRIVE_STATUS_IDLE:
+            return self.empty(serial, d)
+        keys = _keys(d)
+        group = self.identities.group(keys)
         return (
-            _address(d) is not None
-            and not self.duplicates.intersection(_keys(d).tokens)
-            and _idle_pair(d, self.assignments.get((serial, d.element_address), []))
+            d.status == Drive.DRIVE_STATUS_LOADED
+            and not keys.invalid
+            and keys.uid == a.loaded_tape_uuid
+            and len(group) <= 2
+            and self.identities.rows[group] <= 1
+            and self.identities.listed[group] == 1
         )
 
     def implicated(self, keys: _Keys) -> bool:
-        return bool(self.active.intersection(keys.tokens) or (not keys.uid and self.unlabelled))
+        return self.identities.group(keys) in self.active or (not keys.uid and self.unlabelled)
 
 
 @dataclass
@@ -547,7 +679,11 @@ class _Clearance:
                 Drive.DRIVE_STATUS_CLEANING,
             ),
         )
-        if d.status == Drive.DRIVE_STATUS_IDLE and _place(d).occupancy != "empty":
+        if (
+            d.status == Drive.DRIVE_STATUS_IDLE
+            and not activity.empty(serial, d)
+            and not activity.reserved(serial, d)
+        ):
             self.incomplete = True
         cleaning = any(
             re.search(r"\bclean(?:ing)?\b", name.lower().replace("_", " "))
@@ -578,26 +714,26 @@ def _common_clearance(
 
 
 class _Fences:
-    def __init__(self, catalog: ListTapesResponse, live: GetLiveStatusResponse):
-        self.tokens: set[bytes | str] = set()
-        self.incomplete = False
-        self.needs_uuid = False
-        self.needs_label = False
-        for reply in (catalog, live):
-            if reply.active_tape_io_fence_count != len(reply.active_tape_io_fences):
-                self.incomplete = True
-            for fence in reply.active_tape_io_fences:
-                keys = _keys(fence)
-                if not keys.tokens or keys.invalid:
-                    self.incomplete = True
-                self.tokens.update(keys.tokens)
-                self.needs_uuid |= not keys.label
-                self.needs_label |= not keys.uid
+    def __init__(
+        self, catalog: ListTapesResponse, live: GetLiveStatusResponse, identities: _Identities
+    ):
+        self.tokens = {token for keys in identities.fences for token in keys.tokens}
+        self.groups = {identities.group(k) for k in identities.fences if k.tokens}
+        self.incomplete = any(
+            reply.active_tape_io_fence_count != len(reply.active_tape_io_fences)
+            for reply in (catalog, live)
+        ) or any(not k.tokens or k.invalid for k in identities.fences)
+        self.needs_uuid = any(not k.label for k in identities.fences)
+        self.needs_label = any(not k.uid for k in identities.fences)
 
-    def apply(self, keys: _Keys, checks: _Clearance) -> None:
-        checks.blocked |= bool(self.tokens.intersection(keys.tokens))
+    def apply(self, keys: _Keys, group: _Group, checks: _Clearance) -> None:
+        direct = bool(self.tokens.intersection(keys.tokens))
+        # A split fence bars both sides, including a key linked by the place.
+        # A lone UUID fence still cannot prove a match to a UUID-less row.
+        checks.blocked |= direct or (len(group) > 2 and group in self.groups)
         checks.incomplete |= (
             self.incomplete
+            or (group in self.groups and not direct)
             or (self.needs_uuid and not keys.uid)
             or (self.needs_label and not keys.label)
         )
@@ -636,7 +772,7 @@ def _state(t: Tape) -> str:
 
 def _disagree(items: list[Tape | Drive], fields: tuple[str, ...]) -> bool:
     for name in fields:
-        values = [getattr(item, name) for item in items if item.HasField(name)]
+        values = [(item.HasField(name), getattr(item, name)) for item in items]
         if values and any(v != values[0] for v in values[1:]):
             return True
     return False
@@ -670,11 +806,9 @@ def _evidence(t: Tape, debt: list[Tape], drives: list[Drive]) -> _Evidence:
         )
         markers |= start or end or item.unprotected_bytes > 0 or item.HasField("unprotected_since")
 
-    amount_conflict = any(
-        item.HasField("last_committed_tape_file") != file
-        or item.HasField("written_extent_lba") != extent
-        for item in debt
-    ) or _disagree(tapes, ("last_committed_tape_file", "written_extent_lba", "block_size_bytes"))
+    amount_conflict = _disagree(
+        tapes, ("last_committed_tape_file", "written_extent_lba", "block_size_bytes")
+    )
     debt_conflict = _disagree(
         items, ("unprotected_bytes", "unprotected_since", "open_epoch_start", "open_epoch_end")
     )
@@ -736,35 +870,72 @@ def _evidence(t: Tape, debt: list[Tape], drives: list[Drive]) -> _Evidence:
 class _Witnesses:
     """Index the later observations separately from the target inventory."""
 
-    def __init__(self, live: GetLiveStatusResponse, catalog: _Index):
+    def __init__(self, identities: _Identities):
         self.debt: dict[int, list[Tape]] = defaultdict(list)
         self.drives: dict[int, list[Drive]] = defaultdict(list)
-        self.split: set[int] = set()
+        self.uncertain: set[_Group] = set()
+        self.amount_conflicts: set[_Group] = set()
+        self.closing_conflicts: set[_Group] = set()
         self.missing_key = False
         self.needs_uuid = False
         self.needs_label = False
-        for item in live.closeout_debt:
-            keys = _keys(item)
-            self.missing_key |= not keys.tokens or keys.invalid
-            self.needs_uuid |= not keys.label
-            self.needs_label |= not keys.uid
-            for i in self._match(keys, catalog):
-                self.debt[i].append(item)
-        for lib in live.libraries:
-            for d in lib.drives:
-                keys = _keys(d)
-                for i in self._match(keys, catalog):
-                    self.drives[i].append(d)
+        for item, keys in identities.witnesses:
+            if isinstance(item, Tape):
+                self.missing_key |= not keys.tokens or keys.invalid
+                self.needs_uuid |= not keys.label
+                self.needs_label |= not keys.uid
+            if not keys.tokens:
+                continue
+            group = identities.group(keys)
+            # Keep positive observations local to a single direct, consistent
+            # match. A split can invalidate only facts the witness speaks to.
+            hits = identities.catalog.hits(keys)
+            if (
+                not keys.invalid
+                and len(hits) == 1
+                and not identities.conflicting_keys.intersection(keys.tokens)
+            ):
+                i = next(iter(hits))
+                if isinstance(item, Tape):
+                    self.debt[i].append(item)
+                else:
+                    self.drives[i].append(item)
+                continue
+            self.uncertain.add(group)
+            if (
+                (
+                    isinstance(item, Tape)
+                    and (
+                        item.HasField("last_committed_tape_file")
+                        or item.HasField("written_extent_lba")
+                    )
+                )
+                or item.unprotected_bytes > 0
+                or item.HasField("unprotected_since")
+                or item.HasField("open_epoch_start")
+                or item.HasField("open_epoch_end")
+            ):
+                self.amount_conflicts.add(group)
+            if (isinstance(item, Tape) and item.HasField("seal_due")) or any(
+                item.HasField(name)
+                for name in (
+                    "closeout_due",
+                    "closeout_overdue",
+                    "closeout_authority_error",
+                    "closeout_retry_reason",
+                )
+            ):
+                self.closing_conflicts.add(group)
 
-    def _match(self, keys: _Keys, catalog: _Index) -> set[int]:
-        hits = catalog.hits(keys)
-        if len(hits) > 1 or any(keys.clashes(catalog.keys[i]) for i in hits):
-            self.split.update(hits)
-            return set()
-        if keys.invalid:
-            self.split.update(hits)
-            return set()
-        return hits
+    def evidence(self, i: int, t: Tape, group: _Group) -> _Evidence:
+        evidence = _evidence(t, self.debt[i], self.drives[i])
+        if group in self.amount_conflicts:
+            evidence.amount = "unknown"
+            evidence.size = None
+            evidence.written = False
+        if group in self.closing_conflicts:
+            evidence.closing = None
+        return evidence
 
     def incomplete(self, keys: _Keys) -> bool:
         return (
@@ -850,20 +1021,24 @@ def _evaluate(
     bay: Drive | None,
     inventory: _Inventory,
     blocked: bool,
+    activity: _Activity,
 ) -> list[_Result]:
-    index = _Index(_keys(t) for t in catalog.tapes)
-    locations = inventory.locate(index)
-    activity = _Activity(live, index)
+    identities = activity.identities
+    index = identities.catalog
+    locations = inventory.locate(activity)
     common = _common_clearance(live, target, bay, activity, blocked)
-    fences = _Fences(catalog, live)
-    witnesses = _Witnesses(live, index)
+    fences = _Fences(catalog, live, identities)
+    witnesses = _Witnesses(identities)
     results = []
     for i, t in enumerate(catalog.tapes):
         keys = index.keys[i]
         location, place = locations[i]
         checks = _Clearance(common.blocked, common.incomplete)
-        fences.apply(keys, checks)
-        checks.incomplete |= witnesses.incomplete(keys)
+        group = identities.group(keys)
+        fences.apply(keys, group, checks)
+        checks.incomplete |= (
+            activity.unresolved or group in activity.contradictory or witnesses.incomplete(keys)
+        )
         if place and place.drive is not None:
             if bay is not None and bay.status == Drive.DRIVE_STATUS_BUSY:
                 checks.incomplete = True
@@ -874,15 +1049,22 @@ def _evaluate(
                 or place.drive.status != Drive.DRIVE_STATUS_LOADED
             ):
                 checks.incomplete = True
+        e = witnesses.evidence(i, t, group)
+        override = activity.implicated(keys) or (
+            place is not None and activity.implicated(place.keys)
+        )
+        # A component has at most one UUID and one label unless it splits.
+        # Withhold clearance on a split, preserving independent definite bars.
+        if len(group) > 2:
+            checks.incomplete = True
+        elif group in witnesses.uncertain:
+            override = True
         drives = witnesses.drives[i]
-        debt = witnesses.debt[i]
-        e = _evidence(t, debt, drives)
-        override = activity.implicated(keys) or i in witnesses.split
         if (
-            len(drives) > 1
-            or len(debt) > 1
+            len(witnesses.debt[i]) > 1
+            or identities.listed[group] > 1
+            or len(drives) > 1
             or (location == "slot" and drives)
-            or activity.duplicates.intersection(keys.tokens)
         ):
             checks.incomplete = True
         results.append(_result(t, keys, location, place, e, checks, override, activity.writing))
