@@ -21,10 +21,16 @@ from google.protobuf.empty_pb2 import Empty
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, contains_eager, lazyload
 
-from sutradhara._proto import layer5_pb2
+from sutradhara._proto import layer5_pb2, layer5_pb2_grpc
 from sutradhara.api.console import iso_utc, raise_console_error, require_view, sanitize_text
 from sutradhara.api.identity import parse_identity
-from sutradhara.backend.remanence import LiveDrive, LiveLibrary, live_drive_status
+from sutradhara.backend.remanence import (
+    LiveDrive,
+    LiveLibrary,
+    _grpc_channel_options,
+    _grpc_target,
+    live_drive_status,
+)
 from sutradhara.catalog.models import Backend, Copy, OffsiteConfirmation
 from sutradhara.catalog.session import session_scope
 from sutradhara.catalog.types import BackendKind, CopyHealth
@@ -618,6 +624,20 @@ def _record_tapes_from_catalog(
 
 # Item 11's delivery journey names these; the shared helpers in job_progress are the one funnel.
 _RemanenceClients = RemanenceClients
+
+
+def _clients_for_endpoint(endpoint: str) -> _RemanenceClients:
+    """Item 8's Tape page: clients for the owning endpoint only, never injected ones."""
+    channel = grpc.insecure_channel(_grpc_target(endpoint), options=_grpc_channel_options(endpoint))
+    try:
+        return _RemanenceClients(
+            library=layer5_pb2_grpc.LibraryServiceStub(channel),  # type: ignore[no-untyped-call]
+            catalog=layer5_pb2_grpc.CatalogStub(channel),  # type: ignore[no-untyped-call]
+            channel=channel,
+        )
+    except Exception:
+        channel.close()
+        raise
 
 
 def _remanence_clients(request: Request, *, endpoint: str | None = None) -> RemanenceClients:
