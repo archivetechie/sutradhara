@@ -1863,3 +1863,36 @@ def test_fr3_other_pool_not_cleared_by_missing_match(rig, fault):
     body = rig.get()
     _check_withheld_answer(body)
     assert body["attention"] == CHECK
+
+
+@pytest.mark.parametrize(
+    ("changes", "amount", "key", "label"),
+    [
+        (dict(written_extent_lba=4), "unknown", B, "B2"),
+        (dict(state=p.Tape.TAPE_STATE_RETIRED), "unrecorded", C, "C3"),
+    ],
+    ids=["written", "retired"],
+)
+def test_fr4_matched_debt_conflict(rig, changes, amount, key, label):
+    rig.catalog.tapes.append(blank(key, label))
+    rig.lib.slots.add(element_address=2, tape_uuid=key, voltag=label)
+    rig.live.closeout_debt.append(blank(A, "A1", **changes))
+
+    body = rig.get()
+    rows = body["cartridges"]
+    assert [(r["barcode"], r["amount"]) for r in rows] == [("A1", amount), (label, "unrecorded")]
+    assert body["attention"] == CHECK
+    _check_withheld_answer(body)
+
+
+def test_fr4_agreeing_debt_keeps_unrelated_spare(rig):
+    rig.second()
+    rig.live.closeout_debt.append(rig.tape)
+
+    body = rig.get()
+    assert decision(body, None, "unknown", CHECK)["closing_due"] is False
+    other = body["cartridges"][1]
+    assert other["barcode"] == "B2"
+    assert other["spare"] is True
+    assert other["exclusion"] is None
+    assert other["closing_due"] is False

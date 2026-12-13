@@ -1123,7 +1123,15 @@ def _evaluate(
     witnesses = _Witnesses(identities)
     conflicts = identities.ambiguous | witnesses.uncertain | activity.contradictory
     fences = _Fences(catalog, live, identities, conflicts)
-    contradicted = bool(conflicts) or activity.unresolved or activity.drive_conflict
+    row_evidence = [
+        _evidence(t, witnesses.debt[i], witnesses.drives[i]) for i, t in enumerate(catalog.tapes)
+    ]
+    contradicted = (
+        bool(conflicts)
+        or activity.unresolved
+        or activity.drive_conflict
+        or any(e.conflict for e in row_evidence)
+    )
     serial = target.library.library_serial
     results = []
     for i, t in enumerate(catalog.tapes):
@@ -1142,7 +1150,7 @@ def _evaluate(
                 or place.drive.status != Drive.DRIVE_STATUS_LOADED
             ):
                 checks.incomplete = True
-        e = _evidence(t, witnesses.debt[i], witnesses.drives[i])
+        e = row_evidence[i]
         override = activity.implicated(keys) or (
             place is not None and activity.implicated(place.keys)
         )
