@@ -269,6 +269,24 @@ def _keys(item: Tape | Slot | Drive | DriveAssignment | TapeIoFence) -> _Keys:
 _Group = frozenset[bytes | str]
 
 
+def _components(edges: dict[bytes | str, set[bytes | str]]) -> dict[bytes | str, _Group]:
+    groups: dict[bytes | str, _Group] = {}
+    for root in edges:
+        if root in groups:
+            continue
+        pending = [root]
+        members: set[bytes | str] = set()
+        while pending:
+            token = pending.pop()
+            if token not in members:
+                members.add(token)
+                pending.extend(edges[token])
+        group = frozenset(members)
+        for token in members:
+            groups[token] = group
+    return groups
+
+
 class _Identities:
     """Connected keys propagate doubt. Only direct keys can establish a match."""
 
@@ -302,29 +320,34 @@ class _Identities:
         ):
             for token in keys.tokens:
                 edges[token].update(keys.tokens)
-        # A fence can join two identities for exclusion without making their
-        # otherwise consistent drive or debt observations contradict each other.
-        self.conflicting_keys = {token for token, neighbors in edges.items() if len(neighbors) > 2}
+        # Fence edges can establish a bar, never a shared factual identity.
+        self.facts = _components(edges)
+        self.fact_rows = Counter(self.fact(k) for k in self.catalog.keys if k.tokens)
+        listed = Counter(self.fact(k) for k in places if k.tokens)
+        seated = Counter(
+            self.fact(k) for item, k in self.witnesses if isinstance(item, Drive) and k.tokens
+        )
+        # Every edge pairs a UUID with a label. A third token repeats one side.
+        self.ambiguous = {
+            fact
+            for fact in self.facts.values()
+            if len(fact) > 2 or self.fact_rows[fact] > 1 or listed[fact] > 1 or seated[fact] > 1
+        }
         for keys in self.fences:
             for token in keys.tokens:
                 edges[token].update(keys.tokens)
+        self.groups = _components(edges) if self.fences else self.facts
+        # Keep the wider negative-search and idle checks, even for split fences.
+        if self.fences:
+            self.rows = Counter(self.group(k) for k in self.catalog.keys if k.tokens)
+            self.listed = Counter(self.group(k) for k in places if k.tokens)
+        else:
+            self.rows = self.fact_rows
+            self.listed = listed
 
-        self.groups: dict[bytes | str, _Group] = {}
-        for root in edges:
-            if root in self.groups:
-                continue
-            pending = [root]
-            members: set[bytes | str] = set()
-            while pending:
-                token = pending.pop()
-                if token not in members:
-                    members.add(token)
-                    pending.extend(edges[token])
-            group = frozenset(members)
-            for token in members:
-                self.groups[token] = group
-        self.rows = Counter(self.group(k) for k in self.catalog.keys if k.tokens)
-        self.listed = Counter(self.group(k) for k in places if k.tokens)
+    def fact(self, keys: _Keys) -> _Group:
+        tokens = keys.tokens
+        return self.facts[tokens[0]] if tokens else frozenset()
 
     def group(self, keys: _Keys) -> _Group:
         tokens = keys.tokens
@@ -490,7 +513,7 @@ class _Inventory:
                 and len(identities.group(keys)) == 2
                 and not identities.listed[identities.group(keys)]
                 and not activity.implicated(keys)
-                and identities.group(keys) not in activity.contradictory
+                and identities.fact(keys) not in activity.contradictory
             ):
                 locations.append(("absent", None))
             else:
@@ -530,13 +553,11 @@ class _Activity:
                 or a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_ACTIVE
             ):
                 self.active_bays.add(key)
-            if a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_IDLE and a.HasField(
-                "loaded_tape_uuid"
-            ):
+            if a.HasField("loaded_tape_uuid"):
                 self.assigned_loads.add(key)
                 assigned = _keys(a)
                 if assigned.tokens and (self.bays[key] != 1 or seated.get(key) != assigned.uid):
-                    self.contradictory.add(identities.group(assigned))
+                    self.contradictory.add(identities.fact(assigned))
         idle = (
             bool(managed)
             and all(lib.managed in ("rem", "foreign") for lib in live.libraries)
@@ -554,7 +575,8 @@ class _Activity:
                     idle = False
                     if _address(d) is not None:
                         self.active_bays.add((serial, d.element_address))
-                    self._reserve(keys)
+                    else:
+                        self._reserve(d)
                 if keys.uid and keys.label and not keys.invalid:
                     labelled.add(keys.uid)
                 if lib.managed == "rem" and (
@@ -567,19 +589,24 @@ class _Activity:
                     d.HasField("element_address")
                     and (lib.library.library_serial, d.element_address) in self.active_bays
                 ):
-                    self._reserve(_keys(d))
+                    self._reserve(d)
         for key in self.active_bays:
             for a in self.assignments.get(key, []):
-                self._reserve(_keys(a))
+                self._reserve(a)
         self.unlabelled = any(
             isinstance(t, bytes) and t not in labelled for group in self.active for t in group
         )
         self.writing = False if idle and not self.active_bays else None
 
-    def _reserve(self, keys: _Keys) -> None:
+    def _reserve(self, item: Drive | DriveAssignment) -> None:
+        keys = _keys(item)
         if keys.tokens:
             self.active.add(self.identities.group(keys))
-        elif keys.invalid:
+        if keys.invalid or (
+            isinstance(item, Drive)
+            and keys.uid is None
+            and (item.status == Drive.DRIVE_STATUS_LOADED or self.load_evidence(item))
+        ):
             self.unresolved = True
 
     @staticmethod
@@ -599,13 +626,18 @@ class _Activity:
                     "unprotected_since",
                     "closeout_due",
                     "closeout_overdue",
+                    "closeout_authority_error",
+                    "closeout_retry_reason",
                 )
             )
         )
 
     def empty(self, serial: str, d: Drive) -> bool:
-        return not self.load_evidence(d) and not (
-            d.HasField("element_address") and (serial, d.element_address) in self.assigned_loads
+        if d.HasField("session_id") or self.load_evidence(d):
+            return False
+        key = (serial, d.element_address)
+        return not d.HasField("element_address") or (
+            key not in self.assigned_loads and key not in self.active_bays
         )
 
     def reserved(self, serial: str, d: Drive) -> bool:
@@ -715,10 +747,24 @@ def _common_clearance(
 
 class _Fences:
     def __init__(
-        self, catalog: ListTapesResponse, live: GetLiveStatusResponse, identities: _Identities
+        self,
+        catalog: ListTapesResponse,
+        live: GetLiveStatusResponse,
+        identities: _Identities,
+        contradicted: set[_Group],
     ):
         self.tokens = {token for keys in identities.fences for token in keys.tokens}
         self.groups = {identities.group(k) for k in identities.fences if k.tokens}
+        # A contradiction in a catalogue component defeats the split-fence
+        # ruling for its group. An unmatched witness in another pool cannot
+        # erase this pool's facts through a fence.
+        self.withheld: set[_Group] = set()
+        self.split = {group for group in self.groups if len(group) > 2}
+        for fact in contradicted:
+            group = identities.groups[next(iter(fact))]
+            self.split.discard(group)
+            if identities.fact_rows[fact]:
+                self.withheld.add(group)
         self.incomplete = any(
             reply.active_tape_io_fence_count != len(reply.active_tape_io_fences)
             for reply in (catalog, live)
@@ -730,7 +776,7 @@ class _Fences:
         direct = bool(self.tokens.intersection(keys.tokens))
         # A split fence bars both sides, including a key linked by the place.
         # A lone UUID fence still cannot prove a match to a UUID-less row.
-        checks.blocked |= direct or (len(group) > 2 and group in self.groups)
+        checks.blocked |= direct or group in self.split
         checks.incomplete |= (
             self.incomplete
             or (group in self.groups and not direct)
@@ -874,8 +920,6 @@ class _Witnesses:
         self.debt: dict[int, list[Tape]] = defaultdict(list)
         self.drives: dict[int, list[Drive]] = defaultdict(list)
         self.uncertain: set[_Group] = set()
-        self.amount_conflicts: set[_Group] = set()
-        self.closing_conflicts: set[_Group] = set()
         self.missing_key = False
         self.needs_uuid = False
         self.needs_label = False
@@ -886,56 +930,16 @@ class _Witnesses:
                 self.needs_label |= not keys.uid
             if not keys.tokens:
                 continue
-            group = identities.group(keys)
-            # Keep positive observations local to a single direct, consistent
-            # match. A split can invalidate only facts the witness speaks to.
+            fact = identities.fact(keys)
             hits = identities.catalog.hits(keys)
-            if (
-                not keys.invalid
-                and len(hits) == 1
-                and not identities.conflicting_keys.intersection(keys.tokens)
-            ):
-                i = next(iter(hits))
-                if isinstance(item, Tape):
-                    self.debt[i].append(item)
-                else:
-                    self.drives[i].append(item)
+            if keys.invalid or len(hits) != 1 or fact in identities.ambiguous:
+                self.uncertain.add(fact)
                 continue
-            self.uncertain.add(group)
-            if (
-                (
-                    isinstance(item, Tape)
-                    and (
-                        item.HasField("last_committed_tape_file")
-                        or item.HasField("written_extent_lba")
-                    )
-                )
-                or item.unprotected_bytes > 0
-                or item.HasField("unprotected_since")
-                or item.HasField("open_epoch_start")
-                or item.HasField("open_epoch_end")
-            ):
-                self.amount_conflicts.add(group)
-            if (isinstance(item, Tape) and item.HasField("seal_due")) or any(
-                item.HasField(name)
-                for name in (
-                    "closeout_due",
-                    "closeout_overdue",
-                    "closeout_authority_error",
-                    "closeout_retry_reason",
-                )
-            ):
-                self.closing_conflicts.add(group)
-
-    def evidence(self, i: int, t: Tape, group: _Group) -> _Evidence:
-        evidence = _evidence(t, self.debt[i], self.drives[i])
-        if group in self.amount_conflicts:
-            evidence.amount = "unknown"
-            evidence.size = None
-            evidence.written = False
-        if group in self.closing_conflicts:
-            evidence.closing = None
-        return evidence
+            i = next(iter(hits))
+            if isinstance(item, Tape):
+                self.debt[i].append(item)
+            else:
+                self.drives[i].append(item)
 
     def incomplete(self, keys: _Keys) -> bool:
         return (
@@ -1027,8 +1031,18 @@ def _evaluate(
     index = identities.catalog
     locations = inventory.locate(activity)
     common = _common_clearance(live, target, bay, activity, blocked)
-    fences = _Fences(catalog, live, identities)
     witnesses = _Witnesses(identities)
+    contradicted = identities.ambiguous | witnesses.uncertain | activity.contradictory
+    fences = _Fences(catalog, live, identities, contradicted)
+    serial = target.library.library_serial
+    local = chain(
+        (place.keys for place in inventory.places),
+        (_keys(a) for a in live.drive_assignments if a.library_serial == serial),
+    )
+    activity.unresolved |= any(
+        fact in contradicted and not identities.fact_rows[fact]
+        for fact in map(identities.fact, local)
+    )
     results = []
     for i, t in enumerate(catalog.tapes):
         keys = index.keys[i]
@@ -1036,34 +1050,29 @@ def _evaluate(
         checks = _Clearance(common.blocked, common.incomplete)
         group = identities.group(keys)
         fences.apply(keys, group, checks)
-        checks.incomplete |= (
-            activity.unresolved or group in activity.contradictory or witnesses.incomplete(keys)
-        )
+        checks.incomplete |= activity.unresolved or witnesses.incomplete(keys)
         if place and place.drive is not None:
             if bay is not None and bay.status == Drive.DRIVE_STATUS_BUSY:
                 checks.incomplete = True
-            serial = target.library.library_serial
             checks.drive(serial, place.drive, activity)
             if (
                 not activity.idle(serial, place.drive)
                 or place.drive.status != Drive.DRIVE_STATUS_LOADED
             ):
                 checks.incomplete = True
-        e = witnesses.evidence(i, t, group)
+        e = _evidence(t, witnesses.debt[i], witnesses.drives[i])
         override = activity.implicated(keys) or (
             place is not None and activity.implicated(place.keys)
         )
-        # A component has at most one UUID and one label unless it splits.
-        # Withhold clearance on a split, preserving independent definite bars.
-        if len(group) > 2:
-            checks.incomplete = True
-        elif group in witnesses.uncertain:
+        if group in fences.withheld:
             override = True
+            e.amount = "unknown"
+            e.size = None
+            e.closing = None
         drives = witnesses.drives[i]
         if (
             len(witnesses.debt[i]) > 1
             or identities.listed[group] > 1
-            or len(drives) > 1
             or (location == "slot" and drives)
         ):
             checks.incomplete = True
