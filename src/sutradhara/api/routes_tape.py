@@ -151,7 +151,7 @@ def get_tape(request: Request) -> dict[str, object]:
     else:
         results = _evaluate(catalog, live, target, bay, inventory, blocked, activity)
         rows = [result.row for result in results]
-        attention = _attention(results, inventory.incomplete, loader, window["status"])
+        attention = _attention(results, inventory, loader, window["status"])
     return dict(
         read_at=iso_utc(now),
         timezone=zone.key if zone else None,
@@ -403,6 +403,8 @@ def _place(item: Slot | Drive, serial: str, activity: _Activity) -> _Place:
     keys = _keys(item)
     if isinstance(item, Slot):
         return _Place(keys, item.element_address, "occupied" if keys.occupied else "unknown", None)
+    if activity.conflicted(serial, item):
+        return _Place(keys, _address(item), "unknown", item)
     occupancy = "unknown"
     if item.status == Drive.DRIVE_STATUS_IDLE:
         if activity.empty(serial, item):
@@ -439,7 +441,7 @@ class _Inventory:
         activity: _Activity,
     ):
         self.public: dict[str, object] | None = None
-        self.incomplete = True
+        self.visible_fault = True
         self.at = _inventory_at(target, now) if bay is not None else None
         serial = target.library.library_serial
         drives = [_place(d, serial, activity) for d in target.drives]
@@ -454,22 +456,28 @@ class _Inventory:
             or (p.keys.occupied and (not self.index.unique(p.keys) or p.occupancy != "occupied"))
             or (p.address is not None and counts[p.drive is None, p.address] > 1)
         }
-        self.complete = bool(
+        # A hidden UUID fault prevents a negative search. Only faults visible
+        # in the published places and locations justify an inventory notice.
+        visible_complete = bool(
             self.at
             and drives
             and slots
-            and not self.ambiguous
             and all(
                 p.address is not None
+                and counts[p.drive is None, p.address] == 1
                 and not (p.drive is not None and p.occupancy == "unknown")
-                and not (p.occupancy == "occupied" and not p.keys.label)
+                and (
+                    p.occupancy != "occupied"
+                    or (p.keys.label is not None and len(self.index.by_key[p.keys.label]) == 1)
+                )
                 for p in self.places
             )
         )
+        self.complete = visible_complete and not self.ambiguous
         if bay is None:
             return
         stale = self.at < end if self.at and end else None
-        self.incomplete = not self.complete or stale is True
+        self.visible_fault = not visible_complete or stale is True
         self.public = dict(
             at=iso_utc(self.at) if self.at else None,
             stale=stale,
@@ -517,7 +525,7 @@ class _Inventory:
             ):
                 locations.append(("absent", None))
             else:
-                self.incomplete = True
+                self.visible_fault = True
                 locations.append(("unknown", None))
         return locations
 
@@ -539,25 +547,9 @@ class _Activity:
         self.active_bays: set[tuple[str, int]] = set()
         self.assigned_loads: set[tuple[str, int]] = set()
         self.contradictory: set[_Group] = set()
-        seated = {
-            (lib.library.library_serial, d.element_address): d.loaded_tape_uuid
-            for lib in managed
-            for d in lib.drives
-            if d.HasField("element_address") and d.status == Drive.DRIVE_STATUS_LOADED
-        }
-        for a in live.drive_assignments:
-            key = (a.library_serial, a.bay)
-            self.assignments[key].append(a)
-            if (
-                a.HasField("current_session_id")
-                or a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_ACTIVE
-            ):
-                self.active_bays.add(key)
-            if a.HasField("loaded_tape_uuid"):
-                self.assigned_loads.add(key)
-                assigned = _keys(a)
-                if assigned.tokens and (self.bays[key] != 1 or seated.get(key) != assigned.uid):
-                    self.contradictory.add(identities.fact(assigned))
+        self.conflicting_ids: set[bytes] = set()
+        self.conflicting_bays: set[tuple[str, int]] = set()
+        self._index_drives(live)
         idle = (
             bool(managed)
             and all(lib.managed in ("rem", "foreign") for lib in live.libraries)
@@ -596,7 +588,84 @@ class _Activity:
         self.unlabelled = any(
             isinstance(t, bytes) and t not in labelled for group in self.active for t in group
         )
-        self.writing = False if idle and not self.active_bays else None
+        self.writing = False if idle and not self.active_bays and not self.drive_conflict else None
+
+    def _index_drives(self, live: GetLiveStatusResponse) -> None:
+        # Index both ways before looking at assignments. A hint can implicate
+        # the drive at the claimed bay and another drive at its actual bay.
+        named: dict[bytes, tuple[str, Drive]] = {}
+        drives: dict[tuple[str, int], Drive] = {}
+        managed_loads: dict[tuple[str, int], bytes] = {}
+        for lib in live.libraries:
+            serial = lib.library.library_serial
+            for d in lib.drives:
+                address = _address(d)
+                if d.drive_uuid:
+                    if d.drive_uuid in named:
+                        self.conflicting_ids.add(d.drive_uuid)
+                    named[d.drive_uuid] = (serial, d)
+                if d.status == Drive.DRIVE_STATUS_IDLE and self.load_evidence(d):
+                    # An idle record with mount evidence already projects unknown.
+                    self.unresolved = True
+                if address is None:
+                    continue
+                key = (serial, address)
+                if key in drives:
+                    self.conflicting_bays.add(key)
+                drives[key] = d
+                if lib.managed == "rem" and d.status == Drive.DRIVE_STATUS_LOADED:
+                    managed_loads[key] = d.loaded_tape_uuid
+
+        for a in live.drive_assignments:
+            key = (a.library_serial, a.bay)
+            self.assignments[key].append(a)
+            if (
+                a.HasField("current_session_id")
+                or a.state == DriveAssignment.DRIVE_ASSIGNMENT_STATE_ACTIVE
+            ):
+                self.active_bays.add(key)
+
+            if a.HasField("loaded_tape_uuid"):
+                self.assigned_loads.add(key)
+                assigned = _keys(a)
+                if assigned.tokens and (
+                    self.bays[key] != 1 or managed_loads.get(key) != assigned.uid
+                ):
+                    self.contradictory.add(self.identities.fact(assigned))
+
+            occupant = drives.get(key)
+            if occupant is not None and self._load_disagrees(occupant, a):
+                self.conflicting_bays.add(key)
+            if a.drive_uuid in named:
+                serial, d = named[a.drive_uuid]
+                if (
+                    a.drive_uuid in self.conflicting_ids
+                    or (d.HasField("element_address") and (serial, d.element_address) != key)
+                    or self._load_disagrees(d, a)
+                ):
+                    self.conflicting_ids.add(a.drive_uuid)
+                    self.conflicting_bays.add(key)
+
+    @staticmethod
+    def _load_disagrees(d: Drive, a: DriveAssignment) -> bool:
+        # A barcode alone (including a fresh mount in a session) has no
+        # assignment counterpart. Compare only observed tape UUIDs.
+        if not a.HasField("loaded_tape_uuid"):
+            return _uuid(d.loaded_tape_uuid)
+        return (
+            d.status != Drive.DRIVE_STATUS_LOADED
+            or not _uuid(a.loaded_tape_uuid)
+            or a.loaded_tape_uuid != d.loaded_tape_uuid
+        )
+
+    @property
+    def drive_conflict(self) -> bool:
+        return bool(self.conflicting_ids or self.conflicting_bays)
+
+    def conflicted(self, serial: str, d: Drive) -> bool:
+        return d.drive_uuid in self.conflicting_ids or (
+            d.HasField("element_address") and (serial, d.element_address) in self.conflicting_bays
+        )
 
     def _reserve(self, item: Drive | DriveAssignment) -> None:
         keys = _keys(item)
@@ -633,7 +702,7 @@ class _Activity:
         )
 
     def empty(self, serial: str, d: Drive) -> bool:
-        if d.HasField("session_id") or self.load_evidence(d):
+        if self.conflicted(serial, d) or d.HasField("session_id") or self.load_evidence(d):
             return False
         key = (serial, d.element_address)
         return not d.HasField("element_address") or (
@@ -923,6 +992,7 @@ class _Witnesses:
         self.missing_key = False
         self.needs_uuid = False
         self.needs_label = False
+        uncatalogued: dict[_Group, list[Tape | Drive]] = defaultdict(list)
         for item, keys in identities.witnesses:
             if isinstance(item, Tape):
                 self.missing_key |= not keys.tokens or keys.invalid
@@ -932,14 +1002,33 @@ class _Witnesses:
                 continue
             fact = identities.fact(keys)
             hits = identities.catalog.hits(keys)
-            if keys.invalid or len(hits) != 1 or fact in identities.ambiguous:
+            if (
+                keys.invalid
+                or fact in identities.ambiguous
+                or len(hits) > 1
+                or (not hits and identities.fact_rows[fact])
+            ):
                 self.uncertain.add(fact)
+                continue
+            if not hits:
+                uncatalogued[fact].append(item)
                 continue
             i = next(iter(hits))
             if isinstance(item, Tape):
                 self.debt[i].append(item)
             else:
                 self.drives[i].append(item)
+
+        # A different pool needs no catalogue match. It still needs a
+        # coherent identity and agreement among its own observations.
+        for fact, items in uncatalogued.items():
+            if not any(isinstance(token, bytes) for token in fact):
+                self.uncertain.add(fact)
+            elif len(items) > 1:
+                debt = [item for item in items if isinstance(item, Tape)]
+                drives = [item for item in items if isinstance(item, Drive)]
+                if debt and _evidence(debt[0], debt[1:], drives).conflict:
+                    self.uncertain.add(fact)
 
     def incomplete(self, keys: _Keys) -> bool:
         return (
@@ -958,7 +1047,7 @@ class _Result:
 
 def _result(
     t: Tape,
-    keys: _Keys,
+    barcode: str | None,
     location: str,
     place: _Place | None,
     e: _Evidence,
@@ -995,7 +1084,7 @@ def _result(
         reason = "unknown"
     spare = None if reason == "unknown" else reason is None
     row: dict[str, object] = dict(
-        barcode=keys.label,
+        barcode=barcode,
         state=state,
         file_recorded=e.file,
         amount=e.amount,
@@ -1008,7 +1097,7 @@ def _result(
         writing=writing,
     )
     incomplete = (
-        not keys.label
+        not barcode
         or state == "unknown"
         or e.amount == "unknown"
         or spare is None
@@ -1032,17 +1121,10 @@ def _evaluate(
     locations = inventory.locate(activity)
     common = _common_clearance(live, target, bay, activity, blocked)
     witnesses = _Witnesses(identities)
-    contradicted = identities.ambiguous | witnesses.uncertain | activity.contradictory
-    fences = _Fences(catalog, live, identities, contradicted)
+    conflicts = identities.ambiguous | witnesses.uncertain | activity.contradictory
+    fences = _Fences(catalog, live, identities, conflicts)
+    contradicted = bool(conflicts) or activity.unresolved or activity.drive_conflict
     serial = target.library.library_serial
-    local = chain(
-        (place.keys for place in inventory.places),
-        (_keys(a) for a in live.drive_assignments if a.library_serial == serial),
-    )
-    activity.unresolved |= any(
-        fact in contradicted and not identities.fact_rows[fact]
-        for fact in map(identities.fact, local)
-    )
     results = []
     for i, t in enumerate(catalog.tapes):
         keys = index.keys[i]
@@ -1050,7 +1132,7 @@ def _evaluate(
         checks = _Clearance(common.blocked, common.incomplete)
         group = identities.group(keys)
         fences.apply(keys, group, checks)
-        checks.incomplete |= activity.unresolved or witnesses.incomplete(keys)
+        checks.incomplete |= witnesses.incomplete(keys)
         if place and place.drive is not None:
             if bay is not None and bay.status == Drive.DRIVE_STATUS_BUSY:
                 checks.incomplete = True
@@ -1065,9 +1147,10 @@ def _evaluate(
             place is not None and activity.implicated(place.keys)
         )
         if group in fences.withheld:
-            override = True
             e.amount = "unknown"
             e.size = None
+        if contradicted:
+            override = True
             e.closing = None
         drives = witnesses.drives[i]
         if (
@@ -1076,7 +1159,10 @@ def _evaluate(
             or (location == "slot" and drives)
         ):
             checks.incomplete = True
-        results.append(_result(t, keys, location, place, e, checks, override, activity.writing))
+        barcode = keys.label
+        if barcode is not None and len(index.by_key[barcode]) > 1:
+            barcode = None
+        results.append(_result(t, barcode, location, place, e, checks, override, activity.writing))
     return results
 
 
@@ -1085,7 +1171,7 @@ def _all_due(rows: list[_Result]) -> bool:
 
 
 def _attention(
-    results: list[_Result], inventory_incomplete: bool, loader: str | None, history: object
+    results: list[_Result], inventory: _Inventory, loader: str | None, history: object
 ) -> dict[str, object]:
     if all(r.row["spare"] is False for r in results):
         if all(r.row["state"] != "unknown" for r in results):
@@ -1096,9 +1182,9 @@ def _attention(
             if _all_due(ready) or _all_due(blanks):
                 return _notice("urgent", "closing")
         return _notice("prepare", "no_spare")
-    if inventory_incomplete:
+    if inventory.visible_fault:
         return _notice("check", "inventory")
-    if loader is None or any(r.incomplete for r in results):
+    if not inventory.complete or loader is None or any(r.incomplete for r in results):
         return _notice("check", "other")
     if history != "finished":
         return _notice("check", "history")
